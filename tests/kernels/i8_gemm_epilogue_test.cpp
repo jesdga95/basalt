@@ -127,12 +127,32 @@ void random_codes(std::vector<int8_t>& c, std::mt19937& rng) {
     }
 }
 
+// gemm_segmented's path, named
+std::string route_name(const i8::Route& r) {
+    if (r.bt == 0) return "gemv";
+    if (r.sk_ctas > 0) return "stream-K";
+    if (r.splits > 1) return "split";
+    if (r.bt == 32) return "tiny";
+    if (r.bt == 64) return "small";
+    if (r.br == 128) return "mid";
+    return r.persistent ? "persistent" : "tiles";
+}
+
+// What a parity case's product must run: the route's name (null: any) and, per output format, how many segments'
+// tiles store 16-byte runs (-1: any).
+struct Want {
+    const char* route = nullptr;
+    int wide_fp32 = -1, wide_bf16 = -1;
+};
+
 // One product through gemm_segmented (T tokens, K columns, segments of `rows`, the output row stride their sum plus
-// `pad`, the workspace `ws` or none), both FP32 and BF16 outputs, against a CPU reference of the same arithmetic (exact int32 sums, (float) sum * s_token * s_row,
-// BF16 rounded to nearest even) for every output row of sampled tokens: the first token tiles, the middle, every 7th
-// token of the last 128, the last token, random ones. Every segment boundary and every row tile is in each row.
-int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t>& rows, int64_t pad, void* ws,
-               size_t ws_bytes, std::mt19937& rng) {
+// `pad`, the output's first row `base` bytes into its buffer, the workspace `ws` or none), both FP32 and BF16 outputs,
+// against a CPU reference of the same arithmetic (exact int32 sums, (float) sum * s_token * s_row, BF16 rounded to
+// nearest even) for every output row of sampled tokens: the first token tiles, the middle, every 7th token of the last
+// 128, the last token, random ones. Every segment boundary and every row tile is in each row. The route the product
+// took is printed and held to `want`.
+int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t>& rows, int64_t pad, int64_t base,
+               void* ws, size_t ws_bytes, const Want& want, std::mt19937& rng) {
     std::vector<int64_t> toks;
     for (const int64_t t : {(int64_t) 0, (int64_t) 1, (int64_t) 31, (int64_t) 32, (int64_t) 127, (int64_t) 128, T / 2, T / 2 + 1})
         if (t < T) toks.push_back(t);
@@ -182,20 +202,23 @@ int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t
     for (const i8::Epilogue epi : {i8::Epilogue::Store, i8::Epilogue::StoreBF16}) {
         const bool bf = epi == i8::Epilogue::StoreBF16;
         const size_t esz = bf ? 2 : 4;
-        void* out = pool.get((size_t) T * (size_t) ld * esz);
-        CK(cudaMemset(out, 0xff, (size_t) T * (size_t) ld * esz));
+        char* out = static_cast<char*>(pool.get((size_t) T * (size_t) ld * esz + (size_t) base)) + base;
+        CK(cudaMemset(out - base, 0xff, (size_t) T * (size_t) ld * esz + (size_t) base));
         std::vector<i8::Segment> sg;
         int64_t off = 0;
         for (size_t si = 0; si < rows.size(); ++si) {
-            sg.push_back({wp[si], rows[si], static_cast<char*>(out) + off * (int64_t) esz, ld});
+            sg.push_back({wp[si], rows[si], out + off * (int64_t) esz, ld});
             off += rows[si];
         }
+        const i8::Route rt = i8::route(sg.data(), (int) sg.size(), K, T, epi, ws ? ws_bytes : 0);
+        const int want_wide = bf ? want.wide_bf16 : want.wide_fp32;
+        const bool route_ok = (want.route == nullptr || route_name(rt) == want.route) && (want_wide < 0 || rt.wide == want_wide);
         i8::gemm_segmented(sg.data(), (int) sg.size(), K, act, T, epi, nullptr, ws, ws_bytes);
         CK(cudaDeviceSynchronize());
         int64_t differ = 0;
         std::vector<uint8_t> row((size_t) ld * esz);
         for (size_t ti = 0; ti < toks.size(); ++ti) {
-            CK(cudaMemcpy(row.data(), static_cast<char*>(out) + toks[ti] * ld * (int64_t) esz, row.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(row.data(), out + toks[ti] * ld * (int64_t) esz, row.size(), cudaMemcpyDeviceToHost));
             for (int64_t c = 0; c < ld; ++c) {
                 if (c >= ld - pad) {   // the stride's padding stays as it was
                     for (size_t b = 0; b < esz; ++b) differ += row[(size_t) c * esz + b] != 0xff;
@@ -213,25 +236,39 @@ int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t
                 }
             }
         }
-        const bool ok = differ == 0;
+        const bool ok = differ == 0 && route_ok;
         bad += !ok;
         std::string segs;
         for (int64_t r : rows) segs += (segs.empty() ? "" : "+") + std::to_string(r);
-        std::printf("%s   %s: T %lld, K %lld, rows %s, stride %lld, %s, %s: %zu tokens x %lld rows vs CPU, %lld differ\n",
-                    ok ? "ok" : "FAIL", name, (long long) T, (long long) K, segs.c_str(), (long long) ld,
-                    ws ? "workspace" : "no workspace", bf ? "BF16" : "FP32", toks.size(), (long long) ld, (long long) differ);
+        std::printf("%s   %s: T %lld, K %lld, rows %s, stride %lld, base +%lld B, %s, %s: %s %dx%d, %d splits, %d stream-K CTAs, "
+                    "%d of %zu segments 16-byte stores%s; %zu tokens x %lld rows vs CPU, %lld differ\n",
+                    ok ? "ok" : "FAIL", name, (long long) T, (long long) K, segs.c_str(), (long long) ld, (long long) base,
+                    ws ? "workspace" : "no workspace", bf ? "BF16" : "FP32", route_name(rt).c_str(), rt.bt, rt.br, rt.splits,
+                    rt.sk_ctas, rt.wide, rows.size(), route_ok ? "" : " (NOT THE ROUTE THE CASE NEEDS)", toks.size(),
+                    (long long) ld, (long long) differ);
     }
     return bad;
 }
 
-// A Qwen4-35B-A3B read's shapes at 16739 tokens, then the tile paths around the epilogue's scale copy: persistent CTAs
-// of many tiles with one or two stages a tile (the copy at stage 0 behind a barrier) and with three or four (the copy
-// at the third stage), the few-token tiles at short and long K, the workspace's K split and stream-K, and row strides
-// the 16-byte stores do not fit.
+// The first T in [lo, hi) (step `step`) whose product (K columns, one segment of `rows`, workspace or none) takes
+// `name`'s route on this card, or 0.
+int64_t find_route(const char* name, int64_t lo, int64_t hi, int64_t step, int64_t K, int64_t rows, size_t ws_bytes) {
+    alignas(16) static char dummy[16];
+    const i8::Segment s{dummy, rows, dummy, rows};
+    for (int64_t t = lo; t < hi; t += step)
+        if (route_name(i8::route(&s, 1, K, t, i8::Epilogue::Store, ws_bytes)) == name) return t;
+    return 0;
+}
+
+// A Qwen4-35B-A3B read's shapes at 16739 tokens, then the tile paths around the epilogue's scale copy, each held to its
+// route: persistent CTAs of many tiles with one or two stages a tile (the copy at stage 0 behind a barrier) and with
+// three or four (the copy at the third stage), partial token and row tiles, the few-token tiles, 128 x 128 tiles, the
+// workspace's K split and stream-K (their token counts found for this card), and outputs the 16-byte stores do not fit
+// (a row stride or a first row off 16 bytes), which keep the pair stores.
 int cpu_parity_all() {
     std::mt19937 rng(23);
     int bad = 0;
-    for (const Shape& sh : read_shapes()) bad += cpu_parity(sh.name, kT, sh.K, sh.rows, 0, nullptr, 0, rng);
+    for (const Shape& sh : read_shapes()) bad += cpu_parity(sh.name, kT, sh.K, sh.rows, 0, 0, nullptr, 0, {}, rng);
     void* ws = nullptr;
     const size_t ws_bytes = 64ull << 20;
     CK(cudaMalloc(&ws, ws_bytes));
@@ -239,24 +276,46 @@ int cpu_parity_all() {
         const char* name;
         int64_t T, K;
         std::vector<int64_t> rows;
-        int64_t pad = 0;
+        bool ws;
+        Want want;
+        int64_t pad = 0, base = 0;
     };
-    const Case cases[] = {
-        {"many tiles a CTA, two stages", 40000, 256, {512, 128}},
-        {"many tiles a CTA, one stage", 40000, 128, {256}},
-        {"many tiles a CTA, three stages", 40000, 384, {512, 128}},
-        {"many tiles a CTA, four stages", 40000, 512, {512, 128}},
-        {"few-token tiles, short K", 24, 256, {2048, 128}},
-        {"few-token tiles, long K", 24, 2048, {2048, 128}},
-        {"small tiles, short K", 100, 384, {2048, 128}},
-        {"small tiles, long K", 100, 4096, {2048}},
-        {"a K split (workspace) or 128 x 128 tiles", 300, 4096, {2048}},
-        {"stream-K (workspace) or persistent tiles", 1317, 2048, {2048}},
-        {"a row stride of 8-byte runs", 1000, 512, {256, 128}, 2},
-        {"a row stride of 16-byte FP32 runs", 1000, 512, {256, 128}, 4},
+    // T 40000 leaves the last token tile half full; a 128-row segment fills half a 128 x 256 tile's rows
+    std::vector<Case> cases = {
+        {"many tiles a CTA, one stage", 40000, 128, {256}, false, {"persistent"}},
+        {"many tiles a CTA, two stages", 40000, 256, {512, 128}, false, {"persistent"}},
+        {"many tiles a CTA, three stages", 40000, 384, {512, 128}, false, {"persistent"}},
+        {"many tiles a CTA, four stages", 40000, 512, {512, 128}, false, {"persistent"}},
+        {"few-token tiles, short K", 24, 256, {2048, 128}, false, {"tiny"}},
+        {"few-token tiles, long K", 24, 2048, {2048, 128}, false, {"tiny"}},
+        {"few-token tiles, workspace", 24, 2048, {2048, 128}, true, {}},
+        {"small tiles, short K", 100, 384, {2048, 128}, false, {"small"}},
+        {"small tiles, long K", 100, 4096, {2048}, false, {"small"}},
+        {"small tiles, workspace", 100, 4096, {2048}, true, {}},
+        {"a row stride of 8-byte runs", 1000, 512, {256, 128}, false, {nullptr, 0, 0}, 2},
+        {"a row stride of 16-byte FP32 runs", 1000, 512, {256, 128}, false, {nullptr, 2, 0}, 4},
+        {"a first row 8 bytes off 16", 1000, 512, {256, 128}, false, {nullptr, 0, 0}, 0, 8},
+        {"a first row 8 bytes off 16, many tiles", 40000, 512, {512, 128}, false, {"persistent", 0, 0}, 0, 8},
     };
+    const struct {
+        const char* route;
+        int64_t K, rows;
+        bool ws;
+        int64_t lo, hi, step;
+    } found[] = {{"mid", 4096, 2048, false, 129, 4096, 1}, {"split", 4096, 2048, true, 129, 4096, 1},
+                 {"stream-K", 2048, 2048, true, 129, 40000, 1}};
+    for (const auto& f : found) {
+        const int64_t t = find_route(f.route, f.lo, f.hi, f.step, f.K, f.rows, f.ws ? ws_bytes : 0);
+        if (t == 0) {
+            std::printf("FAIL   no token count in [%lld, %lld) takes the %s route at K %lld, rows %lld\n", (long long) f.lo,
+                        (long long) f.hi, f.route, (long long) f.K, (long long) f.rows);
+            ++bad;
+            continue;
+        }
+        cases.push_back({f.route, t, f.K, {f.rows}, f.ws, {f.route}});
+    }
     for (const Case& c : cases)
-        for (const bool w : {false, true}) bad += cpu_parity(c.name, c.T, c.K, c.rows, c.pad, w ? ws : nullptr, w ? ws_bytes : 0, rng);
+        bad += cpu_parity(c.name, c.T, c.K, c.rows, c.pad, c.base, c.ws ? ws : nullptr, c.ws ? ws_bytes : 0, c.want, rng);
     CK(cudaFree(ws));
     return bad;
 }
