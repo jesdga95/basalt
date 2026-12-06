@@ -21,6 +21,24 @@ python3 tools/convert/convert.py --sections-from Qwen3.8-FN-UD-Q4_K_XL.basalt --
 `--mtp-dense FILE` (the `mtp/dense` bytes of an official NVFP4, UD-IQ1_M, UD-IQ2_XS or UD-IQ3_XXS pack) swaps in a tuned drafter layer; the converter
 records it in `meta.mtp.dense`. The base's vocabulary must be NVIDIA's.
 
+## Flash-Next NVFP4 from a compressed-tensors checkpoint
+
+`--checkpoint` also reads an NVFP4 checkpoint in llm-compressor's compressed-tensors layout (`nvfp4-pack-quantized`), such as
+[RedHatAI/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RedHatAI/Qwen3.8-Flash-Next-NVFP4): the routed experts' `weight_packed`
+(the same E2M1 pairs), `weight_scale` (UE4M3 per 16 values) and `weight_global_scale`, whose reciprocal is Model Optimizer's
+`weight_scale_2`. Codes and scales move as in the NVIDIA NVFP4 pack; the tail is `1 / weight_global_scale` in FP32. The dense tensors
+(BF16 there), the n-gram table, the drafter and the vision tower come from the checkpoint, so no BASE is needed. Its config names the
+QSA layers `qwen_sparse_attention`; the converter takes that as it takes `full_attention`.
+
+```sh
+hf download RedHatAI/Qwen3.8-Flash-Next-NVFP4 --local-dir redhat
+python3 tools/convert/convert.py --checkpoint redhat --out Qwen3.8-FN-RedHat-NVFP4.basalt --name "Qwen3.8-Flash-Next NVFP4"
+```
+
+Measured against the BF16 base ([wikitext KLD](../precision/quality.md#wikitext-kld), 100 chunks, T 3, int8 KV, RTX 5090 at 600 W, one
+card, part of the experts read from the SSD): PPL 3.3124 against 3.2733, KLD mean 0.0701, top-1 91.18%. NVIDIA's NVFP4 pack on its page
+scores 3.3076, 0.0628 and 91.55% under the pinned two-card gate, so the two are close but not measured under the same conditions.
+
 ## Flash-Next QAD pack
 
 An alternative to the NVFP4 pack, from NVIDIA's quantization-aware distillation export
