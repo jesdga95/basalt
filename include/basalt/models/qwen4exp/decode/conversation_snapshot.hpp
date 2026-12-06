@@ -25,6 +25,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& state, const Mo
 // the image's buffers; the blocks themselves stream device-to-slot-to-disk.  The metadata describes the whole extent.
 bool conversation_kv_save_tail(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                int64_t tail_from, int64_t upto, bool include_index, std::string& error);
+// One K/V layer's bytes per cell and per pooled row - the rates a streamed park's block seam and the store's
+// put_streaming are given.  Pure geometry: the layout's byte counts over its cells and rows.
+bool conversation_kv_rates(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
+                           ConversationRate& rates, std::string& error);
+
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
