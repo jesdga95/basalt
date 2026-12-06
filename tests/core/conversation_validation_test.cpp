@@ -331,6 +331,22 @@ void tail_capture_test() {
           "the draft tail carries no pooled rows and the same K/V range");
 }
 #endif
+
+// The rates a streamed park is given are pure geometry: the layout's bytes over its cells and rows.  Checked
+// without CUDA - the layout is arithmetic - so this runs in both the validation and the transfer test.
+void rates_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    Pools qsa(g, 0);
+    std::string error;
+    ConversationRate rates;
+    check(conversation_kv_rates(qsa.st, g, 12, true, rates, error), "rates for a layer with an indexer");
+    check(rates.cell[0] == 128 && rates.cell[1] == 128 && rates.cell[2] == 0 && rates.cell[3] == 0 && rates.row == 32,
+          "128 B per K/V cell and 32 B per pooled row for this geometry");
+    check(conversation_kv_rates(qsa.st, g, 12, false, rates, error), "rates for a draft layer");
+    check(rates.cell[0] == 128 && rates.cell[1] == 128 && rates.row == 0,
+          "the draft layer keeps its K/V rates and carries no pooled row");
+}
 }
 
 int main() {
@@ -340,5 +356,6 @@ int main() {
     block_seam_test();
     tail_capture_test();
 #endif
+    rates_test();
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);
 }

@@ -302,6 +302,22 @@ bool conversation_kv_save_tail(ConversationKv& image, const QsaState& st, const 
     return true;
 }
 
+// One K/V layer's bytes per cell and per pooled row - the rates a streamed park's block seam and the store's
+// put_streaming are given.  Pure geometry: the layout's byte counts over its cells and rows, so the slot's sections
+// size exactly as the block file's section table records them.
+bool conversation_kv_rates(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
+                           ConversationRate& rates, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    rates = ConversationRate{};
+    if (l.cells > 0) {
+        const std::array<size_t, 4> sizes = {l.data, l.value_data, l.scales, l.value_scales};
+        for (int k = 0; k < 4; ++k) rates.cell[k] = sizes[k] / (uint64_t) l.cells;
+    }
+    rates.row = l.pooled_rows > 0 ? l.pooled / (uint64_t) l.pooled_rows : 0;
+    return true;
+}
+
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error) {
     Layout l{};
