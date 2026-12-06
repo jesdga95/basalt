@@ -63,4 +63,29 @@ void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logit
 /// *out = sigmoid(w[0..n_hidden) . h + w[n_hidden..n_hidden+256) . w1p).
 void dspark_conf(const float* w, const float* h, const float* w1p, int n_hidden, float* out, void* stream);
 
+constexpr int kDsparkQMax = 64;   ///< maximum proposal support size (matches kernels::kSamplerNarrowMax)
+
+/// Device-staged sampling parameters for one stochastic DSpark draft block, read from device memory so the draw head
+/// graph captures once per block length and replays across changing positions, seeds, and sampling settings.
+struct DsparkDrawMeta {
+    int64_t pos = 0;           ///< anchor position; draft step `step_i` proposes position `pos + 1 + step_i`
+    uint64_t seed = 0;         ///< request Philox seed (kPhiloxDraft stream)
+    int32_t top_k = 64;        ///< 1..kDsparkQMax
+    int32_t min_keep = 1;
+    float temperature = 0.0f;  ///< > 0 enables stochastic draw
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+};
+
+/// Scratch bytes `dspark_sample_row` needs for one row (at most 64 blocks of kDsparkQMax int2 candidates).
+size_t dspark_sample_workspace_bytes();
+
+/// Stochastic draft draw from one vocab-sized logit row `logits[n_vocab]`, using the exact selection order and
+/// top_k -> top_p -> min_p -> temperature chain of `basalt::kernels::sample_tokens`, Philox(seed, pos + 1 + step_i,
+/// kPhiloxDraft). Writes the drawn token to `*pick_out` and its normalized proposal support to `q_ids_out[kDsparkQMax]`
+/// (-1 padded) and `q_p_out[kDsparkQMax]` (0.0f padded). `meta` is a device pointer; `workspace` holds at least
+/// `dspark_sample_workspace_bytes()` bytes. Capturable in a CUDA graph.
+void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* meta, int step_i, int32_t* pick_out,
+                       int32_t* q_ids_out, float* q_p_out, void* workspace, void* stream);
+
 }  // namespace basalt::models::deepseek41

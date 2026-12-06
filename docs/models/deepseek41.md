@@ -92,6 +92,14 @@ modes it runs.
 - With a peer card, each layer of a chunk splits its experts: the card holding that layer computes its own and a share of the
   RAM ones, read over its own PCIe link, while the main card computes the rest; the share is priced from each card's link and SM
   clock. Each peer card's prompt buffers come out of its own memory before its slots are sized.
+- Under `--gpu A,B --gpu-mode split`, prompts of at least 128 tokens automatically open temporary split-mode `PeerShare` helpers
+  borrowing the idle partner GPU (`2048`-row / 3-buf, falling back to `1024`-row / 2-buf or off when free VRAM is tight) and close
+  them at prompt end so decode retains full VRAM. No extra flag is required. Prefill gains scale with host DRAM and PCIe
+  bandwidth: largest on multi-channel workstations (quad- or octa-channel DDR5 with dual x16 PCIe links and ample VRAM headroom),
+  and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
+  concurrent expert streaming.
+- Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
+  lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
@@ -99,7 +107,10 @@ modes it runs.
 
 ## Drafting
 
-On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Each
+On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens and states each one's chance of acceptance. Under
+unseeded stochastic sampling (`temperature > 0`, `top_k <= 64`), the drafter draws drafts stochastically from its own proposal
+distribution and verifies them with lossless rejection sampling against the target logits, raising acceptance on sampled prose
+and conversation without changing the output distribution; seeded and greedy runs use deterministic argmax drafting. Each
 window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.

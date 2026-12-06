@@ -169,10 +169,8 @@ worth its cost only where a window's row is cheap next to the drafter's pass; on
 experts' bytes a row and whose drafter runs one slot at a time, mid-size rounds run without drafts. A model whose windows' bits
 depend on its drafter having seen every window keeps the default.
 
-Whether a round runs every ready slot or one of them while the others wait is measured the same way (`SerialPolicy`), so a
-batched round is never slower than serving its slots in turn: the slot served keeps its turn while it runs (its solo windows
-stay bound), else the one that started first takes it. Rows of different conversations share few routed experts, so on an offloaded
-MoE a lone slot's window with its full drafts can give more tokens a ms than a batch of a few slots.
+Every round runs every ready slot (vLLM's scheduler): each live slot gets a row before any slot gets draft rows, and no
+slot waits for another's turn.
 
 ## The hooks a model provides
 
@@ -183,7 +181,7 @@ MoE a lone slot's window with its full drafts can give more tokens a ms than a b
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
-| `measured_rounds()` | true when the engine cuts a round into groups by measured cost (`GroupPolicy`) and lets it run one row a slot (`SpecPolicy`) or one slot while the others wait (`SerialPolicy`) where that measured more tokens a ms |
+| `measured_rounds()` | true when the engine cuts a round into groups by measured cost (`GroupPolicy`) and lets it run one row a slot (`SpecPolicy`) where that measured more tokens a ms |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
 | `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Flash-Next with slots that take turns) |

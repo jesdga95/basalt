@@ -15,6 +15,7 @@
 #include "basalt/artifact/dequant.hpp"        // the host dequantizers for an embedding row the pack stores packed
 #include "basalt/artifact/gguf_reader.hpp"  // ggml_type_name, for the dense types a pack carries
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"   // add_inplace, the drafter block's residual adds
 #include "basalt/kernels/iq_kernels.hpp"
@@ -1415,7 +1416,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
                             session_.stream()), "expert ids", err) ||
         !ck(cudaMemcpyAsync(h_x_, normed, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost, session_.stream()),
             "expert activation", err) ||
-        !ck(cudaStreamSynchronize(session_.stream()), "expert ids", err))
+        !ck(core::window_sync::host_sync(session_.stream()), "expert ids", err))
         return false;
     // The second card that holds this layer's experts, if the tier was dealt one. It computes its experts' rows with the
     // same grouped kernels the card's own experts use, reading this block's activations from the model's pinned block,
@@ -1761,7 +1762,7 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it
     // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window.
     if (drafts_ && !mtp_rows(tokens, n_tokens, pos, err)) return false;
-    return ck(cudaStreamSynchronize(session_.stream()), "the forward pass", err);
+    return ck(core::window_sync::host_sync(session_.stream()), "the forward pass", err);
 }
 
 bool GlmForward::copy_logits(float* out, std::string& err) {

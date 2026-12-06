@@ -232,6 +232,22 @@ int run_draft_policy_test() {
         const int learned = run(res, 0.6f, 0.6f, 300, ds_cost);
         check(learned <= 3, "spill prior: measured round times still govern once observed");
     }
+    {
+        // observe_cost calibrates window cost ratios without altering drafter confidence bins.
+        DraftPolicy p(16, 0.03, true, 0.0), cold(16, 0.03, true, 0.0);
+        const double q0 = p.chance_rate(0.05f);
+        cold.observe_cost(1, 12.0);
+        p.observe_cost(1, 12.0);
+        for (int i = 0; i < 24; ++i) {
+            p.observe_cost(1, 12.0);
+            p.observe_cost(3, 12.4);
+            p.observe_cost(8, 13.1);
+        }
+        check(p.cost_ms(8) / p.cost_ms(1) < cold.cost_ms(8) / cold.cost_ms(1) &&
+                  p.cost_ms(8) < p.cost_ms(1) * 1.25,
+              "observe_cost: learns flat resident cost curve across early windows");
+        check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

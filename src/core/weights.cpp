@@ -481,4 +481,34 @@ bool WeightTable::rebind(const std::string& name, const void* data) {
     return true;
 }
 
+bool WeightTable::add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales) {
+    if (table_.count(name) != 0 || (codes == nullptr) != (scales == nullptr)) return false;
+    WeightRef& r = table_[name];
+    r.data = codes;
+    r.resident = codes != nullptr;
+    r.bytes = (uint64_t) ne0 * (uint64_t) ne1;
+    r.ne0 = ne0;
+    r.ne1 = ne1;
+    r.elements = ne0 * ne1;
+    r.fp8_scales = scales;
+    return true;
+}
+
+bool WeightTable::set_i8(const std::string& name, const void* codes, const void* scales) {
+    const auto it = table_.find(name);
+    if (it == table_.end() || codes == nullptr || scales == nullptr) return false;
+    it->second.i8 = codes;
+    it->second.i8_scales = scales;
+    return true;
+}
+
+bool WeightTable::set_native(const std::string& name, const void* data, int type, void* q8_1_scratch) {
+    const auto it = table_.find(name);
+    if (it == table_.end() || data == nullptr || it->second.native_data != nullptr) return false;
+    it->second.native_data = data;
+    it->second.native_type = type;
+    it->second.native_q8_1 = q8_1_scratch;
+    return true;
+}
+
 }  // namespace basalt::core

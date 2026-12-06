@@ -95,6 +95,7 @@ protected:
     int own_slot{};
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
+    bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
     int64_t in_tokens{};
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};

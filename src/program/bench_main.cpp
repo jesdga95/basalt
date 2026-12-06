@@ -267,8 +267,10 @@ void usage(const std::string& engine) {
         "usage: basalt-bench --model FILE.basalt [options] [-- ENGINE ARGS...]\n"
         "\n"
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
-        "  -t LIST            decode fixtures, any of conv,struct,prose; they always run in that order, because\n"
-        "                     draft state carries across requests: one fixture alone does not match a full run\n"
+        "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\n"
+        "                     under a matching JSON-array schema and passes --grammar on unless overridden); they\n"
+        "                     always run in that order, because draft state carries across requests: one fixture\n"
+        "                     alone does not match a full run\n"
         "  -p LIST            prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)\n"
         "  -r N               repetitions of the whole set (default 1); with N > 1 the table shows mean +- stddev\n"
         "                     and the first repetition is the cold one\n"
@@ -488,8 +490,8 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
     if (o.quality_max_context < 2) { err = "--quality-max-context needs a value >= 2"; return false; }
     if (o.quality_boot < 0) { err = "--quality-boot needs a value >= 0"; return false; }
     for (const auto& s : o.decode)
-        if (s != "conv" && s != "struct" && s != "prose") {
-            err = "-t: unknown fixture " + s + " (conv, struct, prose)";
+        if (s != "conv" && s != "struct" && s != "prose" && s != "grammar") {
+            err = "-t: unknown fixture " + s + " (conv, struct, prose, grammar)";
             return false;
         }
     if (o.model.empty() && o.passthrough.empty() && !o.hardware) {
@@ -506,14 +508,31 @@ struct Fixture {
     const char* file;
     long long max_new;
     double temperature;   // 0: greedy
+    const char* grammar;  // nullptr: unconstrained; else compact ASCII JSON passed as grammar=...
 };
 
+// Compact JSON-object schema constraining conv.ids (B-tree vs LSM-tree) into a structured multi-field reply.
+constexpr const char* kConvGrammar =
+    R"({"kind":"json_schema","schema":{"type":"object","properties":{)"
+    R"("topic":{"type":"string"},"summary":{"type":"string"},)"
+    R"("comparison":{"type":"array","minItems":4,"items":{"type":"object","properties":{)"
+    R"("dimension":{"type":"string"},"btree_behavior":{"type":"string"},)"
+    R"("lsm_tree_behavior":{"type":"string"},)"
+    R"("winner":{"type":"string","enum":["btree","lsm_tree","depends"]}},)"
+    R"("required":["dimension","btree_behavior","lsm_tree_behavior","winner"],"additionalProperties":false}},)"
+    R"("btree_worked_example":{"type":"string"},"lsm_tree_worked_example":{"type":"string"}},)"
+    R"("required":["topic","summary","comparison","btree_worked_example","lsm_tree_worked_example"],)"
+    R"("additionalProperties":false}})";
+
 // Same content and order as the standard decode set; sampling keys as a server config sends them.
+// "grammar" is opt-in (-t grammar) so default and --community runs stay comparable.
 const Fixture kDecode[] = {
-    {"conv", "conv.ids", 1200, 0.6},
-    {"struct", "struct.ids", 8192, 0.0},
-    {"prose", "prose.ids", 1200, 0.6},
+    {"conv", "conv.ids", 1200, 0.6, nullptr},
+    {"struct", "struct.ids", 8192, 0.0, nullptr},
+    {"prose", "prose.ids", 1200, 0.6, nullptr},
+    {"grammar", "conv.ids", 2048, 0.0, kConvGrammar},
 };
+constexpr size_t kDecodeCount = std::size(kDecode);
 constexpr long long kPrefillBase = 16384;   // the base body's depth in tokens
 constexpr long long kCommunityPrefillShort = 16384, kCommunityPrefillLong = 65536;   // the community preset's depths
 constexpr long long kPrefillBaseDecode = 32;
@@ -911,10 +930,10 @@ int main(int argc, char** argv) {
         if (window > 0) o.kld_t = std::min(o.kld_t, window);
     }
     // fixtures, read before anything is started
-    std::vector<std::vector<int64_t>> decode_ids(3);
+    std::vector<std::vector<int64_t>> decode_ids(kDecodeCount);
     std::vector<std::vector<int64_t>> prefill_parts;
     if (do_decode)
-        for (size_t i = 0; i < 3; ++i) {
+        for (size_t i = 0; i < kDecodeCount; ++i) {
             if (!wants(kDecode[i].name)) continue;
             std::vector<std::vector<int64_t>> lines;
             if (!read_id_lines((fs::path(o.fixtures) / kDecode[i].file).string(), lines, err) || lines.empty()) {
@@ -936,7 +955,7 @@ int main(int argc, char** argv) {
     if (!user_max_context) {
         if (do_perf) {
             long long need = basalt::program::kDefaultContext;
-            for (size_t i = 0; i < 3; ++i)
+            for (size_t i = 0; i < kDecodeCount; ++i)
                 if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
             if (do_prefill)
                 for (long long depth : o.depths) {
@@ -953,6 +972,8 @@ int main(int argc, char** argv) {
     }
     if (!do_perf && do_quality && !has_arg(args, "--prompt-cache"))
         set_arg(args, "--prompt-cache", "0");
+    if (wants("grammar") && !has_arg(args, "--grammar"))
+        set_arg(args, "--grammar", "on");
     if (!community_kv.empty()) set_arg(args, "--kv", community_kv);
     if (o.print_command) {
         std::printf("%s --serve", engine_bin.c_str());
@@ -1130,12 +1151,17 @@ int main(int argc, char** argv) {
             return nvml.snap(0);
         };
         for (int run = 1; run <= o.reps && !failed; ++run) {
-            for (size_t i = 0; i < 3 && !failed; ++i) {
+            for (size_t i = 0; i < kDecodeCount && !failed; ++i) {
                 if (std::find(sess.decode.begin(), sess.decode.end(), kDecode[i].name) == sess.decode.end()) continue;
                 Result r;
                 r.name = kDecode[i].name;
                 r.run = run;
-                if (!eng.request(sampling_keys(kDecode[i].temperature, o.seed), kDecode[i].max_new, decode_ids[i], r.d)) {
+                std::string keys = sampling_keys(kDecode[i].temperature, o.seed);
+                if (kDecode[i].grammar != nullptr) {
+                    keys += " grammar=";
+                    keys += kDecode[i].grammar;
+                }
+                if (!eng.request(keys, kDecode[i].max_new, decode_ids[i], r.d)) {
                     basalt::log::error("basalt-bench", "%s (run %d): %s", r.name.c_str(), run, r.d.err.c_str());
                     failed = true;
                     break;
@@ -1421,7 +1447,7 @@ int main(int argc, char** argv) {
             if (x.name == "prefill" && x.depth == depth) r.ts.push_back(prefill_engine_ts(x.d));
         if (!r.ts.empty()) rows.push_back(std::move(r));
     }
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < kDecodeCount; ++i) {
         Row r;
         r.test = std::string("tg ") + kDecode[i].name;
         r.decode = true;

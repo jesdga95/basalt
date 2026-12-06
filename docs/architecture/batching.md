@@ -145,15 +145,17 @@ Every model batches through the shared driver and the shared rounds: no separate
 
 - **Qwen3.8-27B and Qwen3.6-35B-A3B** (the dense stack, `src/dense`) are on the driver. A window holds up to 128 rows
   (`kBatch`, two of the window gemm's 64-row groups); a decode window's routed experts run on tensor cores whatever its rows
-  (W4A16, FP32 chains, `moe_tile.cu`); its kernels read
-  their own segment tables (the attention's `GqaSeg` per segment, GDN's `BatchTable` through `dec_gdn_rec_seg_split`), which
-  carry each segment's cache and recurrent-state addresses beside its rows. `batch_reserve` settles a session (the last
-  window's GDN commit on its side stream; the driver readies every session before it waits on any, so the commits run side by
-  side) and prepares its draw; `batch_stage` packs the rows' tokens, rope positions (each session's offset) and the segment
-  table (`stage_batch`); `batch_forward` is the layer walk and the head over every row, each segment's logits and block-drafter
-  or MTP rows into its session (`batch_body`); `batch_take` its bookkeeping, `batch_draw` its sampler. The window scratch is the
-  model's, shared by every session. A layer split runs its two cards' graphs itself (`batch_captured` false: `forward_batch`
-  keeps each card's in its model's `BatchShared`). The block drafter's batched pass (`draft_batch`) stays the model's.
+  (W4A16, FP32 chains, `moe_tile.cu`); its kernels read device-resident segment tables (GDN's `BatchTable` through
+  `dec_gdn_rec_seg_split`, attention's `AttnBatchMeta` and per-layer `AttnSegKv` through `attn_qk_prepare_segs_dev` and
+  `gqa_decode_attn_segs_dev`), which carry each segment's cache and recurrent-state addresses beside its rows. `batch_reserve`
+  settles a session (the last window's GDN commit on its side stream; the driver readies every session before it waits on any,
+  so the commits run side by side) and prepares its draw; `batch_stage` packs the rows' tokens, rope positions (each session's
+  offset), segment table and per-layer KV addresses (`stage_batch`); `batch_forward` is the layer walk and the head over every
+  row into `WindowScratch` (`batch_body`, keyed by launch shape alone via `batch_key_per_seg` and `batch_key_sessions` false);
+  `batch_take` copies each segment's logits, MTP hidden and block-drafter rows into its session and updates bookkeeping;
+  `batch_draw` runs its sampler. The window scratch is the model's, shared by every session. A layer split runs its two cards'
+  graphs itself (`batch_captured` false: `forward_batch` keeps each card's shape-keyed graphs in its model's `BatchShared`).
+  The block drafter's batched pass (`draft_batch`) stays the model's.
 - **Gemma 4** (`src/models/gemma4`) is on the driver. A dense pack's window holds up to 64 rows (`kBatchRows`), a pack with
   experts 16 (`kRows`); the attention runs a window's rows in groups of 16 (its split scratch), each group with its rows'
   segments (`KvSegs`).

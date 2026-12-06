@@ -401,18 +401,11 @@ void ExpertTier::fill_share_rates() {
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     const core::DeviceRates r0 = core::device_rates(main_dev);
-    // a row of a layer's products is three matrices of n_embd x n_ff multiply-adds
-    const double macs = 3.0 * (double) s_.n_embd * (double) s_.n_ff;
     rates_.assign((size_t) n_layers_, {});
     for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
         const core::DeviceRates r1 = core::device_rates(peers_[card]->device());
         for (int l = blocks_.lo[card]; l < blocks_.hi[card]; ++l) {
-            prefill::ShareRates& r = rates_[(size_t) l];
-            r.link0 = r0.link_bytes;
-            r.link1 = r1.link_bytes;
-            r.rows0 = r0.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
-            r.rows1 = r1.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
-            r.sm_hz0 = r0.sm_hz;
+            rates_[(size_t) l] = prefill::share_rates(r0.link_bytes, r0.sm_hz, r1.link_bytes, r1.sm_hz, s_.n_embd, s_.n_ff);
         }
     }
 }
