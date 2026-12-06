@@ -69,7 +69,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         kp.k_pool = st.k_pool; kp.v_pool = st.v_pool;
         kp.page_table = st.page_table; kp.host = st.host;
         kp.idx_raw = idx_raw; kp.idx_k_norm = (const float*) wikn->data;
-        kp.tail = st.idx_tail; kp.dead = st.idx_dead; kp.pooled = st.idx_pooled; kp.block_pos = st.idx_block_pos;
+        kp.tail = st.idx_tail; kp.dead = st.idx_dead; kp.pooled = st.idx_pooled; kp.pooled_stride = (int) st.idx_pooled_stride; kp.block_pos = st.idx_block_pos;
         kp.tail_snap = v_.batch_rec_ ? v_.tail_snap_b_ : v_.tail_snap_ + (size_t) qi * TS;
         kp.max_cells = (int) st.max_cells; kp.eps = EPS;
         return kp;
@@ -156,7 +156,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         } else {
             {
                 PdlScope pb(pdl);   // after the indexer query post
-                qsa_block_scores(st.idx_pooled, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_,
+                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_,
                                  v_.qs_[2], -1, true);
             }
             PdlScope pt(pdl);   // after the scores kernel
@@ -243,7 +243,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                                v_.vcur_ + t * NKV * HD, s, cs, &st.host);
         }
         for (int t = 0; t < T; ++t) {
-            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
             native_qsa_indexer_append(idx_raw + t * ID, v_.step_ + t * kStepCount + kStepPos, 0,
                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                       rope_scaling(), cs, pos_k + t * NKV);
@@ -318,7 +318,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (!qsaf_wide) {   // else on the selection's branch
         {
             PdlScope pb(pdl);   // after the query post kernel
-            qsa_block_scores(st.idx_pooled, st.idx_dead, v_.qidx_, v_.step_, n,
+            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
                              v_.max_blocks_, s, v_.scores_, cs, -1, true);
         }
         PdlScope pt(pdl);   // after the scores kernel
