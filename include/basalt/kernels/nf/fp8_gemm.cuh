@@ -401,7 +401,8 @@ struct alignas(64) TmaMap {
 };
 static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the descriptor's size");
 
-struct alignas(128) Fp8TmaDescriptors {
+// aligned to the maps' own 64-byte boundary: MSVC cannot pass a by-value kernel argument aligned to 128
+struct alignas(64) Fp8TmaDescriptors {
     TmaMap activation;
     TmaMap weight;
 };
