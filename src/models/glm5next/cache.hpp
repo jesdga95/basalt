@@ -25,10 +25,14 @@ namespace basalt::models::glm5next {
 
 /// An un-pooled token's cached indexer rows: its LayerNormed key and its compressor gate, both idx_dim wide.
 constexpr int kIndexerPendingRows = 2;
+/// `--kv int8`: one power-of-two scale byte per this many latent values (the grouping DeepSeek-V4.1's rows use).
+/// Keep it in step with rows::kGroup in kernels/cache_rows.cuh.
+constexpr int kQ8Group = 32;
 
 struct CacheDims {
     int n_kda = 0, n_mla = 0, n_idx = 0;   // model blocks of each kind (the drafter is excluded); n_idx = the indexer layers
     int n_head = 0, head_dim = 0, conv = 0, kv_lora = 0, idx_dim = 0, kpool = 0;
+    int kv_q8 = 0;            ///< latent rows as int8 codes (see latent_row_bytes); every other block stays fp32
     /// The drafter's own MLA layers: one per next-n block, 0 when the pack has no drafter. Its block attends over
     /// latents of its own - the model's are computed from other inputs - at the same positions, so the same
     /// token-indexed rows have to exist beside the model's.
@@ -43,6 +47,12 @@ struct CacheDims {
 
     /// The pools a `context`-token sequence can fill. A trailing partial pool is not scored, so it is not reserved.
     uint64_t n_pools(uint64_t context) const { return kpool > 0 ? context / (uint64_t) kpool : 0; }
+
+    /// One latent row's bytes: fp32 (`kv_lora` floats) or, under `--kv int8`, the codes plus one scale byte per
+    /// kQ8Group values. The cache, the store kernel and the attention kernel all take their row width from here.
+    uint64_t latent_row_bytes() const {
+        return kv_q8 ? (uint64_t) kv_lora + (uint64_t) kv_lora / kQ8Group : (uint64_t) kv_lora * sizeof(float);
+    }
 };
 
 /// Sizes from the model geometry. The indexer cache exists on the sparse (MLA) layers, so n_idx = n_mla.

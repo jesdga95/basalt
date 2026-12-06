@@ -156,10 +156,10 @@ private:
 
     /// The MLA split where the indexer sits: the projections up to the cache write, then the read of the cache back.
     /// `latent` is the cache's rows and `first_pos` the position of the window's first row.
-    bool mla_latents(int layer, float* normed, int T, int64_t first_pos, float* latent, std::string& err);
+    bool mla_latents(int layer, float* normed, int T, int64_t first_pos, uint8_t* latent, std::string& err);
     /// ... and the read: the key projection absorbed into the query, the sparse attention over the `n_sel` cells of
     /// each row of `ids`, and the output projection. `host_len[t]` is row t's cache length.
-    bool mla_read(int layer, int T, float* latent, const int32_t* ids, int n_sel, const int32_t* host_len,
+    bool mla_read(int layer, int T, uint8_t* latent, const int32_t* ids, int n_sel, const int32_t* host_len,
                   std::string& err);
     /// The drafter's block over T rows: `h[t]` is the model's collapsed hidden at position `first_pos - 1 + t` and
     /// `emb_next[t]` the embedding of the token that follows it. Its latents land at positions `first_pos + t` in its

@@ -35,6 +35,7 @@
 #include "models/glm5next/kernels/kda_front.hpp"
 #include "models/glm5next/kernels/kda_norm.hpp"
 #include "models/glm5next/kernels/kpool.hpp"
+#include "models/glm5next/kernels/latent_store.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/prefill_plan.hpp"
@@ -1122,7 +1123,7 @@ bool GlmForward::dsa_cells(int layer, int idx_layer, int T, int64_t pos, int& n_
 /// The sparse MLA attention of one layer: the low-rank projections, this window's latents appended to the cache, the
 /// indexer's cell list, then attention over those cells with the key projection absorbed into the query and the value
 /// projection into the output.
-bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos, float* latent, std::string& err) {
+bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos, uint8_t* latent, std::string& err) {
     const int E = geo_.n_embd, nH = geo_.n_head, QL = geo_.q_lora, KV = geo_.kv_lora, QK = geo_.qk_dim;
     Scratch* s = s_;
     // The query latent and the compressed latent read the same input: one quantization serves both, before the query's
@@ -1138,11 +1139,17 @@ bool GlmForward::mla_latents(int layer, float* normed, int T, int64_t first_pos,
     kernels::rms_norm_rows(s->latent_row, weight(layer, "attn_kv_a_norm.weight", err), T, KV, geo_.rms_eps,
                            s->lat_norm, session_.stream());
     if (err.size()) return false;
-    return ck(cudaMemcpyAsync(latent + (size_t) first_pos * KV, s->lat_norm, (size_t) T * KV * sizeof(float),
-                              cudaMemcpyDeviceToDevice, session_.stream()), "latent cache", err);
+    if (geo_.kv_q8) {
+        // `--kv int8`: round each row into codes plus a scale per 32 on the way in (a plain copy serves fp32 rows).
+        latent_store_q8(s->lat_norm, latent, first_pos, T, KV, session_.stream());
+        return ck(cudaGetLastError(), "latent cache", err);
+    }
+    return ck(cudaMemcpyAsync(latent + (size_t) first_pos * KV * sizeof(float), s->lat_norm,
+                              (size_t) T * KV * sizeof(float), cudaMemcpyDeviceToDevice, session_.stream()),
+              "latent cache", err);
 }
 
-bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, int n_sel, const int32_t* host_len,
+bool GlmForward::mla_read(int layer, int T, uint8_t* latent, const int32_t* ids, int n_sel, const int32_t* host_len,
                           std::string& err) {
     const int E = geo_.n_embd, nH = geo_.n_head, KV = geo_.kv_lora, QK = geo_.qk_dim, V = geo_.v_dim;
     Scratch* s = s_;
@@ -1158,9 +1165,14 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
     // out the same however the window is cut, and the workspace stays the size of one read
     for (int t0 = 0; t0 < T; t0 += prefillp::kMlaRows) {
         const int nt = std::min(prefillp::kMlaRows, T - t0);
-        mla_sparse(s->q_abs + (size_t) t0 * nH * KV, latent, ids + (size_t) t0 * n_sel, s->cache_len + t0,
-                   s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws,
-                   session_.stream());
+        if (geo_.kv_q8)
+            mla_sparse_q8(s->q_abs + (size_t) t0 * nH * KV, latent, ids + (size_t) t0 * n_sel, s->cache_len + t0,
+                          s->attn_h + (size_t) t0 * nH * KV, 1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws,
+                          session_.stream());
+        else
+            mla_sparse(s->q_abs + (size_t) t0 * nH * KV, reinterpret_cast<const float*>(latent),
+                       ids + (size_t) t0 * n_sel, s->cache_len + t0, s->attn_h + (size_t) t0 * nH * KV,
+                       1.0f / std::sqrt((float) QK), nt, nH, n_sel, s->mla_ws, session_.stream());
     }
     if (!ck(cudaGetLastError(), "mla_sparse", err)) return false;
     // The attention's per-head latents, each through its own [kv_lora][v_dim] matrix, into the [n_head*v_dim] row
@@ -1173,7 +1185,7 @@ bool GlmForward::mla_read(int layer, int T, float* latent, const int32_t* ids, i
 bool GlmForward::mla_attention(int layer, int mla_layer, float* normed, int T, int64_t pos, std::string& err) {
     const int E = geo_.n_embd, QL = geo_.q_lora;
     Scratch* s = s_;
-    float* latent = session_.caches().mla_latent(0, mla_layer);
+    uint8_t* latent = session_.caches().mla_latent_rows(0, mla_layer);
     if (!mla_latents(layer, normed, T, pos, latent, err)) return false;
 
     // the indexer: its query comes from the same normed low-rank query the attention's heads come from, its key and
@@ -1238,7 +1250,7 @@ bool GlmForward::mtp_block(const float* h, const float* emb_next, int T, int64_t
     if (!aw) return false;
     kernels::rms_norm_rows(s->cur, aw, T, E, geo_.rms_eps, s->normed, session_.stream());
     if (err.size()) return false;
-    float* latent = session_.caches().draft_latent(0, 0);
+    uint8_t* latent = session_.caches().draft_latent_rows(0, 0);
     if (!mla_latents(layer, s->normed, T, first_pos, latent, err)) return false;
     if (!mla_read(layer, T, latent, ids, n_sel, host_mtp_len_.data(), err)) return false;
     kernels::add_inplace(s->cur, s->attn_out, (int64_t) T * E, session_.stream());

@@ -50,10 +50,14 @@ public:
     /// kda_layer indexes the KDA blocks [0,n_kda); mla_layer / idx_layer the sparse blocks [0,n_mla).
     float* kda_state(int seq, int kda_layer) const;
     float* kda_conv(int seq, int kda_layer) const;
-    /// Token t of the sequence is at row t (stride kv_lora floats).
+    /// Token t of the sequence is at row t. A row is fp32 (`kv_lora` floats) or, under `--kv int8`, one int8 row -
+     /// so the byte address is the one that is always right, and `dims().latent_row_bytes()` says its width. The
+     /// float address is only valid in the default fp32 mode.
+    uint8_t* mla_latent_rows(int seq, int mla_layer) const;
     float* mla_latent(int seq, int mla_layer) const;
     /// The drafter block's own latents, laid out the same way, so the model's indexer's cells address both. Null when
     /// the pack has no drafter.
+    uint8_t* draft_latent_rows(int seq, int draft_mla_layer) const;
     float* draft_latent(int seq, int draft_mla_layer) const;
     /// Pool p of the sequence is at row p (stride idx_dim floats).
     float* idx_pooled(int seq, int idx_layer) const;
@@ -62,23 +66,24 @@ public:
     /// Sequence `seq`'s state that is not indexed by position, as (device block, floats): every KDA layer's recurrent
     /// state, every KDA layer's conv window, every indexer layer's pending window - what a checkpoint keeps.
     std::vector<std::pair<float*, size_t>> running_blocks(int seq) const;
-    /// Floats per (sequence, layer) of one MLA latent block and of one indexer pooled block.
-    size_t latent_floats() const { return mla_stride_; }
+    /// Bytes per (sequence, layer) of one MLA latent block, and floats per (sequence, layer) of one pooled block.
+    size_t latent_bytes_per_layer() const { return mla_stride_; }
     size_t pooled_floats() const { return pooled_stride_; }
     const CacheDims& dims() const { return dims_; }
 
 private:
     float* state_ = nullptr;
     float* conv_ = nullptr;
-    float* latent_ = nullptr;
-    float* dlat_ = nullptr;
+    uint8_t* latent_ = nullptr;   // latent rows: fp32 (kv_lora floats) or `--kv int8` (latent_row_bytes())
+    uint8_t* dlat_ = nullptr;
     float* pooled_ = nullptr;
     float* pend_ = nullptr;
     CacheDims dims_;
     uint64_t context_ = 0;
     int n_seq_ = 0;
     uint64_t bytes_ = 0;
-    size_t state_stride_ = 0, conv_stride_ = 0, mla_stride_ = 0, dlat_stride_ = 0, pooled_stride_ = 0, pend_stride_ = 0;   // floats per (sequence, layer)
+    size_t state_stride_ = 0, conv_stride_ = 0, pooled_stride_ = 0, pend_stride_ = 0;   // floats per (sequence, layer)
+    size_t mla_stride_ = 0, dlat_stride_ = 0;   // BYTES per (sequence, layer): context × one latent row
 };
 
 }  // namespace basalt::models::glm5next
