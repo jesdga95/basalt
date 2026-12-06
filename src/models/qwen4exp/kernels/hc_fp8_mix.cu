@@ -7,9 +7,9 @@
 //
 // The matrices are the pack's hc_fp8 copies (E4M3 codes, one BF16 scale a row, rounded once from the checkpoint's BF16).
 // The chain at m tokens:
-//   m <= 4:   combine_stream_down (the encoded route's combine, codes, down product and SiLU in one kernel) +
+//   m <= 2:   combine_stream_down (the encoded route's combine, codes, down product and SiLU in one kernel) +
 //             grouped_up_kernel quantizing the rank vector itself: the same bits as the route below
-//   m > 4:    combine_stream_encode (R', the norms, E4M3 codes per K segment, injection dots) + down_small (TMA) +
+//   m > 2:    combine_stream_encode (R', the norms, E4M3 codes per K segment, injection dots) + down_small (TMA) +
 //             finish_small_down (silu, E4M3 rank vector) + the up product with the fused gate/mix epilogue:
 //             grouped_up_kernel in tiles of 16 columns
 // Every width takes the same K segments (16 a stream row) and the same up kernel: a token's bits do not depend on its
@@ -276,7 +276,7 @@ struct A8UpEpilogue {
     }
 };
 
-// ---- m > 4: the combine and the encoded down (fused_prefill.cuh, small.cuh) ---------------------------------------
+// ---- m > 2: the combine and the encoded down (fused_prefill.cuh, small.cuh) ---------------------------------------
 
 template <int Parts, int Rows>
 struct Segment : G {
@@ -621,14 +621,16 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     A8UpEpilogue<>::template finish<S, true>(output, shared, sum, row_begin, 0, load);
 }
 
-// ---- m <= 4: the stream route ---------------------------------------------------------------------------------------
+// ---- m <= 2: the stream route ---------------------------------------------------------------------------------------
 //
 // The encoded route's arithmetic at a few tokens in two kernels, so a token's bits do not depend on its window's size:
 // its rows, E4M3 codes and segment scales are formed as combine_stream_encode forms them, its down partials are
 // down_small's MMA chains (16 k32 steps a K segment; the window's other rows are zero), finish_small_down's reduction
 // and SiLU follow in the same CTA, and grouped_up_kernel quantizes the rank vector and runs the up product.
 
-constexpr int kStreamColumns = 4;
+// the widest window the stream route reads: its kernels form tokens in turn, so from 3 tokens the encoded route's four
+// launches cost less (launch_stream's kernels take up to 4 tokens)
+constexpr int kStreamColumns = 2;
 constexpr int kDownParts = 16, kDownSegmentK = G::kTotal / kDownParts, kDownSteps = kDownSegmentK / 32;
 constexpr int kDownRowsPerCta = 8, kDownWeightBytes = kDownRowsPerCta * G::kTotal;
 static_assert(kDownParts == Segment<16, 16>::kSegmentPartitions && G::kRank / kDownRowsPerCta == 32);
