@@ -108,21 +108,18 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             host = (uint8_t*) (f.v + n_far);
         }
     };
-    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
+    // one cell of a layer in the cache's format: its K and V, the codes and their scales (the drafter's own cells are fp16)
+    const KvCellParts parts = kv_cell_parts(g, m.o.kv_format()), draft = kv_cell_parts(g, 0);
     // with the KV pool every per-position cache of the session shares one range of the whole context, a position's cells
     // side by side (core::PooledKv::add_cells), backed on demand (kv_back); the caches in the order the loop below takes them
     std::vector<void*> cells_at;
     size_t cell_next = 0;
     if (pooled) {
         std::vector<uint64_t> per;
-        for (int i = 0; i < m.n_attn; ++i) {
-            if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
-            else if (m.o.kv_quantized())
-                per.insert(per.end(), {kernels::kv_code_bytes(kv_row, m.o.kv_fp4), kernels::kv_code_bytes(kv_row, m.o.kv_fp4),
-                                       kernels::kv_scale_bytes(kv_row, m.o.kv_fp4), kernels::kv_scale_bytes(kv_row, m.o.kv_fp4)});
-            else per.insert(per.end(), {kv_row * 2, kv_row * 2});
-        }
-        if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        for (int i = 0; i < m.n_attn; ++i)
+            for (const uint64_t b : {parts.k, parts.v, parts.ks, parts.vs})
+                if (b) per.push_back(b);
+        if (mtp) per.insert(per.end(), {draft.k, draft.v});
         if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
     }
     // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
@@ -135,18 +132,12 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.far_kv.emplace_back();
         if (n_far > 0) far_view(st.far_kv.back());
         if (m.o.kv_quantized()) {
-            const bool f4 = m.o.kv_fp4;
-            q8.fp4 = f4;
+            q8.fp4 = m.o.kv_fp4;
             q8.k8v5 = m.o.kv_k8v5;
-            if (m.o.kv_k8v5) {
-                q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
-            } else {
-                q8.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
-            }
+            q8.k = (int8_t*) cache(parts.k, (uint64_t) near_cells);
+            q8.v = (int8_t*) cache(parts.v, (uint64_t) near_cells);
+            if (parts.ks) q8.ks = (uint16_t*) cache(parts.ks, (uint64_t) near_cells);
+            if (parts.vs) q8.vs = (uint16_t*) cache(parts.vs, (uint64_t) near_cells);
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
             if (!q8.v) {
@@ -154,15 +145,15 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
                 return false;
             }
         } else {
-            st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
-            st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
+            st.kc.push_back((uint16_t*) cache(parts.k, (uint64_t) near_cells));
+            st.vc.push_back((uint16_t*) cache(parts.v, (uint64_t) near_cells));
         }
         q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
     }
     if (mtp) {
-        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        st.mtp_kc = (uint16_t*) cache(draft.k, (uint64_t) m.o.max_context);
+        st.mtp_vc = (uint16_t*) cache(draft.v, (uint64_t) m.o.max_context);
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
