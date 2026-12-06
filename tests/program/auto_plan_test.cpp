@@ -73,6 +73,8 @@ int main() {
         CHECK(choose_auto(in).pool_workers == 23);
         in.given.pool_affinity_value = AutoAffinity::PCores;
         CHECK(choose_auto(in).pool_workers == 7);
+        in.given.pool_affinity_value = AutoAffinity::ECores;
+        CHECK(choose_auto(in).pool_workers == 15);   // e-cores: the E-cores less one, the host keeping a P-core
         in = base(128, false);
         in.p_cores = 8; in.e_cores = 0; in.worker_cores = 7;
         CHECK(choose_auto(in).pool_workers == 7);   // plain CPU: every worker core
@@ -89,9 +91,12 @@ int main() {
         in.given.pool_affinity = true; in.given.pool_affinity_value = AutoAffinity::All;
         CHECK(choose_auto(in).pool_workers == 4);   // and the all-cores count
         CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 4);
+        CHECK(auto_pool_workers(in, AutoAffinity::ECores) == 4);   // and the E-core count under the same fit
         in.cpu_quota = 0;
         CHECK(auto_pool_workers(in, AutoAffinity::All) == 23 && auto_pool_workers(in, AutoAffinity::Auto) == 15);
         CHECK(auto_pool_workers(in, AutoAffinity::PCores) == 7);
+        CHECK(auto_pool_workers(in, AutoAffinity::ECores) == 15);
+        CHECK_STR(auto_affinity_name(AutoAffinity::ECores), "e-cores");
         in.p_cores = 6; in.e_cores = 4; in.worker_cores = 9;
         CHECK(auto_pool_workers(in, AutoAffinity::Auto) == 7);   // 5 P-cores and 2 of the 4 E-cores
     }

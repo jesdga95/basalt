@@ -14,6 +14,7 @@ namespace basalt::platform {
 enum class CpuAffinity {
     Auto,      ///< Hybrid: prioritize physical P-cores, then SMT, then E-cores (defaults to P-core count)
     PCores,    ///< Restrict workers strictly to Performance cores and their SMT siblings
+    ECores,    ///< Hybrid: confine the workers (pinned) to the Efficient cores less one; the host keeps a P-core
     All,       ///< The default: one worker per physical core in the OS's order, without hybrid distinction
 };
 
