@@ -22,7 +22,10 @@ without the official tuned drafter is slower than the official file.
 
 A Qwen4 GGUF whose last block is llama.cpp's next-n block gets that block as the engine's `mtp/dense`, `mtp/dense.index`
 and `mtp/experts` sections; the trunk's `qwen4exp.block_count` drops by one and `nextn_predict_layers` stays. Those packs
-need `--compat-bf16` (the F32 router becomes BF16). See [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md#from-unsloths-gguf).
+need `--compat-bf16`: the trunk's hyper-connection `*_down_inject` and `ssm_beta_alpha` are stored Q8_0, and the engine
+reads them as BF16. Their BF16 attention, GDN and shared-expert projections are rounded once to Q8_0 in `gguf` (the
+engine's native dense path needs quantized blocks); `meta.conversions.gguf` records it and `--verify` repeats it.
+See [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md#from-unsloths-gguf).
 
 Each pack's sections, inputs and converter command are on the page for its model.
 

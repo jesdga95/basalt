@@ -28,7 +28,9 @@ from model_file import ModelFile  # noqa: E402
 
 KV = {"qwen4exp.ssm.state_size": 8, "qwen4exp.ssm.group_count": 2, "qwen4exp.ssm.time_step_rank": 4,
       "qwen4exp.hyper_connection.low_rank": 6, "qwen4exp.hyper_connection.count": 4}
-
+# the trunk's native dense matrices: the engine's fast path reads only quantized blocks, so float ones are requantized
+NATIVE_DENSE = ("attn_qkv", "attn_gate", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output",
+                "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp")
 
 class FakeModel:
     def __init__(self, tensors):
@@ -224,7 +226,7 @@ class GgufMtpTest(unittest.TestCase):
         convert.export_tokenizer = self._orig
         self.tmp.cleanup()
 
-    def gguf(self, path, drop=()):
+    def gguf(self, path, drop=(), projection="BF16"):
         rng = np.random.default_rng(11)
         g = GGUFWriter()
         self.raw, self.f32vals = {}, {}
@@ -275,11 +277,20 @@ class GgufMtpTest(unittest.TestCase):
         f32("blk.0.ffn_gate_inp.weight", [T_EMBED, T_EXPERT],
             S._bf16_to_f32(np.frombuffer(bits, dtype="<u2")).reshape(a.shape))
 
+        for short in NATIVE_DENSE:
+            raw(f"blk.0.{short}.weight", [T_EMBED, T_EMBED], projection)
+
         def keep(name):
             return name not in drop
 
         if keep("blk.1.nextn.eh_proj.weight"):
-            raw("blk.1.nextn.eh_proj.weight", [2 * T_EMBED, T_EMBED])
+            # the two in-halves are distinct: +1 in fc_embedding's half, -1 in fc_hidden's
+            eh = np.zeros([T_EMBED, 2 * T_EMBED], np.float32)   # out rows x in values (GGUF ne0 is the in dim)
+            eh[:, :T_EMBED] = np.float32(1.0)
+            eh[:, T_EMBED:] = np.float32(-1.0)
+            data = S.q8_0(eh.reshape(-1))
+            self.raw["blk.1.nextn.eh_proj.weight"] = data
+            g.add_raw("blk.1.nextn.eh_proj.weight", [2 * T_EMBED, T_EMBED], "Q8_0", data)
         raw("blk.1.attn_q.weight", [T_EMBED, T_Q])
         raw("blk.1.attn_k.weight", [T_EMBED, T_KV])
         raw("blk.1.attn_v.weight", [T_EMBED, T_KV])
@@ -322,8 +333,9 @@ class GgufMtpTest(unittest.TestCase):
         return type("A", (), d)()
 
     def convert(self, **kw):
-        convert.convert(self.args(**kw))
-        return ModelFile(str(self.t / "out.basalt"))
+        args = self.args(**kw)
+        convert.convert(args)
+        return ModelFile(args.out)
 
     def rows(self, model):
         lines = model.read("mtp/dense.index").decode().splitlines()
@@ -359,6 +371,21 @@ class GgufMtpTest(unittest.TestCase):
                     "bf16": int(nrows) * int(cols) * 2}[kind]
             self.assertEqual(int(nbytes), want, name)
         self.assertEqual(m.section("mtp/dense.index")[1], len(m.read("mtp/dense.index")))
+
+    def test_eh_proj_halves_are_fc_embedding_then_fc_hidden(self):
+        m = self.convert()
+        src = self.raw["blk.1.nextn.eh_proj.weight"]
+        row = (2 * T_EMBED) // 32 * 34
+        half = row // 2
+        left = b"".join(src[i * row:i * row + half] for i in range(T_EMBED))
+        right = b"".join(src[i * row + half:(i + 1) * row] for i in range(T_EMBED))
+        dense = m.read("mtp/dense")
+        rows = {r[0]: r for r in self.rows(m)}
+        for name, want, other in (("fc_embedding.weight", left, right), ("fc_hidden.weight", right, left)):
+            _, _, _, _, off, n = rows[name]
+            got = dense[int(off):int(off) + int(n)]
+            self.assertEqual(got, want, name)
+            self.assertNotEqual(got, other, name)
 
     def test_experts_are_q2_0_blobs(self):
         m = self.convert()
@@ -398,6 +425,39 @@ class GgufMtpTest(unittest.TestCase):
         m = self.convert(draft_vocab=str(dv))
         self.assertEqual(m.read("mtp/draft_vocab"), dv.read_bytes())
         self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf_file)))
+
+    def test_float_projections_are_stored_as_q8_0(self):
+        m = self.convert()
+        meta = json.loads(m.read("meta"))
+        trunk = {row[0] for row in (line.split() for line in m.read("dense.index").decode().splitlines()
+                                    if line and not line.startswith("#"))}
+        gguf = m.read("gguf")
+        nbytes = T_EMBED * T_EMBED // 32 * 34
+        for short in NATIVE_DENSE:
+            name = f"blk.0.{short}.weight"
+            e = meta["tensors"][name]
+            self.assertEqual((e["type"], e["type_id"], e["bytes"]), ("Q8_0", 8, nbytes))
+            self.assertNotIn(name, trunk)
+            want = S.q8_0(S._dequantize(np.frombuffer(self.raw[name], np.uint8), "BF16"))
+            got = gguf[e["offset"]:e["offset"] + e["bytes"]]
+            self.assertEqual(got, want)
+            np.testing.assert_array_equal(
+                ggufq.dequantize(np.frombuffer(got, np.uint8), ggufq.GGMLQuantizationType.Q8_0),
+                ggufq.dequantize(np.frombuffer(want, np.uint8), ggufq.GGMLQuantizationType.Q8_0))
+        conv = {r["name"]: r for r in meta["conversions"]["gguf"]}
+        self.assertEqual(set(conv), {f"blk.0.{s}.weight" for s in NATIVE_DENSE})
+        self.assertTrue(all(r["src_type"] == "BF16" and r["dst_type"] == "Q8_0" for r in conv.values()))
+        self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf_file)))
+
+    def test_a_quantized_projection_is_left_as_it_is(self):
+        gguf = self.gguf(self.t / "q8.gguf", projection="Q8_0")
+        m = self.convert(gguf=[str(gguf)], out=str(self.t / "q8.basalt"))
+        meta = json.loads(m.read("meta"))
+        self.assertEqual(meta["conversions"]["gguf"], [])
+        for short in NATIVE_DENSE:
+            e = meta["tensors"][f"blk.0.{short}.weight"]
+            self.assertEqual((e["type"], e["bytes"]), ("Q8_0", T_EMBED * T_EMBED // 32 * 34))
+        self.assertTrue(verify_pack.verify(str(self.t / "q8.basalt"), str(gguf)))
 
     def test_compat_bf16_is_required(self):
         with self.assertRaises(SystemExit) as cm:

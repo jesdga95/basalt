@@ -157,6 +157,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import arch as A  # noqa: E402
+import ggufq  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
@@ -850,15 +851,21 @@ def convert(a) -> None:
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
         mtp_ids = arch.mtp_layers(kv)
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
-        gguf_mtp = arch.gguf_mtp(model, kv, a.compat_bf16) if mtp_ids else None
-        if gguf_mtp is not None and a.mtp_source:
-            raise S.ConvertError("the GGUF's last block is the drafter; drop --mtp-source")
+        gguf_mtp = None
+        if mtp_ids:
+            if a.mtp_source and type(arch).gguf_mtp is not A.Arch.gguf_mtp:
+                raise S.ConvertError("the GGUF's last block is the drafter; drop --mtp-source")
+            gguf_mtp = arch.gguf_mtp(model, kv, a.compat_bf16)
+        # The tensors the engine's native dense path reads only as quantized blocks: they leave the dense pool and
+        # are stored as their destination type in `gguf` (the next-n block's tensors are the mtp writer's).
+        requant = {name: dst for name, _, _, _, t in tensors
+                   if not in_mtp(name) and (dst := arch.requant_gguf(name, t))}
         mtp_gguf = None
         if gguf_mtp is not None:
             # the next-n block is the drafter: its tensors leave the trunk and the `gguf` section, and the writer
             # above lays them out in the engine's mtp sections
             tensors = [x for x in tensors if not in_mtp(x[0])]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n) and n not in requant)
             trunk_layers = [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where]
             experts = S.Experts(model, trunk_layers) if trunk_layers else None
         elif mtp_ids:
@@ -866,11 +873,11 @@ def convert(a) -> None:
             # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
             # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
             tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n) and n not in requant)
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
-            dense = S.Dense(model, a.compat_bf16, arch)
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: n not in requant)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
         kv = arch.pack_kv(kv)
@@ -879,7 +886,7 @@ def convert(a) -> None:
             raise S.ConvertError("--draft-vocab needs --mtp-source")
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else (
-            qwen4_draft_vocab(n_vocab) if gguf_mtp is not None and n_vocab else None)
+            arch.default_draft_vocab(n_vocab) if gguf_mtp is not None and n_vocab else None)
         if base is not None:
             if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv.get("tokenizer.ggml.tokens"):
                 die(f"{a.sections_from}s vocabulary differs from the GGUFs; its drafter and vision sections would not fit")
@@ -915,7 +922,20 @@ def convert(a) -> None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            parts, requant_sizes, requant_records = [], {}, []
+            for i, (name, src, off, size, info) in enumerate(tensors):
+                if name not in requant:
+                    parts.append((src, off, size))
+                    continue
+                dst = requant[name]
+                data = S.requant_bytes(model.bytes(name), info.type_name, dst)
+                path = Path(tmp) / f"requant-{i}.{dst}"
+                path.write_bytes(data)
+                requant_sizes[name] = len(data)
+                requant_records.append({"name": name, "src_type": info.type_name, "dst_type": dst,
+                                        "method": f"dequantize -> {dst.lower()}, ggml reference rounding"})
+                parts.append((str(path), 0, len(data)))
+            offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}
@@ -984,7 +1004,7 @@ def convert(a) -> None:
                     job.chunks("mtp/experts", iter(()), mtp.expert_bytes)
                 else:
                     import multiprocessing
-                    workers = max(1, min(getattr(a, "workers", 16), S.MTP_NE))
+                    workers = max(1, min(getattr(a, "workers", 16), getattr(mtp, "n_expert", S.MTP_NE)))
                     if workers > 1:
                         with multiprocessing.Pool(workers) as pool:
                             job.chunks("mtp/experts", mtp.expert_chunks(pool), mtp.expert_bytes)
@@ -1014,10 +1034,14 @@ def convert(a) -> None:
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": sources,
                 "gguf_kv": kv,
-                "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
-                                   "bytes": nb, "offset": tensor_offsets[n]}
-                               for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "tensors": {**{n: ({"type": dst, "type_id": int(ggufq.GGMLQuantizationType[dst]),
+                                    "shape": [int(d) for d in t.shape], "bytes": requant_sizes[n],
+                                    "offset": tensor_offsets[n]} if (dst := requant.get(n)) else
+                                   {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
+                                    "bytes": nb, "offset": tensor_offsets[n]})
+                            for n, _, _, nb, t in tensors}, **own_entries},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records, "gguf": requant_records,
+                                **({"mtp": gguf_mtp.records} if gguf_mtp is not None else {})},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),

@@ -9,6 +9,8 @@ BF16 so `tools/convert/hc8.py` can build their 8-bit copies.
 from __future__ import annotations
 
 import hashlib
+import multiprocessing
+from pathlib import Path
 
 import numpy as np
 
@@ -85,6 +87,9 @@ def _convert(target: str, raw: np.ndarray, type_name: str, kind: str, compat_bf1
     if kind == "q8_0":
         if type_name == "Q8_0":
             return np.ascontiguousarray(raw).tobytes()
+        if type_name not in S.FLOAT and not compat_bf16:
+            raise S.ConvertError(f"{target} is {type_name}, but the engine reads Q8_0; use --compat-bf16 "
+                                 "(rounds to nearest-even)")
         values = S._dequantize(raw, type_name)
         if values.size % 32:
             raise S.ConvertError(f"{target}: {values.size} values are not whole Q8_0 blocks of 32")
@@ -159,6 +164,8 @@ class Qwen4GgufMtp:
         self.dense_lines: list[str] = []
         self.dense_bytes = 0
         self._built = False
+        self.records: list[dict] = []
+        self._sha: str | None = None
         self._check()
 
     def _name(self, short: str) -> str:
@@ -207,12 +214,11 @@ class Qwen4GgufMtp:
         if self.n_embd % 64 or self.n_ff % 64:
             raise S.ConvertError(f"the next-n block is {self.n_embd} wide with experts of {self.n_ff}; Q2_0 needs "
                                  "multiples of 64")
-        if self.hc and self.low_rank and self.n_embd * self.hc % 32:
-            raise S.ConvertError("the hyper-connection width is not whole Q8_0 blocks of 32")
     def source_names(self) -> set[str]:
         """Every tensor of the next-n block: the ones the mtp sections carry and the ones the trunk drops."""
         prefix = f"blk.{self.layer}."
         return {n for n in self.model.where if n.startswith(prefix)}
+
     def _dense_bytes(self, target: str, source: str, kind: str, half, rows: int, cols: int) -> bytes:
         raw = self.model.bytes(self._name(source))
         t = self._tensor(source)
@@ -227,6 +233,17 @@ class Qwen4GgufMtp:
         want = {"q8_0": rows * cols // 32 * 34, "f32": rows * cols * 4, "bf16": rows * cols * 2}[kind]
         if len(data) != want:
             raise S.ConvertError(f"{target}: {len(data)} bytes, the index's {rows}x{cols} {kind} is {want}")
+        dst = {"q8_0": "Q8_0", "f32": "F32", "bf16": "BF16"}[kind]
+        if t.type_name != dst:
+            values = S._dequantize(np.ascontiguousarray(raw), t.type_name)
+            got = S._dequantize(np.frombuffer(data, dtype=np.uint8), dst)
+            self.records.append({
+                "name": target, "shard": Path(self.model.where[self._name(source)][2]).name,
+                "src_type": t.type_name, "dst_type": dst,
+                "method": f"{t.type_name.lower()} -> {kind}" + (" (--compat-bf16)" if self.compat_bf16 else ""),
+                "exact": bool(np.array_equal(got, values)),
+                "max_abs_err": float(np.max(np.abs(got.astype(np.float64) - values.astype(np.float64))))
+                if values.size else 0.0})
         return data
 
     def dense_chunks(self):
@@ -250,18 +267,6 @@ class Qwen4GgufMtp:
             for _ in self.dense_chunks():
                 pass
         return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
-
-    def verify_records(self) -> list[dict]:
-        """The rows of mtp/dense.index, as the records a verifier reads back."""
-        if not self._built:
-            for _ in self.dense_chunks():
-                pass
-        out = []
-        for line in self.dense_lines:
-            name, kind, rows, cols, off, n = line.split()
-            out.append({"name": name, "kind": kind, "rows": int(rows), "cols": int(cols),
-                        "offset": int(off), "bytes": int(n)})
-        return out
 
     @property
     def expert_bytes(self) -> int:
@@ -291,16 +296,20 @@ class Qwen4GgufMtp:
 
     def source_sha256(self) -> str:
         h = hashlib.sha256()
-        for name in sorted(self.source_names()):
-            t = self.model.where[name][1]
-            h.update(f"{name} {t.type_name} {list(t.shape)} {t.expected_bytes()}\n".encode())
-        return h.hexdigest()
+        if self._sha is None:
+            h = hashlib.sha256()
+            for name in sorted(self.source_names()):
+                t = self.model.where[name][1]
+                h.update(f"{name} {t.type_name} {list(t.shape)}\n".encode())
+                h.update(np.ascontiguousarray(self.model.bytes(name)).tobytes())
+            self._sha = h.hexdigest()
+        return self._sha
 
     def from_gguf(self) -> dict:
         return {"block": self.layer, "tensors": sorted(self.source_names()), "sha256": self.source_sha256()}
 
 
-def verify_gguf_mtp(src, pack, meta: dict, bad) -> set:
+def verify_gguf_mtp(src, pack, meta: dict, bad, workers: int = 16) -> set:
     """Rebuild the three sections from the source and compare them with the pack's; returns their source names."""
     mtp = meta.get("mtp") or {}
     if not str(mtp.get("from", "")).startswith("gguf"):
@@ -328,9 +337,10 @@ def verify_gguf_mtp(src, pack, meta: dict, bad) -> set:
 
     experts = hashlib.sha256()
     total = 0
-    for b in w.expert_chunks():
-        experts.update(b)
-        total += len(b)
+    with multiprocessing.Pool(max(1, int(workers))) as pool:
+        for b in w.expert_chunks(pool):
+            experts.update(b)
+            total += len(b)
     if total != w.expert_bytes:
         bad(f"mtp/experts rebuilt {total} bytes, expected {w.expert_bytes}")
     if pack.sections["mtp/experts"][1] != total or pack.sections["mtp/experts"][2] != experts.digest():

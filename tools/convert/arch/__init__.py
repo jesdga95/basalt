@@ -62,13 +62,23 @@ class Arch:
         tuned_sha256."""
         return None
 
+    def requant_gguf(self, name, tensor):
+        """The ggml type a float source tensor must be stored as in the `gguf` section (the engine's native dense
+        matrices), or None. Model-specific: only an architecture whose native dense path needs quantized blocks
+        requantizes; the pack's other tensors keep the source type."""
+        return None
+
     def pack_kv(self, kv: dict) -> dict:
         """The metadata the pack records, after a writer above has taken part of the source out of the main model."""
         return kv
 
-    def verify_gguf_mtp(self, src, pack, meta: dict, bad) -> set:
+    def verify_gguf_mtp(self, src, pack, meta: dict, bad, workers: int = 16) -> set:
         """Check a pack's mtp/* sections against the source; return the source tensor names they were built from."""
         return set()
+
+    def default_draft_vocab(self, n_vocab: int):
+        """The shipped draft vocabulary for this vocabulary, or None (an architecture whose drafter has one)."""
+        return None
 
     def hf_meta(self, hf_dir) -> dict:
         """Meta keys read from the Hugging Face directory (--hf-dir): the license text and the config."""
