@@ -604,8 +604,10 @@ public:
                                (long long) o.checkpoint_pool_mib, (bytes + (1u << 20) - 1) >> 20);
             return false;
         }
-        // The pool is pinned before the models' tiers are sized: cap it by the host RAM that exists, less what a request
-        // and a deferred save still need after it.
+        // The blocks a model's load reserved before its RAM tiers read the free memory (the solo chain's, so a RAM copy
+        // plans beside them) are the pool's first; the rest take what the load left: the host RAM that exists, less what
+        // a request and a deferred save still need after it.
+        const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
         const uint64_t reserve_ram = basalt::platform::ram_reserve();
@@ -614,7 +616,7 @@ public:
         size_t pool = asked;
         if (known) {
             const uint64_t allowed = budget > headroom ? budget - headroom : 0;
-            const uint64_t fit = allowed / bytes;   // one block stays for the save in flight
+            const uint64_t fit = held + allowed / bytes;   // one block stays for the save in flight
             pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
         }
         size_t pinned = 0;
@@ -626,7 +628,8 @@ public:
                                (unsigned long long) (reserve_ram >> 20), (long long) o.checkpoint_pool_mib);
             check_pool = 0;
             check_bytes = 0;
-        } else if (!basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1, &basalt::core::kCheckpointPin)) {
+        } else if (pool + 1 > held &&
+                   !basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1 - held, &basalt::core::kCheckpointPin)) {
             basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
         } else {
             check_pool = pool;

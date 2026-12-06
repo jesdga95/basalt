@@ -170,6 +170,14 @@ struct PooledAlloc {
         }
         return n;
     }
+    /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
+    static size_t reserved_bytes() {
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        size_t n = 0;
+        for (const auto& r : p.reserved) n += r.second;
+        return n;
+    }
     /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
     static size_t locked_bytes() {
         Pool& p = pool();
