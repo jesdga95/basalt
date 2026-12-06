@@ -15,6 +15,7 @@ from serve.models.qwen import Qwen
 from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, Qwen4Template
 from serve.prompt import PromptText
 from serve.service import Service
+from serve.tests.test_qwen4_dialect import controls
 from serve.util.text import ByteTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
@@ -82,6 +83,41 @@ class PromptTest(unittest.TestCase):
         for word in ("plain", "system", "reasoning", "tools", "parallel", "effort", "thinking", "image", "video", "control tokens",
                      "ending in a newline", "ending in spaces", "ending in a space"):
             self.assertIn(word, names)
+
+
+class ReplyIdsTest(unittest.TestCase):
+    """The reply is read by token id, as the reference parser reads it: a tag the model writes as ordinary text (prose
+    about tool calling) is text; only its control token is the tag."""
+    TOOLS = [{"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}]
+    CALL = [("<tool_call>", True), ("\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n", False),
+            ("</tool_call>", True)]
+
+    def read(self, pieces, stream_tools=True):
+        """The reply of `pieces` ((text, as control tokens)) run through the server: (reasoning, content, calls)."""
+        svc = service(bpe())
+        ids = [t for text, control in pieces for t in svc.tok.encode(text, parse_special=control)]
+        svc.engine.script = svc.engine.scripts[0] = ids + svc.tok.encode("<|im_end|>", parse_special=True)
+        evs = [ev for kind, ev in svc.run(svc.tok.encode("x"), True, self.TOOLS, 1024, {}, threading.Event(),
+                                          stream_tools=stream_tools) if kind == "event"]
+        return ("".join(e.text for e in evs if e.kind == "reasoning"), "".join(e.text for e in evs if e.kind == "content"),
+                [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"])
+
+    def test_tags_written_as_text_are_text(self):
+        prose = "To call a tool, write <tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n</tool_call>."
+        for stream_tools in (True, False):
+            with self.subTest(stream_tools=stream_tools):
+                self.assertEqual(self.read([("Explaining. </think> is the end.", False), ("</think>", True), (prose, False)],
+                                           stream_tools), ("Explaining. </think> is the end.", prose, []))
+
+    def test_control_tokens_are_the_tags(self):
+        for stream_tools in (True, False):
+            with self.subTest(stream_tools=stream_tools):
+                self.assertEqual(self.read([("hm", False), ("</think>", True), ("Calling.", False)] + self.CALL, stream_tools),
+                                 ("hm", "Calling.", [("f", {"a": "x"})]))
+
+    def test_a_call_token_while_thinking_is_reasoning_text(self):
+        self.assertEqual(self.read([("hm ", False)] + self.CALL + [("</think>", True), ("done", False)]),
+                         ("hm <tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n</tool_call>", "done", []))
 
 
 class ControlsTest(unittest.TestCase):
@@ -153,9 +189,10 @@ class ParseTest(unittest.TestCase):
     @staticmethod
     def events(case, cuts=()):
         p = Qwen4().parser(case["thinking"], case["tools"])
+        text = controls(case["text"])     # the reference reads every tag in the golden replies as its control token
         events, last = [], 0
-        for c in list(cuts) + [len(case["text"])]:
-            events += p.feed(case["text"][last:c])
+        for c in list(cuts) + [len(text)]:
+            events += p.feed(text[last:c])
             last = c
         return events + p.finish()
 
@@ -185,11 +222,11 @@ class ParseTest(unittest.TestCase):
             whole = self.parse(case)
             for step in (1, 2, 3, 7):
                 with self.subTest(case["name"], step=step):
-                    self.assertEqual(self.parse(case, range(step, len(case["text"]), step)), whole)
+                    self.assertEqual(self.parse(case, range(step, len(controls(case["text"])), step)), whole)
 
     def test_streamed_arguments_add_up_to_the_call(self):
         case = next(c for c in GOLDEN["parse"] if c["name"] == "json values")
-        for cuts in ((), range(3, len(case["text"]), 5)):
+        for cuts in ((), range(3, len(controls(case["text"])), 5)):
             events = self.events(case, cuts)
             starts = [e.call.id for e in events if e.kind == "tool_start"]
             calls = [e.call for e in events if e.kind == "tool_call"]
