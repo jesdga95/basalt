@@ -21,7 +21,8 @@ struct CpuWarm {
                               ///< and value i + 16 in its high nibble, each the code plus 8
     std::vector<float> rs;    ///< [n_layers][n_expert][n_embd / 32]
     int n_expert = 0, n_embd = 0, k = 0;
-    size_t bytes = 0, down_off = 0;   ///< a blob's bytes, where its down rows start
+    struct Span { size_t bytes; size_t down_off; };
+    std::vector<Span> spans;  ///< one blob layout per layer
     ExpertSource* src = nullptr;
     // the job in flight
     int layer = 0, n_tok = 0;
