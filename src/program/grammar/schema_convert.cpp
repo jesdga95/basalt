@@ -319,9 +319,11 @@ bool is_reserved_name(const std::string& name) {
         s.insert("root");
         for (const auto& p : primitive_rules()) s.insert(p.first);
         for (const auto& p : string_format_rules()) s.insert(p.first);
+        for (const char* k : {"param-string", "param-string-1", "param-object", "param-array", "param-value", "param-str-esc"})
+            s.insert(k);
         return s;
     }();
-    return reserved.find(name) != reserved.end();
+    return reserved.find(name) != reserved.end() || name.rfind("param-str-", 0) == 0;
 }
 
 const int kMaxPatternDepth = 100;
@@ -492,8 +494,100 @@ struct SchemaConverter::Impl {
     std::unordered_set<std::string> reserved_ref_names;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
+    std::vector<uint32_t> excl_tag_pts;
+    std::string excl_string_rule, excl_string1_rule, excl_object_rule, excl_array_rule, excl_value_rule;
 
     explicit Impl(bool d) : dotall(d) { rules["space"] = kSpaceRule; }
+
+    static bool is_excl_prim_name(const std::string& name) {
+        return name == "string" || name == "object" || name == "array" || name == "value";
+    }
+
+    static std::string class_hex_escape(uint32_t cp) {
+        if (cp >= 0x80) return cpt_to_utf8(cp);
+        static const char* h = "0123456789abcdef";
+        return std::string("\\x") + h[(cp >> 4) & 0xF] + h[cp & 0xF];
+    }
+
+    void set_excluded_string_tag(const std::string& tag) {
+        excl_tag_pts.clear();
+        excl_string_rule.clear();
+        excl_string1_rule.clear();
+        excl_object_rule.clear();
+        excl_array_rule.clear();
+        excl_value_rule.clear();
+        if (tag.empty()) return;
+        std::vector<uint32_t> pts = utf8_points(tag);
+        if (pts.empty()) return;
+        // Verify full valid UTF-8 round-trip and skip tags containing any character already impossible raw in a JSON string.
+        std::string roundtrip;
+        for (uint32_t cp : pts) {
+            if (cp < 0x20 || cp == 0x7F || cp == '"' || cp == '\\') return;
+            roundtrip += cpt_to_utf8(cp);
+        }
+        if (roundtrip != tag) return;
+        excl_tag_pts = std::move(pts);
+    }
+
+    std::string ensure_excl_string(bool nonempty) {
+        if (!excl_string_rule.empty() && rules.find(excl_string_rule) != rules.end())
+            return nonempty ? excl_string1_rule : excl_string_rule;
+        const size_t n = excl_tag_pts.size();
+        std::vector<uint32_t> alpha;
+        for (uint32_t cp : excl_tag_pts) {
+            if (std::find(alpha.begin(), alpha.end(), cp) == alpha.end()) alpha.push_back(cp);
+        }
+        const std::string esc = add_rule("param-str-esc", "[\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4}");
+        std::string state0_nonempty;
+        for (size_t i = 0; i < n; ++i) {
+            std::vector<std::string> alts;
+            std::string excl_chars;
+            for (uint32_t a : alpha) {
+                std::vector<uint32_t> seen(excl_tag_pts.begin(), excl_tag_pts.begin() + (std::ptrdiff_t) i);
+                seen.push_back(a);
+                size_t k = (std::min)(seen.size(), n);
+                while (k > 0 && !std::equal(excl_tag_pts.begin(), excl_tag_pts.begin() + (std::ptrdiff_t) k,
+                                            seen.end() - (std::ptrdiff_t) k)) {
+                    --k;
+                }
+                if (k == 0) continue;   // folds into the negated class -> param-str-0
+                excl_chars += class_hex_escape(a);
+                if (k == n) continue;   // forbids completing the parameter closing delimiter
+                alts.push_back(gbnf_format_literal(cpt_to_utf8(a)) + " param-str-" + std::to_string(k));
+            }
+            alts.push_back("[^\"\\\\\\x7F\\x00-\\x1F" + excl_chars + "] param-str-0");
+            alts.push_back("[\\\\] " + esc + " param-str-0");
+            if (i == 0) state0_nonempty = join(alts, " | ");
+            alts.push_back("\"\"");
+            add_rule("param-str-" + std::to_string(i), join(alts, " | "));
+        }
+        excl_string_rule = add_rule("param-string", "\"\\\"\" param-str-0 \"\\\"\"");
+        excl_string1_rule = add_rule("param-string-1", "\"\\\"\" (" + state0_nonempty + ") \"\\\"\"");
+        return nonempty ? excl_string1_rule : excl_string_rule;
+    }
+
+    std::string excl_prim(const std::string& name) {
+        if (name == "string") return ensure_excl_string(false);
+        if (excl_value_rule.empty() || rules.find(excl_value_rule) == rules.end()) {
+            const std::string s = ensure_excl_string(false);
+            const std::string num = add_primitive("number", primitive_rules().at("number"));
+            const std::string boo = add_primitive("boolean", primitive_rules().at("boolean"));
+            const std::string nul = add_primitive("null", primitive_rules().at("null"));
+            excl_object_rule = "param-object";
+            excl_array_rule = "param-array";
+            excl_value_rule = "param-value";
+            add_rule(excl_object_rule,
+                     "\"{\" space ( " + s + " \":\" space " + excl_value_rule +
+                         " (\",\" space " + s + " \":\" space " + excl_value_rule + ")* )? space \"}\"");
+            add_rule(excl_array_rule,
+                     "\"[\" space ( " + excl_value_rule + " (\",\" space " + excl_value_rule + ")* )? space \"]\"");
+            add_rule(excl_value_rule,
+                     excl_object_rule + " | " + excl_array_rule + " | " + s + " | " + num + " | " + boo + " | " + nul);
+        }
+        if (name == "object") return excl_object_rule;
+        if (name == "array") return excl_array_rule;
+        return excl_value_rule;
+    }
 
     std::string add_rule(const std::string& name, const std::string& rule) {
         std::string esc_name = sanitize(name);
@@ -524,7 +618,10 @@ struct SchemaConverter::Impl {
         return n;
     }
 
-    std::string prim(const std::string& name) { return add_primitive(name, primitive_rules().at(name)); }
+    std::string prim(const std::string& name) {
+        if (!excl_tag_pts.empty() && is_excl_prim_name(name)) return excl_prim(name);
+        return add_primitive(name, primitive_rules().at(name));
+    }
 
     std::string generate_union_rule(const std::string& name, const std::vector<SchemaPtr>& alt_schemas) {
         std::vector<std::string> rs;
@@ -542,7 +639,7 @@ struct SchemaConverter::Impl {
         } catch (const unsupported_pattern& err) {
             rules = std::move(rules_snapshot);
             warnings.push_back("pattern " + pattern + " is not supported (" + err.what() + "), accepting any string");
-            return add_rule(name, add_primitive("string", primitive_rules().at("string")));
+            return add_rule(name, prim("string"));
         } catch (const invalid_pattern& err) {
             rules = std::move(rules_snapshot);
             errors.push_back("Invalid pattern " + pattern + ": " + err.what());
@@ -1084,6 +1181,10 @@ struct SchemaConverter::Impl {
     static std::string generate_constant_rule(const JsonValue& value) { return gbnf_format_literal(value.dump()); }
 
     std::string visit_primitive(const std::string& rule_name, const std::string& type) {
+        if (!excl_tag_pts.empty() && is_excl_prim_name(type)) {
+            const std::string r = excl_prim(type);
+            return rule_name == "root" ? add_rule("root", r) : r;
+        }
         return add_primitive(rule_name == "root" ? "root" : type, primitive_rules().at(type));
     }
 
@@ -1355,6 +1456,10 @@ struct SchemaConverter::Impl {
                         errors.push_back("minLength exceeds maxLength");
                         return "";
                     }
+                    if (!excl_tag_pts.empty() && schema.min_length == 1 && schema.max_length < 0) {
+                        const std::string r = ensure_excl_string(true);
+                        return rule_name == "root" ? add_rule("root", r) : r;
+                    }
                     std::string char_rule = prim("char");
                     int max_len = schema.max_length < 0 ? (std::numeric_limits<int>::max)() : schema.max_length;
                     return add_rule(rule_name, "\"\\\"\" " + build_repetition(char_rule, schema.min_length, max_len) + " \"\\\"\"");
@@ -1411,6 +1516,10 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
         }
     } scope(*impl_);
     return impl_->visit(schema, name == "root" ? "" : name);
+}
+
+void SchemaConverter::set_excluded_string_tag(const std::string& tag) {
+    impl_->set_excluded_string_tag(tag);
 }
 
 void SchemaConverter::check_errors() {

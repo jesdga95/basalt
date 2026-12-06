@@ -72,7 +72,7 @@ int cache_size(Context& context) {
             (void) cudaSetDevice(d0);
         }
         (void) cudaGetLastError();
-        const int max_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+        const int max_t = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
@@ -119,19 +119,18 @@ int cache_size(Context& context) {
             ((!o.mtp.empty() && draft_head.loaded())
                  ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab) : 0) +
             ((o.serve && *context.df_on && native_head.loaded())
-                 ? (int64_t) basalt::core::Dflash2HeadBuffers::of(
-                       native_head.type(), n_vocab, g.n_embd, context.dflash2->config().block,
-                       context.srcs->mtp_draft_vocab.empty() ? 0 : context.srcs->mtp_draft_vocab.size()).total()
-                 : 0);
-        // a server allocates its verify window after the cache is sized: its arena as init lays it out for the serve's
-        // window rows, and beside it the streams, the plan and the batch slots' window state, come out of the reserve too,
-        // so the free VRAM after loading is the reserve itself
+                 ? (int64_t) context.dflash2->bind_bytes(native_head, n_vocab) : 0);
+        // a server allocates its verify window after the cache is sized: its arena as init lays it out for the window
+        // rows decided below, and beside it the streams, the plan and the batch slots' window state, come out of the
+        // reserve too, so the free VRAM after loading is the reserve itself
         constexpr int64_t kWindowStateMib = 40;
-        const int win_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
-        if (o.serve)
-            context.window_arena_planned =
-                basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr, win_t);
-        int64_t late_b = o.serve ? (int64_t) context.window_arena_planned + (kWindowStateMib << 20) : 0;
+        int64_t late_b = o.serve ? (kWindowStateMib << 20) : 0;
+        const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
+        const auto window_b = [&](int rows) -> int64_t {
+            return o.serve ? (int64_t) basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr,
+                                                                           rows)
+                           : 0;
+        };
         // the kernels that first run after the cache is sized (the prompt path's, the verify windows') load into the
         // reserve when modules load lazily.  A server loading every kernel up front still loads cuBLAS's GEMM kernels on
         // their first use and captures its window graphs after the cache, so the same room stays back for those, and
@@ -160,6 +159,31 @@ int cache_size(Context& context) {
             basalt::core::ConversationStateSizes zc;
             std::string ce;
             if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
+        }
+        // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
+        // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows
+        {
+            const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
+            const int floor_rows = std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
+            const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
+            int rows = floor_rows;
+            for (int r = want; r > floor_rows; r -= basalt::kernels::kVerifySegMaxT)
+                if ((int64_t) free_b - fixed - window_b(r) >= (int64_t) expert_total_bytes) {
+                    rows = r;
+                    break;
+                }
+            o.window_rows = rows;
+            context.window_arena_planned = (uint64_t) window_b(rows);
+            late_b += window_b(rows);
+            // the start's graphs of the batch windows' row counts (every count to 64, then multiples of 16): what is left
+            // beside every expert, up to about 8 MiB a count; never a slot of the expert cache
+            constexpr int64_t kGraphBytesPerCount = 8ll << 20;
+            const int64_t counts = rows <= 64 ? rows : 64 + (rows - 64) / 16;
+            const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
+            o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
+            late_b += o.window_graph_bytes;
+            if (rows < want)
+                basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a

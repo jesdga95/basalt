@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "context.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -100,10 +101,36 @@ int sessions(Context& context) {
                          (unsigned long long) (total_b >> 20));
             return 1;
         }
+        if (basalt::core::hc_fp8_loaded()) {   // its layers' FP8 hyper-connection matrices (and the head's)
+            const int64_t lb = stage_trim ? split_at[i] : 0;
+            const int64_t le = stage_trim && i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
+            if (!basalt::core::hc_fp8_place(st.wt, lb, le, nullptr, *context.reads, err)) {
+                basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+                return 1;
+            }
+        }
         if (!st.dense.load(o.native_shards, st.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d native dense projections: %s", st.dev,
                          err.c_str());
             return 1;
+        }
+        // its layers' int8 projections, on its card, with their own decode scratch
+        if (const DenseI8& i8 = *context.dense_i8; !i8.empty()) {
+            const int64_t lb = split_at[i], le = i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
+            const uint64_t bytes = i8.bytes(lb, le, false);
+            if ((bytes > 0 && cudaMalloc(&st.i8, bytes) != cudaSuccess) ||
+                cudaMalloc(&st.i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
+                cudaGetLastError();
+                basalt::log::error("basalt generate", "layer split, CUDA%d: no room for %.0f MiB of int8 projections", st.dev,
+                                   (double) bytes / 1048576.0);
+                return 1;
+            }
+            if (!i8.place(*context.model_file, st.wt, (uint8_t*) st.i8, lb, le, false, st.dev, st.i8_q8_1, *context.reads, err)) {
+                basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+                return 1;
+            }
+            basalt::log::info("basalt generate", "layer split: CUDA%d holds %.0f MiB of int8 projections", st.dev,
+                              (double) bytes / 1048576.0);
         }
         // this stage's fused hyper-connection reads need its device's copies
         if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
@@ -243,7 +270,7 @@ int sessions(Context& context) {
         const bool last = i + 1 == stages.size();
         const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
-            (last && !st.head.load(o.native_shards, g.n_embd, wo_s->ne1, *context.reads, err))) {
+            (last && !st.head.load(o.native_shards, *context.model_file, g.n_embd, wo_s->ne1, *context.reads, err))) {
             basalt::log::error("basalt generate", "layer split, CUDA%d head: %s%s", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
@@ -433,8 +460,7 @@ int sessions(Context& context) {
     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2 &&
-        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
-                      basalt::core::dflash2_weights_of(o.dflash2_weights), err)) {
+        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1), err)) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
     }
@@ -469,7 +495,7 @@ int sessions(Context& context) {
     basalt::core::NativeHead native_head;
     basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
     if (multi_gpu && mtp_on) {
-        if (!mtp_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err)) {
+        if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
@@ -480,7 +506,7 @@ int sessions(Context& context) {
     }
     if (!multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err)) {
+        if (!native_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
@@ -489,7 +515,7 @@ int sessions(Context& context) {
             return native_head.finish(e);
         });
         basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
-                     basalt::ggml_type_name((uint32_t) native_head.type()),
+                     native_head.i8() != nullptr ? "int8 rows" : basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }

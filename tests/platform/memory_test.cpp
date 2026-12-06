@@ -856,13 +856,59 @@ int thp_budget_cases() {
 
     return fail;
 }
+// Collapsing a region filled on base pages into huge pages: the bytes survive, ranges without a whole 2 MiB part are
+// left alone, and where the kernel collapses (MADV_COLLAPSE) the range's pages are huge afterwards.
+int collapse_cases() {
+    using namespace basalt::platform;
+    constexpr uint64_t kHuge = 2ull << 20, kBytes = 8ull << 20;
+    int fail = 0;
+    const bool null_ok = collapse_hugepages(nullptr, kBytes) == Collapse::Unavailable;
+    std::printf("collapse %-50s -> %s%s\n", "null pointer", null_ok ? "unavailable" : "WRONG", null_ok ? "" : "   <-- WRONG");
+    fail |= !null_ok;
+    std::vector<uint8_t> small(4096, 0x5a);
+    const bool small_ok = collapse_hugepages(small.data(), small.size()) == Collapse::Unavailable;
+    std::printf("collapse %-50s -> %s%s\n", "range under 2 MiB", small_ok ? "unavailable" : "WRONG", small_ok ? "" : "   <-- WRONG");
+    fail |= !small_ok;
+    auto* buf = (uint8_t*) alloc_aligned((size_t) kBytes, (size_t) kHuge);
+    if (buf == nullptr) {
+        std::printf("collapse %-50s   <-- alloc_aligned failed\n", "8 MiB aligned allocation");
+        return fail | 1;
+    }
+    for (uint64_t i = 0; i < kBytes; i += 4096) buf[i] = (uint8_t) ((i >> 12) * 29u + 7u);   // base pages: no hint was given
+    const Collapse c = collapse_hugepages(buf + 123, kBytes - 123);   // the aligned interior only
+    bool intact = true;
+    for (uint64_t i = 0; i < kBytes; i += 4096) intact &= buf[i] == (uint8_t) ((i >> 12) * 29u + 7u);
+    std::printf("collapse %-50s -> %s, bytes %s%s\n", "8 MiB filled range, unaligned start",
+                c == Collapse::Done ? "collapsed" : c == Collapse::Deferred ? "deferred" : "unavailable",
+                intact ? "intact" : "CHANGED", intact ? "" : "   <-- WRONG");
+    fail |= !intact;
+#if !defined(_WIN32)
+    if (c == Collapse::Done) {   // the kernel says it collapsed: AnonHugePages of the range's mapping is non-zero
+        std::ifstream sm("/proc/self/smaps");
+        std::string line;
+        uint64_t huge_kb = 0;
+        bool in_range = false;
+        while (std::getline(sm, line)) {
+            unsigned long long lo = 0, hi = 0;
+            if (std::sscanf(line.c_str(), "%llx-%llx ", &lo, &hi) == 2) in_range = (uintptr_t) buf >= lo && (uintptr_t) buf < hi;
+            else if (in_range && line.rfind("AnonHugePages:", 0) == 0) huge_kb = std::strtoull(line.c_str() + 14, nullptr, 10);
+        }
+        const bool huge = huge_kb >= (kBytes - 2 * kHuge) / 1024;
+        std::printf("collapse %-50s -> %llu kB huge%s\n", "AnonHugePages after a collapse", (unsigned long long) huge_kb,
+                    huge ? "" : "   <-- WRONG");
+        fail |= !huge;
+    }
+#endif
+    free_aligned(buf);
+    return fail;
+}
 }  // namespace
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases();
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {
