@@ -31,6 +31,15 @@ int main() {
     check(small.pool > 0 && small.pinned == 0, "a part too small to pool is not locked");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 100 * MiB, 1, 1).pool == 0, "a limit under two checkpoints: no pool");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 4096 * MiB, 0, 1).pinned == 0, "checkpoints off");
+    // the serve start's top-up: the load's blocks counted in its own (larger) checkpoints, the rest at that size
+    const CheckpointBlocks solo = checkpoint_blocks(63 * MiB, {60 * MiB}, 4096 * MiB, 1, 0);
+    const uint64_t sb = 63 * MiB + 4108;
+    const size_t serve_pool = basalt::program::conv_cache::pool_checkpoints(4096 * MiB, sb, 1, 4);
+    const uint64_t have = solo.pinned / sb;
+    check(checkpoint_topup(solo.pinned, sb, 4096 * MiB, 1, 4) == (serve_pool + 1 - have) * sb && have < solo.keep,
+          "the top-up is in the serve's checkpoint size, the load's smaller blocks counted in it");
+    check(checkpoint_topup(1ull << 40, sb, 4096 * MiB, 1, 4) == 0, "a load that holds them all: no top-up");
+    check(checkpoint_topup(0, sb, 100 * MiB, 1, 4) == 0, "a limit under two checkpoints: no pool, no top-up");
 
     // the experts: 3000 MiB of them, a profile of 1 MiB blobs that covers them all, 2000 MiB of cache room
     PinFacts base;

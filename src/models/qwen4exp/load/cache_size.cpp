@@ -154,10 +154,10 @@ int cache_size(Context& context) {
             cudaGetDevice(&d0);
             late_b += basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
         }
-        // the deferred checkpoint copy's spare device buffer (one whole checkpoint) is allocated after the cache, so it comes
-        // out of the reserve
+        // the deferred checkpoint copy's spare device buffer (one running state, its head included) is allocated after the
+        // cache, so it comes out of the reserve
         if (o.serve && o.prompt_cache > 0 && !multi_gpu) {
-            late_b += (int64_t) basalt::core::conversation_checkpoint_bytes(ss, g);   // one checkpoint, as the copy holds
+            late_b += (int64_t) (basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes);
         }
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
         // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows
@@ -211,11 +211,11 @@ int cache_size(Context& context) {
                 std::vector<uint64_t> parts;
                 checkpoint_parts(g, ss, stages, bytes, parts);
                 // the load reserves the solo chain's blocks before the RAM copy plans; the serve start tops the pool up to the
-                // slots' count after it, and those blocks are mapped too
+                // slots' count after it, in running states of its own size, and those blocks are mapped too
                 const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
                 pf.checkpoints = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0).pinned;
-                const uint64_t all = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, o.batch).pinned;
-                pf.checkpoint_topup = all > pf.checkpoints ? all - pf.checkpoints : 0;
+                pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, bytes + basalt::core::kRunningHeadBytes, limit,
+                                                       o.prompt_cache, o.batch);
             }
             const uint64_t pinned = pinned_after_cache(pf).total();
             if (pinned > 0) {
