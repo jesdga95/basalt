@@ -83,8 +83,8 @@ the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof
 The sliding layers' rings are a fixed size; the full layers' cells grow with `--max-context`, up to the models' 262,144.
 Served on one card, every pack backs its slots' caches from the KV pool ([continuous batching](../architecture/continuous.md)):
 the pool keeps room for one conversation of the whole context, the 26B A4B's expert tier takes what that leaves, and its
-batch windows hold 64 rows while every expert is on the card (16 when some are in RAM, whose prompt chunks read between the
-windows). Up to 64 slots run at once with no setting (`--max-running` caps them). With
+batch windows hold 16 rows a slot up to 64 while every expert is on the card (16 when some are in RAM, whose prompt chunks read
+between the windows). One request runs at a time unless `--max-running N` asks for up to 64. With
 `--no-kv-pool` the `--max-running N` slots (up to 16 for the 26B A4B) each take their own caches. What fits beside the weights
 (one slot, the drafter loaded, vision on for the 26B A4B and the 31B, as the engine plans it at start):
 

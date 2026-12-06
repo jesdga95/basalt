@@ -119,7 +119,7 @@ int dispatch(Context& context) {
         std::string levers = ", or a smaller quant";
         if (!o.resident_cpu_experts) levers += ", --resident-experts";
         if (o.peer_device < 1) levers += ", gpu 0,1 with gpu-mode peer";
-        if (o.batch > 1) levers += ", fewer --parallel slots";
+        if (o.batch > 1) levers += ", a lower --max-running";
         basalt::program::warn_spill(tier_spill, levers);
     };
     if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part

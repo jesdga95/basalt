@@ -215,7 +215,8 @@ threshold stays 3.
 
 ## Parallel slots
 
-A served pack runs up to 64 slots on one card or two (`--max-running N` caps them), each with its own caches, rings and drafter context;
+A served pack runs one request at a time unless `--max-running N` asks for up to 64 slots, on one card or two, each with its own
+caches, rings and drafter context, its batch windows sized for N (16 rows a slot up to 320);
 outside `gpu-mode split`, the slots whose own buffers and the batch's shared ones do not fit beside one conversation of the whole `--max-context`
 (with every expert that must leave in RAM) are not made, and the start log says how many were;
 the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool
