@@ -386,6 +386,13 @@ void Gemm::warm_ple_products(int64_t rows) {
         uint8_t* tmp = nullptr;
         const size_t wb = (size_t) std::max(HD, E) * E * 2, xb = (size_t) rows * E * 2, yb = (size_t) rows * std::max(HD, E) * 4,
                      wsb = 32u << 20;   // the prompt path's cuBLAS workspace (GEMM_WS)
+        // only with room to spare: the read beside it may hold the card down to its floor, and a driver that pages
+        // device memory would take this allocation past the card instead of refusing it
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < wb + xb + yb + wsb + (4ull << 30)) {
+            (void) cudaGetLastError();
+            return;
+        }
         if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
             cudaMalloc((void**) &tmp, wb + xb + yb + wsb) == cudaSuccess) {
             void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
