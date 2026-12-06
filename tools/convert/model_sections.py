@@ -740,16 +740,21 @@ class PleFp8:
                 if scale is not None:
                     raise ConvertError(f"{path}: a second ngram_embedding.weight_scale")
                 sc = head[k]
-                if sc["dtype"] not in ("BF16", "F32") or sc["shape"] != [1]:
-                    raise ConvertError(f"{path}: the PLE scale is not one BF16 or F32 value")
-                scale_dtype = sc["dtype"]
+                a, b = sc["data_offsets"]
+                size = {"BF16": 2, "F32": 4}.get(sc["dtype"])
+                if size is None or sc["shape"] != [1] or b - a != size:
+                    raise ConvertError(f"{path}: the PLE scale is {sc['dtype']} {sc['shape']} in {b - a} bytes, "
+                                       "not one BF16 or F32 value")
                 with open(path, "rb") as f:
-                    f.seek(base + sc["data_offsets"][0])
-                    if sc["dtype"] == "F32":   # Model Optimizer's exports
-                        scale = float(np.frombuffer(f.read(4), dtype="<f4")[0])
-                    else:
-                        u = np.frombuffer(f.read(2), dtype="<u2").astype(np.uint32) << 16
-                        scale = float(u.view(np.float32)[0])
+                    f.seek(base + a)
+                    raw = f.read(size)
+                if sc["dtype"] == "F32":
+                    scale = float(np.frombuffer(raw, "<f4")[0])
+                else:
+                    scale = float(_bf16_to_f32(np.frombuffer(raw, "<u2"))[0])
+                if not (np.isfinite(scale) and scale > 0):
+                    raise ConvertError(f"{path}: the PLE scale {scale} is not a positive finite value")
+                scale_dtype = sc["dtype"]
                 stem = k[:-len("weight_scale")]
             if stem is None:      # a file with shards but the scale in another file: its own prefix
                 heads = [k for k in head if "ngram_embedding.shard_" in k]
