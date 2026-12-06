@@ -660,10 +660,12 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         gemm(m, L.gate, b.g, T, s);
         if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
         gemm(m, L.up, b.u, T, s);
-        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, g.n_ff, g.n_ff, s);
+        // an F8 or NVFP4-planes product applies its tensor scale itself (post_scale is null for those), as the decode
+        // window's products do: applied again here it would square the scale and all but delete the shared expert
+        kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
         chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
         gemm(m, L.down, b.tmp, T, s);
-        if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
+        if (const float* ds = post_scale(L.down)) kernels::scale_values(b.tmp, ds, (int64_t) T * H, s);
         moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
         return;
     }
