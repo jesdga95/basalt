@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include <utility>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -349,6 +350,9 @@ uint64_t QfnSession::prompt_room_wanted(int64_t tokens) { return e_.read_room_wa
 void QfnSession::kv_room_take() { e_.room_take(); }
 
 int64_t QfnSession::kv_ceiling() { return e_.kv_ceiling(); }
+std::string QfnSession::take_vram_line() { return std::exchange(e_.vram_line_, std::string()); }
+bool QfnSession::regrow_pending() { return e_.regrow_pending(); }
+void QfnSession::regrow_idle() { e_.regrow_idle(); }
 
 size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 

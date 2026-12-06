@@ -125,12 +125,14 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
                           down ? "gave VRAM back" : "is back",
                           std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
+    if (verr.empty()) asleep_ = down;   // until WAKE the idle regrow leaves the VRAM SLEEP gave away
+    vram_line_ = reply;
     slots_now = gpu_slots();
     return verr.empty();
 }
 
 bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
-    const bool ok = vram_command(mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(mib), e, false, nullptr);
+    const bool ok = vram_command(mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(mib), e, false, &vram_line_);
     slots_now = gpu_slots();
     return ok;
 }
@@ -224,6 +226,7 @@ std::string QfnEngine::info_words() {
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int QfnEngine::init() {
+    init_arbiter();
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;
