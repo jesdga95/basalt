@@ -772,6 +772,12 @@ if(BUILD_TESTING)
   add_executable(logit_bias_test tests/core/logit_bias_test.cpp)
   target_include_directories(logit_bias_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME logit_bias_test COMMAND logit_bias_test)
+  # every model that batches sizes its batch windows from --max-running through core::batch_window_rows (host only)
+  add_executable(batch_rows_test tests/model/batch_rows_test.cpp)
+  target_include_directories(batch_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src
+                             ${_gpu_include_directories})
+  target_link_libraries(batch_rows_test PRIVATE warnings)
+  basalt_cpu_test(NAME batch_rows_test COMMAND batch_rows_test)
 endif()
 
 # ---- plan ----------------------------------------------------------
