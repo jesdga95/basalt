@@ -138,6 +138,7 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertIn("Context", out["slot"])
         for gone in ("Expert lookups", "Elapsed", "Endpoint", "Read time", "Drafting", 'class="pos"'):
             self.assertNotIn(gone, out["slot"])                         # no per-slot split, start, path, read time or drafts
+        self.assertNotIn('class="rid"', out["card"].split("</header>")[0])   # no request id sent: no chip in the header
         self.assertIn("PCIe link", out["gpu"])
         self.assertIn("Traffic in", out["gpu"])
         for gone in ("SM clock", "Memory clock", "Host → GPU", "Experts held", "Throttling"):
@@ -146,11 +147,16 @@ class MissingFieldsHide(unittest.TestCase):
     def test_each_lights_up_when_its_field_arrives(self):
         slot = {**self.slot, "started": 1, "path": "/v1/messages", "prompt_ms": 310.0, "accept_pos": [0.9, 0.5],
                 "drafts_offered": 40, "drafts_accepted": 30, "draft_len": 2.0,
+                "request_id": "chatcmpl-0123456789abcdef01234567",
                 "hit": {"vram": 0.9, "peer": None, "cpu": 0.1, "lookups_s": 1, "peer_s": 0, "ram_s": 1}}
         out = self.draw(slot, {**self.gpu, "sm_clock": 2680, "throttle": "", "expert_slots": 9})
         for shown in ("Expert lookups", "Elapsed", "Read time", "Drafting", 'class="pos"'):
             self.assertIn(shown, out["slot"])
         self.assertIn("messages", out["card"].split("</header>")[0])          # the endpoint, in the card's header
+        head = out["card"].split("</header>")[0]
+        self.assertIn('class="rid"', head)                                    # the request it serves, named in the header
+        self.assertIn("chatcmpl-0123456789abcdef01234567", head)              # whole id in the tooltip
+        self.assertIn(">· 01234567", head)                                    # the visible form: the id's first eight, after the prefix
         # the panel never scrolls: at most four rows under each section's figure
         for sec in out["card"].split("<section>")[1:]:
             self.assertLessEqual(sec.count("<dt>"), 4)

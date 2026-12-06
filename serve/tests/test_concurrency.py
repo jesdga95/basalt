@@ -188,15 +188,21 @@ class SlotRows(Slots):
 
     def test_each_slot_names_its_request(self):
         self.start({"go": "word " * 80}, delay=0.03)
-        ts, _ = self.run_all([lambda: self.chat("go a", model="basalt"),
-                              lambda: self.post("/v1/messages", {"model": "basalt", "max_tokens": 200,
-                                                                 "messages": [{"role": "user", "content": "go b"}]})])
+        ts, res = self.run_all([lambda: self.chat("go a", model="basalt"),
+                                lambda: self.post("/v1/messages", {"model": "basalt", "max_tokens": 200,
+                                                                   "messages": [{"role": "user", "content": "go b"}]})])
         self.wait_for(lambda: sum(r["state"] == "decoding" and r["generated"] > 0 for r in self.get("/slots")) == 2,
                       "both decoding")
         rows = self.get("/slots")
         busy = [r for r in rows if r["is_processing"]]
         self.assertEqual(sorted(r["id"] for r in busy), sorted(set(r["id"] for r in busy)))
         self.assertEqual(sorted((r["api"], r["model"]) for r in busy), [("anthropic", "basalt"), ("openai", "basalt")])
+        # each busy slot names its request by the id the client gets (X-Request-Id, and the response body's id)
+        anth_rid = next(r["request_id"] for r in busy if r["api"] == "anthropic")
+        chat_rid = next(r["request_id"] for r in busy if r["api"] == "openai")
+        self.assertNotEqual(anth_rid, chat_rid)
+        self.assertRegex(anth_rid, r"^msg_[0-9a-f]{24}$")
+        self.assertRegex(chat_rid, r"^chatcmpl-[0-9a-f]{24}$")
         for r in busy:
             self.assertEqual(r["state"], "decoding")
             self.assertEqual(r["max_tokens"], 200)
@@ -209,9 +215,11 @@ class SlotRows(Slots):
         idle = next(r for r in rows if not r["is_processing"])
         self.assertEqual((idle["state"], idle["api"], idle["model"], idle["tok_s"], idle["generated"], idle["prompt_tokens"]),
                          ("idle", None, None, 0.0, 0, 0))
-        self.assertEqual((idle["max_tokens"], idle["ttft_s"], idle["draft_len"], idle["reused"]), (None,) * 4)
+        self.assertEqual((idle["max_tokens"], idle["ttft_s"], idle["draft_len"], idle["reused"], idle["request_id"]),
+                         (None,) * 5)
         for t in ts:
             t.join(10)
+        self.assertEqual(res[1]["id"], anth_rid)      # the id the anthropic response carries is the one its slot named
         self.assertTrue(all(r["state"] == "idle" for r in self.get("/slots")))
 
     def test_generating_while_a_later_request_waits(self):

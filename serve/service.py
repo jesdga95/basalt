@@ -1077,7 +1077,7 @@ class Service:
             cons = console.slot(i, by_slot[i][0].get("started") if i in by_slot else last_start.get(i)) \
                 if console is not None else {"accept_pos": None, "accept_hist": None, "hit": None}
             row = {"id": i, "n_ctx": self.engine.max_context, "is_processing": i in by_slot, "state": "idle",
-                   "api": None, "model": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
+                   "api": None, "model": None, "request_id": None, "tok_s": 0.0, "generated": 0, "max_tokens": None, "prompt_tokens": 0,
                    "prefill_done": 0, "reused": None, "ttft_s": None, "draft_len": None,
                    "ctx_used": held.get("ctx", 0), "drafts_offered": held.get("offered"),
                    "drafts_accepted": held.get("accepted"),       # draft counts are the slot's last finished request's
@@ -1101,6 +1101,7 @@ class Service:
                            else None,
                            draft_len=round(win_tokens / windows, 2) if windows else None,
                            started=st.get("started"), path=st.get("path"), prompt_ms=st.get("prompt_ms"),
+                           request_id=st.get("rid"),      # this running request's id, as its X-Request-Id header
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
@@ -1802,6 +1803,7 @@ class Service:
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
                                   window_tokens=None,
+                                  rid=live.id if live is not None else None,   # the id the client sees (X-Request-Id)
                                   max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                                   api="anthropic" if path == "/v1/messages" else "openai",
                                   model=getattr(self.request_ctx, "model", None) or self.model)
@@ -2415,6 +2417,7 @@ class Service:
                     with self.status_lock:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
+                                  rid=live.id if live is not None else None,   # the id the client sees (X-Request-Id)
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
                                   model=self.model)
                         if par:
