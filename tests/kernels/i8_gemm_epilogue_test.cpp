@@ -32,7 +32,7 @@ int main() {
     int bad = 0;
     // one wide weight (split K where the tiles leave SMs idle) and a two-segment product
     // (a short K: the persistent tiles)
-    for (const auto [rows, K] : {std::pair<int64_t, int64_t>{256, 4096}, {2048, 4096}, {2048, 512}}) {
+    for (const auto& [rows, K] : {std::pair<int64_t, int64_t>{256, 4096}, {2048, 4096}, {2048, 512}}) {
         const int64_t rows2 = 128;
         std::vector<float> wh((size_t) (rows + rows2) * K);
         for (auto& v : wh) v = nd(rng);
