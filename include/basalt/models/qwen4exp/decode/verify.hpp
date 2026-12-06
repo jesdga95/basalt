@@ -781,6 +781,7 @@ private:
     uint16_t* xh16_ = nullptr;    // f16 activation rows for a wide window's tensor-core experts (tile_layer)
     // the zero-doorbell graph's routed experts of layer l on tensor cores (kernels/moe_ffn.hpp's tiles): NVFP4 at 2048 x 512
     bool tile_layer(int64_t l) const;
+    bool nvfp4_tile_ok(int64_t l) const;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;

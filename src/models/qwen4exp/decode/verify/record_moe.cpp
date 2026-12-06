@@ -121,6 +121,17 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
+        } else if (v_.nvfp4_tile_ok(l)) {   // NVFP4 2048 x 512 experts on the tensor-core tiles (kernels/moe_ffn.hpp)
+            v_.landed_glue_ = false;
+            basalt::kernels::moe::Experts ex;
+            ex.n_expert = (int) g.n_expert;
+            ex.hidden = (int) f.n_embd;
+            ex.ff = (int) f.n_ff;
+            const basalt::kernels::moe::TilePlan tp{P->ptr, P->start, P->counts, P->dst, P->tok, (int) cap};
+            uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+            PdlScope ps(pdl);
+            basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
+            basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
         } else if (v_.dm_->vram >= 0 && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
