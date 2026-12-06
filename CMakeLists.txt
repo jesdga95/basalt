@@ -246,6 +246,24 @@ if(BUILD_TESTING)
   target_include_directories(mtp_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mtp_plan_bytes_test PRIVATE model_qwen4exp warnings)
   basalt_cpu_test(NAME mtp_plan_bytes_test COMMAND mtp_plan_bytes_test)
+=======
+
+  add_executable(qwen4exp_dmtp_ops_test tests/models/qwen4exp/dmtp_ops_test.cpp src/models/qwen4exp/kernels/dmtp_ops.cu)
+  target_include_directories(qwen4exp_dmtp_ops_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_dmtp_ops_test PRIVATE CUDA::cudart ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4exp_dmtp_ops_test COMMAND qwen4exp_dmtp_ops_test)
+  add_executable(qwen4exp_dmtp_forward_test tests/models/qwen4exp/dmtp_forward_test.cpp src/models/qwen4exp/decode/dmtp.cpp
+    src/models/qwen4exp/decode/native_head.cpp)
+  target_include_directories(qwen4exp_dmtp_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model CUDA::cudart ${_gpu_runtime_target})
+  add_executable(qwen4exp_dmtp_ops_test tests/models/qwen4exp/dmtp_ops_test.cpp src/models/qwen4exp/kernels/dmtp_ops.cu)
+  target_include_directories(qwen4exp_dmtp_ops_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_dmtp_ops_test PRIVATE CUDA::cudart ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4exp_dmtp_ops_test COMMAND qwen4exp_dmtp_ops_test)
+  add_executable(qwen4exp_dmtp_forward_test tests/models/qwen4exp/dmtp_forward_test.cpp src/models/qwen4exp/decode/dmtp.cpp
+    src/models/qwen4exp/decode/native_head.cpp)
+  target_include_directories(qwen4exp_dmtp_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model CUDA::cudart ${_gpu_runtime_target})
 endif()
 endif()
 

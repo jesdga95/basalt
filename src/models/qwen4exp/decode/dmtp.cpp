@@ -1,0 +1,791 @@
+// src/models/qwen4exp/decode/dmtp.cpp - see the header.
+#include "basalt/models/qwen4exp/decode/dmtp.hpp"
+
+#include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q80_screen.hpp"
+#include "basalt/kernels/window_segs.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/decode/dmtp_checks.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <climits>
+#include <cstring>
+#include <fstream>
+#include <vector>
+
+namespace basalt::core {
+namespace wg = basalt::kernels::wgemm;
+namespace dk = basalt::kernels;
+
+namespace {
+
+constexpr int kGgmlQ8_0 = 8;
+
+// An integer setting in int's range (a value outside it is refused, not truncated).
+int num(const Json& m, const char* k, bool& ok) {
+    const Json* v = m.get(k);
+    const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
+    if (!whole) { ok = false; return 0; }
+    return v->neg ? -(int) v->u : (int) v->u;
+}
+
+bool flag(const Json& m, const char* k, bool& v) {
+    const Json* j = m.get(k);
+    if (j == nullptr || j->type != Json::Type::Bool) return false;
+    v = j->b;
+    return true;
+}
+
+bool real(const Json& m, const char* k, float& v) {
+    const Json* j = m.get(k);
+    if (j == nullptr || !j->is_number()) return false;
+    v = (float) j->num();
+    return true;
+}
+
+bool text(const Json& m, const char* k, const char* want) {
+    const Json* j = m.get(k);
+    return j != nullptr && j->is_string() && j->s == want;
+}
+
+// An array's items as ints, each below `n` (a layer id): duplicates refused.
+bool layer_list(const Json& a, int64_t n, std::vector<int>& out, std::string& err, const char* what) {
+    out.clear();
+    if (a.count != a.items.size()) { err = std::string("dmtp: more ") + what + " than the engine reads"; return false; }
+    for (const Json& x : a.items) {
+        if (x.type != Json::Type::Int || x.neg || x.u >= (uint64_t) n) { err = std::string("dmtp: ") + what + " outside the model"; return false; }
+        for (int v : out)
+            if (v == (int) x.u) { err = std::string("dmtp: a ") + what + " named twice"; return false; }
+        out.push_back((int) x.u);
+    }
+    return true;
+}
+
+// The window gemm's workspace a lane holds: every call shape of the drafter, for the most rows a call takes.
+void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT, int64_t KV, int64_t AQ, int64_t ff, int64_t groups,
+                    int64_t rank, int64_t hc, int B, int R, size_t& need_p, size_t& need_t) {
+    need_p = need_t = 0;
+    auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
+        wg::Call cl;
+        cl.fmt = wg::Format::Bf16;
+        cl.K = K;
+        cl.n = 0;
+        for (int64_t r : rows) cl.m[cl.n++].rows = r;
+        size_t p = 0, t = 0;
+        wg::workspace_need(cl, p, t);
+        const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
+        need_p = std::max(need_p, p * gr);
+        need_t = std::max(need_t, t * gr);
+    };
+    need(N * NT, {N}, R);
+    need(N, {KV, KV}, R);
+    need(N, {4 * groups}, B);
+    need(N, {2 * AQ, KV, KV}, B);
+    need(AQ, {N}, B);
+    need(N, {ff, ff}, B);
+    need(ff, {N}, B);
+    need(N, {rank}, B);
+    need(wide, {lr, hc}, B);
+    need(lr, {wide}, B);
+    need(N, {cr}, 1);
+    need(cr, {N}, 1);
+}
+
+float bf16_to_f32(uint16_t h) {
+    uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+}  // namespace
+
+bool DmtpConfig::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, DmtpConfig& c, std::string& err) {
+    const Json* d = meta.get("dmtp");
+    if (d == nullptr || !d->is_object()) { err = "dmtp: the pack has no meta.dmtp"; return false; }
+    bool ok = true;
+    c.layers = num(*d, "layers", ok);
+    c.block = num(*d, "block", ok);
+    c.mask_id = num(*d, "mask_token_id", ok);
+    c.window = num(*d, "window", ok);
+    c.n_head = num(*d, "heads", ok);
+    c.n_kv = num(*d, "kv_heads", ok);
+    c.head_dim = num(*d, "head_dim", ok);
+    c.rotary = num(*d, "rotary", ok);
+    c.ff = num(*d, "ff", ok);
+    c.conv_group = num(*d, "conv_group", ok);
+    c.rank = num(*d, "rank", ok);
+    c.top_k = num(*d, "top_k", ok);
+    c.hc = num(*d, "hc", ok);
+    c.hc_lowrank = num(*d, "hc_lowrank", ok);
+    c.t1_slot = num(*d, "t1_slot", ok);
+    bool causal = true;
+    const Json* t = d->get("target_layers");
+    const Json* f = d->get("full_attention_layers");
+    const Json* sr = d->get("scored_rows");
+    const Json* cond = d->get("conditioner");
+    if (!ok || !real(*d, "rope_theta", c.theta) || !real(*d, "eps", c.eps) || !real(*d, "clip_mlp", c.clip) ||
+        !flag(*d, "causal", causal) || t == nullptr || !t->is_array() || f == nullptr || !f->is_array() || sr == nullptr ||
+        !sr->is_array() || sr->count != 2 || sr->items.size() < 2 || cond == nullptr || !cond->is_object() ||
+        !text(*d, "mask_mode", "consecutive") || !text(*cond, "type", "frozen_t1_lowrank_rmsnorm") || !real(*cond, "eps", c.cond_eps)) {
+        err = "dmtp: meta.dmtp lacks a setting the engine runs";
+        return false;
+    }
+    c.causal = causal;
+    c.cond_rank = num(*cond, "rank", ok);
+    const bool ints = sr->items[0].type == Json::Type::Int && !sr->items[0].neg && sr->items[1].type == Json::Type::Int &&
+                      !sr->items[1].neg;
+    if (!ok || !ints) { err = "dmtp: meta.dmtp lacks a setting the engine runs"; return false; }
+    c.scored_first = (int) sr->items[0].u;
+    c.scored_last = (int) sr->items[1].u;
+    if (!layer_list(*t, g.n_layers, c.targets, err, "target layer")) return false;
+    if (!layer_list(*f, c.layers, c.full_layers, err, "full-attention layer")) return false;
+    const int64_t N = g.n_embd;
+    if (c.block != 8 || c.layers < 1 || c.head_dim != 256 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
+        c.n_head / c.n_kv > kernels::kGqaMaxGroup || c.conv_group < 1 || N % c.conv_group != 0 || N % 256 != 0 || g.hc < 1 ||
+        c.hc != g.hc || c.hc_lowrank < 1 || c.cond_rank < 1 || c.rotary < 2 || c.rotary % 2 != 0 || c.rotary > c.head_dim ||
+        c.theta <= 0.0f || c.eps < 0.0f || c.cond_eps < 0.0f || c.clip < 0.0f || c.top_k < 1 || c.top_k > kernels::kLogprobMaxTop ||
+        c.rank < 1 || c.window < 1 || c.targets.empty() || c.mask_id < 0 || c.causal || c.t1_slot != 1 ||
+        c.scored_first != c.t1_slot || c.scored_last != c.block - 2) {
+        err = "dmtp: a drafter shape or setting the engine does not run";
+        return false;
+    }
+    if (!dmtp_shapes_bounded(N, c.layers, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(), c.rank,
+                             c.window, c.hc, c.hc_lowrank, c.cond_rank) ||
+        !dmtp_shapes_fit(N, c.layers, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(), c.hc,
+                         c.hc_lowrank, c.cond_rank, section_bytes)) {
+        err = "dmtp: a drafter shape past the engine's limits, or one that does not fit its section";
+        return false;
+    }
+    return true;
+}
+
+DmtpDrafter::~DmtpDrafter() {
+    for (void* p : allocs_) cudaFree(p);
+    if (h_meta_) cudaFreeHost(h_meta_);
+    if (h_ids_) cudaFreeHost(h_ids_);
+    if (h_conf_) cudaFreeHost(h_conf_);
+    for (Lane& ln : lane_)
+        if (ln.h_pos) cudaFreeHost(ln.h_pos);
+    if (case_hist_) cudaFreeHost(case_hist_);
+    if (case_emb_) cudaFreeHost(case_emb_);
+    if (case_h_) cudaFreeHost(case_h_);
+    if (own_) cudaStreamDestroy(own_);
+}
+
+void* DmtpDrafter::dev(size_t bytes, bool& ok) {
+    void* p = nullptr;
+    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+        ok = false;
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    allocs_.push_back(p);
+    return p;
+}
+
+uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
+                                 uint64_t head_bytes, int64_t ctx_cells) {
+    const int64_t N = g.n_embd, KV = (int64_t) c.n_kv * c.head_dim;
+    const int64_t full = (int64_t) c.full_layers.size(), sliding = c.layers - full;
+    const int64_t cap = c.window + 64, cells = std::max<int64_t>(ctx_cells, cap);
+    const uint64_t ring_cells = (uint64_t) std::max<int64_t>(0, sliding) * (uint64_t) cap + (uint64_t) full * (uint64_t) cells;
+    const uint64_t rings = (uint64_t) sessions * 2 * ring_cells * KV * 2;
+    const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * N * (4 + 2);
+    const uint64_t scratch = kernels::gqa_decode_scratch_floats(cells + 64, c.block, c.n_head) * 4;
+    uint64_t screen = 0;
+    if (kernels::q80_screen_supported((int) N)) {   // rows of a Q8_0 head (the most a head of these bytes holds)
+        const int64_t rows = (int64_t) (head_bytes / ((uint64_t) N / 32 * 34));
+        screen = kernels::q80_screen_bytes((int) N, rows) + kernels::q80_screen_topk_scratch_bytes(rows, c.block);
+    }
+    return section_bytes + rings + taps + scratch + screen + (64ull << 20);
+}
+
+int DmtpDrafter::tap_slot(int64_t l) const {
+    for (size_t k = 0; k < c_.targets.size(); ++k)
+        if (c_.targets[k] == l) return (int) k;
+    return -1;
+}
+
+// ---- the case dump (--exp dmtp_case=PATH)
+
+void DmtpDrafter::set_case_dump(std::string path) {
+    if (case_path_ == path || case_hist_ != nullptr) return;
+    case_path_ = std::move(path);
+    const size_t ld = (size_t) tap_ld();
+    bool ok = cudaHostAlloc((void**) &case_hist_, (size_t) kCaseRows * ld * 4, cudaHostAllocDefault) == cudaSuccess &&
+              cudaHostAlloc((void**) &case_emb_, (size_t) c_.block * (size_t) n_embd_ * 4, cudaHostAllocDefault) == cudaSuccess &&
+              cudaHostAlloc((void**) &case_h_, (size_t) n_embd_ * 4, cudaHostAllocDefault) == cudaSuccess;
+    if (ok) std::memset(case_hist_, 0, (size_t) kCaseRows * ld * 4);
+    if (!ok) {
+        basalt::log::warn("basalt dmtp", "--exp dmtp_case: the staging buffers failed, no case is written");
+        case_path_.clear();
+    }
+}
+
+// A commit's tap rows to the host history, with their positions (the taps are overwritten by the next window).
+void DmtpDrafter::case_note(int lane, int row0, int n, int64_t pos, cudaStream_t s) {
+    if (case_path_.empty() || case_dumped_ || n <= 0 || case_n_ + n > kCaseRows) return;
+    const size_t ld = (size_t) tap_ld();
+    if (cudaMemcpyAsync(case_hist_ + case_n_ * ld, lane_[lane].taps + (size_t) row0 * ld, (size_t) n * ld * 4,
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        return;
+    for (int t = 0; t < n; ++t) case_pos_.push_back(pos + t);
+    case_n_ += n;
+}
+
+// The trigger round's case: the header, the block's tokens and rows, h_mtp, the context's taps and positions.
+void DmtpDrafter::case_write(int64_t pos) {
+    const int32_t magic = 0x50544d44, version = 1;
+    const int32_t t_ctx = (int32_t) case_n_, n = (int32_t) n_embd_;
+    std::ofstream f(case_path_, std::ios::binary);
+    f.write((const char*) &magic, 4);
+    f.write((const char*) &version, 4);
+    f.write((const char*) &t_ctx, 4);
+    f.write((const char*) &n, 4);
+    f.write((const char*) &pos, 8);
+    f.write((const char*) h_meta_, (size_t) c_.block * 4);
+    f.write((const char*) case_emb_, (size_t) c_.block * (size_t) n_embd_ * 4);
+    f.write((const char*) case_h_, (size_t) n_embd_ * 4);
+    f.write((const char*) case_pos_.data(), (std::streamsize) case_pos_.size() * 8);
+    f.write((const char*) case_hist_, (size_t) case_n_ * (size_t) tap_ld() * 4);
+    const bool ok = (bool) f;
+    f.close();
+    if (ok)
+        basalt::log::info("basalt dmtp", "case: %d context rows, block at %lld -> %s", t_ctx, (long long) pos,
+                          case_path_.c_str());
+    else
+        basalt::log::error("basalt dmtp", "case: writing %s failed", case_path_.c_str());
+    case_path_.clear();   // one case per run: the commits stop being shadowed
+    case_pos_.clear();
+    case_n_ = 0;
+}
+
+bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, int64_t ctx_cells,
+                       std::string& err) {
+    if (!DmtpConfig::from_meta(meta, g, section.bytes, c_, err)) return false;
+    const Json* tens = meta.get("dmtp")->get("tensors");
+    if (tens == nullptr || !tens->is_object()) { err = "dmtp: meta.dmtp has no tensor table"; return false; }
+    if (sessions < 1 || ctx_cells < c_.window + 64) { err = "dmtp: no session rings, or a context ceiling under the window"; return false; }
+    n_embd_ = g.n_embd;
+    const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim, HD = c_.head_dim;
+    const int64_t hc = c_.hc, wide = hc * N, lr = c_.hc_lowrank, cr = c_.cond_rank;
+    const int NT = (int) c_.targets.size(), groups = (int) (N / c_.conv_group), B = c_.block, R = kTapRows;
+    std::vector<uint8_t> host((size_t) section.bytes);
+    if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
+    bool ok = true;
+    // BF16: the section's bytes, as they are, to the device
+    w_ = (uint8_t*) dev(section.bytes, ok);
+    if (!ok || cudaMemcpy(w_, host.data(), section.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "dmtp: the weights do not fit on the device";
+        return false;
+    }
+    auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {
+        if (!dflash2_span(tens->get(name), (uint64_t) elems * 2, section.bytes, off)) {
+            err = "dmtp: tensor " + name + " is missing or has the wrong size";
+            return false;
+        }
+        return true;
+    };
+    auto bf = [&](const std::string& name, int64_t elems) -> Mat {
+        uint64_t off = 0;
+        Mat m;
+        if (find(name, elems, off)) m.w = w_ + off;
+        return m;
+    };
+    // n values on the device as fp32, widened from the file's BF16 (a zero-centered norm's weight plus one, for the readers
+    // that take the offset folded)
+    auto f32 = [&](const std::string& name, int64_t elems, bool plus_one) -> float* {
+        uint64_t off = 0;
+        if (!find(name, elems, off)) return nullptr;
+        std::vector<float> v((size_t) elems);
+        const uint16_t* src = (const uint16_t*) (host.data() + off);
+        for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = bf16_to_f32(src[i]) + (plus_one ? 1.0f : 0.0f);
+        float* d = (float*) dev((size_t) elems * 4, ok);
+        if (!ok || cudaMemcpy(d, v.data(), (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dmtp: out of device memory";
+            return nullptr;
+        }
+        return d;
+    };
+    // The attention's q and output gate as one matrix [2 AQ][N], head by head: the head's q rows, then its gate rows
+    auto q_gate = [&](const std::string& p) -> Mat {
+        const std::string qn = p + "self_attn.q_proj.weight", gn = p + "self_attn.output_gate_proj.weight";
+        uint64_t qo = 0, go = 0;
+        if (!find(qn, AQ * N, qo) || !find(gn, AQ * N, go)) return Mat{};
+        const uint16_t* q = (const uint16_t*) (host.data() + qo);
+        const uint16_t* gt = (const uint16_t*) (host.data() + go);
+        std::vector<uint16_t> v((size_t) 2 * AQ * N);
+        for (int h = 0; h < c_.n_head; ++h)
+            for (int r = 0; r < HD; ++r) {
+                std::memcpy(&v[((int64_t) (2 * h) * HD + r) * N], q + ((int64_t) h * HD + r) * N, (size_t) N * 2);
+                std::memcpy(&v[((int64_t) (2 * h + 1) * HD + r) * N], gt + ((int64_t) h * HD + r) * N, (size_t) N * 2);
+            }
+        Mat m;
+        m.w = (const uint8_t*) dev((size_t) 2 * AQ * N * 2, ok);
+        if (!ok || cudaMemcpy((void*) m.w, v.data(), (size_t) 2 * AQ * N * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dmtp: the weights do not fit on the device";
+            return Mat{};
+        }
+        return m;
+    };
+    const auto mixer = [&](const std::string& p) {
+        Mixer m;
+        m.norm = f32(p + "hc_norm.weight", wide, false);
+        m.down = bf(p + "input_mix_weight_down.weight", lr * wide);
+        m.up = bf(p + "input_mix_weight_up.weight", wide * lr);
+        return m;
+    };
+    fc_ = bf("fc.weight", N * N * NT);
+    hidden_norm_ = f32("hidden_norm.weight", N, true);   // zero-centered: norm_pack takes the offset folded
+    final_ = mixer("hc_mixer.");
+    cond_norm_ = f32("mtp_prefix_conditioner.norm.weight", N, false);
+    cond_down_ = bf("mtp_prefix_conditioner.down_proj.weight", cr * N);
+    cond_up_ = bf("mtp_prefix_conditioner.proj.weight", N * cr);
+    sel_h_ = bf("candidate_selector.hidden_projection.weight", (int64_t) c_.rank * N);
+    const uint16_t *pred = nullptr, *succ = nullptr;
+    {   // the codebooks: [vocab][rank] each, the vocabulary checked at bind
+        const Json* t = tens->get("candidate_selector.predecessor_codebook");
+        const Json* b = t ? t->get("bytes") : nullptr;
+        sel_rows_ = b ? (int64_t) (b->u64() / 2 / (uint64_t) c_.rank) : 0;
+        pred = (const uint16_t*) bf("candidate_selector.predecessor_codebook", sel_rows_ * c_.rank).w;
+        succ = (const uint16_t*) bf("candidate_selector.successor_codebook", sel_rows_ * c_.rank).w;
+    }
+    L_.resize((size_t) c_.layers);
+    for (int l = 0; l < c_.layers && err.empty(); ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        Layer& D = L_[(size_t) l];
+        D.full = std::find(c_.full_layers.begin(), c_.full_layers.end(), l) != c_.full_layers.end();
+        D.q = q_gate(p);
+        D.k = bf(p + "self_attn.k_proj.weight", KV * N);
+        D.v = bf(p + "self_attn.v_proj.weight", KV * N);
+        D.o = bf(p + "self_attn.o_proj.weight", N * AQ);
+        D.gate = bf(p + "mlp.gate_proj.weight", c_.ff * N);
+        D.up = bf(p + "mlp.up_proj.weight", c_.ff * N);
+        D.down = bf(p + "mlp.down_proj.weight", N * c_.ff);
+        D.conv_a = bf(p + "attention_conv.kernel_projection.weight", 4LL * groups * N);
+        D.conv_f = bf(p + "mlp_conv.kernel_projection.weight", 4LL * groups * N);
+        D.mix_a = mixer(p + "attn_hc.");
+        D.mix_m = mixer(p + "mlp_hc.");
+        D.inject_a = bf(p + "attn_hc.block_inject_weight.weight", hc * wide);
+        D.inject_m = bf(p + "mlp_hc.block_inject_weight.weight", hc * wide);
+        D.q_norm = f32(p + "self_attn.q_norm.weight", HD, true);   // Gemma norms: the offset folded for attn_qk_prepare
+        D.k_norm = f32(p + "self_attn.k_norm.weight", HD, true);
+        D.base_a = f32(p + "attention_conv.base_kernel", 4 * N, false);
+        D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N, false);
+    }
+    if (!err.empty()) return false;
+    pred_ = pred;
+    succ_ = succ;
+    host.clear();
+    host.shrink_to_fit();
+    // the rings: sliding layers a window and a block past it, so a block's own cells never cover a position the window
+    // still reads; full-attention layers the whole context
+    rings_.assign((size_t) sessions, std::vector<Ring>((size_t) c_.layers));
+    for (auto& rs : rings_)
+        for (int l = 0; l < c_.layers; ++l) {
+            Ring& r = rs[(size_t) l];
+            r.cap = L_[(size_t) l].full ? ctx_cells : c_.window + 64;
+            r.k = (uint16_t*) dev((size_t) r.cap * KV * 2, ok);
+            r.v = (uint16_t*) dev((size_t) r.cap * KV * 2, ok);
+        }
+    for (Lane& ln : lane_) {
+        ln.taps = (float*) dev((size_t) R * NT * N * 4, ok);
+        ln.act = dev((size_t) R * NT * N * 2, ok);
+        ln.ctx = (float*) dev((size_t) R * N * 4, ok);
+        ln.kb = (float*) dev((size_t) R * KV * 4, ok);
+        ln.vb = (float*) dev((size_t) R * KV * 4, ok);
+        ln.pos3 = (int32_t*) dev((size_t) R * 3 * 4, ok);
+        if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * R * 3 * 4, cudaHostAllocDefault) != cudaSuccess) ok = false;
+        if (ok) cudaMemset(ln.taps, 0, (size_t) R * NT * N * 4);
+    }
+    act_ = lane_[0].act;
+    kb_ = lane_[0].kb;
+    vb_ = lane_[0].vb;
+    emb_ = (float*) dev((size_t) B * N * 4, ok);
+    delta_ = (float*) dev((size_t) N * 4, ok);
+    hn_ = (float*) dev((size_t) N * 4, ok);
+    cd_ = (float*) dev((size_t) cr * 4, ok);
+    x_ = (float*) dev((size_t) B * wide * 4, ok);
+    xhat_ = (float*) dev((size_t) B * wide * 4, ok);
+    mixw_ = (float*) dev((size_t) B * wide * 4, ok);
+    z_ = (float*) dev((size_t) B * lr * 4, ok);
+    gate_ = (float*) dev((size_t) B * lr * 4, ok);
+    mixed_ = (float*) dev((size_t) B * N * 4, ok);
+    inject_ = (float*) dev((size_t) B * hc * 4, ok);
+    bh_ = (float*) dev((size_t) B * N * 4, ok);
+    dyn_ = (float*) dev((size_t) B * 4 * groups * 4, ok);
+    qfull_ = (float*) dev((size_t) B * 2 * AQ * 4, ok);
+    qo_ = (float*) dev((size_t) B * AQ * 4, ok);
+    ga_ = (float*) dev((size_t) B * AQ * 4, ok);   // the attention output after its gate
+    ao_ = (float*) dev((size_t) B * AQ * 4, ok);
+    out_ = (float*) dev((size_t) B * N * 4, ok);
+    y_ = (float*) dev((size_t) B * N * 4, ok);
+    g_ = (float*) dev((size_t) B * c_.ff * 4, ok);
+    u_ = (float*) dev((size_t) B * c_.ff * 4, ok);
+    h_ = (float*) dev((size_t) B * c_.ff * 4, ok);
+    hidden_ = (float*) dev((size_t) B * N * 4, ok);
+    pos3_ = (int32_t*) dev((size_t) B * 3 * 4, ok);
+    att_cells_ = ctx_cells + 64;
+    att_scr_ = (float*) dev(kernels::gqa_decode_scratch_floats(att_cells_, B, c_.n_head) * 4, ok);
+    selh_ = (float*) dev((size_t) B * c_.rank * 4, ok);
+    hq_ = dev((size_t) B * N * 2 + 4096, ok);
+    lp_ = (float*) dev((size_t) B * kernels::kLogprobStride * 4, ok);
+    tok_ = (int32_t*) dev(64 * 4, ok);
+    picks_ = (int32_t*) dev(64 * 4, ok);
+    ids_ = (int32_t*) dev(64 * 4, ok);
+    conf_ = (float*) dev(64 * 4, ok);
+    if (!ok || cudaHostAlloc((void**) &h_meta_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_ids_, 64 * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_conf_, 64 * 4, cudaHostAllocDefault) != cudaSuccess) {
+        err = "dmtp: out of device memory for its rings and scratch";
+        return false;
+    }
+    if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+    size_t need_p = 0, need_t = 0;
+    lane_workspace(N, lr, cr, wide, NT, KV, AQ, c_.ff, groups, c_.rank, hc, B, R, need_p, need_t);
+    for (Lane& ln : lane_) {
+        ln.ws.partial = (float*) dev(need_p * 4, ok);
+        ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
+        ln.ws.partial_floats = need_p;
+        ln.ws.tickets_n = need_t;
+        if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
+    }
+    if (!ok) { err = "dmtp: out of device memory for its workspace"; return false; }
+    if (cudaGetLastError() != cudaSuccess) { err = "dmtp: load failed on the device"; return false; }
+    loaded_ = true;
+    return true;
+}
+
+bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
+    if (head == nullptr) { head_ = nullptr; return true; }   // the block forward alone
+    if (!head->loaded() || head->planes() || !kernels::native_mmvq_supported(head->type())) {
+        err = "dmtp: the target's head is not in a form the drafter reads";
+        return false;
+    }
+    if (sel_rows_ != n_vocab) { err = "dmtp: the selector's vocabulary is not the target's"; return false; }
+    head_ = head;
+    n_vocab_ = n_vocab;
+    bool ok = true;
+    const int B = c_.block;
+    if (head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
+        screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
+        screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
+        if (!ok) { err = "dmtp: out of device memory for the head's 2-bit copy"; return false; }
+        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "dmtp: the head's 2-bit copy failed"; return false; }
+        return true;
+    }
+    logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
+    lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
+    if (!ok) { err = "dmtp: out of device memory for the head's rows"; return false; }
+    return true;
+}
+
+void DmtpDrafter::gemm(const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
+                       const kernels::wgemm::Workspace& ws, cudaStream_t s) const {
+    wg::Call cl;
+    cl.fmt = wg::Format::Bf16;
+    cl.K = K;
+    cl.n = n;
+    for (int i = 0; i < n; ++i) cl.m[i] = {w[i].w, rows[i], nullptr, y[i], rows[i]};
+    wg::gemm(cl, act, T, ws, s);
+}
+
+void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out) {
+    const int64_t N = n_embd_, wide = (int64_t) c_.hc * N, lr = c_.hc_lowrank;
+    dk::dmtp_hc_norm(x_, m.norm, c_.eps, T, c_.hc, N, xhat_, s);
+    wg::pack(xhat_, wide, wide, T, act_, s);
+    {
+        const Mat w[2] = {m.down, inject};
+        const int64_t r[2] = {lr, c_.hc};
+        float* y[2] = {z_, inject_};
+        gemm(w, r, y, inject.w != nullptr ? 2 : 1, wide, act_, T, lane_[0].ws, s);
+    }
+    dk::dmtp_gate_pre(z_, T, lr, c_.hc, gate_, s);
+    wg::pack(gate_, lr, lr, T, act_, s);
+    {
+        const Mat w[1] = {m.up};
+        const int64_t r[1] = {wide};
+        float* y[1] = {mixw_};
+        gemm(w, r, y, 1, lr, act_, T, lane_[0].ws, s);
+    }
+    dk::dmtp_mix_mean(mixw_, xhat_, T, c_.hc, N, out, s);
+}
+
+bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    if (n <= 0) return true;
+    if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > kTapRows) {
+        err = "dmtp: a commit outside the drafter's rows";
+        return false;
+    }
+    Lane& ln = lane_[lane];
+    if (lane == 1) s = own_;
+    case_note(lane, row0, n, pos, s);
+    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
+    // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
+    // committed between two syncs are far fewer than the ring holds
+    if (ln.at + n > (int64_t) kStages * kTapRows) ln.at = 0;
+    int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
+    ln.at += n;
+    for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
+    cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
+    wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
+    {
+        const Mat w[1] = {fc_};
+        const int64_t r[1] = {N};
+        float* y[1] = {ln.ctx};
+        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s);
+    }
+    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
+    kernels::RopeSpec rope;
+    rope.rot = c_.rotary;
+    rope.theta = c_.theta;
+    for (int l = 0; l < c_.layers; ++l) {
+        const Layer& D = L_[(size_t) l];
+        const Mat w[2] = {D.k, D.v};
+        const int64_t r[2] = {KV, KV};
+        float* y[2] = {ln.kb, ln.vb};
+        gemm(w, r, y, 2, N, ln.act, n, ln.ws, s);
+        const Ring& rg = rings_[(size_t) sess][(size_t) l];
+        kernels::attn_qk_prepare(nullptr, ln.kb, ln.vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k,
+                                 rg.v, pos, s, c_.head_dim, false, rg.cap);
+    }
+    if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dmtp: a prompt commit failed"; return false; }
+    if (cudaGetLastError() != cudaSuccess) { err = "dmtp: commit failed on the device"; return false; }
+    return true;
+}
+
+bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
+                                std::string& err) {
+    int T = 0;
+    for (int i = 0; i < count; ++i) {
+        if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > kTapRows) {
+            err = "dmtp: a commit outside the drafter's rows";
+            return false;
+        }
+        T = std::max(T, row0[i] + n[i]);
+    }
+    if (T == 0) return true;
+    Lane& ln = lane_[0];
+    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
+    for (int i = 0; i < count; ++i) case_note(0, row0[i], n[i], pos[i], s);
+    if (ln.at + T > (int64_t) kStages * kTapRows) ln.at = 0;
+    int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
+    ln.at += T;
+    for (int t = 0; t < T; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = 0;   // rows no slot keeps: projected, not stored
+    for (int i = 0; i < count; ++i)
+        for (int t = 0; t < n[i]; ++t) {
+            int32_t* h = hp + (size_t) (row0[i] + t) * 3;
+            h[0] = h[1] = h[2] = (int32_t) (pos[i] + t);
+        }
+    cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
+    wg::pack(ln.taps, K, K, T, ln.act, s);
+    {
+        const Mat w[1] = {fc_};
+        const int64_t r[1] = {N};
+        float* y[1] = {ln.ctx};
+        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s);
+    }
+    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
+    kernels::RopeSpec rope;
+    rope.rot = c_.rotary;
+    rope.theta = c_.theta;
+    for (int l = 0; l < c_.layers; ++l) {
+        const Layer& D = L_[(size_t) l];
+        const Mat w[2] = {D.k, D.v};
+        const int64_t r[2] = {KV, KV};
+        float* y[2] = {ln.kb, ln.vb};
+        gemm(w, r, y, 2, N, ln.act, T, ln.ws, s);
+        for (int i = 0; i < count; ++i) {
+            if (n[i] <= 0) continue;
+            const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
+            kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) row0[i] * KV, ln.vb + (size_t) row0[i] * KV, nullptr, D.k_norm,
+                                     c_.eps, rope, ln.pos3 + (size_t) row0[i] * 3, n[i], 0, c_.n_kv, nullptr, rg.k, rg.v,
+                                     pos[i], s, c_.head_dim, false, rg.cap);
+        }
+    }
+    if (cudaGetLastError() != cudaSuccess) { err = "dmtp: commit failed on the device"; return false; }
+    return true;
+}
+
+bool DmtpDrafter::draft(int sess, int32_t anchor, int32_t t1, const float* h_mtp, int64_t pos, cudaStream_t s, std::string& err) {
+    if (sess < 0 || (size_t) sess >= rings_.size()) {
+        err = "dmtp: a draft for a session the drafter does not hold";
+        return false;
+    }
+    if (native_embed() == nullptr) { err = "dmtp: the target's embedding is not the native table"; return false; }
+    if (head_ == nullptr) { err = "dmtp: a draft before the target's head is bound"; return false; }
+    const int B = c_.block;
+    h_meta_[0] = anchor;
+    h_meta_[1] = t1;
+    for (int j = 2; j < B; ++j) h_meta_[j] = c_.mask_id + j - 1;   // consecutive mask ids
+    cudaMemcpyAsync(tok_, h_meta_, (size_t) B * 4, cudaMemcpyHostToDevice, s);
+    native_embed()->gather_dev(tok_, B, emb_, s);
+    const bool dumped = draft_core(sess, emb_, h_mtp, pos, s, err);
+    if (dumped && !case_dumped_ && !case_path_.empty() && rounds >= 50 && case_n_ == pos && !case_pos_.empty() &&
+        case_pos_.back() == pos - 1) {   // the context's every position is on the host: this round is the case
+        case_dumped_ = cudaMemcpyAsync(case_emb_, emb_, (size_t) B * (size_t) n_embd_ * 4, cudaMemcpyDeviceToHost, s) ==
+                       cudaSuccess &&
+                       cudaMemcpyAsync(case_h_, h_mtp, (size_t) n_embd_ * 4, cudaMemcpyDeviceToHost, s) == cudaSuccess;
+        case_at_pos_ = pos;
+    }
+    return dumped;
+}
+
+bool DmtpDrafter::draft_core(int sess, const float* emb, const float* h_mtp, int64_t pos, cudaStream_t s, std::string& err) {
+    if (sess < 0 || (size_t) sess >= rings_.size()) {
+        err = "dmtp: a draft for a session the drafter does not hold";
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int B = c_.block, Dn = drafts();
+    const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim, cr = c_.cond_rank;
+    const int groups = (int) (N / c_.conv_group);
+    for (int t = 0; t < B; ++t) {
+        int32_t* h = h_meta_ + 8 + 3 * t;
+        h[0] = h[1] = h[2] = (int32_t) (pos + t);
+    }
+    cudaMemcpyAsync(pos3_, h_meta_ + 8, (size_t) B * 3 * 4, cudaMemcpyHostToDevice, s);
+    // the T1 conditioner: delta = up (down (RMSNorm (h_mtp))), no activation
+    dk::dmtp_conditioner_norm(h_mtp, cond_norm_, c_.cond_eps, N, hn_, s);
+    wg::pack(hn_, N, N, 1, act_, s);
+    {
+        const Mat w[1] = {cond_down_};
+        const int64_t r[1] = {cr};
+        float* y[1] = {cd_};
+        gemm(w, r, y, 1, N, act_, 1, lane_[0].ws, s);
+    }
+    wg::pack(cd_, cr, cr, 1, act_, s);
+    {
+        const Mat w[1] = {cond_up_};
+        const int64_t r[1] = {N};
+        float* y[1] = {delta_};
+        gemm(w, r, y, 1, cr, act_, 1, lane_[0].ws, s);
+    }
+    dk::dmtp_block_init(emb, delta_, c_.t1_slot, B, c_.hc, N, x_, s);
+    kernels::WindowSegs segs;
+    segs.n = 1;
+    segs.row0[1] = B;
+    kernels::RopeSpec rope;
+    rope.rot = c_.rotary;
+    rope.theta = c_.theta;
+    for (int l = 0; l < c_.layers; ++l) {
+        const Layer& D = L_[(size_t) l];
+        const Ring& rg = rings_[(size_t) sess][(size_t) l];
+        const auto conv = [&](const Mat& kp, const float* base) {
+            const Mat w[1] = {kp};
+            const int64_t r[1] = {4LL * groups};
+            float* y[1] = {dyn_};
+            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+            kernels::dyn_conv2(mixed_, dyn_, 4LL * groups, base, bh_, B, N, c_.conv_group, s, &segs);
+            wg::pack(bh_, N, N, B, act_, s);
+        };
+        // attention, between the convolution's two halves; its inject products from the normed streams
+        mix(D.mix_a, D.inject_a, B, s, mixed_);
+        wg::pack(mixed_, N, N, B, act_, s);
+        conv(D.conv_a, D.base_a);
+        {
+            const Mat w[3] = {D.q, D.k, D.v};
+            const int64_t r[3] = {2 * AQ, KV, KV};
+            float* y[3] = {qfull_, kb_, vb_};
+            gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
+        }
+        kernels::attn_qk_prepare(qfull_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3_, B, c_.n_head, c_.n_kv, qo_, rg.k,
+                                 rg.v, pos, s, c_.head_dim, true, rg.cap);
+        kernels::GqaWindowSeg gs;
+        gs.k_cache = rg.k;
+        gs.v_cache = rg.v;
+        gs.pos0 = pos;
+        gs.T = B;
+        gs.hi = pos + B;
+        gs.window = D.full ? rg.cap : c_.window + 1;   // anchor-relative: the anchor and `window` rows before it
+        gs.cap = rg.cap;
+        gs.causal = c_.causal;
+        gs.min_pos = 0;
+        gs.block = true;   // every row shares the anchor's window
+        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
+        kernels::attn_gate(ao_, qfull_, ga_, B, c_.n_head, s);
+
+        wg::pack(ga_, AQ, AQ, B, act_, s);
+        {
+            const Mat w[1] = {D.o};
+            const int64_t r[1] = {N};
+            float* y[1] = {out_};
+            gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s);
+        }
+        kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, y_, B, N, c_.conv_group, s, &segs);
+        dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, 0.0f, s);
+        // the MLP, likewise, its output clamped
+        mix(D.mix_m, D.inject_m, B, s, mixed_);
+        wg::pack(mixed_, N, N, B, act_, s);
+        conv(D.conv_f, D.base_f);
+        {
+            const Mat w[2] = {D.gate, D.up};
+            const int64_t r[2] = {c_.ff, c_.ff};
+            float* y[2] = {g_, u_};
+            gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s);
+        }
+        kernels::swiglu_scaled(g_, u_, nullptr, nullptr, h_, B, c_.ff, c_.ff, s);
+        wg::pack(h_, c_.ff, c_.ff, B, act_, s);
+        {
+            const Mat w[1] = {D.down};
+            const int64_t r[1] = {N};
+            float* y[1] = {out_};
+            gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s);
+        }
+        kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, y_, B, N, c_.conv_group, s, &segs);
+        dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, c_.clip, s);
+    }
+    // the final mixer's rows are the hidden the head scores: no final norm
+    mix(final_, Mat{}, B, s, hidden_);
+    if (head_ != nullptr) {
+        const float* rows = debug_hidden();
+        wg::pack(rows, N, N, Dn, act_, s);
+        kernels::native_quantize_q8_1(rows, hq_, (int) N, Dn, s);
+        if (screen_ != nullptr) {
+            kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, Dn, c_.top_k, screen_scr_, lp_,
+                                     kernels::kLogprobStride, s);
+        } else {
+            kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, Dn, s);
+            kernels::row_logprobs(logits_, Dn, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
+        }
+        {
+            const Mat w[1] = {sel_h_};
+            const int64_t r[1] = {c_.rank};
+            float* y[1] = {selh_};
+            gemm(w, r, y, 1, N, act_, Dn, lane_[0].ws, s);
+        }
+        kernels::CandidateDraw draw;
+        kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_ + c_.t1_slot, Dn, ids_,
+                                conf_, draw, s);
+        cudaMemcpyAsync(h_ids_, ids_, (size_t) Dn * 4, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(h_conf_, conf_, (size_t) Dn * 4, cudaMemcpyDeviceToHost, s);
+    }
+    if (cudaGetLastError() != cudaSuccess) { err = "dmtp: draft failed on the device"; return false; }
+    ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++rounds;
+    return true;
+}
+
+int DmtpDrafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
+    cudaStreamSynchronize(s);
+    if (case_dumped_) {   // the stream is synced: the case's rows are on the host
+        case_write(case_at_pos_);
+        case_dumped_ = false;
+    }
+    const int n = head_ != nullptr ? std::min(drafts(), max_n) : 0;
+    std::copy(h_ids_, h_ids_ + n, ids);
+    std::copy(h_conf_, h_conf_ + n, conf);
+    return n;
+}
+
+}  // namespace basalt::core
