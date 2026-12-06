@@ -298,6 +298,50 @@ bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>
     return true;
 }
 
+bool QfnEngine::slot_save_cells_streaming(int b, std::vector<basalt::core::ConversationKv>& kv,
+                                         std::vector<basalt::core::ConversationRate>& rates,
+                                         std::function<bool(int64_t, uint8_t*, uint64_t, std::string&)>& blocks,
+                                         int64_t positions, int64_t block_cells, std::string& e) {
+    solo_leave(e);
+    // a batch-spec draft lives in the slot's store, which the block seam (reading the device pools) cannot draw: not
+    // streamed yet, so the caller falls back rather than park half a conversation
+    if (draft_cells() && batch_spec) { e = "a batch-spec draft is not streamed yet"; return false; }
+    basalt::core::SessionState& u = slot_state(b);
+    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
+        if (e.empty()) e = std::string("streaming cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    const int64_t tail_from = positions / block_cells * block_cells;
+    kv.clear();
+    rates.clear();
+    std::vector<basalt::core::ConversationKvLayer> layers;
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        kv.emplace_back();
+        if (!basalt::core::conversation_kv_save_tail(kv.back(), st, g, tail_from, positions, true, e)) return false;
+        rates.emplace_back();
+        if (!basalt::core::conversation_kv_rates(st, g, positions, true, rates.back(), e)) return false;
+        layers.push_back({&st, true});
+    }
+    if (draft_cells()) {
+        if (!mtp.snapshot_main(e)) return false;
+        const basalt::core::QsaState& st = mtp.kv_state();
+        kv.emplace_back();
+        if (!basalt::core::conversation_kv_save_tail(kv.back(), st, g, tail_from, positions, false, e)) return false;
+        rates.emplace_back();
+        if (!basalt::core::conversation_kv_rates(st, g, positions, false, rates.back(), e)) return false;
+        layers.push_back({&st, false});
+    }
+    // the store draws each block through this: every layer's cells device-to-slot, laid out exactly as the rates say
+    const auto geo = g;
+    blocks = [geo, rates, layers, ib, positions, block_cells](int64_t block, uint8_t* dst, uint64_t, std::string& error) {
+        return basalt::core::conversation_kv_block_save(dst, layers.data(), layers.size(), geo, rates, ib,
+                                                        block * block_cells, block_cells, positions, error);
+    };
+    return true;
+}
+
 bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
     size_t layers = 0;

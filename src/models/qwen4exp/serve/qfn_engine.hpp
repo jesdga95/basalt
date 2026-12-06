@@ -603,6 +603,10 @@ private:
     size_t slot_cells_bytes(int b, int64_t positions, size_t* full_segments = nullptr);
     bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
                          basalt::core::ConversationSegmentPool* pool);
+    bool slot_save_cells_streaming(int b, std::vector<basalt::core::ConversationKv>& kv,
+                                  std::vector<basalt::core::ConversationRate>& rates,
+                                  std::function<bool(int64_t, uint8_t*, uint64_t, std::string&)>& blocks, int64_t positions,
+                                  int64_t block_cells, std::string& e);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
     bool slot_copy_cells(int from, int to, int64_t positions, std::string& e);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);

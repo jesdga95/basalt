@@ -34,6 +34,7 @@ class GgufFile;
 namespace basalt::core {
 struct ConversationKv;
 class ConversationSegmentPool;
+struct ConversationRate;
 struct Json;
 class LoadPlan;
 class ModelFile;
@@ -359,6 +360,17 @@ public:
     }
     virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
         return save_cells(kv, positions);
+    }
+    /// The streaming sibling of save_cells(): the K/V a parked conversation takes without materialising its blocks.
+    /// `kv` receives each layer's tail - the cells past its last whole block - `rates` each layer's bytes per cell and
+    /// per pooled row, and `blocks` (the shape of core::StreamBlockSource) a source the store draws each block through,
+    /// device-to-slot.  `block_cells` is the store's K/V cells per block file, so the tail starts at a block boundary
+    /// and each block is cut at it.  The caller has synchronized the device; the store reads a slot after its draw.
+    virtual Result save_cells_streaming(std::vector<core::ConversationKv>& kv, std::vector<core::ConversationRate>& rates,
+                                        std::function<bool(int64_t, uint8_t*, uint64_t, std::string&)>& blocks,
+                                        int64_t positions, int64_t block_cells) {
+        (void) kv; (void) rates; (void) blocks; (void) positions; (void) block_cells;
+        return {Status::NotImplemented, "this model keeps no cells"};
     }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The positional state below `positions` copied device to device from `from`, another session of this model whose
