@@ -270,7 +270,21 @@ Flow Request::restore() {
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
-        if (basalt::core::Admission why; !runtime_.capture_admit(need, floor, &why)) {
+        // Short of RAM for the image: give the mapped experts view back and read the RAM again before the request is
+        // sent back to a re-read. Windows keeps a mapped view's read pages in the process and does not count them as
+        // available, although the OS can reclaim them, and the RAM guard gives that view back only within 1 GiB of its
+        // floor, far below what a long conversation's image needs.
+        basalt::core::Admission why;
+        bool admitted = runtime_.capture_admit(need, floor, &why);
+        if (!admitted) {
+            basalt::platform::ram_guard_reclaim_now();
+            basalt::platform::release_free_heap();
+            admitted = runtime_.capture_admit(need, floor, &why);
+            if (admitted)
+                basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
+                                  "experts view given back, and it fits", (long long) on_disk.tokens);
+        }
+        if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
                               (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
         } else if (!runtime_.disk.load(on_disk, image, de)) {
