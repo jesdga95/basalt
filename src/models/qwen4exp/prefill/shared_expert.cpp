@@ -9,7 +9,8 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                                               const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done) {
-    // the shared expert and its scalar gate
+    // the shared expert and its scalar gate; its products leave BF16 rows, which take no LoRA here
+    if (!no_lora(core::kLoopShGate) || !no_lora(core::kLoopShUp) || !no_lora(core::kLoopShDown)) return false;
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
                     {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
         return false;

@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/kernels/dec_commit_parity.cpp - DEC_COMMIT's two launches against the commit graph's per-layer calls.
 //
-//     build/dec_commit_parity [--bench | --finisher [--bench] | --lazy [--bench]]
+//     build/dec_commit_parity [--bench | --finisher [--bench] | --lazy [--bench] | --loop]
 //
 // GDN: gdn_commit_layers against gdn_conv_commit + gdn_step_norm_multi (state-only commit) per layer; QSA:
 // native_qsa_indexer_commit_layers against the tail restore + n_tok native_qsa_indexer_append calls per layer, also
@@ -13,6 +13,9 @@
 // during and after it: what the finisher's stream sees when it returns - every GDN state, conv history, indexer buffer
 // and PLE history - must match bit for bit, for n_keep 1..8, over 200 epochs of both counter sets, and with nothing
 // pending it touches nothing.  With --bench: the finisher's cost with nothing pending and its drain of what is left.
+// --loop: the looped adapter's commit (basalt/models/qwen4exp/loop.hpp) for T = 2..4 passes: one gdn_commit_layers launch
+// over the 36 + 12 (T - 1) GDN slots and the 12 + 4 (T - 1) QSA slots in launches of kQsaCommitMaxLayers, against the
+// per-layer calls, bit for bit, for n_keep 0, 3 and 8.
 // --lazy: gdn_commit_lazy against the commit kernel (bit for bit) and a CPU reference (within rounding), for n_keep 1..8:
 // one launch owing every layer, one launch per layer with and without further items, a stop word turned mid-launch, two
 // epochs in a row, nothing owed before the first epoch or after an epoch is done, and the read-ahead (waiting for the
@@ -237,6 +240,71 @@ bool parity(cudaStream_t s) {
     if (!offset_moves) { std::printf("  QSA: a rotary offset never changed the pooled keys (no power)\n"); ok = false; }
     std::printf("dec_commit parity (n_keep 0..7, GDN state + conv, QSA indexer with and without a rotary offset): %s\n",
                 ok ? "BITWISE" : "FAILED");
+    return ok;
+}
+
+void free_gdn(Gdn& g) {
+    for (float* p : {g.state0, g.state, g.h, g.qkv, g.gate, g.beta, g.z, g.y, g.gamma}) CK(cudaFree(p));
+}
+void free_qsa(Qsa& q) {
+    for (int l = 0; l < q.a.n_layers; ++l) {
+        QsaCommitLayer& L = q.a.layer[l];
+        for (const void* p : {(const void*) L.raw, (const void*) L.tail_snap, (const void*) L.gamma, (const void*) L.tail,
+                              (const void*) L.dead, (const void*) L.pooled}) CK(cudaFree((void*) p));
+        CK(cudaFree(L.block_pos));
+    }
+}
+
+bool loop_slots(cudaStream_t s) {
+    std::mt19937 rng(17);
+    int32_t* commit = nullptr;
+    CK(cudaMalloc(&commit, (2 + MT) * 4));
+    bool ok = true;
+    for (int T = 2; T <= 4; ++T) {
+        const int ng = 36 + 12 * (T - 1), nq = 12 + 4 * (T - 1);
+        Gdn g = make_gdn(rng, ng);
+        std::vector<Qsa> qs;   // the QSA slots in launches of at most kQsaCommitMaxLayers
+        for (int b = 0; b < nq; b += kQsaCommitMaxLayers) qs.push_back(make_qsa(rng, std::min(kQsaCommitMaxLayers, nq - b), commit + 2));
+        std::vector<std::vector<uint8_t>> q0;
+        for (const Qsa& q : qs) q0.push_back(qsa_snapshot(q));
+        for (int n_keep : {0, 3, 8}) {
+            set_commit(commit, n_keep, 37);
+            CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+            CK(cudaDeviceSynchronize());
+            gdn_ref(g, commit, s);
+            CK(cudaStreamSynchronize(s));
+            const auto ra = host(g.state, g.nl * GDN_FLOATS * 4);
+            CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+            CK(cudaDeviceSynchronize());
+            gdn_new(g, commit, s);
+            CK(cudaStreamSynchronize(s));
+            if (ra != host(g.state, g.nl * GDN_FLOATS * 4)) {
+                std::printf("  loop T=%d GDN %d slots n_keep=%d: state differs\n", T, ng, n_keep);
+                ok = false;
+            }
+            for (size_t b = 0; b < qs.size(); ++b) {
+                qsa_restore(qs[b], q0[b]);
+                CK(cudaDeviceSynchronize());
+                qsa_ref(qs[b], s);
+                CK(cudaStreamSynchronize(s));
+                const auto qa = qsa_snapshot(qs[b]);
+                qsa_restore(qs[b], q0[b]);
+                CK(cudaDeviceSynchronize());
+                native_qsa_indexer_commit_layers(qs[b].a, qsa_real_shapes(), RopeScaling{}, s);
+                CK(cudaStreamSynchronize(s));
+                if (qa != qsa_snapshot(qs[b])) {
+                    std::printf("  loop T=%d QSA launch %zu (%d slots) n_keep=%d: indexer buffers differ\n", T, b,
+                                qs[b].a.n_layers, n_keep);
+                    ok = false;
+                }
+            }
+        }
+        free_gdn(g);
+        for (Qsa& q : qs) free_qsa(q);
+    }
+    CK(cudaFree(commit));
+    std::printf("dec_commit loop slots (T 2..4, GDN 48..72 slots, QSA 16..24 in launches of %d): %s\n",
+                kQsaCommitMaxLayers, ok ? "BITWISE" : "FAILED");
     return ok;
 }
 
@@ -1051,6 +1119,7 @@ int main(int argc, char** argv) {
         ok = finisher_tests(s) && ok;
         if (argc > 2 && std::string(argv[2]) == "--bench") finisher_bench(s);
     }
+    if (mode == "--loop") ok = loop_slots(s) && ok;
     if (mode == "--lazy") {
         ok = lazy_tests(s) && ok;
         if (argc > 2 && std::string(argv[2]) == "--bench") lazy_bench(s);

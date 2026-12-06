@@ -125,6 +125,7 @@ bool Verifier::WindowRecorder::inputs() {
             else gdn_idx[(size_t) l] = gi++;
         }
     }
+    steps = loop_schedule(g, v_.lb_, v_.le_);
     // a lazy GDN layer: one after the stage's first, in a solo window (lazy_on)
     gdn_first = -1;
     for (int64_t l = v_.lb_; l < v_.le_ && gdn_first < 0; ++l) gdn_first = gdn_idx[(size_t) l];

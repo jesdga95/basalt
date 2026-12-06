@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/loop.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -200,6 +201,15 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
             return 2;
         }
+    }
+    // the looped adapter, also before session_init: the sessions carry its extra passes' state slots
+    if (!o.loop_adapter.empty()) {
+        std::string summary, le;
+        if (!basalt::core::loop_adapter_load(o.loop_adapter, o.loop_passes, g, summary, le)) {
+            basalt::log::error("basalt generate", "%s", le.c_str());
+            return 2;
+        }
+        basalt::log::info("basalt generate", "loop adapter %s", summary.c_str());
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",

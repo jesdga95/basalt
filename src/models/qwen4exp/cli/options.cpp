@@ -2,6 +2,7 @@
 #include "options.hpp"
 #include "../../../program/cli/help.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -123,6 +124,30 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
     if (o.peer_exclusive && o.peer_devices.size() > 1) {
         basalt::log::error("basalt generate", "--peer-exclusive runs with one peer card (--gpu 0,1 --gpu-mode peer)");
         return 2;
+    }
+
+    if (o.loop_passes > 0 && o.loop_adapter.empty()) {
+        basalt::log::error("basalt generate", "--loop-passes needs --loop-adapter");
+        return 2;
+    }
+    if (!o.loop_adapter.empty() && o.loop_passes != 1) {
+        // the loop runs in the verify windows and the batched prompt path of one whole-model stage
+        const char* why = nullptr;
+        if (o.gpus.mode == program::GpuMode::Split || o.gpus.mode == program::GpuMode::Tensor)
+            why = "--loop-adapter does not run with gpu-mode split; use gpu-mode peer or one card";
+        else if (o.batch > 1)
+            why = "--loop-adapter runs one slot; leave --max-running unset or 1";
+        else if (!o.cvec_files.empty())
+            why = "--loop-adapter and --control-vector cannot be combined";
+        else if (basalt::core::diagnostics().profile)
+            why = "--loop-adapter does not run with --profile";
+        else if ((!o.serve && (o.spec < 2 || !o.prefill_given)) || o.no_capture || o.graph_only || o.gpu_stages ||
+                 o.gpu_only_full || o.prefill_until > 0)
+            why = "--loop-adapter decodes through the verify windows: pass --spec N and --prefill, or --serve";
+        if (why != nullptr) {
+            basalt::log::error("basalt generate", "%s", why);
+            return 2;
+        }
     }
 
     // The whole-model graph measurements replay every layer through CUDA0's session, which a layer split carves to

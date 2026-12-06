@@ -92,7 +92,6 @@ bool Prefill::Run::Chunk::inputs() {
             return run.ple_gather(c0, b, run.ple_next_err);
         });
     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
-    for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
     return true;
 }
 
