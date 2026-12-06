@@ -27,6 +27,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"   // cvec_apply, after the FFN write
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
@@ -3466,6 +3467,7 @@ private:
         if (!replay(l, R, 2, [&] {
                 gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
                 add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, R, E, xb, stream_);
+                if (basalt::kernels::cvec().covers(l)) basalt::kernels::cvec_apply(xb, l, R, (int64_t) basalt::kernels::kHcMult * E, nullptr, 0, nullptr, 0, false, stream_);
             }, err))
             return false;
         std::swap(X_, Xn_);
@@ -3514,6 +3516,7 @@ private:
         if (!replay_in(sc_->gbx, kBatchRows, l, Rb, 2, [&] {
                 gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, Rb);
                 add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, Rb, E, xb, stream_);
+                if (basalt::kernels::cvec().covers(l)) basalt::kernels::cvec_apply(xb, l, Rb, (int64_t) basalt::kernels::kHcMult * E, nullptr, 0, nullptr, 0, false, stream_);
             }, err))
             return false;
         std::swap(X_, Xn_);
@@ -4314,6 +4317,7 @@ private:
                 if (diag(l)) dump("ffn_out-" + std::to_string(l), mlp2_, (int64_t) R * E);
                 bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
             }
+            if (basalt::kernels::cvec().covers(l)) basalt::kernels::cvec_apply(Xn_, l, R, (int64_t) basalt::kernels::kHcMult * E, nullptr, 0, nullptr, 0, false, stream_);
             std::swap(X_, Xn_);
             if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
             if (prefill_live_ && *prefill_live_ && l + 1 < g_.n_layers)
@@ -4386,6 +4390,7 @@ private:
                 bk::rms_norm_rows(mlp_, F(l, "post_ffw_norm.weight"), mlp2_, R, E, g_.rms_eps, stream_);
                 bk::hc_post(mlp2_, X_, coef_, bk::kHcCoef, R, E, Xn_, stream_);
             }
+            if (basalt::kernels::cvec().covers(l)) basalt::kernels::cvec_apply(Xn_, l, R, (int64_t) basalt::kernels::kHcMult * E, nullptr, 0, nullptr, 0, false, stream_);
             std::swap(X_, Xn_);
         }
         return true;

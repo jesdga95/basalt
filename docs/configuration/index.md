@@ -196,8 +196,8 @@ or a peer's prompt stage keeps it on every card: each stage applies the vector t
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | engine | file | off | Flash-Next, DeepSeek41, GLM-5.3-Flash, Hy4-flash. A vector at scale 1. |
+| `control-vector-scaled` | engine | `FILE:SCALE[,...]` | off | Flash-Next, DeepSeek41, GLM-5.3-Flash, Hy4-flash. Vectors with their scales. |
+| `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next, DeepSeek41, GLM-5.3-Flash, Hy4-flash. Layers it applies to, inclusive. |
+| `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next, DeepSeek41, GLM-5.3-Flash, Hy4-flash. `add`: h += s v. `project`: h -= s (h.v) v. |
+| `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next, DeepSeek41, GLM-5.3-Flash, Hy4-flash. Each layer's own direction, or layer L's everywhere. |
