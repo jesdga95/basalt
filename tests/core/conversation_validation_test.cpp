@@ -237,10 +237,66 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     check(unpublished.kv.empty() && unpublished.live.ids.empty(), "failed incremental capture cannot publish a partial image");
 #endif
 }
+
+#if defined(CONVERSATION_TEST_TRANSFERS)
+// The streamed block seam: conversation_kv_block_save draws one block's cells out of the device pools into a slot in
+// the block file's section order, conversation_kv_block_restore writes them back.  Checked against a position ramp so
+// the exact cell range, the buffer order and each layer's slot offset are pinned, not merely a round trip.
+void block_seam_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    const int64_t upto = 12, ib = 4;   // qsa_real_shapes(): page_size 4 cells, idx_block 4 cells
+    const auto ramp = [](int k, int layer, uint64_t pos) { return (uint8_t) (pos + 1 + k * 101 + layer * 37); };
+    Pools qsa(g, 0), draft(g, 0);   // a QSA layer (indexer on) and a draft layer (indexer off)
+    for (int k : {0, 1, 4}) for (size_t j = 0; j < qsa.data[k].size(); ++j) qsa.data[k][j] = ramp(k, 0, j);
+    for (int k : {0, 1}) for (size_t j = 0; j < draft.data[k].size(); ++j) draft.data[k][j] = ramp(k, 1, j);
+    ConversationKvLayer layers[2] = {{&qsa.st, true}, {&draft.st, false}};
+    // The rates the model knows: K and V are 128 B per cell (1 head * 64 dims * 2 B), a pooled row 32 B (idx_dim 8 *
+    // 4 B).  The draft layer's attention has no indexer, so its pooled rate is nil.  Format 0 carries no scales.
+    std::vector<ConversationRate> rates(2);
+    for (auto& r : rates) { r.cell[0] = 128; r.cell[1] = 128; }
+    rates[0].row = 32;
+    const int64_t cell_start = 4, cell_count = 4;   // the second four-cell block
+    const auto unit = [&](int i, int k) -> uint64_t { return k < 4 ? rates[i].cell[k] : rates[i].row; };
+    const auto count = [&](int k) -> uint64_t { return k < 4 ? (uint64_t) cell_count : (uint64_t) (cell_count / ib); };
+    const auto base = [&](int i, int k) -> uint64_t {
+        return unit(i, k) * (uint64_t) (k < 4 ? cell_start : cell_start / ib);
+    };
+    uint64_t slot_bytes = 0;
+    for (int i = 0; i < 2; ++i) for (int k = 0; k < 5; ++k) slot_bytes += unit(i, k) * count(k);
+    std::vector<uint8_t> slot(slot_bytes, 0xCC);
+    std::string error;
+    check(conversation_kv_block_save(slot.data(), layers, 2, g, rates, ib, cell_start, cell_count, upto, error),
+          "streamed block save draws the block's cells");
+    // What the slot must hold: per layer, per buffer, the device ramp over the block's cell range, in section order.
+    std::vector<uint8_t> want;
+    for (int i = 0; i < 2; ++i)
+        for (int k = 0; k < 5; ++k)
+            for (uint64_t m = 0; m < unit(i, k) * count(k); ++m) want.push_back(ramp(k, i, base(i, k) + m));
+    check(want.size() == slot_bytes && std::equal(want.begin(), want.end(), slot.begin()),
+          "the slot holds each buffer's block cells in the file's section order");
+    // Round trip: poison the device over the range, restore from the slot, the ramp comes back byte for byte.
+    Pools* pools[2] = {&qsa, &draft};
+    for (int i = 0; i < 2; ++i)
+        for (int k : {0, 1, 4})
+            for (uint64_t m = 0; m < unit(i, k) * count(k); ++m) (*pools[i]).data[k][base(i, k) + m] ^= 0xFF;
+    check(conversation_kv_block_restore(slot.data(), layers, 2, g, rates, ib, cell_start, cell_count, upto, error),
+          "streamed block restore writes the cells back");
+    bool clean = true;
+    for (int i = 0; i < 2; ++i)
+        for (int k : {0, 1, 4})
+            for (uint64_t m = 0; m < unit(i, k) * count(k); ++m)
+                if ((*pools[i]).data[k][base(i, k) + m] != ramp(k, i, base(i, k) + m)) clean = false;
+    check(clean, "restore returns the poisoned range to its ramp");
+}
+#endif
 }
 
 int main() {
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
+#if defined(CONVERSATION_TEST_TRANSFERS)
+    block_seam_test();
+#endif
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);
 }
