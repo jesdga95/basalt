@@ -100,6 +100,15 @@ class Parsing(unittest.TestCase):
         with self.assertRaises(ResponsesError):
             input_messages({})
 
+    def test_replayed_additional_tools_items_are_skipped(self):
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "q"},
+            {"type": "additional_tools", "id": "at_1", "role": "developer",
+             "tools": [{"type": "namespace", "name": "functions", "description": "",
+                        "tools": [{"type": "custom", "name": "exec", "description": "Run JavaScript."}]}]},
+            {"type": "message", "role": "assistant", "content": "a"}]})
+        self.assertEqual(msgs, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
+
     def test_tools_namespaces_custom_and_hosted(self):
         tools, names, skipped = request_tools({"tools": [
             *TOOLS, {"type": "namespace", "name": "mcp_fs", "description": "Files.",
