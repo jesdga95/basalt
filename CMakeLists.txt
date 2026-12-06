@@ -760,7 +760,8 @@ if(BUILD_TESTING)
     if(BASALT_MODEL_QWEN4EXP)
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
                --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
-               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:model_qwen4exp_kernels> COMMAND_EXPAND_LISTS)
+               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
+               COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
     endif()
   endif()

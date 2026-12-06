@@ -803,6 +803,7 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
 __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                        const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                        const int32_t* __restrict__ anchor, float* __restrict__ pairs) {
+    pdl_wait();
     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     if (p == 0 && kp > 0) return;
     const int32_t prev = p == 0 ? *anchor : __float_as_int(lp_rows[(size_t) (p - 1) * stride + 2 + 2 * kp]);
@@ -823,6 +824,7 @@ __global__ void candidate_walk_kernel(const float* __restrict__ lp_rows, int str
                                       const int32_t* __restrict__ anchor, int n, const float* __restrict__ pairs,
                                       int32_t* __restrict__ ids, float* __restrict__ conf, CandidateDraw draw,
                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
+    pdl_wait();
     __shared__ float score[64];
     __shared__ int32_t prev_s;
     __shared__ int prev_k;
@@ -1199,9 +1201,10 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     }
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
-        candidate_pairs_kernel<<<dim3((unsigned) top, (unsigned) n), (unsigned) (std::min(top, 32) * 32), 0, st>>>(
-            lp_rows, stride, top, h, pred, succ, rank, anchor, pairs);
-        candidate_walk_kernel<<<1, 32, 0, st>>>(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw, u_scale, c_scale);
+        launch_pdl(candidate_pairs_kernel, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
+                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs);
+        launch_pdl(candidate_walk_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
+                   conf, draw, u_scale, c_scale);
     } else {
         candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
                                                   u_scale, c_scale, 0, 0, 0, 0);
