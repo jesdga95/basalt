@@ -82,45 +82,98 @@ int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t posit
 
 Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     if (kv_floor <= 0) return {};
-    basalt::core::SessionState& u = slot_state(b);
-    const int64_t need = cells_needed(u, positions);
-    if (need <= basalt::core::session_kv_cells(u)) return {};
-    const bool fresh = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
-    std::string ke;
-    if (kv_fit(u, slot_cells(u, positions), ke, true, need)) {
-        if (fresh) basalt::core::slot_state_remap(u);
-        return {};
+    const int n_sides = (int) stages.size() + 1;   // side 0 is CUDA0, k >= 1 the stages
+    std::vector<int64_t> before((size_t) n_sides, -1);   // cells each side's slot held before its fit; -1: no grow due there
+    std::vector<bool> fresh((size_t) n_sides, false);
+    for (int k = 0; k < n_sides; ++k) {
+        basalt::core::SessionState& u = side_state(k, b);
+        const int64_t need = cells_needed(u, positions);
+        if (need <= basalt::core::session_kv_cells(u)) continue;
+        fresh[(size_t) k] = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
+        before[(size_t) k] = basalt::core::session_kv_cells(u);
+        std::string ke;
+        if (!kv_fit_side(kv_side(k), u, slot_cells(u, positions), ke, true, need)) {
+            const bool short_now = kv_short;
+            // all-or-rollback: the sides before k give back the cells they took
+            for (int j = 0; j < k; ++j) {
+                if (before[(size_t) j] < 0) continue;
+                std::string re;
+                if (!kv_release_side(kv_side(j), side_state(j, b), before[(size_t) j], re, false))
+                    basalt::log::warn("basalt serve", "elastic KV: %s", re.c_str());
+            }
+            regrow_due_ = true;
+            kv_short = short_now;
+            return {short_now ? Status::Refused : Status::Error, ke};
+        }
     }
-    return {kv_short ? Status::Refused : Status::Error, ke};
+    // kv_fit_side may trim a side to min_cells, so the sides can hold different cells: give the extra back on the larger
+    // ones so every side holds the least one granted (no regrow here: room_take maps the freed room later)
+    int64_t agreed = -1;
+    for (int k = 0; k < n_sides; ++k) {
+        const int64_t c = basalt::core::session_kv_cells(side_state(k, b));
+        if (agreed < 0 || c < agreed) agreed = c;
+    }
+    for (int k = 0; k < n_sides; ++k) {
+        basalt::core::SessionState& u = side_state(k, b);
+        if (basalt::core::session_kv_cells(u) <= agreed) continue;
+        std::string re;
+        // a failed give-back only leaves that side more cells than it needs: said, not refused
+        if (!kv_release_side(kv_side(k), u, agreed, re, false))
+            basalt::log::warn("basalt serve", "slot %d, KV side %d keeps its extra cells: %s", b, k, re.c_str());
+        regrow_due_ = true;
+    }
+    for (int k = 0; k < n_sides; ++k)
+        if (fresh[(size_t) k]) basalt::core::slot_state_remap(side_state(k, b));
+    return {};
 }
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     if (kv_floor <= 0) return;
-    basalt::core::SessionState& u = slot_state(b);
-    const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
-    if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
-        basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        e.clear();
+        basalt::core::SessionState& u = side_state(k, b);
+        const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
+        if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0))
+            basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
+    }
     regrow_due_ = true;
 }
 
-// the cache maps its tail again where the cells left room
+// the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
 void QfnEngine::room_take() {
-    std::string e;
-    if (regrow_due_ && !cache_regrow(e)) basalt::log::warn("basalt serve", "%s", e.c_str());
-    regrow_due_ = false;
+    if (!regrow_due_) return;
+    // a prompt's loan is out between its parts: its experts are not home yet, so regrow waits (regrow_due_ stays set)
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty()) return;
+    bool all = true;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        std::string e;
+        if (!cache_regrow_side(kv_side(k), e)) {
+            all = false;
+            basalt::log::warn("basalt serve", "%s", e.c_str());
+        }
+    }
+    regrow_due_ = !all;   // a side that failed stays due, so the next room_take retries it
 }
 
+// the most VRAM any one side's device is short of for slot b's grow (each device has its own room, so the sides do not add up)
 uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
     if (kv_floor <= 0) return 0;
-    basalt::core::SessionState& u = slot_state(b);
-    if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) return 0;   // no grow is due (slot_kv_back)
-    const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
-    const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
-    if (add <= 0) return 0;
-    const int64_t room = room_above_reserve();
-    return add > room ? (uint64_t) (add - room) : 0;
+    uint64_t want = 0;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        basalt::core::SessionState& u = side_state(k, b);
+        if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) continue;   // no grow is due (slot_kv_back)
+        const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
+        const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
+        if (add <= 0) continue;
+        const basalt::core::OnDevice on(sd.dev);
+        const int64_t room = room_above_reserve();
+        if (add > room) want = std::max<uint64_t>(want, (uint64_t) (add - room));
+    }
+    return want;
 }
 
 int64_t QfnEngine::room_above_reserve() const {
