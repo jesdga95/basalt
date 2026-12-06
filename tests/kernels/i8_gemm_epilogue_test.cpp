@@ -4,8 +4,9 @@
 // what the workspace's paths store is what the tiles alone store. A product repeated beside copy traffic on another
 // stream (host-to-device and device-to-device) keeps its quiet bits, at a call length for each tile: a stage refilled
 // before every consumer's shared reads completed shows up only under such timing. --stress N: that repeat count
-// (default 100; 0 only with --bench, which skips the repeat).  --bench: after the checks, the Qwen4-35B-A3B prompt read's seven int8 shapes at 16739 tokens and one
-// short call timed (no workspace), us a call, and the read's int8 products summed over their launches.
+// (default 100; 0 only with --bench, which skips the repeat).  --bench: after the checks, the Qwen4-35B-A3B prompt
+// read's seven int8 shapes at 16739 tokens and one short call timed (no workspace), us a call, and the read's int8
+// products summed over their launches.
 #include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
