@@ -36,7 +36,7 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
 bool Prefill::Run::Chunk::start_stream() {
     // the routing snapshot's rows are per layer, read in layer order: not with the looped adapter's passes
     if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on &&
-        !core::loop_runs(g, LB, LE)) {
+        !core::loop_runs(ss.loop, LB, LE)) {
         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
         route_snapshot.stream = cs;
         uint32_t* counts = nullptr;

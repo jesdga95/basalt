@@ -250,13 +250,9 @@ bool Verifier::WindowRecorder::layer_tail(int64_t l) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
             if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
         }
-    } else if (cur->materialize) {   // the looped adapter: R whole for the next step's mixer, and the kept residuals
+    } else if (cur->materialize) {   // the looped adapter: R whole for the next visit's anchor or mixer, and M
         for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
         const size_t bytes = (size_t) T * HC * N * sizeof(float);
-        if (cur->save_anchor && cudaMemcpyAsync(v_.R_anchor_, Rt(0), bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
-            err = "verify loop: the anchor copy";
-            return false;
-        }
         if (cur->save_mprev && cudaMemcpyAsync(v_.R_mprev_, Rt(0), bytes, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
             err = "verify loop: the pass output copy";
             return false;

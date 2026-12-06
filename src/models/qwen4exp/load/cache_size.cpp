@@ -4,7 +4,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "basalt/models/qwen4exp/loop.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -97,7 +97,7 @@ int cache_size(Context& context) {
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
         int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-        if (prefill_mib > 0 && basalt::core::loop_runs(g, 0, g.n_layers))
+        if (prefill_mib > 0 && basalt::core::loop_runs(context.loop, 0, g.n_layers))
             prefill_mib += (2 * o.prefill_chunk * g.hc_dim() * (int64_t) sizeof(float) + (16 << 20) - 1) >> 20;
         // the draft layer's head and logits are allocated when it binds, after this, so they come out of the reserve
         const basalt::core::NativeHead& draft_head = multi_gpu ? mtp_head : native_head;
@@ -106,14 +106,14 @@ int cache_size(Context& context) {
         // a server allocates its verify windows after the cache is sized: they come out of the reserve too, so the
         // free VRAM after loading is the reserve itself
         int64_t late_b = o.serve ? (kWindowMib << 20) : 0;
-        if (o.serve && basalt::core::loop_runs(g, 0, g.n_layers)) {
+        if (o.serve && basalt::core::loop_runs(context.loop, 0, g.n_layers)) {
             const int64_t T = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
-            const int64_t nG = basalt::core::loop_extra_gdn(g, 0, g.n_layers);
-            const int64_t nQ = basalt::core::loop_extra_qsa(g, 0, g.n_layers);
+            const int64_t nG = basalt::core::loop_extra_gdn(g, context.loop, 0, g.n_layers);
+            const int64_t nQ = basalt::core::loop_extra_qsa(g, context.loop, 0, g.n_layers);
+            const int64_t rank = context.loop->max_rank();
             late_b += T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads +
                            nQ * g.idx_key_dim + 4 * g.hc_dim() + g.hc +
-                           basalt::kernels::kLoopMixMaxRank +
-                           basalt::core::kLoopTargets * basalt::kernels::kLoopLoraMaxRank) * sizeof(float);
+                           (1 + basalt::core::kLoopTargets) * rank) * sizeof(float);
             if (o.prompt_cache > 0 && !multi_gpu)
                 late_b += nG * ((g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size) +
                                g.ssm_conv_channels * (g.ssm_d_conv - 1)) * sizeof(float);

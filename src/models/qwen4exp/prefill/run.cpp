@@ -77,7 +77,7 @@ bool Prefill::Run::finish() {
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
-    steps = core::loop_schedule(g, LB, LE);
+    steps = core::loop_steps(g, ss.loop, LB, LE);
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;

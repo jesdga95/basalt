@@ -39,7 +39,7 @@ public:
     // looping adapter runs one slot.
     int pool_slots(const program::CommonOptions& o) const override {
         const Options& q = static_cast<const Options&>(o);
-        if (!q.loop_adapter.empty() && q.loop_passes != 1) return 1;
+        if (q.loop.given() && q.loop.passes != 1) return 1;
         const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
         const bool split = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0;   // (--gpu-mode, as given)
         const bool elastic = !split && o.kv_resident == 0 && !q.vram_elastic &&

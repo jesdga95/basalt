@@ -3,7 +3,7 @@
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/loop.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -42,7 +42,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     const basalt::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
     const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim;
-    const int64_t nQ = g_->n_qsa_layers() + loop_extra_qsa(*g_, lb_, le_);
+    const int64_t nQ = g_->n_qsa_layers() + loop_extra_qsa(*g_, lp_, lb_, le_);
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
@@ -70,7 +70,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     batch_stream_ = false;
-    for (const auto& visit : loop_schedule(*g_, lb_, le_)) {
+    for (const auto& visit : steps_) {
         if (visit.qsa_slot < 0) continue;
         const int64_t qi = visit.qsa_slot;
         for (SessionState* x : slots) {
@@ -118,7 +118,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         basalt::core::device_copy(d_ple_slots_, ph.data(), (size_t) S * sizeof(float*), cudaMemcpyHostToDevice);
         d_qslots_.assign((size_t) nQ, nullptr);
         QsaSegSlot* dev = (QsaSegSlot*) ((uint8_t*) d + b5);
-        for (const auto& visit : loop_schedule(*g_, lb_, le_)) {
+        for (const auto& visit : steps_) {
             if (visit.qsa_slot < 0) continue;
             const int64_t qi = visit.qsa_slot;
             std::vector<QsaSegSlot> hs((size_t) S);

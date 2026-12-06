@@ -206,8 +206,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
-        lora(kLoopK, xm, N, v_.kcur_, NKV * HD);
-        lora(kLoopV, xm, N, v_.vcur_, NKV * HD);
+        if (!lora(kLoopK, xm, N, v_.kcur_, NKV * HD)) return false;
+        if (!lora(kLoopV, xm, N, v_.vcur_, NKV * HD)) return false;
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -261,7 +261,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
     }
-    lora(kLoopQ, xm, N, v_.qfull_, NH * 2 * HD);
+    if (!lora(kLoopQ, xm, N, v_.qfull_, NH * 2 * HD)) return false;
     if (fused_pre || fused_q4) {   // the query split, norms, RoPEs (and the rotation, for q4_0) in one launch
         if (qb || fused_q4) {}   // the indexer query projection ran above
         else for (int t = 0; t < T; ++t)
@@ -365,7 +365,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     PdlScope ps(pdl);   // after the gate kernel
     if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
     dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
-    lora(kLoopO, v_.attn32_, NH * HD, v_.bo_, N);
+    if (!lora(kLoopO, v_.attn32_, NH * HD, v_.bo_, N)) return false;
     return true;
 }
 

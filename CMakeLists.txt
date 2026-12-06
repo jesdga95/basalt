@@ -183,7 +183,6 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
   src/models/qwen4exp/load/weights.cpp
-  src/models/qwen4exp/loop/adapter.cpp
   src/models/qwen4exp/load/vision.cpp
   src/models/qwen4exp/load/sessions.cpp
   src/models/qwen4exp/load/sources.cpp
@@ -252,11 +251,6 @@ if(BUILD_TESTING)
   target_include_directories(mtp_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mtp_plan_bytes_test PRIVATE model_qwen4exp warnings)
   basalt_cpu_test(NAME mtp_plan_bytes_test COMMAND mtp_plan_bytes_test)
-  # the looped adapter's schedule, slots and fold (host only)
-  add_executable(qwen4exp_loop_schedule_test tests/models/qwen4exp/loop_schedule_test.cpp src/models/qwen4exp/loop/loop.cpp)
-  target_include_directories(qwen4exp_loop_schedule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(qwen4exp_loop_schedule_test PRIVATE warnings)
-  basalt_cpu_test(NAME qwen4exp_loop_schedule_test COMMAND qwen4exp_loop_schedule_test)
 endif()
 endif()
 
@@ -1935,15 +1929,6 @@ add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
-add_executable(loop_parity tests/models/qwen4exp/kernels/loop_parity.cpp)
-target_include_directories(loop_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(loop_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
-basalt_gpu_test(NAME loop_parity COMMAND loop_parity)
-set_tests_properties(loop_parity PROPERTIES SKIP_RETURN_CODE 77)
-add_executable(loop_loader tests/models/qwen4exp/kernels/loop_loader.cpp)
-target_link_libraries(loop_loader PRIVATE model_qwen4exp tiers)
-basalt_gpu_test(NAME loop_loader COMMAND loop_loader)
-set_tests_properties(loop_loader PROPERTIES SKIP_RETURN_CODE 77)
 
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds timings on engine-like shapes.

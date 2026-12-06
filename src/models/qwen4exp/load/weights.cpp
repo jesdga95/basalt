@@ -1,4 +1,4 @@
-#include "basalt/models/qwen4exp/loop.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -202,10 +202,12 @@ int weights(Context& context) {
             return 2;
         }
     }
-    // the looped adapter, also before session_init: the sessions carry its extra passes' state slots
-    if (!o.loop_adapter.empty()) {
+    // the looped adapter, also before session_init: the sessions carry its extra passes' state slots.  This frame lives
+    // as long as the engine (the phases after it run inside it), so its tables stay until the model goes.
+    basalt::model::loop::Adapter loop_adapter;
+    if (o.loop.given()) {
         std::string summary, le;
-        if (!basalt::core::loop_adapter_load(o.loop_adapter, o.loop_passes, g, summary, le)) {
+        if (!basalt::core::loop_adapter_load(o.loop.adapter, o.loop.passes, g, loop_adapter, summary, le)) {
             basalt::log::error("basalt generate", "%s", le.c_str());
             return 2;
         }
@@ -246,6 +248,7 @@ int weights(Context& context) {
     context.mrope_host = &mrope_host;
     context.cvec_summary = &cvec_summary;
     context.ss = &ss;
+    context.loop = loop_adapter.on() ? &loop_adapter : nullptr;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;
     context.main_cs = &main_cs;

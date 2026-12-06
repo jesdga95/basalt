@@ -248,6 +248,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             int code = 0;
             model::FlagArgs args(argc, argv, i);
             if (adapter == nullptr || !adapter->parse_flag(a, args, o, code)) {
+                if (adapter != nullptr && (a == "--loop-adapter" || a == "--loop-passes")) {
+                    basalt::log::error("basalt", "%s: %s has no loop hooks", a.c_str(), adapter->arch());
+                    return 2;
+                }
                 basalt::log::error("basalt", "unknown argument: %s", a.c_str());
                 usage();
                 return 2;

@@ -1,6 +1,6 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
-#include "basalt/models/qwen4exp/loop.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
@@ -49,7 +49,7 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
     basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
     ga.n_layers = 0;
     for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
-    ga.n_layers += (int) loop_extra_gdn(g, lb_, le_);   // the looped adapter's slots follow the base rows
+    ga.n_layers += (int) loop_extra_gdn(g, lp_, lb_, le_);   // the looped adapter's slots follow the base rows
     if (lazy_on()) ga.n_layers = std::min(ga.n_layers, 1);
     return ga;
 }
@@ -115,7 +115,7 @@ bool Verifier::capture_commit(std::string& err) {
     bool ok = true;
     try {
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm_);
-        const int64_t nG = g.n_gdn_layers() + loop_extra_gdn(g, lb_, le_);
+        const int64_t nG = g.n_gdn_layers() + loop_extra_gdn(g, lp_, lb_, le_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT + nG, cm_);
         gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT + nG, m_pend_, cm_);
         {   // every QSA step's indexer appends in launches of up to kQsaCommitMaxLayers, every GDN slot's replay in one
@@ -124,7 +124,7 @@ bool Verifier::capture_commit(std::string& err) {
             qa.pos = commit_ + 2; qa.epsilon = EPS; qa.n_tok = (int) MT;
             // the kept rows rotate as the window's appends did (pos_ holds them until the next window, after this graph)
             qa.rope_pos = pos_ + MT * g.n_head; qa.rope_stride = (int) g.n_head_kv;
-            for (const LoopStep& stp : loop_schedule(g, lb_, le_)) {
+            for (const LoopStep& stp : steps_) {
                 if (stp.qsa_slot < 0) continue;
                 const LayerView v(*wt_, stp.layer);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
@@ -171,10 +171,9 @@ void Verifier::set_commit_async(bool on) { g_commit_async = on; }
 // state and conv history in place (the mid chain), the indexer appends (on the live tail, as the commit's restore and
 // re-append would) and the PLE history (the window's last row)
 bool Verifier::commit_in_window() const {
-    const ModelGeometry& g = *g_;
     if (last_t_ != 1 || last_batch_ || in_place_run_ < 0 || lazy_on() || gs_split_ || gs_commit_pending_) return false;
     const std::vector<uint8_t>& ip = in_place_[in_place_run_];
-    for (const LoopStep& stp : loop_schedule(g, lb_, le_)) {
+    for (const LoopStep& stp : steps_) {
         if (stp.gdn_slot < 0) continue;
         if ((size_t) stp.gdn_slot >= ip.size() || ip[(size_t) stp.gdn_slot] == 0) return false;
     }
@@ -182,7 +181,7 @@ bool Verifier::commit_in_window() const {
 }
 
 void Verifier::stage_commit(int n_keep) {
-    const int64_t nG = g_->n_gdn_layers() + loop_extra_gdn(*g_, lb_, le_);
+    const int64_t nG = g_->n_gdn_layers() + loop_extra_gdn(*g_, lp_, lb_, le_);
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
