@@ -25,7 +25,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: /usr/local/cuda-13.0
-        key: cuda-linux-${{ runner.arch }}-${{ inputs.cuda-version }}-v1
+        key: cuda-linux-${{ runner.arch }}-${{ inputs.cuda-version }}-v2
 
     - name: CUDA toolkit (Linux)
       if: runner.os == 'Linux' && steps.cuda-linux-cache.outputs.cache-hit != 'true'
