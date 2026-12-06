@@ -161,8 +161,8 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         }
         return topo;
     }
-    // Hybrid with Auto or PCores affinity: one logical processor per P-core first (an SMT sibling would contend for
-    // the same core's bandwidth), then the P-core siblings, then the E-cores as overflow.
+    // Hybrid with Auto, PCores or ECores affinity: one logical processor per P-core first (an SMT sibling would contend
+    // for the same core's bandwidth), then the P-core siblings, then the E-cores as overflow.
     std::vector<int> p_primaries, p_siblings, e_cores;
     for (const auto& c : descs) {
         if (c.efficiency == max_eff) {
@@ -175,6 +175,13 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     if (skip_first && !p_primaries.empty()) {
         topo.host_core = p_primaries.front();
         p_primaries.erase(p_primaries.begin());
+    }
+    if (affinity == CpuAffinity::ECores) {
+        // The host keeps its P-core; the workers take the Efficient cores less one when there is a
+        // spare, so a mask allowing a single E-core still gives the pool a core.
+        const size_t first = e_cores.size() > 1 ? 1 : 0;
+        for (size_t j = first; j < e_cores.size(); ++j) topo.worker_cores.push_back(e_cores[j]);
+        return topo;
     }
     for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
     for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
@@ -423,6 +430,14 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     if (skip_first && !p_primaries.empty()) {
         topo.host_core = p_primaries.front();
         p_primaries.erase(p_primaries.begin());
+    }
+
+    if (affinity == CpuAffinity::ECores) {
+        // The host keeps its P-core; the workers take the Efficient cores less one when there is a
+        // spare, so a mask allowing a single E-core still gives the pool a core.
+        const size_t first = e_cores.size() > 1 ? 1 : 0;
+        for (size_t j = first; j < e_cores.size(); ++j) topo.worker_cores.push_back(e_cores[j]);
+        return topo;
     }
 
     for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
