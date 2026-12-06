@@ -102,7 +102,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 
 
 /* ---------- the hero: decode | prefill | experts. Two focal points: the decode number and the expert map ---------- */
-.hero { flex: 1 0 auto; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(380px, 470px); grid-template-rows: auto minmax(0, 1fr); column-gap: 72px; padding: 34px 0 30px; }
+.hero { flex: 1 1 auto; min-height: var(--hero-floor, 340px); overflow: hidden; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(380px, 470px); grid-template-rows: auto minmax(0, 1fr); column-gap: 72px; padding: 34px 0 30px; }   /* min-height + overflow: the split's floor lives here (app.js reads --hero-floor into its clamp), so a dragged-up panel can never inflate the hero past its box and make the page scroll */
 /* decode and prefill share two rows (head, chart) so the charts start and end level; the expert map spans both */
 .col.dec, .col.pc { grid-row: 1 / 3; display: grid; grid-template-rows: subgrid; }
 .col.exp { grid-row: 1 / 3; }
@@ -164,7 +164,11 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .leg .dim { font-size: 13px; }
 
 /* ---------- the panel: tabs over a fixed-height body; its tables and the log scroll inside it ---------- */
-.panel { flex: none; height: 360px; display: flex; flex-direction: column; }   /* one height for every tab and state */
+.panel { flex: none; height: var(--panel-h, 360px); display: flex; flex-direction: column; }   /* the split grows it past 360; one height for every tab and state */
+/* the split grip between hero and panel: drag it to trade hero height for panel height; narrow windows keep the fixed panel */
+.split { flex: none; height: 13px; margin: -3px calc(var(--gut) * -1) 0; display: flex; align-items: center; justify-content: center; cursor: ns-resize; touch-action: none; }
+.split::before { content: ""; width: 40px; height: 3px; border-radius: 2px; background: var(--raised); transition: background .15s; }
+.split:hover::before, .split:focus-visible::before, .split.drag::before { background: var(--accent); }
 .tabs { flex: none; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); }
 #tabs { display: flex; gap: 2px; }
 .tabs button[data-t] { position: relative; display: flex; align-items: baseline; gap: 8px; padding: 13px 14px 12px; font: 500 14px/1 var(--font-sans); color: var(--fg-2); white-space: nowrap; transition: color .15s; }
@@ -458,6 +462,7 @@ a.tot { color: inherit; text-decoration: none; }
 @media (max-height: 760px), (max-width: 1180px) {
   body { height: auto; min-height: 100vh; }
   .panel { flex: none; height: 380px; }
+  .split { display: none; }
   .hero { flex: none; }
   .tail { position: sticky; bottom: 0; }
 }
