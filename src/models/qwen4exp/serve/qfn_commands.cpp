@@ -225,6 +225,7 @@ std::string QfnEngine::info_words() {
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int QfnEngine::init() {
+    init_arbiter();
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;

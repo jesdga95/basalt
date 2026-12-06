@@ -41,6 +41,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/program/image_loan.hpp"
+#include "program/serve/vram_arbiter.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -453,11 +454,17 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
-    bool home_given_up(int64_t live, std::string& e);
+    bool home_given_up(int64_t live, std::string& e, int64_t reach_from = INT64_MAX);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
     int64_t cache_floor_slots();
     int64_t kv_ceiling();
     void kv_ceiling_note();
+    int64_t kv_growth_bytes();
+    int64_t vram_usage();
+    void init_arbiter();
+    /// The room the KV may map: the free VRAM above the reserve (signed: below it the shrink frees the shortfall too),
+    /// and while VRAM is lent only what the engine freed since the lend.
+    int64_t kv_room(int64_t free_b);
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
@@ -562,6 +569,7 @@ private:
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     std::set<int> reading_{};          ///< the slots whose prompt read is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
+    basalt::program::serve::VramArbiter arbiter{};   // the reserve in force and the targets of every shrink and grow of the cache
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
