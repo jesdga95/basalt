@@ -2635,10 +2635,10 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
     groups.append("end=" + ("cancelled" if cancelled or finish == "cancel" else finish))
     if hit is not None:
         groups.append(f"hit={hit * 100:.1f}%")
-        if pcie is not None:
-            groups.append(f"pcie={pcie * 100:.1f}%")
-        if ssd:
-            groups.append(f"ssd={ssd * 100:.1f}%")
+    if pcie is not None:
+        groups.append(f"pcie={pcie * 100:.1f}%")
+    if ssd is not None:
+        groups.append(f"ssd={ssd * 100:.1f}%")
     return f"[server] {slot_tag(slot)} done  " + "  ".join(groups)
 
 
