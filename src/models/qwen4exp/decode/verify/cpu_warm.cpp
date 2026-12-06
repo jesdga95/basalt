@@ -118,9 +118,10 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
     // rows, so a read the doorbell cuts short has warmed the start of the computation
     if (c.blob == nullptr) return;
+    const auto& span = c.spans[(size_t) c.layer];
     uint64_t x = 0;
     for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
+        const size_t r0 = part == 0 ? 0 : span.down_off, r1 = part == 0 ? span.down_off : span.bytes;
         const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
         const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
         for (size_t o = b0; o < b1; o += 4096) {
