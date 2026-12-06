@@ -446,6 +446,13 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
             if (xcache.slots_after_shrink(keep_slack) >= floor) keep = keep_slack;
         }
         const int64_t cache_before = xcache.mapped_bytes();
+        // The shortfall keep can stop just past a whole segment's start: `shrink` unmaps from the first
+        // segment at or past `keep`, so a keep past the last mapped segment's own start retains it whole
+        // and this pass gives the grow nothing.  One shrink at the nearest segment start below the mapped
+        // end - a boundary `shrink` selects exactly, so it always unmaps at least the last mapped segment -
+        // when the cache's floor allows it.  A refused shrink stays refused: the recheck decides, as before.
+        const int64_t cand = xcache.seg_start_below(cache_before);
+        if (keep > cand && xcache.slots_after_shrink(cand) >= floor) keep = cand;
         if (keep >= cache_before) return fail_room();
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xcache.shrink(keep, e)) return false;
