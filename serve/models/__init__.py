@@ -31,7 +31,6 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
-    strict_literals = False                 # message text never keeps a control tag (an encoder that reads it all as data)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens

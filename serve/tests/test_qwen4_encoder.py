@@ -1,8 +1,9 @@
 """The Qwen4 dialect against the model's own reference (encoding_qwen4.py): the prompt of every request in the golden
-file is the reference's byte for byte and, with each control token one id, token for token (message text is data there,
-so a control tag in it is text); the reply is parsed as the reference parser reads it. Text only: no engine, no pack.
-Regenerate the golden file with tools/qwen4_golden.py."""
+file is the reference's byte for byte and token for token (message text is data there, so a control tag in it is text,
+and the model's tokenizer reads each segment on its own, so no BPE piece spans two); the reply is parsed as the
+reference parser reads it. Text only: no engine, no pack. Regenerate the golden file with tools/qwen4_golden.py."""
 import json
+import sys
 import threading
 import unittest
 from pathlib import Path
@@ -12,8 +13,12 @@ from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import CHAT_PROTOCOL_KEY, dialect_for
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, Qwen4Template
+from serve.prompt import PromptText
 from serve.service import Service
 from serve.util.text import ByteTokenizer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import tokenizer as ST  # noqa: E402
 
 GOLDEN = json.loads((Path(__file__).resolve().parent / "fixtures" / "qwen4_golden.json").read_text(encoding="utf-8"))
 
@@ -25,8 +30,17 @@ class Tok(ByteTokenizer):
                 "<tool_call>", "</tool_call>"]
 
 
-def service():
-    tok = Tok()
+def bpe():
+    """A byte-level BPE with Qwen4's pre-tokenizer, every control token one id, and merges that join whitespace runs and
+    a space with the letter after it: a BPE piece that crosses a segment boundary gets other ids."""
+    letters = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+    merges = ["Ċ Ċ", "Ġ Ġ", "Ġ Ċ", "ĠĠ Ġ"] + [f"Ġ {c}" for c in "abcdefghijklmnopqrstuvwxyz"]
+    tokens = letters + [m.replace(" ", "") for m in merges] + Tok.SPECIALS
+    return ST.Tokenizer(tokens, merges, [1] * (len(tokens) - len(Tok.SPECIALS)) + [3] * len(Tok.SPECIALS), pre="qwen4")
+
+
+def service(tok=None):
+    tok = tok or Tok()
     dialect = Qwen4()
     return Service(MockEngine(tok, "x", max_context=4096), tok, dialect.template(""), model_name="q4", dialect=dialect)
 
@@ -41,7 +55,7 @@ def reference_ids(tok, segments):
 
 class PromptTest(unittest.TestCase):
     def test_every_case_is_the_references_prompt(self):
-        svc = service()
+        svc = service(bpe())
         for case in GOLDEN["render"]:
             with self.subTest(case["name"]):
                 req = case["request"]
@@ -50,14 +64,23 @@ class PromptTest(unittest.TestCase):
                 kwargs = svc.thinking_kwargs(kwargs)
                 if not case["generation_prompt"]:
                     kwargs = dict(kwargs, add_generation_prompt=False)
-                prompt, plain = svc.render_text(messages, tools, kwargs)
+                prompt, plain, cuts = svc.render_text(messages, tools, kwargs)
                 self.assertEqual(prompt, want)
-                ids = svc.tok.encode(prompt, parse_special=True, plain=plain) if plain else svc.tok.encode(prompt, parse_special=True)
+                ids = PromptText(svc.tok, prompt, plain, cuts=cuts).ids()     # as the engine tokenizes the text
                 self.assertEqual(ids, reference_ids(svc.tok, case["segments"]))
+
+    def test_a_boundary_changes_the_ids(self):
+        """Joined, the tool result's last newline and the one before `<|im_end|>` merge into one token."""
+        svc, tok = service(bpe()), bpe()
+        case = next(c for c in GOLDEN["render"] if c["name"] == "tool result ending in a newline")
+        joined = tok.encode("".join(text for text, _ in case["segments"]), parse_special=True)
+        self.assertNotEqual(joined, reference_ids(tok, case["segments"]))
+        self.assertIn(tok.ids["ĊĊ"], joined)
 
     def test_the_cases_cover_what_the_reference_encodes(self):
         names = " ".join(c["name"] for c in GOLDEN["render"])
-        for word in ("plain", "system", "reasoning", "tools", "parallel", "effort", "thinking", "image", "video", "control tokens"):
+        for word in ("plain", "system", "reasoning", "tools", "parallel", "effort", "thinking", "image", "video", "control tokens",
+                     "ending in a newline", "ending in spaces", "ending in a space"):
             self.assertIn(word, names)
 
 

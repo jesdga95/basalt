@@ -18,7 +18,8 @@ class ByteTokenizer:
     def control_tokens(self):
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
-    def encode(self, text, parse_special=False, plain=()):
+    def encode(self, text, parse_special=False, plain=(), cuts=()):
+        # one id per byte: a cut changes nothing
         out, i = [], 0
         while i < len(text):
             for k, s in enumerate(self.SPECIALS):

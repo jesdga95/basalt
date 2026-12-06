@@ -23,14 +23,33 @@ class Qwen4Template:
     def __init__(self):
         self.encoder = Qwen4ChatEncoder()
 
-    def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, reasoning_effort=None,
-               preserve_thinking=True, **_):
+    def render(self, messages, tools=None, **kwargs):
+        return self.render_spans(messages, tools, **kwargs)[0]
+
+    def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None,
+                     reasoning_effort=None, preserve_thinking=True, **_) -> tuple[str, list, list]:
+        """(prompt, plain, cuts): the encoder's segments joined, the character spans of its data segments (control-token
+        text there is text) and the offsets between segments. The model's tokenizer reads each segment on its own, so
+        tokenizing starts afresh at every cut."""
+        # text the client sent in parts is read part by part, as the encoder takes a list of text parts
+        messages = [dict(m, content=[{"type": "text", "text": p} for p in m["content"].parts])
+                    if isinstance(m.get("content"), frontend.TextParts) else m for m in messages]
         try:
-            return self.encoder.render_string(messages, tools, add_generation_prompt=add_generation_prompt,
-                                              enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
-                                              preserve_thinking=preserve_thinking)
+            segments = self.encoder.encode(messages, tools, add_generation_prompt=add_generation_prompt,
+                                           enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
+                                           preserve_thinking=preserve_thinking)
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             raise frontend.TemplateRequestError(str(e)) from None
+        texts, plain, cuts, at = [], [], [], 0
+        for seg in segments:
+            if not seg.text:
+                continue
+            if not seg.allow_special:
+                plain.append((at, at + len(seg.text)))
+            texts.append(seg.text)
+            at += len(seg.text)
+            cuts.append(at)
+        return "".join(texts), plain, cuts[:-1]
 
 
 class Qwen4Parser(frontend.OutputParser):
@@ -47,7 +66,6 @@ class Qwen4(Qwen):
     reasoning_close = "</think>"
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
     effort_turn = ""
-    strict_literals = True      # the encoder reads all message text as data: it never becomes a control token
     video_max_tokens = 12288    # the video processor's own budget (video_preprocessor_config.json's longest_edge)
 
     def template(self, source):

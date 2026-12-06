@@ -72,6 +72,17 @@ class ChatTemplate:
 
 
 # ------------------------------------------------------------------------------------------------ requests
+class TextParts(str):
+    """Message text joined from several text parts, as every template reads it; `parts` keeps them for an encoder that
+    tokenizes each part on its own (Qwen4's)."""
+    parts: tuple[str, ...] = ()
+
+    def __new__(cls, parts: list[str]):
+        text = super().__new__(cls, "".join(parts))
+        text.parts = tuple(parts)
+        return text
+
+
 def _text_of(content) -> str:
     if content is None:
         return ""
@@ -88,7 +99,7 @@ def _text_of(content) -> str:
             if text is not None and not isinstance(text, str):
                 raise ValueError("content text must be a string")
             out.append(text or "")
-    return "".join(out)
+    return TextParts(out) if len(out) > 1 else "".join(out)
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
@@ -479,12 +490,10 @@ def _keep_tool_result_wrap(content, tags: dict[str, str], matcher=None):
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
-def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS,
-                        strict: bool = False):
+def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
     """(messages, tools, changed) with literal tags in their text swapped for `tags`' marks; unchanged objects come
     back when there are none. An assistant message opening with a whole <think>...</think> block keeps it, and its
-    answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text. `strict`: no
-    message keeps a tag, as in an encoder that reads all message text as data."""
+    answer keeps the tool tags of a call a client replays; its thinking keeps every tag as text."""
     tags_m = _matcher_for(tags)
     pat, prefix, single_pass = tags_m
     if pat is None or (not _has_tag_with(messages, pat, prefix) and not _has_tag_with(tools, pat, prefix)):
@@ -495,7 +504,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     for m in messages:
         m = dict(m)
         content = m.get("content")
-        assistant = m.get("role") == "assistant" and not strict
+        assistant = m.get("role") == "assistant"
         if assistant:
             if own_m is None:
                 own_m = _matcher_for(own)
@@ -509,7 +518,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
                 m[k] = _mark_deep_with(v, tags, pat, prefix, single_pass)
             else:
                 m[k] = _mark_deep_with(v, mine, m_pat, m_pref, m_sp)
-        if m.get("role") == "user" and not strict:
+        if m.get("role") == "user":
             kept = _keep_tool_result_wrap(content, tags, tags_m)
             if kept is not None:
                 m["content"] = kept
