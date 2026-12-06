@@ -125,6 +125,20 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
                          (int) cap);
+        } else if (v_.dm_tile_layer(l)) {   // partial-resident NVFP4 GPU hits (kind 0) on tensor-core tiles
+            v_.landed_glue_ = false;
+            basalt::kernels::moe::Experts ex;
+            ex.n_expert = (int) g.n_expert;
+            ex.hidden = (int) f.n_embd;
+            ex.ff = (int) f.n_ff;
+            const basalt::kernels::moe::TilePlan tp{P->ptr, P->start, &P->counts[0], P->dst, P->tok, n * (int) K};
+            uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+            PdlScope ps(pdl);
+            if (!basalt::kernels::moe::gate_up_tile_checked(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs, v_.dm_tile_reserve_sms_) ||
+                !basalt::kernels::moe::down_tile_checked(ex, tp, h16, parts_out, cs, v_.dm_tile_reserve_sms_)) {
+                err = "verify dm tile: tensor-core launch failed";
+                return false;
+            }
         } else {
             v_.landed_glue_ = false;
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,

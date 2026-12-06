@@ -28,6 +28,8 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -1974,6 +1976,145 @@ int main(int argc, char** argv) {
                 std::printf("  bench: per ring on CUDA0 (T=%d, %d peer entries, %d peer blocks): route+wait %.1f us, "
                             "+peer %.1f us | route+VRAM+wait %.1f us, +peer %.1f us\n",
                             T, np, pblocks, a0, a1, b0, b1);
+            }
+        }
+        if (a3b && gt == 40 && dt == 40 && H == 2048 && FF == 512) {
+            int cc_major = 0, sms = 0;
+            ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc");
+            ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), "sms");
+            if (cc_major >= 9) {
+                namespace moe = basalt::kernels::moe;
+                if (!moe::prepare_tile()) { std::printf("  dm_tile prepare_tile FAILED\n"); ++g_fail; }
+                moe::Experts bad_ex{nullptr, L.bytes, (int) NE, 1024, (int) FF};
+                moe::TilePlan bad_tp{nullptr, nullptr, nullptr, nullptr, nullptr, 8};
+                if (moe::gate_up_tile_checked(bad_ex, bad_tp, nullptr, 1, nullptr, nullptr, s0, 0) ||
+                    moe::down_tile_checked(bad_ex, bad_tp, nullptr, nullptr, s0, 0)) {
+                    std::printf("  dm_tile bad-shape rejection FAILED\n");
+                    ++g_fail;
+                }
+                const int res_sms = sms > 8 ? sms / 8 : 0;
+                const float kCanary = -12345.625f;
+                const size_t max_pairs = (size_t) MT * (size_t) KK;
+                float* d_tile_x = dmal<float>((size_t) MT * (size_t) H);
+                float* d_tile_y0 = dmal<float>(max_pairs * (size_t) H);
+                float* d_tile_yr = dmal<float>(max_pairs * (size_t) H);
+                float* d_nat_y = dmal<float>(max_pairs * (size_t) H);
+                uint8_t* d_tile_h = dmal<uint8_t>(std::max(K::native_expert_scratch_bytes(L, (int64_t) max_pairs),
+                                                           max_pairs * (size_t) FF * 4));
+                uint16_t* d_tile_xh = dmal<uint16_t>((size_t) MT * (size_t) H);
+                void* d_tile_xq = dmal<uint8_t>((size_t) MT * (size_t) (H / 32) * 36);
+                K::DmPlan* d_tp = dmal<K::DmPlan>(1);
+                int32_t* d_tids = dmal<int32_t>(max_pairs);
+                int32_t* d_tres0 = dmal<int32_t>((size_t) NE);
+                int32_t* d_tres1 = dmal<int32_t>((size_t) NE);
+                unsigned* d_tctr = dmal<unsigned>(16);
+                K::DmRing* h_tring = nullptr;
+                float* h_tx = nullptr;
+                uint8_t* h_txq = nullptr;
+                uint32_t* h_tw = nullptr;
+                ck(cudaHostAlloc(&h_tring, sizeof(K::DmRing), cudaHostAllocMapped), "tring");
+                ck(cudaHostAlloc(&h_tx, (size_t) MT * (size_t) H * 4, cudaHostAllocMapped), "tx");
+                ck(cudaHostAlloc(&h_txq, (size_t) MT * (size_t) (H / 32) * 36, cudaHostAllocMapped), "txq");
+                ck(cudaHostAlloc(&h_tw, 256, cudaHostAllocMapped), "tw");
+                ck(cudaMemcpy(d_tile_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "tx copy");
+                ck(cudaMemset(d_tctr, 0, 64), "tctr");
+                const int modes[] = {0, 1, 2, 3};   // 0: 0-hit, 1: 1-hit, 2: mixed+invalid+dup+peer, 3: all-hit
+                const int ts[] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16};
+                int cases_ok = 0;
+                for (int mode : modes) {
+                    for (int T : ts) {
+                        const int pairs = T * (int) KK;
+                        std::vector<int32_t> r0((size_t) NE, -1), r1((size_t) NE, -1);
+                        if (mode == 1) { r0[0] = 0; }
+                        else if (mode == 2) {
+                            for (int e = 0; e < (int) NE; ++e) {
+                                if (e % 3 == 0) r0[e] = e % NX;
+                                else if (e % 3 == 1) r1[e] = e % NX;
+                            }
+                        } else if (mode == 3) {
+                            for (int e = 0; e < (int) NE; ++e) r0[e] = e % NX;
+                        }
+                        std::vector<int32_t> hids((size_t) pairs, 0);
+                        for (int t = 0; t < T; ++t) {
+                            for (int k = 0; k < (int) KK; ++k) {
+                                if (mode == 1 && t == 0 && k == 0) hids[(size_t) t * KK + k] = 0;
+                                else if (mode == 2 && (t + k) % 7 == 0) hids[(size_t) t * KK + k] = -1;   // invalid/dropped
+                                else hids[(size_t) t * KK + k] = (int32_t) ((t * 3 + k * 5 + (mode == 1 ? 1 : 0)) % (int) NE);
+                            }
+                        }
+                        ck(cudaMemcpy(d_tres0, r0.data(), r0.size() * 4, cudaMemcpyHostToDevice), "r0");
+                        ck(cudaMemcpy(d_tres1, r1.data(), r1.size() * 4, cudaMemcpyHostToDevice), "r1");
+                        ck(cudaMemcpy(d_tids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ids");
+                        std::memset(h_tw, 0, 256);
+                        std::vector<float> can((size_t) pairs * (size_t) H, kCanary);
+                        ck(cudaMemcpy(d_tile_y0, can.data(), can.size() * 4, cudaMemcpyHostToDevice), "can0");
+                        ck(cudaMemcpy(d_tile_yr, can.data(), can.size() * 4, cudaMemcpyHostToDevice), "canr");
+                        ck(cudaMemcpy(d_nat_y, can.data(), can.size() * 4, cudaMemcpyHostToDevice), "cann");
+                        K::DmRouteArgs ra;
+                        ra.ids = d_tids; ra.x = d_tile_x; ra.n_tok = T; ra.k = (int) KK; ra.n_embd = (int) H;
+                        ra.n_expert = (int) NE; ra.layer = 0; ra.res0 = d_tres0; ra.res1 = d_tres1;
+                        ra.cache_base = dv[0].blob; ra.blob = (long long) L.bytes; ra.plan = d_tp; ra.xq = d_tile_xq;
+                        ra.ring_m = h_tring; ra.x_m = h_tx; ra.xq_m = h_txq; ra.host_seq_m = h_tw;
+                        ra.peer_seq_m = h_tw + 16; ra.ring = 1; ra.ctr = d_tctr;
+                        K::dec_moe_route(ra, s0);
+                        moe::Experts ex{nullptr, L.bytes, (int) NE, (int) H, (int) FF};
+                        moe::TilePlan tp{d_tp->ptr, d_tp->start, &d_tp->counts[0], d_tp->dst, d_tp->tok, pairs};
+                        {
+                            K::PdlScope ps(true);
+                            if (!moe::gate_up_tile_checked(ex, tp, d_tile_x, T, d_tile_xh, (uint16_t*) d_tile_h, s0, 0) ||
+                                !moe::down_tile_checked(ex, tp, (uint16_t*) d_tile_h, d_tile_y0, s0, 0) ||
+                                !moe::gate_up_tile_checked(ex, tp, d_tile_x, T, d_tile_xh, (uint16_t*) d_tile_h, s0, res_sms) ||
+                                !moe::down_tile_checked(ex, tp, (uint16_t*) d_tile_h, d_tile_yr, s0, res_sms)) {
+                                std::printf("  dm_tile launch FAILED mode=%d T=%d\n", mode, T);
+                                ++g_fail;
+                                break;
+                            }
+                        }
+                        K::native_expert_grouped(L, d_tp->ptr, d_tp->start, d_tp->counts, d_tp->dst, d_tp->tok,
+                                                 pairs, pairs, d_tile_xq, d_tile_h, d_nat_y, s0);
+                        ck(cudaStreamSynchronize(s0), "dm_tile sync");
+                        K::DmPlan hp{};
+                        ck(cudaMemcpy(&hp, d_tp, sizeof(hp), cudaMemcpyDeviceToHost), "hp");
+                        if (mode == 0 && (hp.counts[0] != 0 || hp.counts[1] != 0)) {
+                            std::printf("  dm_tile mode=0 expected 0 hits, got %d/%d\n", hp.counts[0], hp.counts[1]);
+                            ++g_fail;
+                        }
+                        std::vector<float> y0(can.size()), yr(can.size()), yn(can.size());
+                        ck(cudaMemcpy(y0.data(), d_tile_y0, y0.size() * 4, cudaMemcpyDeviceToHost), "y0");
+                        ck(cudaMemcpy(yr.data(), d_tile_yr, yr.size() * 4, cudaMemcpyDeviceToHost), "yr");
+                        ck(cudaMemcpy(yn.data(), d_nat_y, yn.size() * 4, cudaMemcpyDeviceToHost), "yn");
+                        size_t bit_diff = 0, can_clobber = 0;
+                        double dot = 0, n0 = 0, nn = 0;
+                        for (int p = 0; p < pairs; ++p) {
+                            const bool is_vram = (hp.kind[p] == 0);
+                            for (int c = 0; c < (int) H; ++c) {
+                                const size_t idx = (size_t) p * (size_t) H + (size_t) c;
+                                if (std::memcmp(&y0[idx], &yr[idx], 4) != 0) ++bit_diff;
+                                if (!is_vram) {
+                                    if (std::memcmp(&yr[idx], &kCanary, 4) != 0) ++can_clobber;
+                                } else {
+                                    dot += (double) yr[idx] * (double) yn[idx];
+                                    n0 += (double) yr[idx] * (double) yr[idx];
+                                    nn += (double) yn[idx] * (double) yn[idx];
+                                }
+                            }
+                        }
+                        const double cos_sim = (n0 > 0 && nn > 0) ? dot / std::sqrt(n0 * nn) : 1.0;
+                        if (bit_diff > 0 || can_clobber > 0 || (hp.counts[1] > 0 && cos_sim < 0.995)) {
+                            std::printf("  dm_tile mode=%d T=%d FAIL: bit_diff=%zu canary_clobber=%zu cos=%.6f hits=%d\n",
+                                        mode, T, bit_diff, can_clobber, cos_sim, hp.counts[1]);
+                            ++g_fail;
+                        } else {
+                            ++cases_ok;
+                        }
+                    }
+                }
+                std::printf("  dm_tile mixed/0-hit/1-hit/all-hit (reserve %d/%d SMs): %d/40 cases bitwise-equal & canary-clean\n",
+                            res_sms, sms, cases_ok);
+                cudaFreeHost(h_tring); cudaFreeHost(h_tx); cudaFreeHost(h_txq); cudaFreeHost(h_tw);
+                cudaFree(d_tile_x); cudaFree(d_tile_y0); cudaFree(d_tile_yr); cudaFree(d_nat_y);
+                cudaFree(d_tile_h); cudaFree(d_tile_xh); cudaFree(d_tile_xq); cudaFree(d_tp);
+                cudaFree(d_tids); cudaFree(d_tres0); cudaFree(d_tres1); cudaFree(d_tctr);
             }
         }
         for (int d = 0; d < (two ? 2 : 1); ++d) {

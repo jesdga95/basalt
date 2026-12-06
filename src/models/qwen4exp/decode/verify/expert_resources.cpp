@@ -29,14 +29,25 @@
 
 namespace basalt::core {
 
+static bool nvfp4_tile_fmt_ok(const basalt::kernels::cpu::NativeFmt& f) {
+    const basalt::kernels::NativeExpertLayout L =
+        basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+    return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
+           L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16 && (L.bytes & 15u) == 0;
+}
+
 bool Verifier::tile_layer(int64_t l) const {
     if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
-    const auto& f = lay.fmt[(size_t) l];
-    const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
-           L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+    return nvfp4_tile_fmt_ok(lay.fmt[(size_t) l]);
+}
+
+bool Verifier::dm_tile_layer(int64_t l) const {
+    if (!dm_tile_on_ || dm_ == nullptr || g_ == nullptr || g_->dense() || l < 0) return false;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
+    return nvfp4_tile_fmt_ok(lay.fmt[(size_t) l]);
 }
 using namespace verify_detail;
 
@@ -290,13 +301,59 @@ bool Verifier::dm_init(std::string& err) {
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
         served += ")";
     }
+    dm_tile_on_ = false;
+    dm_tile_reserve_sms_ = 0;
+    if (basalt::core::exp_flag("dm_tile", 1) != 0 && !g.dense()) {
+        int n_tile = 0;
+        for (int64_t l = lb_; l < le_; ++l) {
+            if ((size_t) l < lay.fmt.size() && nvfp4_tile_fmt_ok(lay.fmt[(size_t) l])) ++n_tile;
+        }
+        const int64_t max_pairs = (int64_t) dm_rows_ * K;
+        const size_t need_h16 = (size_t) max_pairs * 512u * 2u;
+        const size_t have_xh16 = (size_t) max_t_ * (size_t) N;
+        const size_t need_xh16 = (size_t) dm_rows_ * 2048u;
+        const auto aligned16 = [](const void* p) { return p != nullptr && ((reinterpret_cast<uintptr_t>(p) & 15u) == 0); };
+        bool slots_aligned = hits_.cache_base != nullptr && aligned16(hits_.cache_base);
+        if (slots_aligned && hits_.slot_off != nullptr && hits_.n_slots > 0) {
+            for (int64_t si = 0; si < hits_.n_slots; ++si) {
+                if ((hits_.slot_off[si] & 15ull) != 0) { slots_aligned = false; break; }
+            }
+        } else if (slots_aligned && hits_.slot_off == nullptr) {
+            slots_aligned = (hits_.blob & 15u) == 0;
+        }
+        int cc_major = 0, sms = 0;
+        const int dev = device_ >= 0 ? device_ : 0;
+        const bool dev_ok = cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                            cc_major >= 9 && sms > 0;
+        if (n_tile > 0 && dev_ok && g.n_expert > 0 && g.n_expert <= 256 && max_pairs > 0 && max_pairs <= 4096 &&
+            max_pairs <= kDmCap && hit_scratch_bytes_ >= need_h16 && have_xh16 >= need_xh16 &&
+            aligned16(hit_scratch_) && aligned16(xh16_) && aligned16(mixed_) && aligned16(parts_) && slots_aligned) {
+            if (basalt::kernels::moe::prepare_tile()) {
+                const int64_t res_div = basalt::core::exp_flag("dm_tile_res_div", 8);
+                dm_tile_reserve_sms_ = (res_div > 0 && sms > res_div) ? (int) (sms / res_div) : 0;
+                dm_tile_on_ = true;
+            } else {
+                basalt::log::warn("basalt verify", "dm_tile off: prepare_tile failed; falling back to native_expert_grouped");
+            }
+        } else if (n_tile > 0) {
+            basalt::log::warn("basalt verify", "dm_tile off: init check failed (cc=%d experts=%lld pairs=%lld scr=%zu/%zu align=%d)",
+                              cc_major, (long long) g.n_expert, (long long) max_pairs, hit_scratch_bytes_, need_h16,
+                              (int) slots_aligned);
+        }
+    }
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
+    if (dm_tile_on_)
+        basalt::log::info("basalt verify", "device-planned MoE GPU hits: tensor-core tiles (reserve %d SMs for side streams)",
+                          dm_tile_reserve_sms_);
     if (d->warm != nullptr)
         basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
     return true;
 }
 
 void Verifier::dm_free() {
+    dm_tile_on_ = false;
+    dm_tile_reserve_sms_ = 0;
     DecMoe* d = dm_;
     if (d == nullptr) return;
     hs_free();
