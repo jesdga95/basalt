@@ -211,6 +211,30 @@ int sessions(Context& context) {
         }
     }
 
+    // A split with the elastic KV: a slot is a second session on every card.  When a card cannot hold a slot of the
+    // whole context beside one conversation's whole K/V, no slots are made and the requests run on the solo session
+    // (the elastic KV's sizes are whole here: the flag is 0 until qsa_set_kv_elastic below).  A long prompt is then
+    // not copied into slot 0.
+    if (multi_gpu && o.batch > 0 && elastic_kv_floor(context) > 0) {
+        basalt::core::qsa_set_kv_elastic(0);   // qsa_state_bytes drops the K/V pools from an elastic state's size
+        for (size_t k = 0; k <= stages.size() && o.batch > 0; ++k) {
+            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+            const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+            const int64_t hi = k == 0 ? split_at[0] : stages[k - 1]->le;
+            const basalt::core::OnDevice on_k(dev);
+            size_t fb = 0, tb = 0;
+            if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) continue;
+            const uint64_t solo_b = basalt::core::session_bytes(g, o.max_context, K, lo, hi);
+            const uint64_t slot_b = basalt::core::slot_state_bytes(g, o.max_context, lo, hi);
+            if (solo_b + slot_b > (uint64_t) fb) {
+                basalt::log::warn("basalt generate", "split: a slot of the whole context does not fit beside one "
+                                     "conversation on CUDA%d (%lld > %lld MiB): serving one conversation, no batch slots",
+                             dev, (long long) ((solo_b + slot_b) >> 20), (long long) (fb >> 20));
+                o.batch = 0;
+            }
+        }
+    }
+
     uint64_t solo_kv_bytes = 0;   // the solo session's state on CUDA0, reported once it is known to be a session of its own
     // ---- THE ELASTIC KV.  A server on one GPU backs only the first core::kElasticKvBase cells of each session's K/V pools at
     // start; the rest of their VRAM goes to the expert cache as its tail, and a request that needs more cells takes
