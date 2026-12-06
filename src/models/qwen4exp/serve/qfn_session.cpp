@@ -376,6 +376,24 @@ Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>
     return {};
 }
 
+// a layer split's later stages hold cells these do not reach
+bool QfnSession::streams_cells() const { return e_.n_stages <= 1; }
+
+Result QfnSession::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
+    std::string err;
+    if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
+    if (!e_.slot_cells_source(b_, kv, positions, err)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
+                                      basalt::core::ConversationKvRead& kv, int64_t positions) {
+    std::string err;
+    if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
+    if (!e_.slot_restore_cells_read(b_, shapes, kv, positions, err)) return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
     e_.slot_set_history(b_, tokens, n);
     return {};

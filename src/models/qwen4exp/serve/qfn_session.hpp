@@ -56,6 +56,10 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
+    bool streams_cells() const override;
+    basalt::model::Result cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) override;
+    basalt::model::Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
+                                             basalt::core::ConversationKvRead& kv, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 
