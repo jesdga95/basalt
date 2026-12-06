@@ -281,6 +281,10 @@ public:
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
+    // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
+    int64_t disk_min_floor() const {
+        return o.conversation_cache_disk_min_tokens >= 0 ? o.conversation_cache_disk_min_tokens : disk_min_tokens();
+    }
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
     uint64_t disk_floor{};
