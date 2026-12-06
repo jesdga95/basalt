@@ -5,6 +5,7 @@ Flash-Next's. The checkpoint stores BF16 dense tensors and NVFP4 experts, the la
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_qwen4moe.py'"""
 import json
 import multiprocessing
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -610,6 +611,34 @@ class DenseInt8Test(unittest.TestCase):
                                  capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("int8 dense copy already", run.stderr)
+
+    def test_splice_a_new_ple_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "i8")
+            tokenizer_files(d, spec.vocab)
+            fresh, stale, spliced = (Path(tmp) / f"{m}.basalt" for m in ("fresh", "stale", "spliced"))
+            self.convert(tmp, "--checkpoint", d, "--out", fresh, "--ple-q", "iq4_nl")
+            # BASE: the same pack with other bytes in its table
+            shutil.copyfile(fresh, stale)
+            f = ModelFile(str(stale))
+            t = json.loads(f.read("meta"))["tensors"]["per_layer_token_embd.weight"]
+            with open(stale, "r+b") as out:
+                out.seek(f.section("gguf")[0] + t["offset"])
+                out.write(b"\0" * t["bytes"])
+            self.convert(tmp, "--splice", stale, "--ple-q", "iq4_nl", "--checkpoint", d, "--out", spliced)
+            a, s = ModelFile(str(fresh)), ModelFile(str(spliced))
+            self.assertEqual(s.names(), a.names())
+            for name in a.names():
+                self.assertEqual(s.section(name), a.section(name), name)
+                self.assertEqual(s.read(name), a.read(name), name)
+            self.assertTrue(s.verify("gguf") and s.verify("meta"))
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--splice", fresh,
+                                  "--ple-q", "q8_0", "--checkpoint", d, "--out", Path(tmp) / "q8.basalt"],
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("the table is IQ4_NL", run.stderr)
 
     def test_rounding_against_the_stored_scale(self):
         x = np.zeros((2, 256), np.float32)
