@@ -17,7 +17,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0 |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
-| n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`), else Q8_0 |
+| n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`: per 32 values the signed scale of least squared error), else Q8_0 |
 | Output head | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy |
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
@@ -42,7 +42,7 @@ n-gram table's format; their dense projections are Q6_K or Q8_0, where the publi
 | error feedback (gate and up: the layer's input correlation, down: the expert's own) | IQ4_NL | 0.0966 | 91.86% | 0.0980 | 0.1256 | 0.0157 |
 
 Paired against the first row, error feedback lowers KLD by 0.0225 ± 0.0013 and raises top-1 by 0.99 ± 0.08 points. The last row is
-the published pack's expert rounding and table format. The calibration conversations come from smoltalk (chat), aya_dataset (its
+the published pack's expert rounding. The calibration conversations come from smoltalk (chat), aya_dataset (its
 non-English rows) and self-oss-instruct-sc2 (code), none of them a quality-suite source.
 
 ### The published pack, every kind
@@ -52,13 +52,13 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 
 | Kind | Rows | KLD mean | Top-1 | PPL ratio |
 | --- | ---: | ---: | ---: | ---: |
-| chat | 92,124 | 0.0970 ± 0.0055 | 91.44 ± 0.36% | 1.0661 |
-| multilingual | 33,823 | 0.1273 ± 0.0089 | 91.18 ± 0.47% | 1.0834 |
-| code | 59,558 | 0.0144 ± 0.0008 | 97.63 ± 0.11% | 1.0087 |
-| reasoning | 10,732 | 0.0188 ± 0.0016 | 97.76 ± 0.18% | 1.0090 |
-| tools | 5,211 | 0.0525 ± 0.0039 | 96.60 ± 0.27% | 1.0235 |
-| long | 4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% | 1.0404 |
-| all | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% | 1.0473 |
+| chat | 92,124 | 0.0962 ± 0.0055 | 91.36 ± 0.37% | 1.0655 |
+| multilingual | 33,823 | 0.1236 ± 0.0089 | 91.19 ± 0.49% | 1.0796 |
+| code | 59,558 | 0.0144 ± 0.0008 | 97.62 ± 0.12% | 1.0086 |
+| reasoning | 10,732 | 0.0187 ± 0.0013 | 97.79 ± 0.17% | 1.0106 |
+| tools | 5,211 | 0.0549 ± 0.0038 | 96.45 ± 0.27% | 1.0288 |
+| long | 4,011 | 0.0558 ± 0.0036 | 94.32 ± 0.33% | 1.0419 |
+| all | 205,459 | 0.0711 ± 0.0037 | 93.67 ± 0.25% | 1.0467 |
 
 ### Activations
 
