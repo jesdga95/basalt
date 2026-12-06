@@ -49,7 +49,7 @@ struct ExpertJobMulti {
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
-/// hybrid-aware ones are opt-in (--pool-affinity auto|p-cores).
+/// hybrid-aware ones are opt-in (--pool-affinity auto|p-cores|e-cores).
 using PoolAffinity = platform::CpuAffinity;
 using CpuTopology = platform::CpuTopology;
 
@@ -63,18 +63,21 @@ using platform::detect_cpu_topology;
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAffinity::All);
 
 /// The pool's worker count when the operator gave none: every physical core the affinity allows, except that a hybrid CPU
-/// (`Auto` or `P-cores`) takes its P-cores less the host thread and then half its E-cores, and a cgroup CPU quota caps the
+/// (`Auto` or `P-cores`) takes its P-cores less the host thread and then half its E-cores, `ECores` takes the E-cores less
+/// one (the host keeping a P-core, the spare E-core left for the unpinned host loop), and a cgroup CPU quota caps the
 /// workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool without the
 /// program layer.
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
 /// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
-/// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  It holds whatever the quant and the
-/// cards, so no model decides it.
+/// and cgroup quota, with the auto affinity unless the operator gave p-cores, e-cores or all.  It holds whatever the quant
+/// and the cards, so no model decides it.
 int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not pinned
+    /// (the OS places them) except on a hybrid CPU under `PCores` or `ECores`, which confine them to that class; each
+    /// owns one `ExpertScratch`, so nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.

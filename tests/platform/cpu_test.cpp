@@ -47,7 +47,7 @@ int main() {
         check(skip.host_core == all.worker_cores.front(), "skip_first reserves the first core for the host");
         check(skip.worker_cores.size() + 1 == all.worker_cores.size(), "and takes it out of the workers");
     }
-    for (CpuAffinity a : {CpuAffinity::Auto, CpuAffinity::PCores}) {
+    for (CpuAffinity a : {CpuAffinity::Auto, CpuAffinity::PCores, CpuAffinity::ECores}) {
         const CpuTopology t = detect_cpu_topology(false, a);
         check(!t.worker_cores.empty(), "a hybrid-aware ordering still finds cores");
     }
@@ -103,6 +103,11 @@ int main() {
             check(all.is_hybrid, "the kernel's hybrid CPU lists make the topology hybrid");
             check(all.p_cores == n_core, "the performance cores are the cpu_core list's");
             check(all.e_cores == n_atom, "the efficient cores are the cpu_atom list's");
+            const CpuTopology ec = detect_cpu_topology(true, CpuAffinity::ECores);
+            check(ec.worker_cores.size() == (size_t) n_atom - 1, "e-cores affinity: every efficient core but one");
+            const CpuTopology pc = detect_cpu_topology(true, CpuAffinity::PCores);
+            check(listed("/sys/devices/cpu_core/cpus", pc.worker_cores) == (int) pc.worker_cores.size(),
+                  "p-cores affinity gives the pool only performance cores");
         } else {
             std::printf("cpu the kernel lists no hybrid classes here: the hybrid cases are skipped\n");
         }

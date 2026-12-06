@@ -16,6 +16,7 @@
 
 #include "affinity_linux.hpp"
 
+#include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
@@ -123,12 +124,16 @@ static bool expect_affinity(const std::vector<int>& expected, const char* label)
 static bool topology_respects_current_mask() {
     std::vector<int> allowed;
     if (!get_affinity(allowed)) return false;
-    const auto topology = cpu::detect_cpu_topology(false);
-    if (topology.worker_cores.empty()) return false;
-    for (int core : topology.worker_cores) {
-        if (!std::binary_search(allowed.begin(), allowed.end(), core)) {
-            std::fprintf(stderr, "affinity test: topology selected disallowed CPU %d\n", core);
-            return false;
+    std::vector<cpu::CpuTopology> topologies;
+    topologies.push_back(cpu::detect_cpu_topology(false));
+    topologies.push_back(cpu::detect_cpu_topology(false, cpu::PoolAffinity::ECores));
+    for (const auto& topology : topologies) {
+        if (topology.worker_cores.empty()) return false;
+        for (int core : topology.worker_cores) {
+            if (!std::binary_search(allowed.begin(), allowed.end(), core)) {
+                std::fprintf(stderr, "affinity test: topology selected disallowed CPU %d\n", core);
+                return false;
+            }
         }
     }
     return true;
@@ -213,6 +218,80 @@ static bool topology_under_masks(const std::vector<int>& allowed, bool require_h
     return set_affinity(allowed) && expect_affinity(allowed, "restore full mask after high-only");
 }
 
+// The kernel's own list format, as "Cpus_allowed_list" gives it in /proc/self/task/<tid>/status: consecutive runs
+// joined by "-", separate runs by ",".
+static std::string cpu_list_string(const std::vector<int>& ids) {
+    std::vector<int> sorted = ids;
+    std::sort(sorted.begin(), sorted.end());
+    std::string out;
+    for (size_t i = 0; i < sorted.size();) {
+        size_t j = i;
+        while (j + 1 < sorted.size() && sorted[j + 1] == sorted[j] + 1) ++j;
+        if (!out.empty()) out += ",";
+        out += std::to_string(sorted[i]);
+        if (j > i) out += "-" + std::to_string(sorted[j]);
+        i = j + 1;
+    }
+    return out;
+}
+
+static int count_threads_with_list(const std::string& list) {
+    const std::string marker = "Cpus_allowed_list:\t" + list;
+    int count = 0;
+    if (DIR* dir = opendir("/proc/self/task")) {
+        while (struct dirent* e = readdir(dir)) {
+            if (e->d_name[0] == '.') continue;
+            const std::string path = std::string("/proc/self/task/") + e->d_name + "/status";
+            if (std::FILE* f = std::fopen(path.c_str(), "r")) {
+                char line[512];
+                while (std::fgets(line, sizeof line, f))
+                    if (std::strncmp(line, marker.c_str(), marker.size()) == 0 &&
+                        line[marker.size()] == '\n') {
+                        ++count;
+                        break;
+                    }
+                std::fclose(f);
+            }
+        }
+        closedir(dir);
+    }
+    return count;
+}
+
+// The p-cores and e-cores affinities confine the pool on a hybrid CPU: every worker thread's CPU mask is exactly the
+// topology's worker set for that affinity.  A non-hybrid CPU has one class, and there the workers stay with the OS.
+static bool confines_workers_to(cpu::PoolAffinity affinity, const char* label) {
+    const auto topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All);
+    if (!topo.is_hybrid) {
+        std::printf("SKIP %s pinning: the CPU is not hybrid\n", label);
+        return true;
+    }
+    const std::vector<int> expected = cpu::detect_cpu_topology(true, affinity).worker_cores;
+    if (expected.empty()) {
+        std::printf("SKIP %s pinning: no core of that class is allowed\n", label);
+        return true;
+    }
+    std::vector<int> allowed;
+    if (!get_affinity(allowed)) return false;
+    if (allowed == expected) {
+        std::printf("SKIP %s pinning: the process may run on that class only\n", label);
+        return true;
+    }
+    const std::string list = cpu_list_string(expected);
+    const int n = 4;
+    {
+        cpu::ExpertPool pool(n, affinity);
+        const int pinned = count_threads_with_list(list);
+        if (pinned != n) {
+            std::fprintf(stderr, "affinity test: %s affinity left %d of %d workers off %s\n", label, n - pinned, n,
+                         list.c_str());
+            return false;
+        }
+    }
+    std::printf("%s pinning: %d workers confined to %s\n", label, n, list.c_str());
+    return true;
+}
+
 int main(int argc, char** argv) {
     bool require_high = false;
     for (int i = 1; i < argc; ++i) {
@@ -240,11 +319,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool ok = topology_under_masks(allowed, require_high) && topology_core_classes();
+    const bool ok = confines_workers_to(cpu::PoolAffinity::ECores, "e-cores") &&
+                    confines_workers_to(cpu::PoolAffinity::PCores, "p-cores") &&
+                    topology_under_masks(allowed, require_high) && topology_core_classes();
     const bool restored = original.restore() && expect_affinity(allowed, "final original affinity cleanup");
     if (!ok || !restored) return 1;
 
-    std::printf("affinity test: topology under full, sparse and high-CPU masks, and cleanup checks passed (%zu allowed CPUs)\n",
+    std::printf("affinity test: e-cores and p-cores pinning, topology under full, sparse and high-CPU masks, and "
+                "cleanup checks passed (%zu allowed CPUs)\n",
                 allowed.size());
     return 0;
 }
