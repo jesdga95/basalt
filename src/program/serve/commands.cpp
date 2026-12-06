@@ -198,7 +198,7 @@ Flow Runtime::dispatch() {
             const int r = next_line_within(line, 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
-            while (!got && !(got = try_next_line(line)) && disk.enabled()) {
+            while (!got && !(got = try_next_line(line)) && disk.enabled() && !o.conversation_cache_disk_exit_only) {
                 const BusyScope busy_scope("spill to disk");
                 if (spill_to_disk(false, 1) == 0) break;
             }
