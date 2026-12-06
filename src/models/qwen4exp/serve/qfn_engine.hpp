@@ -545,6 +545,23 @@ private:
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
     bool peer_due_apply(std::string& e);
+    // ---- elastic KV per side.  A side is one expert cache whose tail the KV takes: its device (-1: CUDA0, left alone),
+    // the layers whose rows it holds (`host_res` is one table, so a side only touches rows [lb, le) x n_expert), and the
+    // entries its shrinks evicted.  Side 0 is the CUDA0 cache, the whole model without a split; the stage sides follow.
+    struct KvSide {
+        basalt::core::ExpertCache* cache = nullptr;
+        int dev = -1;
+        int64_t lb = 0, le = 0;
+        std::vector<std::pair<int32_t, int32_t>>* evicted = nullptr;
+    };
+    KvSide kv_side(int k);
+    basalt::core::SessionState& side_state(int k, int b);
+    bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
+    bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
+    bool cache_regrow_side(const KvSide& sd, std::string& e);
+    bool graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what = "batch window graphs",
+                         const basalt::core::SessionState* self = nullptr);
+    basalt::program::KvCeiling kv_ceiling_side(const KvSide& sd);
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     int64_t slot_cells(const basalt::core::SessionState& u, int64_t positions) const;
