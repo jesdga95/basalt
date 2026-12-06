@@ -105,6 +105,9 @@ int main() {
             check(all.e_cores == n_atom, "the efficient cores are the cpu_atom list's");
             const CpuTopology ec = detect_cpu_topology(true, CpuAffinity::ECores);
             check(ec.worker_cores.size() == (size_t) n_atom - 1, "e-cores affinity: every efficient core but one");
+            const CpuTopology pc = detect_cpu_topology(true, CpuAffinity::PCores);
+            check(listed("/sys/devices/cpu_core/cpus", pc.worker_cores) == (int) pc.worker_cores.size(),
+                  "p-cores affinity gives the pool only performance cores");
         } else {
             std::printf("cpu the kernel lists no hybrid classes here: the hybrid cases are skipped\n");
         }

@@ -258,37 +258,37 @@ static int count_threads_with_list(const std::string& list) {
     return count;
 }
 
-// The e-cores affinity confines the pool: every worker thread's CPU mask is exactly the topology's efficient set.
-// A non-hybrid CPU has no efficient class and the workers stay with the OS.
-static bool e_cores_confines_workers() {
+// The p-cores and e-cores affinities confine the pool on a hybrid CPU: every worker thread's CPU mask is exactly the
+// topology's worker set for that affinity.  A non-hybrid CPU has one class, and there the workers stay with the OS.
+static bool confines_workers_to(cpu::PoolAffinity affinity, const char* label) {
     const auto topo = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All);
     if (!topo.is_hybrid) {
-        std::puts("SKIP e-cores pinning: the CPU is not hybrid");
+        std::printf("SKIP %s pinning: the CPU is not hybrid\n", label);
         return true;
     }
-    const std::vector<int> expected = cpu::detect_cpu_topology(true, cpu::PoolAffinity::ECores).worker_cores;
+    const std::vector<int> expected = cpu::detect_cpu_topology(true, affinity).worker_cores;
     if (expected.empty()) {
-        std::puts("SKIP e-cores pinning: no efficient core is allowed");
+        std::printf("SKIP %s pinning: no core of that class is allowed\n", label);
         return true;
     }
     std::vector<int> allowed;
     if (!get_affinity(allowed)) return false;
     if (allowed == expected) {
-        std::puts("SKIP e-cores pinning: the process may run on efficient cores only");
+        std::printf("SKIP %s pinning: the process may run on that class only\n", label);
         return true;
     }
     const std::string list = cpu_list_string(expected);
     const int n = 4;
     {
-        cpu::ExpertPool pool(n, cpu::PoolAffinity::ECores);
+        cpu::ExpertPool pool(n, affinity);
         const int pinned = count_threads_with_list(list);
         if (pinned != n) {
-            std::fprintf(stderr, "affinity test: e-cores affinity left %d of %d workers off %s\n", n - pinned, n,
+            std::fprintf(stderr, "affinity test: %s affinity left %d of %d workers off %s\n", label, n - pinned, n,
                          list.c_str());
             return false;
         }
     }
-    std::printf("e-cores pinning: %d workers confined to %s\n", n, list.c_str());
+    std::printf("%s pinning: %d workers confined to %s\n", label, n, list.c_str());
     return true;
 }
 
@@ -319,13 +319,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    const bool ok = e_cores_confines_workers() && topology_under_masks(allowed, require_high) &&
-                    topology_core_classes();
+    const bool ok = confines_workers_to(cpu::PoolAffinity::ECores, "e-cores") &&
+                    confines_workers_to(cpu::PoolAffinity::PCores, "p-cores") &&
+                    topology_under_masks(allowed, require_high) && topology_core_classes();
     const bool restored = original.restore() && expect_affinity(allowed, "final original affinity cleanup");
     if (!ok || !restored) return 1;
 
-    std::printf("affinity test: e-cores pinning, topology under full, sparse and high-CPU masks, and cleanup checks "
-                "passed (%zu allowed CPUs)\n",
+    std::printf("affinity test: e-cores and p-cores pinning, topology under full, sparse and high-CPU masks, and "
+                "cleanup checks passed (%zu allowed CPUs)\n",
                 allowed.size());
     return 0;
 }
