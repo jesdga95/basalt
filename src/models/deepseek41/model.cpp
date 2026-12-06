@@ -722,11 +722,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         std::string summary;
         DsLoopRuntimeCfg lcfg;
         lcfg.cd_omega = req.loop_cd_omega;
-        lcfg.cd_decay_start = req.loop_cd_decay_start;
-        lcfg.cd_decay_end = req.loop_cd_decay_end;
-        lcfg.cd_min_omega = req.loop_cd_min_omega;
-        lcfg.cd_answer_omega = req.loop_cd_answer_omega;
-        lcfg.lora_scale_mult = req.loop_lora_scale;
+        lcfg.cd_decay_start = 6000;
+        lcfg.cd_decay_end = 14000;
+        lcfg.cd_min_omega = 0.0f;
+        lcfg.cd_answer_omega = 0.0f;
         lcfg.think_end_id = req.loop_think_end_id;
         if (!loop_adapter_->upload(*loop_host, loop_run_passes, lcfg, g.n_layers, summary, err))
             return {model::Status::Error, "deepseek41: " + err};

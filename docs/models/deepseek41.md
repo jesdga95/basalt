@@ -178,29 +178,8 @@ receive `passes`x weight in the VRAM expert tier.
 - `--loop-adapter PATH`: adapter directory or weights file (validated against the model's layer count and cache-owning layers).
 - `--loop-passes N`: passes over the core (`default 2`). Pass indices above `trained_passes - 1` clamp to the last trained pass.
 - `--loop-cd-omega F`: ratio-preserving hidden-state contrastive weight (`LoopCD-Hidden`) applied to the final core pass
-  (`default 0.0`, off).
-- `--loop-cd-decay-start N`, `--loop-cd-decay-end N`, `--loop-cd-min-omega F`: linearly decay `omega` toward `min-omega` between
-  `decay-start` and `decay-end` generated tokens (defaults `6000`, `14000`, `0.0`; pass `--loop-cd-decay-end 0` for constant
-  `omega`).
-- `--loop-cd-answer-omega F`: overrides `omega` once the model emits `</think>` (resolved from the pack vocabulary; default `0.0`).
-- `--loop-lora-scale F`: multiplier on the adapter's LoRA scale (`default 1.0`).
-
-### Stability and avoiding hallucinations
-
-Recurrent passes and `LoopCD-Hidden` sharpen the pass-delta direction. Output quality depends strongly on keeping sampling and
-the `LoopCD` schedule bounded:
-
-- **Stable (recommended):** `--loop-adapter PATH --loop-cd-omega 0.25` (the built-in defaults already set `--loop-passes 2`,
-  decay `6000..14000 -> 0.0`, and `--loop-cd-answer-omega 0.0`), with sampling `temperature = 0.7` (`0.6` for strict factual or
-  code adherence), `top_p = 0.95`, `min_p = 0.05`, `top_k = 64`, and repetition/presence penalties off (`<= 1.05` / `0.0`).
-- **Hallucination and drift risk:** ignoring these settings, specifically running `temperature >= 1.0`, omitting `min_p`, leaving
-  a constant `--loop-cd-omega > 0` active past ~10K thinking tokens or into the final answer (without decay and
-  `--loop-cd-answer-omega 0.0`), enabling strong repetition/presence penalties (which suppress valid in-context identifiers), or
-  setting `--loop-passes` beyond the adapter's trained pass count, can cause tail-token hallucinations, invented identifiers or
-  APIs, language drift, or runaway self-doubt loops (most pronounced on low-bit quants such as `UD-IQ2_XXS`).
-- **Coding agents:** clients that default to `temperature = 1.0` or omit `min_p` (such as OpenCode, Cline, or Claude Code) should
-  pin `temperature: 0.7`, `top_p: 0.95`, `min_p: 0.05`, `top_k: 64` in the client or per-model server config and keep
-  `--loop-cd-answer-omega 0.0` so structured tool calls stay clean.
+  (`default 0.0`, off). When non-zero, `omega` automatically decays linearly from `6000` to `14000` generated tokens down to `0.0`
+  and zeroes once `</think>` is emitted (resolved from the pack vocabulary).
 
 ## Limits
 
