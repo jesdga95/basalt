@@ -96,15 +96,17 @@ public:
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
-    /// Blocks for `count` sessions in one pass (count <= kBatchSlots): session sess[i]'s block from anchor[i] at pos[i]
-    /// takes rows [i * block, +block) of every projection, its own rings in the attention.  The drafts land in pinned
-    /// memory, read by `take_batch` once `s` has run.
+    /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
+    /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
+    /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
+    /// never waits between passes.
     static constexpr int kBatchSlots = 64;
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
     int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err);
-    /// Session i's drafts of the last draft_batch (block - 1 of them, at most max_n); the first call syncs `s`.
+    /// Session i's drafts of the last draft_batch (i its index in that call; block - 1 of them, at most max_n); the
+    /// first call syncs `s`.
     int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
 
     double ms_draft = 0;
@@ -127,6 +129,9 @@ private:
               const kernels::wgemm::Workspace& ws, cudaStream_t s,
               kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
     void* dev(size_t bytes, bool& ok);
+    /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
+    bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
+                    std::string& err);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;

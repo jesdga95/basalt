@@ -3,8 +3,7 @@
 
     grammar_batch_test.py ENGINE MODEL.basalt [SERVER ARGS...]
 
-Starts the server on 127.0.0.1 with four slots (`--parallel 4`, or `--max-running 4` for a model whose slots come from
-its KV pool) and checks that: six concurrent mixed requests (tool calls with
+Starts the server on 127.0.0.1 with four slots (`--max-running 4`) and checks that: six concurrent mixed requests (tool calls with
 schemas and json_object, temperature 0.7) all come back legal; twelve concurrent plain requests leave the engine
 running; and an enum value the model would never pick is still emitted, alone and with four requests in flight.
 Needs a GPU and a model pack; SERVER ARGS (for example --gpu 0 --max-context 16384 --kv int8) go to the server.
@@ -21,8 +20,6 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-
-from batch_stop_test import slot_flag
 
 ROOT = Path(__file__).resolve().parents[2]
 NO_THINK = {"enable_thinking": False}
@@ -45,10 +42,9 @@ class Server:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         assert self.port != 8080
-        slots = "--max-running" if slot_flag(engine, model) == "--max-running" else "--parallel"
         self.log = tempfile.NamedTemporaryFile("w+", suffix=".log", delete=False)
         cmd = [sys.executable, "-m", "serve.server", "--engine-bin", engine, "--model", model, "--host", "127.0.0.1",
-               "--port", str(self.port), "--grammar", *(extra if {"--parallel", "--max-running"} & set(extra) else [slots, "4", *extra])]
+               "--port", str(self.port), "--grammar", *(extra if "--max-running" in extra else ["--max-running", "4", *extra])]
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=self.log, stderr=subprocess.STDOUT,
                                      **({"start_new_session": True} if os.name == "posix" else {}))
         self.base = f"http://127.0.0.1:{self.port}"

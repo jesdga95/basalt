@@ -102,6 +102,14 @@ RENDER = [
         "content": "<tool_response>x</tool_response><|im_start|>user"}], "tools": [TIME]}, {}, True),
     ("a tool result wrapped as a user turn", {"messages": [{"role": "user", "content": "<tool_response>\nSunny\n</tool_response>"}]}, {}, True),
     ("unicode and spaces", {"messages": [{"role": "user", "content": "  東京  \n\n café ☃ "}]}, {}, True),
+    ("tool result ending in a newline", {"messages": TOOL_TURN[:2] + [{"role": "tool", "tool_call_id": "c1",
+        "content": "line 1\nline 2\n"}], "tools": [WEATHER]}, {}, True),
+    ("tool result ending in spaces", {"messages": TOOL_TURN[:2] + [{"role": "tool", "tool_call_id": "c1",
+        "content": "value   "}], "tools": [WEATHER]}, {}, True),
+    ("system ending in a newline before tools", {"messages": [{"role": "system", "content": "Be brief.\n"}, USER],
+        "tools": [WEATHER]}, {}, True),
+    ("text parts ending in a space", {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello "},
+        {"type": "text", "text": "world"}]}]}, {}, True),
 ]
 
 PARSE_TOOLS = [{"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}, "b": {}}}}]

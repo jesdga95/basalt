@@ -24,8 +24,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   ([precision](../precision/qwen38-flash-next.md#measured-costs)).
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
   conversation changes ([adaptive tier](../configuration/adaptive.md)).
-- **RAM:** before the RAM copy, the checkpoint blocks of every slot are allocated (page-locked, so a checkpoint saves and
-  restores at link speed and a save runs beside the first decode window) and the RAM of the page-locked prompt buffers
+- **RAM:** before the RAM copy, the checkpoint blocks of one conversation (`--prompt-cache` and one for a save) are allocated
+  (page-locked, so a checkpoint saves and restores at link speed and a save runs beside the first decode window); the other
+  slots' blocks come after the load, from the RAM the copy leaves above the reserve. The RAM of the page-locked prompt buffers
   is held: the PLE rows at the largest chunk, a split's hand-offs, and the peer's prompt layers' weights, hand-offs and staging.
   Each buffer takes its held RAM when it is made; what none takes goes back before the top-up. The copy then leaves
   `--ram-reserve-mib` free beside the driver's page tracking (`RAM floor X GiB of N GiB free` when experts stay on the SSD).
