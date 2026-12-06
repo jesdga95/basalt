@@ -5,6 +5,7 @@
 #include "logprobs.hpp"
 
 #include <algorithm>
+#include <string>
 
 namespace basalt::program::serve {
 
@@ -59,6 +60,7 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    req_bps.clear();   // cache_bp=a,b,c (GENT): the client's explicit cache breakpoints (empty: none)
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
         for (;;) {
@@ -98,6 +100,18 @@ Flow Request::parse() {
             else if (key == "relax") req_relax = fv;
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "cache_bp") {   // cache_bp=a,b,c: one pinned checkpoint per marked breakpoint
+                req_bps.clear();
+                const std::string v(tok.c_str() + eq + 1);
+                size_t pos = 0;
+                while (true) {
+                    const size_t comma = v.find(',', pos);
+                    const std::string part = comma == std::string::npos ? v.substr(pos) : v.substr(pos, comma - pos);
+                    if (!part.empty()) req_bps.push_back(std::atoll(part.c_str()));
+                    if (comma == std::string::npos) break;
+                    pos = comma + 1;
+                }
+            }
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl_t") req_ppl_t = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);

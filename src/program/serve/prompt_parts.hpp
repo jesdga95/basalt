@@ -82,10 +82,19 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints;
     std::vector<size_t> keep{on.front()};   // the root, then the longest ones
     for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
-    for (const size_t i : keep) out.push_back(std::move(checks[i]));
+    // plus every explicit breakpoint (cache_bp) a chat client marked: the ones its next request matches, so they
+    // must travel along with the admission
+    for (size_t i = 0; i < checks.size(); ++i)
+        if (checks[i].source == Checkpoint::kBreakpoint) {
+            bool have = false;
+            for (const size_t k : keep) have = have || k == i;
+            if (!have) keep.push_back(i);
+        }
+    std::stable_sort(keep.begin(), keep.end(),
+                     [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
+    for (const size_t i : keep) out.push_back(std::move(checks[i]));   // shortest first, as a chain holds them
     std::sort(keep.begin(), keep.end());
-    for (auto i = keep.rbegin(); i != keep.rend(); ++i)   // the later ones first: the earlier stay put
-        checks.erase(checks.begin() + (std::ptrdiff_t) *i);
+    for (size_t k = keep.size(); k-- > 0;) checks.erase(checks.begin() + (std::ptrdiff_t) keep[k]);
 }
 
 /// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there, and
