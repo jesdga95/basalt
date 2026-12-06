@@ -126,7 +126,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         n = 1;
         const float host_th = host_th_ >= 0.0f ? host_th_ : cum_th;
         const auto keep = [&](const float* q, int j) {
-            return rule_.on > 0.5f ? draft_rule_keep(q, j, rule_) : draft_keep(q, j, host_th);
+            return rule_.on > 0.5f ? draft_rule_keep(q, j, rule_) : draft_keep(DraftCumTable::Mtp, q, j, host_th);
         };
         chain_steps_ = max_steps;
         for (int j = 1; j < max_steps && keep(pr, j - 1); ++j) {

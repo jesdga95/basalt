@@ -464,15 +464,26 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;
-    if (!sl.cached) {
-        sl.ids.clear();
-        sl.imgs.clear();
-        sl.checks.clear();
-        slot_session(b).kv_trim(0);   // nothing keeps the conversation: its cells go back to the KV pool
-        if (b == 0 && slot0_solo()) clear_solo_book();
-    }
+    if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();
+}
+
+void Runtime::drop_slot(int b) {
+    BSlot& sl = bs[(size_t) b];
+    sl.ids.clear();
+    sl.imgs.clear();
+    sl.checks.clear();
+    slot_session(b).kv_trim(0);
+    if (b == 0 && slot0_solo()) clear_solo_book();
+}
+
+void Runtime::release_unheld_slots() {
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        const BSlot& sl = bs[(size_t) b];
+        if (sl.active || sl.cached || (b == 0 && slot0_solo() && (live_ok || !checks.empty()))) continue;
+        drop_slot(b);
+    }
 }
 
 namespace {

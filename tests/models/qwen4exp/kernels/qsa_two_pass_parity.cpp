@@ -165,7 +165,7 @@ bool two_pass_call(const Chunk& ch, const Dev& d, int64_t q0, int64_t nq, int64_
     const int64_t D = s.idx_dim, H = s.idx_n_head;
     const int64_t active = nbid_of(ch, q0 + nq - 1) + 1;
     const int32_t* steps = d.steps + q0 * k::kStepCount;
-    if (!k::qsa_block_scores_two_pass(d.pooled, d.dead, d.q + q0 * H * D, steps, nq, nq_cap, ch.max_blocks, s,
+    if (!k::qsa_block_scores_two_pass(d.pooled, (int64_t) s.idx_dim, d.dead, d.q + q0 * H * D, steps, nq, nq_cap, ch.max_blocks, s,
                                       scores + q0 * ch.max_blocks, d.scratch, d.sbytes, nullptr, active))
         return false;
     k::qsa_block_topk(scores + q0 * ch.max_blocks, steps, nq, ch.max_blocks, cap, s, ids + q0 * cap, nullptr, active);
@@ -213,11 +213,11 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
     const Chunk ch = make_chunk(c, stride);
     Dev d = upload(ch, nq_cap, cap);
     const int64_t nq = ch.nq, last_nbid = nbid_of(ch, nq - 1), active = last_nbid + 1;
-    k::qsa_block_scores_tc(d.pooled, d.dead, d.q, d.steps, nq, ch.max_blocks, s, d.ref, nullptr, active);
+    k::qsa_block_scores_tc(d.pooled, (int64_t) s.idx_dim, d.dead, d.q, d.steps, nq, ch.max_blocks, s, d.ref, nullptr, active);
     k::qsa_block_topk(d.ref, d.steps, nq, ch.max_blocks, cap, s, d.ref_ids, nullptr, active);
     unsigned long long st[tp::kStatCount];
     k::qsa_two_pass_stats(st, true, nullptr);   // zero the counters
-    if (!k::qsa_two_pass_keys(d.pooled, last_nbid, nq_cap, ch.max_blocks, d.scratch, d.sbytes, nullptr) ||
+    if (!k::qsa_two_pass_keys(d.pooled, (int64_t) s.idx_dim, last_nbid, nq_cap, ch.max_blocks, d.scratch, d.sbytes, nullptr) ||
         !two_pass_call(ch, d, 0, nq, nq_cap, cap, d.two, d.two_ids)) {
         std::printf("FAIL ctx %lld: the two-pass scorer did not run\n", (long long) c.ctx);
         release(d);
@@ -299,18 +299,18 @@ void bench_one(int64_t ctx) {
     ck(cudaEventCreate(&e0)); ck(cudaEventCreate(&e1)); ck(cudaEventCreate(&e2));
     constexpr int N = 24;
     for (int r = 0; r < 2; ++r) {   // warm-up
-        k::qsa_block_scores_tc(d.pooled, d.dead, d.q, d.steps, ch.nq, ch.max_blocks, s, d.ref, nullptr, active);
-        k::qsa_two_pass_keys(d.pooled, last_nbid, nq_cap, ch.max_blocks, d.scratch, d.sbytes, nullptr);
-        k::qsa_block_scores_two_pass(d.pooled, d.dead, d.q, d.steps, ch.nq, nq_cap, ch.max_blocks, s, d.two, d.scratch,
+        k::qsa_block_scores_tc(d.pooled, (int64_t) s.idx_dim, d.dead, d.q, d.steps, ch.nq, ch.max_blocks, s, d.ref, nullptr, active);
+        k::qsa_two_pass_keys(d.pooled, (int64_t) s.idx_dim, last_nbid, nq_cap, ch.max_blocks, d.scratch, d.sbytes, nullptr);
+        k::qsa_block_scores_two_pass(d.pooled, (int64_t) s.idx_dim, d.dead, d.q, d.steps, ch.nq, nq_cap, ch.max_blocks, s, d.two, d.scratch,
                                      d.sbytes, nullptr, active);
     }
     ck(cudaEventRecord(e0));
     for (int r = 0; r < N; ++r)
-        k::qsa_block_scores_tc(d.pooled, d.dead, d.q, d.steps, ch.nq, ch.max_blocks, s, d.ref, nullptr, active);
+        k::qsa_block_scores_tc(d.pooled, (int64_t) s.idx_dim, d.dead, d.q, d.steps, ch.nq, ch.max_blocks, s, d.ref, nullptr, active);
     ck(cudaEventRecord(e1));
     for (int r = 0; r < N; ++r) {   // the key norms once per 8 calls, as for a 2,048-token chunk
-        if (r % 8 == 0) k::qsa_two_pass_keys(d.pooled, last_nbid, nq_cap, ch.max_blocks, d.scratch, d.sbytes, nullptr);
-        k::qsa_block_scores_two_pass(d.pooled, d.dead, d.q, d.steps, ch.nq, nq_cap, ch.max_blocks, s, d.two, d.scratch,
+        if (r % 8 == 0) k::qsa_two_pass_keys(d.pooled, (int64_t) s.idx_dim, last_nbid, nq_cap, ch.max_blocks, d.scratch, d.sbytes, nullptr);
+        k::qsa_block_scores_two_pass(d.pooled, (int64_t) s.idx_dim, d.dead, d.q, d.steps, ch.nq, nq_cap, ch.max_blocks, s, d.two, d.scratch,
                                      d.sbytes, nullptr, active);
     }
     ck(cudaEventRecord(e2));
@@ -339,7 +339,7 @@ int main(int argc, char** argv) {
         const auto s = k::qsa_real_shapes();
         const Chunk ch = make_chunk({2100, 4, kNormal}, 0);
         Dev d = upload(ch, 256, k::qsa_selection_width(k::kTopkMaxCells, s));
-        const bool tc = k::qsa_block_scores_tc(d.pooled, d.dead, d.q, d.steps, ch.nq, ch.max_blocks, s, d.ref, nullptr,
+        const bool tc = k::qsa_block_scores_tc(d.pooled, (int64_t) s.idx_dim, d.dead, d.q, d.steps, ch.nq, ch.max_blocks, s, d.ref, nullptr,
                                                nbid_of(ch, ch.nq - 1) + 1);
         release(d);
         if (!tc) {

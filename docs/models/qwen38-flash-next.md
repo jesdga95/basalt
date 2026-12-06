@@ -49,8 +49,11 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Long prompts
 
-- `--prefill auto` reads up to 16,384 tokens per chunk (32,768 for NVFP4). The CPU computes 0.6 of the prompt experts that stream
-  (`--prefill-cpu-share`).
+- `--prefill auto` reads a long prompt in the fewest equal chunks under a cap. On one card that holds every expert in VRAM the
+  cap is 16,384 tokens: a longer chunk's expert-cache loan costs more to refill over PCIe than it saves. When experts stream
+  from RAM, or the cards run in `gpu-mode peer` or a layer split, it is 65,536 (16,384 for experts under 1.5 MiB), since every
+  chunk streams the experts again. What the expert cache can lend a chunk can lower it. The CPU computes 0.6 of the prompt
+  experts that stream (`--prefill-cpu-share`).
 - A fresh part of 64 tokens or fewer goes through decode windows (`--short-read`).
 - With `gpu-mode peer`, a long prompt is read as a pipeline over the cards ([GPUs](../configuration/gpus.md#peer-mode)).
 - Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots).

@@ -125,6 +125,7 @@ Qsa make_qsa(std::mt19937& rng, int nl, const int32_t* pos) {
         L.tail = dev_rand<float>(rng, TS, 1.0f);
         L.dead = dev_rand<float>(rng, ID, 1.0f);
         L.pooled = dev_rand<float>(rng, q.pooled_n, 1.0f);
+        L.pooled_stride = (int) ID;
         CK(cudaMalloc(&L.block_pos, 4)); CK(cudaMemset(L.block_pos, 0, 4));
         L.max_cells = CELLS;
     }
@@ -135,7 +136,7 @@ void qsa_ref(const Qsa& q, cudaStream_t s, const int32_t* rope_pos = nullptr) {
     for (int l = 0; l < q.a.n_layers; ++l) {
         const QsaCommitLayer& L = q.a.layer[l];
         CK(cudaMemcpyAsync(L.tail, L.tail_snap, TS * 4, cudaMemcpyDeviceToDevice, s));
-        const QsaIndexerBuffers b{L.tail, L.dead, L.pooled, L.block_pos};
+        const QsaIndexerBuffers b{L.tail, L.dead, L.pooled, L.pooled_stride, L.block_pos};
         for (int t = 0; t < MT; ++t)
             native_qsa_indexer_append(L.raw + (size_t) t * ID, q.a.pos + t, 0, L.gamma, EPS, b, sh, L.max_cells,
                                       RopeScaling{}, s, rope_pos != nullptr ? rope_pos + t : nullptr);

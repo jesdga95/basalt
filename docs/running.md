@@ -22,7 +22,9 @@ fixed at start: no slot waits for room or parks, at N times the KV.
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.
 
-Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
+Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
+and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
+from the turn before it.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
