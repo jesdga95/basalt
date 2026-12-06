@@ -43,15 +43,24 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
     return v;
 }
 
-/// The most checkpoints the chains can hold together: `prompt_cache` in the solo chain and in a batch slot's request, two
-/// in every other slot (`slots` 0: the solo chain alone).
+/// The checkpoints a batch slot keeps between its requests: its shortest (the system prompt, which other chats share)
+/// and its two latest turn ends.  A client's side request between two turns of a chat (a guess at the user's next
+/// message, sent with the chat so far) continues the conversation on a branch the next turn does not take: its turn end
+/// is the slot's latest, and the next turn resumes from the one before it instead of reading all after the system
+/// prompt again.
+constexpr size_t kSlotCheckpoints = 3;
+
+/// The most checkpoints the chains can hold together: `prompt_cache` in the solo chain and in a batch slot's request,
+/// kSlotCheckpoints in every other slot (`slots` 0: the solo chain alone).
 /// The checkpoints every chain of a server holds together (the solo session's and every batch slot's) under a pool of
 /// `pool_bytes`: as many as it fits past the one a save fills before the least recently used leaves, and no more than
-/// the chains can hold (`prompt_cache` in the solo chain and in a batch slot's request, two in every other slot; `slots`
-/// 0: the solo chain alone).  A checkpoint with no bytes takes nothing from the pool.  0: the pool fits fewer than two.
+/// the chains can hold (`prompt_cache` in the solo chain and in a batch slot's request, kSlotCheckpoints in every other
+/// slot; `slots` 0: the solo chain alone).  A checkpoint with no bytes takes nothing from the pool.  0: the pool fits
+/// fewer than two.
 inline size_t pool_most(int64_t prompt_cache, int64_t slots) {
     if (prompt_cache <= 0) return 0;
-    return (size_t) (slots > 0 ? 2 * (uint64_t) prompt_cache + 2 * (uint64_t) slots : (uint64_t) prompt_cache);
+    return (size_t) (slots > 0 ? 2 * (uint64_t) prompt_cache + kSlotCheckpoints * (uint64_t) slots
+                               : (uint64_t) prompt_cache);
 }
 inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, int64_t prompt_cache, int64_t slots) {
     if (prompt_cache <= 0) return 0;
