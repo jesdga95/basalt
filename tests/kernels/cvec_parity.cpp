@@ -8,8 +8,9 @@
 //   5. a row wider than the kernel covers is refused at load.
 //   6. cvec_replicate puts the tables on another card, and the switch reaches it too.
 //
-// The FP32 path's rows are a hyper-connection model's streams; its write's bitwise equivalence with the fused read
-// that folds the same write is checked by tests/models/qwen4exp/kernels/cvec_fused_write_parity.cpp.  The BF16
+// The FP32 path's rows are a hyper-connection model's streams, at Flash-Next's width (2560) and Qwen4-35B-A3B's
+// (2048); its write's bitwise equivalence with the fused read that folds the same write is checked by
+// tests/models/qwen4exp/kernels/cvec_fused_write_parity.cpp.  The BF16
 // path's rows are a dense model's residual, at the 27B's width.  Both references round once, to the type, the way
 // the engine stores do (round to nearest even: `__float2bfloat16_rn`, `bf16_from_f32`).
 //
@@ -240,6 +241,73 @@ int main() {
 
     check(!k::cvec_upload(std::vector<float>((size_t) (L * 9000), 0.0f), s, 0, 4, 44, 9000, HC, err) && !err.empty(),
           "a row wider than the kernel covers is refused at load");
+
+    // ---- the FP32 path at Qwen4-35B-A3B's width: 40 layers, 2048 values a stream, hyper-connection 4 - the shape
+    // the qwen4exp kernels are built for besides Flash-Next's.  Its row is the K = 8 band where the 2560 row above
+    // runs K = 16, so the two widths land on adjacent instantiations of the same kernel; the vector a 35B run loads
+    // is 39 directions of 2048, so the range and the layer count here are the real model's.
+    std::printf("project and add, fp32 streams at the 35B's width (2048, hc 4)\n");
+    {
+        constexpr int64_t L2 = 40, N2 = 2048, HC2 = 4, T2 = 5, D2 = HC2 * N2;
+        std::mt19937 rng2(4321);
+        std::normal_distribution<float> nd2(0.0f, 1.0f);
+        std::vector<float> dir2((size_t) (L2 * N2), 0.0f), s2((size_t) L2, 0.0f);
+        {
+            double nrm = 0.0;
+            std::vector<float> v((size_t) N2);
+            for (auto& x : v) { x = nd2(rng2); nrm += (double) x * x; }
+            nrm = std::sqrt(nrm);
+            for (int64_t j = 0; j < N2; ++j) dir2[(size_t) (kLayer * N2 + j)] = (float) (v[(size_t) j] / nrm);
+            s2[(size_t) kLayer] = 2.0f;
+        }
+        std::string err2;
+        if (!k::cvec_upload(dir2, s2, /*project*/ 0, 1, (int) L2 - 1, N2, HC2, err2)) { std::fprintf(stderr, "%s\n", err2.c_str()); return 2; }
+        check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers((int64_t) L2),
+              "35B width: covers() steers the layer with a direction, in 1..39");
+        std::vector<float> R((size_t) (T2 * D2));
+        for (auto& x : R) x = nd2(rng2) * 3.0f;
+        float* dR2 = dalloc<float>(R.size());
+        up(dR2, R);
+        k::cvec_apply(dR2, kLayer, T2, D2, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "35B project");
+        {
+            const auto got = down(dR2, R.size());
+            double worst = 0.0;
+            for (int64_t t = 0; t < T2; ++t)
+                for (int64_t c = 0; c < HC2; ++c) {
+                    const float* h = R.data() + t * D2 + c * N2;
+                    const float* v = dir2.data() + kLayer * N2;
+                    double dot = 0.0;
+                    for (int64_t j = 0; j < N2; ++j) dot += (double) h[j] * v[j];
+                    for (int64_t j = 0; j < N2; ++j)
+                        worst = std::fmax(worst, std::fabs(got[(size_t) (t * D2 + c * N2 + j)] - (h[j] - 2.0 * dot * v[j])));
+                }
+            std::printf("    max |err| %.3g\n", worst);
+            check(worst < 1e-4, "35B width: project matches h - s (h.v) v (s = 2)");
+        }
+        up(dR2, R);
+        k::cvec_apply(dR2, kOff, T2, D2, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "35B off layer");
+        check(std::memcmp(down(dR2, R.size()).data(), R.data(), R.size() * 4) == 0, "35B width: a layer without a direction is untouched");
+        for (int64_t j = 0; j < N2; ++j) dir2[(size_t) (kLayer * N2 + j)] *= 0.1f;   // d = 0.1 v, s = 1
+        s2[(size_t) kLayer] = 1.0f;
+        if (!k::cvec_upload(dir2, s2, /*add*/ 1, 1, (int) L2 - 1, N2, HC2, err2)) return 2;
+        up(dR2, R);
+        k::cvec_apply(dR2, kLayer, T2, D2, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "35B add");
+        {
+            const auto got = down(dR2, R.size());
+            bool same = true;
+            for (int64_t t = 0; t < T2; ++t)
+                for (int64_t c = 0; c < HC2; ++c)
+                    for (int64_t j = 0; j < N2; ++j) {
+                        const size_t i = (size_t) (t * D2 + c * N2 + j);
+                        same = same && got[i] == R[i] + dir2[(size_t) (kLayer * N2 + j)];
+                    }
+            check(same, "35B width: add is h + d in every stream (bitwise)");
+        }
+        ck(cudaFree(dR2), "free the 35B buffer");
+    }
 
     // ---- the BF16 path: a dense model's residual rows, at the 27B's width.
     std::printf("project, bf16 rows (the 27B's width)\n");
