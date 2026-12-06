@@ -4,8 +4,8 @@
 // qwen4exp prompt path runs them.  Synthetic NVFP4 experts (sub-block scales from subnormal to 2^3, every code).
 // Each check fails the test:
 //   - the plan (tile, block and gate-block offsets) against a CPU count;
-//   - the token planes and token scales bitwise against a CPU rounding (token scale amax / (6 * 448), a UE4M3 scale per
-//     16 values, E2M1 codes to nearest even);
+//   - the token planes' code and scale bytes and the token scales bitwise against a CPU rounding (token scale
+//     amax / (6 * 448), a UE4M3 scale per 16 values, E2M1 codes to nearest even, a negative zero keeping its sign);
 //   - H (BF16) against a double tail-scaled SwiGLU of the products on those codes, within H's rounding;
 //   - H's token scales bitwise against a CPU rounding of the GPU's H; the down product on that rounding in double:
 //     FP32 rows to RMS 1e-4 a row, BF16 rows (`dm16`) the FP32 rows rounded, bitwise;
@@ -104,46 +104,51 @@ float e2m1_value(unsigned c) {
     static const float v[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     return (c & 8u) ? -v[c & 7u] : v[c & 7u];
 }
-// nearest UE4M3 value, ties to the even code, saturating at 448
-float e4m3_round(float v) {
+// the nearest UE4M3 code, ties to the even code, saturating at 448 (126)
+uint8_t e4m3_code(float v) {
     static const std::array<float, 127> tab = [] {
         std::array<float, 127> t{};
         for (int c = 0; c < 127; ++c) t[(size_t) c] = e4m3_value((uint8_t) c);
         return t;
     }();
-    if (!(v > 0.0f)) return 0.0f;
-    if (v >= 448.0f) return 448.0f;
+    if (!(v > 0.0f)) return 0;
+    if (v >= 448.0f) return 126;
     int lo = 0, hi = 126;   // the largest code at or below v
     while (hi > lo) {
         const int mid = (lo + hi + 1) >> 1;
         if (tab[(size_t) mid] <= v) lo = mid; else hi = mid - 1;
     }
-    if (lo == 126) return tab[(size_t) lo];
+    if (lo == 126) return 126;
     const float a = tab[(size_t) lo], b = tab[(size_t) (lo + 1)], mid = 0.5f * (a + b);
-    return v < mid ? a : v > mid ? b : (lo & 1 ? b : a);
+    return (uint8_t) (v < mid ? lo : v > mid ? lo + 1 : (lo & 1 ? lo + 1 : lo));
 }
-// nearest E2M1 value, ties to the even code, saturating at 6
-float e2m1_round(float v) {
+// the nearest E2M1 code, ties to the even code, saturating at 6; the sign bit is the value's, a negative zero's too
+unsigned e2m1_code(float v) {
     static const float val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     const float a = std::fabs(v);
-    int c = 7;
-    for (int i = 0; i < 7; ++i) {
+    unsigned c = 7;
+    for (unsigned i = 0; i < 7; ++i) {
         const float mid = 0.5f * (val[i] + val[i + 1]);
         if (a < mid || (a == mid && (i & 1) == 0)) { c = i; break; }
     }
-    return v < 0 ? -val[c] : val[c];
+    return (std::signbit(v) ? 8u : 0u) | c;
 }
 
-// A row's FP4 rounding as the quantizers do it: q[i] the E2M1 value times its UE4M3 scale, the token scale g apart.
-// `tokens`: quantize_tokens' guards on non-finite reciprocals; else quantize_bf16's.
+// A row's FP4 rounding as the quantizers do it: q[i] the E2M1 value times its UE4M3 scale, the token scale g apart;
+// codes and scales the bytes the token planes hold (16 values' 8 bytes, value j in byte j's low nibble and value j + 8
+// in its high one; a UE4M3 byte per 16 values).  `tokens`: quantize_tokens' guards on non-finite reciprocals; else
+// quantize_bf16's.
 struct A4 {
     float g = 0.0f;
     std::vector<float> sd, q;
+    std::vector<uint8_t> codes, scales;
 };
 A4 round_row(const float* x, int n, bool tokens) {
     A4 a;
     a.sd.resize((size_t) n / 16);
     a.q.resize((size_t) n);
+    a.codes.assign((size_t) n / 2, 0);
+    a.scales.resize((size_t) n / 16);
     float amax = 0.0f;
     for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
     a.g = amax * (1.0f / (6.0f * 448.0f));
@@ -157,7 +162,8 @@ A4 round_row(const float* x, int n, bool tokens) {
     for (int b = 0; b < n / 16; ++b) {
         float bm = 0.0f;
         for (int j = 0; j < 16; ++j) bm = std::max(bm, std::fabs(x[16 * b + j]));
-        const float sd = e4m3_round(bm * inv_g * (1.0f / 6.0f));
+        const uint8_t sb = e4m3_code(bm * inv_g * (1.0f / 6.0f));
+        const float sd = e4m3_value(sb);
         float inv;
         if (tokens) {
             const float sd_g = sd * a.g;
@@ -167,7 +173,12 @@ A4 round_row(const float* x, int n, bool tokens) {
             inv = sd > 0.0f ? 1.0f / (sd * a.g) : 0.0f;
         }
         a.sd[(size_t) b] = sd;
-        for (int j = 0; j < 16; ++j) a.q[(size_t) (16 * b + j)] = e2m1_round(x[16 * b + j] * inv) * sd;
+        a.scales[(size_t) b] = sb;
+        for (int j = 0; j < 16; ++j) {
+            const unsigned c = e2m1_code(x[16 * b + j] * inv);
+            a.q[(size_t) (16 * b + j)] = e2m1_value(c) * sd;
+            a.codes[(size_t) (8 * b + (j & 7))] |= (uint8_t) (c << (j < 8 ? 0 : 4));
+        }
     }
     return a;
 }
@@ -403,25 +414,25 @@ void check_plan(const char* name, const Routing& R, const Run& r) {
     }
 }
 
+// a token's code bytes, scale bytes and token scale against the CPU rounding's, bitwise
+bool planes_equal(const A4& c, const uint8_t* codes, const uint8_t* scales, float g) {
+    return same_bits(c.g, g) && std::memcmp(c.codes.data(), codes, c.codes.size()) == 0 &&
+           std::memcmp(c.scales.data(), scales, c.scales.size()) == 0;
+}
+
 // The CPU rounding of every token, checked bitwise against the token planes; returns it (x4 [T][N] without g, and g)
 std::vector<A4> check_tokens(const char* name, const Routing& R, const std::vector<float>& x, const Run& r) {
     std::vector<A4> a((size_t) R.T);
     std::atomic<int> bad{0};
+    const uint8_t* scales = r.a4x.data() + (size_t) R.T * (N / 2);
     parallel(R.T, [&](int t) {
         a[(size_t) t] = round_row(x.data() + (size_t) t * N, N, true);
-        const A4& c = a[(size_t) t];
-        bool ok = same_bits(c.g, r.gsx[(size_t) t]);
-        for (int b = 0; b < N / 16 && ok; ++b) {
-            const uint8_t sb = r.a4x[(size_t) R.T * (N / 2) + (size_t) t * (N / 16) + (size_t) b];
-            ok = e4m3_value(sb) == c.sd[(size_t) b] && (sb & 0x80u) == 0;
-            for (int j = 0; j < 16 && ok; ++j) {
-                const uint8_t byte = r.a4x[(size_t) t * (N / 2) + (size_t) (8 * b + (j & 7))];
-                ok = e2m1_value(j < 8 ? byte & 15u : byte >> 4) * c.sd[(size_t) b] == c.q[(size_t) (16 * b + j)];
-            }
-        }
-        if (!ok && bad.fetch_add(1) == 0) fail(std::string(name) + ": token planes differ from the CPU rounding at token " + std::to_string(t));
+        if (!planes_equal(a[(size_t) t], r.a4x.data() + (size_t) t * (N / 2), scales + (size_t) t * (N / 16), r.gsx[(size_t) t]) &&
+            bad.fetch_add(1) == 0)
+            fail(std::string(name) + ": token planes differ from the CPU rounding at token " + std::to_string(t));
     });
-    std::printf("  %s: token planes of %d tokens bitwise the CPU rounding -> %s\n", name, R.T, bad.load() ? "FAIL" : "ok");
+    std::printf("  %s: token planes of %d tokens bitwise the CPU rounding (code and scale bytes, token scales) -> %s\n", name,
+                R.T, bad.load() ? "FAIL" : "ok");
     return a;
 }
 
