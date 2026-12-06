@@ -163,21 +163,30 @@ public:
     /// decoding on): only the pages it still keeps are copied, and the copy is refused when they miss the draft window
     /// at `cells` (store_span).
     bool copy_store(int from, int to, int64_t cells, std::string& err, bool held = false);
-    /// The pages copy_store takes from a sequence whose end is `hi` cells: from `first` up to the page of `cells`, `keep`
-    /// pages at most.  A buffer of `ring` pages that cannot hold the sequence's `pages` wraps: it keeps only the pages
-    /// of its last `ring`, so `first` is not below the oldest of them, and `ok` is false when the window of `window`
-    /// cells (and the 64 a draft reads past it) before `cells` starts below that page.
+    /// The pages copy_store takes from a sequence that holds its own cells from `low` on (held_from): from `first` up
+    /// to the page of `cells`, `keep` pages at most, not below the page of `low`.  `ok` is false when the window of
+    /// `window` cells (and the 64 a draft reads past it) before `cells` starts below `low`.
     struct StoreSpan { int64_t first = 0; bool ok = true; };
-    static StoreSpan store_span(int64_t cells, int64_t hi, int64_t ring, int64_t pages, int64_t ps, int64_t window,
-                                int64_t keep) {
+    static StoreSpan store_span(int64_t cells, int64_t low, int64_t ps, int64_t window, int64_t keep) {
         StoreSpan s;
         s.first = std::max<int64_t>(0, (cells + ps - 1) / ps - keep);
-        if (ring <= 0 || ring >= pages || window <= 0) return s;
-        const int64_t oldest = std::max<int64_t>(0, (hi + ps - 1) / ps - ring);
-        s.ok = std::max<int64_t>(0, cells - window - 64) / ps >= oldest;
-        s.first = std::max(s.first, oldest);
+        if (window <= 0) return s;   // no window: the store keeps every page
+        s.ok = std::max<int64_t>(0, cells - window - 64) >= low;
+        s.first = std::max(s.first, low / ps);
         return s;
     }
+    /// The first cell a sequence holds as its own after a write of cells [lo, hi), when it held them from `low`
+    /// before.  A write below `low` makes its cells the sequence's again from `lo`; a buffer of `ring` pages that cannot
+    /// hold the sequence's `pages` keeps only the last `ring` pages written, so it never holds a cell below them.  A
+    /// rolled-back end does not lower it: the pages the ring gave away stay gone until they are written again.
+    static int64_t held_from(int64_t low, int64_t lo, int64_t hi, int64_t ring, int64_t pages, int64_t ps) {
+        if (hi <= lo) return low;
+        low = std::min(low, lo);
+        if (ring > 0 && ring < pages) low = std::max(low, ((hi + ps - 1) / ps - ring) * ps);
+        return low;
+    }
+    /// The main sequence's cells [0, cells) came in from a conversation image: it holds the draft window at `cells`.
+    void restored_main(int64_t cells);
     /// Cells [0, cells) of sequence `id` as a conversation image of the working state's layout (the pages its store
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.
@@ -339,6 +348,7 @@ private:
     std::vector<int64_t> store_cells_;   ///< set_stores: the slots' contexts
     std::vector<int64_t> store_pages_;   ///< pages each sequence can reach (the main store: all of st_'s)
     std::vector<int64_t> store_ring_;    ///< pages each store's buffer keeps: the sequence's last ones, page p at p % ring
+    std::vector<int64_t> store_lo_;      ///< per sequence: the first cell its pages hold as written (held_from)
     /// cells below a sequence's end that a turn may roll back to and still find its draft window in the store
     static constexpr int64_t kStoreRollback = 16384;
     /// pages [a, b) of one sequence's K/V into another's; `*_work`: that side is the working state (all pages in place,
@@ -363,7 +373,9 @@ private:
     std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
     std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens
     std::vector<int64_t> pend_cell0_;              ///< the first one's cell
-    void note_cells(int64_t lo, int64_t hi);
+    /// Cells [lo, hi) of the current sequence changed in the working state; `wrote` false: they only go back to its
+    /// store, nothing new was written there
+    void note_cells(int64_t lo, int64_t hi, bool wrote = true);
     bool prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,
