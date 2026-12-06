@@ -79,6 +79,9 @@ int Engine::init_prompt() {
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
 
+    // a layer split reads long prompts faster in smaller chunks: each chunk borrows fewer expert-cache slots
+    constexpr int64_t kSplitChunkCap = 16384;
+
     // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
     // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
     // chunk is the largest one every participant can lend (a smaller chunk only reads slower)
@@ -111,7 +114,8 @@ int Engine::init_prompt() {
             }
             // the largest chunk on the 256-token grid that `only` - or, with null, every stage - can lend, under
             // the operator's ceiling (auto_ceiling keeps a bare `auto` at 8192)
-            return engine_local::biggest_chunk(auto_ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
+            const int64_t ceiling = pf_parts.size() > 1 ? std::min<int64_t>(auto_ceiling, kSplitChunkCap) : auto_ceiling;
+            return engine_local::biggest_chunk(ceiling, [&](int64_t t) -> bool { return fits(t, true, only); });
         };
         const int64_t chunk = scan(nullptr);
         // A small card in a layer split caps every stage's chunk.  Named when it bites, so the regression is one
