@@ -157,6 +157,26 @@ int run_prompt_parts_test() {
         check(src.empty() && dst.size() == 3 && dst[2].ids == std::vector<int32_t>({1, 2, 3}) && dst[2].imgs == std::vector<int32_t>{2},
               "merge_prefix_checkpoints keeps only valid unique prefixes and empties solo chain");
     }
+    {
+        // the turn checkpoint: Qwen's last turn token opens the reply's header, which the next turn may write differently
+        // (#1152); Inkling's opens the user's turn only, and the next turn writes the whole prompt back (#1551)
+        using basalt::program::serve::turn_boundary;
+        std::vector<int64_t> q;
+        turn(q, kSystem, 30);
+        turn(q, kUser, 50);
+        const int64_t header = (int64_t) q.size();
+        turn(q, kReply, 4);
+        const int64_t qn = (int64_t) q.size();
+        check(turn_boundary(q, qn, 0, kTurn, kReply, true) == header, "a turn token that opens the reply: before its header");
+        std::vector<int64_t> ink;
+        turn(ink, kSystem, 30);
+        turn(ink, kUser, 50);
+        const int64_t in = (int64_t) ink.size();
+        check(turn_boundary(ink, in, 0, kTurn, -1, true) == in - 1,
+              "a turn token that opens the user's turn only: before a session model's last token");
+        check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
+        check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }
