@@ -12,6 +12,16 @@ namespace basalt::models::qwen4exp::serve {
 // allocated since the last sweep
 void QfnEngine::vram_commit_sweep() {
     if (!o.release_vram_commit || !basalt::platform::vram_backing_supported()) return;
+    // the walk over the address space costs a request that comes right after the last one: only when the
+    // device holds more than at the last sweep
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    const size_t used = total_b - free_b;
+    if (used <= vram_sweep_used) return;
+    vram_sweep_used = used;
     const basalt::platform::BackingSweep sweep = basalt::platform::release_vram_backing();
     if (sweep.released_bytes >= (64ull << 20))
         basalt::log::info("basalt serve", "VRAM commit: %.2f GiB more given back (%.2f GiB in all)",

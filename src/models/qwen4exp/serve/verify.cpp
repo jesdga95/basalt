@@ -222,6 +222,9 @@ int QfnEngine::capture_windows() {
         if (!basalt::platform::restore_vram_backing_on_suspend(why))
             basalt::log::warn("basalt", "%s; a sleep may lose the VRAM", why.c_str());
         const basalt::platform::BackingSweep sweep = basalt::platform::release_vram_backing();
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) vram_sweep_used = total_b - free_b;
+        else (void) cudaGetLastError();
         basalt::log::info("basalt serve", "VRAM commit: %.2f GiB of VRAM backing given back to the commit (%llu regions; "
                           "%.2f GiB kept, it holds pages)", (double) sweep.released_bytes / 1073741824.0,
                           (unsigned long long) sweep.released_regions, (double) sweep.kept_bytes / 1073741824.0);

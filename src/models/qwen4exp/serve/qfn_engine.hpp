@@ -459,6 +459,7 @@ private:
     int64_t kv_ceiling();
     void kv_ceiling_note();
     void vram_commit_sweep();
+    size_t vram_sweep_used = 0;   // the device's used memory at the last commit sweep
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
