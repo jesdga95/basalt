@@ -83,6 +83,51 @@ RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
+def _mp4_atoms(data: bytes, start: int, end: int):
+    """Yield (type, payload_start, payload_end) for each atom within data[start:end] — the ISO-BMFF /
+    QuickTime box walk: a 4-byte big-endian size, a 4-byte type, then the payload (size 1 → an 8-byte
+    largesize follows the type; size 0 → the atom runs to `end`)."""
+    pos = start
+    while pos + 8 <= end:
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        typ = data[pos + 4:pos + 8]
+        head = 8
+        if size == 1:
+            if pos + 16 > end:
+                return
+            size = int.from_bytes(data[pos + 8:pos + 16], "big")
+            head = 16
+        elif size == 0:
+            size = end - pos
+        if size < head or pos + size > end:
+            return
+        yield typ, pos + head, pos + size
+        pos += size
+
+
+def _mp4_duration(data: bytes) -> float:
+    """The duration in seconds of an MP4/MOV movie header (moov/mvhd), read straight from the
+    in-memory bytes — no ffprobe, no temp file. Raises ValueError when the container is not one we
+    can read or its header carries no usable duration; the caller falls back to the raw target."""
+    end = len(data)
+    moov = next(((s, e) for t, s, e in _mp4_atoms(data, 0, end) if t == b"moov"), None)
+    if moov is None:
+        raise ValueError("no moov box")
+    mvhd = next(((s, e) for t, s, e in _mp4_atoms(data, moov[0], moov[1]) if t == b"mvhd"), None)
+    if mvhd is None:
+        raise ValueError("no mvhd box")
+    p = mvhd[0]
+    if data[p] == 1:                    # 64-bit: creation(8) modification(8) timescale(4) duration(8)
+        timescale = int.from_bytes(data[p + 20:p + 24], "big")
+        duration = int.from_bytes(data[p + 24:p + 32], "big")
+    else:                               # 32-bit: creation(4) modification(4) timescale(4) duration(4)
+        timescale = int.from_bytes(data[p + 12:p + 16], "big")
+        duration = int.from_bytes(data[p + 16:p + 20], "big")
+    if timescale <= 0 or duration <= 0:
+        raise ValueError("mvhd carries no duration")
+    return duration / timescale
+
+
 class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
@@ -177,7 +222,7 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
-                 more_samplers: bool = False, gbnf_grammar: bool = False):
+                 more_samplers: bool = False, gbnf_grammar: bool = False, video_fps: float = 2.0):
         self.engine, self.model, self.vision = engine, model_name, vision
         # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
         # many models builds none), and so are the control texts read from the tokenizer
@@ -185,6 +230,7 @@ class Service:
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
+        self.video_fps = video_fps                     # default sampling for parts asking no fps (capped at the 256 MP wall)
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
         self.grammar_engine = grammar_engine          # the engine understands the request key
         self.more_samplers = more_samplers            # --more-samplers on: requests may set the MORE_SAMPLERS keys
@@ -1465,6 +1511,44 @@ class Service:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
         return self._fit(ids, kwargs, max_new)
 
+    def _video_opts(self, item: dict, data: bytes) -> dict:
+        """A video part's ENCV options: the configured budget, and the part's own dials (an explicit
+        `fps` always wins); a part asking for no `fps` gets the serve's default rate, capped so it
+        never crosses the 256 MP held-pixel wall."""
+        opts: dict = {"max_tokens": self.video_max_tokens}
+        if "fps" not in item:
+            fps = self._default_video_fps(data)
+            if fps:
+                opts["fps"] = fps
+        for k in ("fps", "max_frames"):
+            if k in item:
+                opts[k] = item[k]
+        return opts
+
+    def _default_video_fps(self, data: bytes) -> float:
+        """The `--video-fps` target as an effective rate: source cadence up to the 248-frame
+        full-res wall (256 MP of 768x1344 held pixels = ~10.3 s at 24 fps), then even full-res
+        sampling at `248/duration` on longer takes — the llama-era `--video-fps 24` semantics
+        (dense at source cadence, long takes downsampled evenly, never a 400) under the basalt
+        wall. A target of 2 or below passes through raw (the historical engine default)."""
+        target = self.video_fps
+        if target <= 2.0:
+            return target
+        duration = self._probe_duration(data)
+        if not duration:
+            return target
+        return min(target, 248.0 / duration)
+
+    def _probe_duration(self, data: bytes) -> float:
+        """The container's duration in seconds, parsed from the in-memory bytes — an MP4/MOV
+        moov/mvhd read (no ffprobe, no temp-file round-trip). 0.0 when the container isn't one we
+        can parse or its header carries no duration; the caller then falls back to the raw target."""
+        try:
+            return _mp4_duration(data)
+        except Exception as e:
+            print(f"[server] video-fps: no container duration ({e}); the part samples at the raw target", flush=True)
+            return 0.0
+
     def _encode_media(self, media, images, videos, image_access) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
@@ -1505,8 +1589,7 @@ class Service:
                     if not videos:
                         self.embeddings.path, counts = self.vision.encode(datas)
                         return counts
-                    jobs = [(item["type"], data, None if item["type"] == "image" else
-                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                    jobs = [(item["type"], data, None if item["type"] == "image" else self._video_opts(item, data))
                             for item, data in zip(media, datas)]
                     self.embeddings.path, results = self.vision.encode_media(jobs)
                     return results
