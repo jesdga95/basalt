@@ -226,7 +226,7 @@
 "                       (on only when it keeps every expert off the SSD).\n"
 "  --no-prompt-split    peer mode: the peer takes no prompt layers; long prompts are read\n"
 "                       entirely on the main card.  The peer still computes its experts' rows.\n"
-"  --peer-reserve-mib N  VRAM the peer tier leaves free on its card (default 600)\n"
+"  --peer-reserve-mib N[,N..]  VRAM each peer leaves free on its card; a list gives one value per peer in --gpu order (default 600)\n"
 "  --adapt-every N      adaptive expert tier: a round every N decode windows (default 1 for a\n"
 "                       server, with or without the peer tier; 4 with the layers split over GPUs\n"
 "                       and outside --serve; 0 = the VRAM experts stay as loaded)\n"
