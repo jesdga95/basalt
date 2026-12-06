@@ -1460,7 +1460,8 @@ class ProcessEngine:
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
-            return keys + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
+            bps = f" cache_bp={','.join(str(int(x)) for x in ids.cache_bp)}" if isinstance(ids, PromptText) and getattr(ids, "cache_bp", None) else ""
+            return keys + bps + (f" gprompt={n}" if out and " grammar=" in keys and " gprompt=" not in keys else "")
 
         def can_yield() -> bool:
             return not embeddings or self.info.get("prefill_yield_media") == 1
@@ -2029,7 +2030,8 @@ class ProcessEngine:
             if text is not None:
                 body = text.text
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                bp = f" cache_bp={','.join(str(int(x)) for x in text.cache_bp)}" if getattr(text, "cache_bp", None) else ""
+                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip}{bp} "
                                       f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
