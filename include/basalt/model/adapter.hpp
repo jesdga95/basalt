@@ -404,6 +404,9 @@ public:
     /// Trim an elastic KV down to at least `keep` positions (0: down to its start base) and return freed VRAM to the expert
     /// tier. Returns the positions given back (0 without an elastic KV or when already at or below the target).
     virtual int64_t trim_kv(int64_t keep) { (void) keep; return 0; }
+    /// The VRAM reply line of the last set_vram_reserve or set_low_memory when the model writes its own (with what it
+    /// lent and could lend); empty: the shared server writes its short line.  Taken once.
+    virtual std::string take_vram_line() { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {

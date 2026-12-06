@@ -218,7 +218,7 @@ public:
             e = r.message;
             return false;
         }
-        return memory_reply(reserve, slots, reply);
+        return model_reply(reserve, slots, reply);
     }
     void sleep_command(bool down, std::string& e) override {
         std::string reply;
@@ -227,7 +227,7 @@ public:
             e = r.message;
             return;
         }
-        memory_reply(-1, slots, &reply);
+        model_reply(-1, slots, &reply);
         std::fputs(reply.c_str(), stdout);
     }
     void between_requests(const std::string&) override {}
@@ -828,6 +828,14 @@ public:
     }
 
 private:
+    // one reply line per command: the model's own when it writes one, else the short line
+    bool model_reply(long long reserve, int64_t slots, std::string* reply) {
+        std::string own = session().take_vram_line();
+        if (own.empty()) return memory_reply(reserve, slots, reply);
+        if (reply != nullptr) *reply = own;
+        else std::fputs(own.c_str(), stdout);
+        return true;
+    }
     bool memory_reply(long long reserve, int64_t slots, std::string* reply) {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
