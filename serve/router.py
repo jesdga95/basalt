@@ -35,6 +35,24 @@ POOL_PREFIX_LIMIT = 16
 POOL_PREFIX_CHARS = 4096
 
 
+def _expert_summary(fm: dict) -> dict:
+    """A replica's expert figures for the dashboard: held slots plus where the sampled experts live."""
+    eng = fm.get("engine") or {}
+    out = {"expert_slots": eng.get("expert_slots"), "expert_total": eng.get("expert_total")}
+    m = fm.get("experts_map")
+    if isinstance(m, dict) and m.get("tier"):
+        tiers = [t for t in m["tier"] if isinstance(t, int) and 0 <= t <= 3]
+        out["total"] = m.get("total")
+        out["recent"] = sum(x for x in (m.get("recent") or []) if isinstance(x, (int, float)))
+        if tiers:
+            counts = [0, 0, 0, 0]
+            for t in tiers:
+                counts[t] += 1
+            out.update(sampled=len(tiers),
+                       tier_pct=[round(c / len(tiers), 3) for c in counts])
+    return out
+
+
 def prefix_length(prompt: str, previous: str) -> int:
     """Find the shared prefix, ignoring short incidental matches."""
     if prompt == previous:
@@ -220,19 +238,43 @@ class Router:
         """Include the router queue for the console or only this model's turns for its Prometheus series."""
         m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
         if svc in self.pools:
-            replicas = [m, *(r.metrics() for r in self.pools[svc][1:])]
-            live = [r["live"] for r in replicas]
+            pools = self.pools[svc]
+            # every replica's full figures, so the dashboard can show each GPU's slots, experts and requests
+            full = [m] if include_slots else [svc.metrics(include_slots=True)]
+            full.extend(r.metrics(include_slots=True) for r in pools[1:])
+            live = [r["live"] for r in full]
             m = {**m, "live": dict(m["live"])}
-            m["replicas"] = [{"gpu": r.gpu_index, "state": state["state"], "queued": state["queued"],
-                              "tok_s": state["tok_s"], "load": state["load"]}
-                             for r, state in zip(self.pools[svc], live)]
+            slot_rows, slot_series = [], []
+            m["replicas"] = []
+            for r, fm, state in zip(pools, full, live):
+                gpu = r.gpu_index
+                rows = [{**row, "gpu": gpu} for row in (fm.get("slots") or [])]
+                slot_rows.extend(rows)
+                slot_series.extend((fm.get("history") or {}).get("slot_tok_s") or [])
+                m["replicas"].append({"gpu": gpu, "state": state["state"], "queued": state["queued"],
+                                      "tok_s": state["tok_s"], "load": state["load"],
+                                      "slots": state["slots"], "slot_rows": rows,
+                                      "experts": _expert_summary(fm),
+                                      "decode": {k: (fm.get("gaps") or {}).get(k)
+                                                 for k in ("decode_tokens", "decode_busy_s", "engine_start")},
+                                      "best": fm.get("best")})
+            if include_slots:
+                m["slots"] = slot_rows
             states = ("generating", "reading", "loading", "idle", "asleep", "unloaded")
             lead = min(live, key=lambda r: states.index(r["state"]))
             m["live"].update(lead)
+            counts = [r["slots"] for r in live]
+            m["live"]["slots"] = {"total": sum(c["total"] for c in counts),
+                                  "active": sum(c["active"] for c in counts),
+                                  "queue_depth": sum(c["queue_depth"] for c in counts)}
             m["live"]["queued"] = sum(r["queued"] for r in live)
-            m["live"]["queue"] = [q for r in live for q in r["queue"]]
+            m["live"]["queue"] = [{**q, "gpu": r.gpu_index} for r, state in zip(pools, live) for q in state["queue"]]
             rates = [r["tok_s"] for r in live if r["tok_s"] is not None]
             m["live"]["tok_s"] = round(sum(rates), 1) if rates else None
+            hist = dict(m.get("history") or {})
+            if slot_series:
+                hist["slot_tok_s"] = slot_series
+            m["history"] = hist
         now = time.time()
         with self.cv:
             waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
