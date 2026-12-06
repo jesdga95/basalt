@@ -1723,7 +1723,7 @@ private:
             rows = rows == 0 ? big_.rows : std::min(rows, big_.rows);
             if (share_room_ok) {
                 size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < kMmqHeadroom + kSplitShareRoom)
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b < kMmqHeadroom + kSplitShareRoom)
                     share_room_ok = false;
             }
         }
@@ -1763,7 +1763,7 @@ private:
             // Never halve `want` (e.g. 32K -> 16K) just to fit optional split PeerShare staging: one 32K expert sweep
             // beats two 16K sweeps with PeerShare.
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
                 const uint64_t floor_b = tier ? tier->free_floor() : 0;
                 uint64_t room = (uint64_t) free_b > floor_b ? (uint64_t) free_b - floor_b : 0;
                 const int cur_dev = m_.card_device(card_);
@@ -1839,7 +1839,7 @@ private:
                     // MMQ allocates its stream-k buffers on its first launches: a chunk that left the card no room
                     // for them ended the engine
                     size_t free_b = 0, total_b = 0;
-                    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom) {
+                    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom) {
                         open_prompt_ring(total, t.r);
                         return true;
                     }
@@ -1857,7 +1857,7 @@ private:
                 // MMQ allocates its stream-k buffers on its first launches: a chunk that left the card no room for
                 // them ended the engine
                 size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom) {
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom) {
                     open_prompt_ring(total, R);
                     return true;
                 }
@@ -1988,7 +1988,7 @@ private:
     bool ring_open(int want_cap, bool allow_shrink) {
         const size_t past = expert_past();
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
         const uint64_t floor = kMmqHeadroom + (64ull << 20);
         if (stride_ == 0 || free_b <= floor + past) return false;
         int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
@@ -2001,7 +2001,7 @@ private:
         while (cap >= kRingMinExperts) {
             if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) == cudaSuccess) {
                 size_t after_free = 0;
-                if (cudaMemGetInfo(&after_free, &total_b) == cudaSuccess && after_free >= kMmqHeadroom) break;
+                if (basalt::core::gpu_mem_info(&after_free, &total_b) == cudaSuccess && after_free >= kMmqHeadroom) break;
                 cudaFree(ring_);   // MMQ still needs its own room beside the ring
                 ring_ = nullptr;
             } else {
