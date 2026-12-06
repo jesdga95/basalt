@@ -132,12 +132,13 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
     }
-    // The e-cores affinity confines the pool to the efficient cores, leaving the P-cores to the host.  A non-hybrid
-    // CPU has no efficient class, so there the workers stay with the OS.
-    if (affinity_ == PoolAffinity::ECores && topo_.is_hybrid) {
+    // The p-cores and e-cores affinities confine the pool to one class on a hybrid CPU: the workers stay on their
+    // class, and the host keeps a P-core.  A non-hybrid CPU has one class, so there the workers stay with the OS.
+    if (topo_.is_hybrid && (affinity_ == PoolAffinity::PCores || affinity_ == PoolAffinity::ECores)) {
+        const char* where = affinity_ == PoolAffinity::ECores ? "the efficient cores" : "the P-cores";
         for (int i = 0; i < n_; ++i) {
             if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], topo_.worker_cores))
-                basalt::log::warn("basalt", "expert pool: cannot pin worker %d to the efficient cores", i);
+                basalt::log::warn("basalt", "expert pool: cannot pin worker %d to %s", i, where);
         }
     }
 }
