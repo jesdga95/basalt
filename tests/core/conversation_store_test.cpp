@@ -1623,8 +1623,14 @@ int main() {
     {
         // live slack 0: the reply past the last turn end is stored whole, not cut back to the checkpoint
         const std::string d0 = dir + "-slack";
+        std::vector<int32_t> a(12000);
+        for (size_t i = 0; i < a.size(); ++i) a[i] = (int32_t) (i * 11 + 5);
+        const Src T = ConversationCheckpoint::kTurnEnd, P = ConversationCheckpoint::kPeriodic, R = ConversationCheckpoint::kRoot;
+        const SavedConversation sa = chat(a, {{1000, R}, {3000, P}, {4000, T}, {5000, P}, {6000, T}, {7000, T},
+                                              {8000, T}, {9000, T}, {9500, P}});
         ConversationStore st;
         st.set_row_cells(4);
+        std::string err;
         CHECK(st.open(d0, id, 1ull << 30, err));
         st.set_live_slack(0);
         CHECK(st.put(SavedConversation(sa), 1ull << 30));
