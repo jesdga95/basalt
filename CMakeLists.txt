@@ -2470,6 +2470,15 @@ add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
+  # --bench for us a call, --tiers for tile schedules through the same launcher
+  add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cu)
+  set_target_properties(fp8_a8_gemm_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+  target_link_libraries(fp8_a8_gemm_test PRIVATE fp8_tma ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
+  set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
                                src/kernels/cuda/window_gemm_nvfp4.cu)
