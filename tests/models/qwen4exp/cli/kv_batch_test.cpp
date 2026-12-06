@@ -17,7 +17,11 @@ int main() {
     check(!kv_has_batch_kernels("fp16", 1024), "a streamed fp16 takes turns");
     check(kv_has_batch_kernels("k8v5", 0), "k8v5 runs shared windows");
     check(kv_has_batch_kernels("k8v5", 1024), "a resident-budget k8v5 runs shared windows");
-    for (const char* kv : {"q4_0", "nvfp4", "k8v4"}) check(!kv_has_batch_kernels(kv, 0), "a format without segment attention takes turns");
+    check(kv_has_batch_kernels("q4_0", 0), "q4_0 runs shared windows (rotated keys, gated in the merge)");
+    check(kv_has_batch_kernels("q4_0", 1024), "a resident-budget q4_0 runs shared windows");
+    check(kv_has_batch_kernels("nvfp4", 0), "nvfp4 runs shared windows (rotated keys, gated in the merge)");
+    check(kv_has_batch_kernels("nvfp4", 1024), "a resident-budget nvfp4 runs shared windows");
+    check(!kv_has_batch_kernels("k8v4", 0), "k8v4 has no segment attention: it takes turns");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
