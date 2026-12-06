@@ -1747,6 +1747,15 @@ class OutputParser(CodeTracker):
         if not after:
             return None
         if after[0] == before:                    # the tag inside a pair of quotes
+            if before == "`":
+                # a fence opening right behind the tag is the answer starting a code block, not a quotation:
+                # "`30 2 * * 0 job`" + tag + "```" and "```" + tag + "```\n". While the run behind the tag is
+                # shorter than three and nothing else has arrived, it may still be a pair of quotes.
+                run = len(after) - len(after.lstrip("`"))
+                if run == len(after) and run < 3:
+                    return None
+                if run >= 3:
+                    return False
             return True
         # only a quote that opens a quotation quotes the tag; one that closes a sentence precedes the real end
         opens = context[-2:-1] in ("", "\n", *_QUOTE_OPENERS)
