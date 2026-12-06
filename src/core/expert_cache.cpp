@@ -314,7 +314,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // `cudaMalloc` failing is the easy case. The one that matters is a machine where the weights already own
     // most of VRAM: the cache then takes what is left and `slots()` would report the number ASKED FOR while
     // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
-    // and the two numbers are named in the refusal.
+    // and the two numbers are named in the refusal.  It is intentionally host-truth in budget mode (conservative):
+    // refusing an allocation the host free VRAM cannot cover never exceeds the budget, so this check stays on the
+    // host reading.
     size_t free_b = 0, total_b = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
         if ((uint64_t) free_b < want) {

@@ -101,6 +101,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     const OnDevice on_device(device_);
     const uint64_t want = backed_ + n;
     if (keep_free > 0) {
+        // intentionally host-truth in budget mode (conservative): a host-free refusal never exceeds the budget
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (!device_memory(-1, free_b, total_b, why)) {

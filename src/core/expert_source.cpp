@@ -628,9 +628,19 @@ bool FileExpertSource::plan_cache_complement(
             const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
             room = std::max(room_avail, ram_tier_room(phys_total, headroom_bytes, pin));
         }
+        // beside a RAM budget (--ram-budget-mib) the copy's room is also capped at the budget's remaining: the
+        // copy's pages are resident, so they spend the budget, and a copy that grows past it would trip the RAM
+        // guard the moment serving began.  An unreadable own usage leaves no room (fail-closed).
+        if (basalt::platform::ram_budget_on()) {
+            bool known = false;
+            const uint64_t left = basalt::platform::ram_budget(&known);
+            room = known ? std::min(room, left) : 0;
+        }
         budget_room = room;
         if (budget_bytes > room) {
-            if (what_fits || pin) {
+            if (what_fits || pin || basalt::platform::ram_budget_on()) {
+                // beside a RAM budget a complement over the room is clamped, never forced: the copy's pages spend
+                // the budget, and a forced copy past it would trip the RAM guard as soon as serving began
                 basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
                                      "minus %.0f GiB reserve and the page tracking)",
                              (double) room / 1073741824.0, (double) physical / 1073741824.0,
@@ -644,7 +654,7 @@ bool FileExpertSource::plan_cache_complement(
                              (double) physical / 1073741824.0, (double) headroom_bytes / 1073741824.0);
                 forced_budget = true;
             }
-        } else if (!pin && budget_bytes > room_avail && !what_fits) {
+        } else if (!pin && budget_bytes > room_avail && !what_fits && !basalt::platform::ram_budget_on()) {
             forced_budget = true;
         }
     }
@@ -723,7 +733,7 @@ bool FileExpertSource::plan_cache_complement(
             err = "FileExpertSource: cannot determine available RAM for the resident-memory safety check";
             return false;
         }
-        budget = std::min(ram_tier_room(physical, headroom_bytes, pin), lend_cap);
+        uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
         if (forced_budget) {
             // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now
             basalt::platform::HostMemory hm;
@@ -731,13 +741,21 @@ bool FileExpertSource::plan_cache_complement(
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
             const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
-            budget = std::max(budget, std::min(ram_tier_room(phys_total, headroom_bytes, pin), lend_cap));
-            if (bytes > budget) {
-                basalt::log::warn("basalt", "FileExpertSource: proceeding with forced resident complement %.2f GiB over "
-                                     "estimated total-room %.2f GiB",
-                             (double) bytes / 1073741824.0, (double) budget / 1073741824.0);
-                budget = bytes;
-            }
+            room = std::max(room, ram_tier_room(phys_total, headroom_bytes, pin));
+        }
+        // the RAM budget (--ram-budget-mib) caps the check the same way it capped the sizing above: the pinned copy
+        // spends the budget, and an unreadable own usage leaves no room (fail-closed)
+        if (basalt::platform::ram_budget_on()) {
+            bool known = false;
+            const uint64_t left = basalt::platform::ram_budget(&known);
+            room = known ? std::min(room, left) : 0;
+        }
+        budget = std::min(room, lend_cap);
+        if (forced_budget && bytes > budget) {
+            basalt::log::warn("basalt", "FileExpertSource: proceeding with forced resident complement %.2f GiB over "
+                                 "estimated total-room %.2f GiB",
+                         (double) bytes / 1073741824.0, (double) budget / 1073741824.0);
+            budget = bytes;
         }
         const uint64_t required_spares = budget_bytes == 0 ? spare_bytes : 0;
         if (bytes > budget || required_spares > budget - bytes) {
@@ -1183,7 +1201,21 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     count = 0;
     if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
     basalt::platform::HostMemory hm;
-    const uint64_t avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
+    // with a RAM budget the top-up's room is the budget's remaining (the copy spends the budget; the machine's
+    // free RAM beside it is not the constraint then), the reserve margin already sitting inside that reading;
+    // off it stays the host reading the copy is sized against (`pin` reads the pinnable figure, as everywhere).
+    // An unreadable own usage fills nothing (fail-closed).
+    uint64_t avail;
+    uint64_t reserve;
+    if (basalt::platform::ram_budget_on()) {
+        bool known = false;
+        avail = basalt::platform::ram_budget(&known);
+        if (!known) return 0;
+        reserve = 0;
+    } else {
+        avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
+        reserve = plan_reserve(basalt::platform::ram_reserve());
+    }
     if (avail == 0) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
@@ -1191,10 +1223,13 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += layer_blob_bytes_[(size_t) l];
-    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
     const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
-    const uint64_t room =
-        ram_tier_room(avail, reserve + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
+    // the budget's remaining is the room either way, so the pinned extra (the pinnable gap the pin has to spare)
+    // applies only off-budget
+    const uint64_t keep_b = basalt::platform::ram_budget_on()
+        ? keep
+        : (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep);
+    const uint64_t room = ram_tier_room(avail, reserve + keep_b, pin);
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -1744,14 +1779,27 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
             err = buf;
             return false;
         }
-        // the arena is locked resident: it must leave the reserve free, or the machine swaps
+        // the arena is locked resident: it must leave the reserve free, or the machine swaps.  The host-free disjunct
+        // stays in budget mode on purpose: the arena's pages commit as the load writes them, so real free pages matter
+        // beyond the engine's cap (refusing more is the fail-safe direction)
         bool known = false;
         const uint64_t budget = platform::ram_budget(&known);
-        if ((known && need > budget) || hm.pinnable < need) {
+        const bool over = known && need > budget;   // off mode: above the can-pin line; budget mode: above the
+                                                    // budget's remaining
+        if (over || hm.pinnable < need) {
+            // a budget-mode refusal on the budget names the budget's remaining, not just the host's pinnable RAM
+            // beside it; off mode keeps the host line as it reads it
             std::snprintf(buf, sizeof buf,
-                          "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use --resident-experts or "
-                          "--mmap-experts", (double) need / gib,
-                          (double) (known ? std::min(budget, hm.pinnable) : hm.pinnable) / gib);
+                          over && platform::ram_budget_on()
+                              ? "the experts need %.1f GiB of RAM but the RAM budget leaves only %.1f GiB (%.1f GiB "
+                                "can be pinned); raise --ram-budget-mib or use --resident-experts or --mmap-experts"
+                              : "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use --resident-experts or "
+                                "--mmap-experts",
+                          (double) need / gib,
+                          over && platform::ram_budget_on()
+                              ? (double) budget / gib
+                              : (double) (known ? std::min(budget, hm.pinnable) : hm.pinnable) / gib,
+                          (double) hm.pinnable / gib);
             err = buf;
             return false;
         }

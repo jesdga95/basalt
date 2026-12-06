@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
@@ -428,16 +429,22 @@ int sessions(Context& context) {
         static basalt::core::ModelGeometry draft_geometry;
         draft_geometry = basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g);
         // say before the load that the draft layer is short of VRAM and what leaves it room: the cache is sized
-        // before this, and a tight card can leave it nothing
+        // before this, and a tight card can leave it nothing.  The reading is the budget's remaining when budgeted
+        // (the same scale its refusals speak), the card's free VRAM off it.
         uint64_t mtp_load_u = 0;
         std::string perr;
-        size_t free_b = 0, total_b = 0;
+        bool known = false;
         if (basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), draft_geometry, mtp_load_u, perr) &&
-            mtp_load_u > 0 && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
-            (uint64_t) free_b < mtp_load_u)
-            basalt::log::warn("basalt generate", "the draft layer's load needs %lld MiB and %lld MiB is free on this "
-                                 "card; a smaller --expert-cache or a larger --vram-reserve-mib leaves it room",
-                         (long long) (mtp_load_u >> 20), (long long) (free_b >> 20));
+            mtp_load_u > 0) {
+            const uint64_t free_b = basalt::core::vram_room(&known);
+            if (known && free_b < mtp_load_u)
+                basalt::log::warn("basalt generate", "the draft layer's load needs %lld MiB and %s leaves %.1f GiB; "
+                                     "a smaller --expert-cache or a larger --%s leaves it room",
+                             (long long) (mtp_load_u >> 20),
+                             basalt::core::vram_budget_on() ? "the budget" : "this card",
+                             (double) free_b / 1073741824.0,
+                             basalt::core::vram_budget_on() ? "vram-budget-mib" : "vram-reserve-mib");
+        }
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
         if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) {

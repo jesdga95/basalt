@@ -1,4 +1,5 @@
 #include "basalt/core/conversation_memory.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -73,6 +74,16 @@ int main() {
               conversation_refusal(shortage) == "host free 8000 MiB < required 10588 MiB (need 6492 MiB + floor 4096 MiB)",
               "short of need plus floor names the free RAM and the required");
         check((bool) conversation_admission(true, 4096 * MiB, 10588 * MiB, 6492 * MiB, 4096 * MiB), "exactly enough admits");
+    }
+    {   // with the RAM budget on, "no telemetry" is the engine's own unreadable RSS, and the refusal says so
+        constexpr uint64_t MiB = 1ull << 20;
+        basalt::platform::set_ram_budget(1ull << 30);
+        const Admission unreadable = conversation_admission(true, 4096 * MiB, {}, 100 * MiB, 4096 * MiB);
+        check(unreadable.check == AdmitCheck::NoTelemetry &&
+                  conversation_refusal(unreadable) ==
+                      "the engine's own RAM usage is unreadable, so the RAM budget cannot be honoured",
+              "budget on: the unreadable-own refusal names the engine's own usage");
+        basalt::platform::set_ram_budget(0);   // restore off
     }
     {   // one episode per closed stretch of admission; the total survives it
         RefusalEpisodes e;

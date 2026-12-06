@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
@@ -81,7 +82,10 @@ void draft_head_hint(int64_t n_tokens, uint64_t bytes) {
     basalt::log::warn("basalt mtp", "the draft head over %lld tokens needs %.0f MiB of VRAM%s.",
                  (long long) n_tokens, (double) bytes / 1048576.0, free_s.c_str());
     basalt::log::info("basalt mtp", "hint: a smaller draft vocabulary (--draft-vocab when converting the model), "
-                         "a smaller --max-context, or closing what else uses the GPU leaves it room.");
+                         "a smaller --max-context, or %s leaves it room.",
+                         basalt::core::vram_budget_on()
+                             ? "raising --vram-budget-mib"
+                             : "closing what else uses the GPU");
 }
 }  // namespace
 

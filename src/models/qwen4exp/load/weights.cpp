@@ -33,10 +33,16 @@ int weights(Context& context) {
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
         if (known && expert_total_bytes > budget) {
+            // the figure the engine may still take is the budget's remaining in budget mode, the host's pinnable
+            // RAM off it
+            const uint64_t avail_shown = basalt::platform::ram_budget_on()
+                                             ? budget
+                                             : (o.resident_pin ? basalt::platform::pinnable_memory()
+                                                               : basalt::platform::available_memory());
             basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use "
                                  "--resident-experts or --mmap-experts",
                          (double) expert_total_bytes / 1073741824.0,
-                         (double) budget / 1073741824.0);
+                         (double) avail_shown / 1073741824.0);
             return 1;
         }
     }

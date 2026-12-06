@@ -464,7 +464,10 @@ class Router:
                 self.cv.notify_all()
 
     def vram(self, reserve_mib):
-        """POST /v1/vram: the reserve is the machine's, so a model loaded later applies it too."""
+        """POST /v1/vram: the reserve is the machine's, so a model loaded later applies it too.
+
+        With --vram-budget-mib on the engine it is instead the margin inside the engine's VRAM budget.
+        """
         active = self.shown()
         replicas = self.replicas_for(active)
         for svc in self.engines:

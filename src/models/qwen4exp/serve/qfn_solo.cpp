@@ -4,6 +4,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
@@ -34,10 +35,12 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         const int sets = ver.solo_set_count();
         bool fresh = sets < kSoloSets;
         if (fresh) {
-            size_t fb = 0, tb = 0;
-            basalt::core::gpu_mem_info(&fb, &tb);
+            // the budget's remaining when budgeted (an unreadable reading keeps the graphs cold), the card's free
+            // VRAM (host truth) otherwise; `graph_room` plans the same scale
+            bool known = false;
+            const uint64_t fb = basalt::core::vram_room(&known);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20 : ((int64_t) o.vram_reserve_mib << 20) + kSoloSpareBytes;
-            fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
+            fresh = known && (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
                 e = "no room for their graphs (" + std::to_string(fb >> 20) + " MiB of VRAM free, they take " +

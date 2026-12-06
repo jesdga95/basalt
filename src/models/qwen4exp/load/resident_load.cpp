@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -77,7 +78,15 @@ int resident_load(Context& context) {
                 basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
-            const uint64_t room_avail = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
+            const uint64_t room_avail = basalt::platform::ram_budget_on()
+                ? [&] {
+                      // beside a RAM budget the copy's room is the budget's remaining: the machine's free RAM beside
+                      // it is not the constraint then (fail-closed: an unreadable own usage leaves no room)
+                      bool known = false;
+                      const uint64_t left = basalt::platform::ram_budget(&known);
+                      return known ? left : 0;
+                  }()
+                : basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
             const uint64_t room_total = basalt::core::ram_tier_room(physical, resident_headroom, o.resident_pin);
             const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
             const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});

@@ -7,6 +7,7 @@
 // the tier places in groups of up to 8 rows beside the shared expert, routed_up). A row's result does not depend on the other
 // rows of its call: the dense products take 8 rows at most per launch with the single-row kernels' reduction order, the
 // attention kernels take a block per row, and the experts are run per row.
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -794,8 +795,8 @@ public:
         uint64_t avail[2] = {0, 0};
         for (int c = 0; c < 2; ++c) {
             set_card(c);
-            size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
+            // the primary card's reading is the budget's remaining when budgeted, the card's free VRAM otherwise
+            avail[c] += free_on_device(m_.card_device(c));
             if (tier_)
                 for (const auto& sc : tier_->slots_by_card()) avail[c] += (uint64_t) sc.bytes;
         }
@@ -1414,6 +1415,19 @@ public:
         }
         backed_ = std::max<int64_t>(positions, 0);
     }
+
+    // the free memory a prompt chunk needs: the buffers of a chunk of attention-step rows; the expert ring is optional
+    // (open_prompt falls back to per-layer staging when it does not fit)
+    static constexpr uint64_t kPromptFloorBuffers = 1ull << 30;
+    uint64_t prompt_floor_bytes() const { return kPromptFloorBuffers; }
+    // the room a card offers the run, read on that card (a const helper cannot set_card, which swaps run state); with a
+    // VRAM budget on, the primary card's reading is the budget's remaining, the other card's the host's free VRAM
+    static uint64_t free_on_device(int device) {
+        basalt::core::OnDevice on(device);
+        bool known = false;
+        return basalt::core::vram_room(&known);
+    }
+
     std::string kv_pool_line() const override {
         char line[200];
         const core::KvPool& p = m_.kv_pool(0).pool;
@@ -1428,12 +1442,9 @@ public:
         for (int c = 0; c < (split_ ? 2 : 1); ++c) {
             core::ExpertTier* t = tier_of(c);
             if (!t) continue;
-            int was = 0;
-            cudaGetDevice(&was);
-            cudaSetDevice(m_.card_device(c));
-            size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
-            cudaSetDevice(was);
+            // the primary card's reading is the budget's remaining when budgeted, the card's free VRAM otherwise
+            const uint64_t free_b = free_on_device(m_.card_device(c));
+            want += t->closed_wanted(free_b);
         }
         return want;
     }
@@ -2424,8 +2435,8 @@ private:
             cudaGetLastError();
             ring_ = nullptr;
             if (!allow_shrink) return false;
-            size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+            // the primary card's reading is the budget's remaining when budgeted, the card's free VRAM otherwise
+            const uint64_t free_b = free_on_device(m_.card_device(0));
             const uint64_t floor = (tier_ ? tier_->free_floor() : 0) + (64ull << 20);
             if (free_b <= floor + past || stride_ == 0) return false;
             int fit = (int) ((free_b - floor - past) / (2 * stride_));

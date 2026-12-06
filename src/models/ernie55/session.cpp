@@ -16,6 +16,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -1218,10 +1219,12 @@ public:
         int was = 0;
         cudaGetDevice(&was);
         cudaSetDevice(device);
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;
+        // the budget's remaining when budgeted (the covered card), this card's free VRAM (host truth) otherwise;
+        // an unreadable reading leaves nothing free, as the failed host-truth read did
+        bool known = false;
+        const uint64_t room = basalt::core::vram_room(&known);
         cudaSetDevice(was);
-        return free_b;
+        return (size_t) (known ? room : 0);
     }
 
     double card_dsa_cell_bytes(int c) const {
@@ -1722,9 +1725,14 @@ private:
             }
             rows = rows == 0 ? big_.rows : std::min(rows, big_.rows);
             if (share_room_ok) {
-                size_t free_b = 0, total_b = 0;
-                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b < kMmqHeadroom + kSplitShareRoom)
-                    share_room_ok = false;
+                // the budget's remaining when budgeted, the card's free VRAM (host truth) otherwise; an unreadable
+                // reading leaves no room for the share, as the failed host-truth read did
+                bool known = false;
+                const uint64_t free_b = [&] {
+                    const uint64_t room = basalt::core::vram_room(&known);
+                    return known ? room : 0;
+                }();
+                if (free_b < kMmqHeadroom + kSplitShareRoom) share_room_ok = false;
             }
         }
         prompt_rows_ = rows;
@@ -1762,10 +1770,16 @@ private:
             // card stays in partial lend at the largest width that fits instead of falling through to lend_all().
             // Never halve `want` (e.g. 32K -> 16K) just to fit optional split PeerShare staging: one 32K expert sweep
             // beats two 16K sweeps with PeerShare.
-            size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+            // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable
+            // reading skips the cap, as the failed host-truth read did
+            bool known = false;
+            const uint64_t free_b = [&] {
+                const uint64_t room = basalt::core::vram_room(&known);
+                return known ? room : 0;
+            }();
+            if (known) {
                 const uint64_t floor_b = tier ? tier->free_floor() : 0;
-                uint64_t room = (uint64_t) free_b > floor_b ? (uint64_t) free_b - floor_b : 0;
+                uint64_t room = free_b > floor_b ? free_b - floor_b : 0;
                 const int cur_dev = m_.card_device(card_);
                 if (tier)
                     for (const core::ExpertTier::CardSlots& cs : tier->slots_by_card())
@@ -1838,8 +1852,14 @@ private:
                 if (make_prompt_bufs(big_, t.r, pe)) {
                     // MMQ allocates its stream-k buffers on its first launches: a chunk that left the card no room
                     // for them ended the engine
-                    size_t free_b = 0, total_b = 0;
-                    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom) {
+                    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an
+                    // unreadable reading keeps the buffers out, as the failed host-truth read did
+                    bool known = false;
+                    const uint64_t free_b = [&] {
+                        const uint64_t room = basalt::core::vram_room(&known);
+                        return known ? room : 0;
+                    }();
+                    if (known && free_b >= kMmqHeadroom) {
                         open_prompt_ring(total, t.r);
                         return true;
                     }
@@ -1856,8 +1876,14 @@ private:
             if (make_prompt_bufs(big_, R, err)) {
                 // MMQ allocates its stream-k buffers on its first launches: a chunk that left the card no room for
                 // them ended the engine
-                size_t free_b = 0, total_b = 0;
-                if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kMmqHeadroom) {
+                // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable
+                // reading keeps the buffers out, as the failed host-truth read did
+                bool known = false;
+                const uint64_t free_b = [&] {
+                    const uint64_t room = basalt::core::vram_room(&known);
+                    return known ? room : 0;
+                }();
+                if (known && free_b >= kMmqHeadroom) {
                     open_prompt_ring(total, R);
                     return true;
                 }
@@ -1987,8 +2013,14 @@ private:
     // kRingMinExperts; false (and nothing allocated) when even that does not fit.
     bool ring_open(int want_cap, bool allow_shrink) {
         const size_t past = expert_past();
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+        // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable reading
+        // opens no ring, as the failed host-truth read did
+        bool known = false;
+        const uint64_t free_b = [&] {
+            const uint64_t room = basalt::core::vram_room(&known);
+            return known ? room : 0;
+        }();
+        if (!known) return false;
         const uint64_t floor = kMmqHeadroom + (64ull << 20);
         if (stride_ == 0 || free_b <= floor + past) return false;
         int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
@@ -2000,8 +2032,14 @@ private:
         }
         while (cap >= kRingMinExperts) {
             if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) == cudaSuccess) {
-                size_t after_free = 0;
-                if (basalt::core::gpu_mem_info(&after_free, &total_b) == cudaSuccess && after_free >= kMmqHeadroom) break;
+                // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable
+                // reading keeps shrinking, as the failed host-truth read did
+                bool known2 = false;
+                const uint64_t after_free = [&] {
+                    const uint64_t room = basalt::core::vram_room(&known2);
+                    return known2 ? room : 0;
+                }();
+                if (known2 && after_free >= kMmqHeadroom) break;
                 cudaFree(ring_);   // MMQ still needs its own room beside the ring
                 ring_ = nullptr;
             } else {

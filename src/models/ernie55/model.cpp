@@ -5,6 +5,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -240,8 +241,13 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     uint64_t room_total = 0;
     for (const model::GpuCards::Card& card : c.cards) {
         core::OnDevice here(card.device);
-        size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        // the budget's remaining when budgeted, the card's free VRAM (host truth) otherwise; an unreadable
+        // reading gives the card no room, as the failed host-truth read did
+        bool known = false;
+        const uint64_t r = [&] {
+            const uint64_t room = basalt::core::vram_room(&known);
+            return known ? room : 0;
+        }();
         split_room_.push_back(r);
         room_total += r;
     }
@@ -466,10 +472,16 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                                    2ull * (uint64_t) hca_ratio * (uint64_t) g.hca_head_dim * 4;
             }
             const uint64_t reserve = cache_bytes * n_sess + kGiB;   // + 1 GiB: the drafter's dense and scratch
-            size_t free_b = 0, total_b = 0;
+            uint64_t free_b = 0;
             {
                 core::OnDevice here(card_device(head_card()));
-                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;   // probe failed: no cache
+                // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable
+                // reading leaves the cache out (gpu_cache 0), as the failed host-truth read did
+                bool known = false;
+                free_b = [&] {
+                    const uint64_t room = basalt::core::vram_room(&known);
+                    return known ? room : 0;
+                }();
             }
             const uint64_t avail = free_b > reserve ? (uint64_t) free_b - reserve : 0;
             gpu_cache = avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;
@@ -499,11 +511,13 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                 int hca = 0, dsa = 0;
                 for (int l = 0; l < g.n_layers; ++l)
                     if (card_of(l) == c) (g.is_dsa(l) ? dsa : hca) += 1;
-                size_t free_b = 0, total_b = 0;
                 core::OnDevice here(card_device(c));
-                basalt::core::gpu_mem_info(&free_b, &total_b);
+                // the budget's remaining when budgeted, the card's free VRAM (host truth) otherwise; an unreadable
+                // reading gives the card no room, as the failed host-truth read did
+                bool known = false;
+                const uint64_t room = basalt::core::vram_room(&known);
                 const ctxp::Plan p = ctxp::plan_context(
-                    want, g.context_length, free_b / n_sessions, hca, dsa, hca_ratio,
+                    want, g.context_length, (size_t) (known ? room : 0) / n_sessions, hca, dsa, hca_ratio,
                     g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_, (int) n_sessions);
                 if (!p.error.empty())
                     return {model::Status::Error, "ernie55: card " + std::to_string(c) + ": " + p.error};
@@ -511,12 +525,14 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             }
             ctx_ = least;
         } else {
-            size_t free_b = 0, total_b = 0;
-            basalt::core::gpu_mem_info(&free_b, &total_b);
+            // the budget's remaining when budgeted, the card's free VRAM (host truth) otherwise; an unreadable
+            // reading gives the card no room, as the failed host-truth read did
+            bool known = false;
+            const uint64_t room = basalt::core::vram_room(&known);
             const int n_sessions = std::max(req.sessions, 1);
             const ctxp::Plan p = ctxp::plan_context(
                 req.max_context > 0 ? req.max_context : kDefaultContext, g.context_length,
-                free_b / (uint64_t) n_sessions, g.num_hca_layers(), g.num_dsa_layers(), hca_ratio,
+                (size_t) (known ? room : 0) / (uint64_t) n_sessions, g.num_hca_layers(), g.num_dsa_layers(), hca_ratio,
                 g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_, n_sessions);
             if (!p.error.empty()) return {model::Status::Error, "ernie55: " + p.error};
             ctx_ = p.context;

@@ -8,6 +8,7 @@
 
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
@@ -417,8 +418,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, (int) (kCardSpare / kMiB), 0);
     program::log_vram_reserve("basalt gemma4", reserve);
     const uint64_t asked = (uint64_t) reserve.mib * kMiB;
@@ -541,8 +541,7 @@ int Gemma4Model::window_rows() const {
 }
 
 uint64_t Gemma4Model::pool_room() const {
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     return free_b > pool_spare_ ? free_b - pool_spare_ : 0;
 }
 
@@ -552,8 +551,7 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
         prompt_->park();
         parked_ = true;
     }
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     if (free_b >= bytes + card_spare_) return true;
     refill();
     err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB beside the card's " +

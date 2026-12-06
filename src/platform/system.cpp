@@ -206,6 +206,14 @@ ProcessMemory process_memory() {
     return m;
 }
 
+uint64_t own_rss_bytes() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof pmc;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
+        return pmc.WorkingSetSize;
+    return 0;
+}
+
 int disk_rotational(const std::string&, std::string&) {
     return -1;   // sysfs names the queue on Linux; unknown means the caller does not warn
 }
@@ -275,6 +283,18 @@ ProcessMemory process_memory() {
     m.commit_mib = kb("/proc/self/status", "VmSwap:") >> 10;
     m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
     return m;
+}
+
+uint64_t own_rss_bytes() {
+    // statm's resident field, in pages: the readings that sample it every tick take the one line they need
+    // instead of status and meminfo
+    std::FILE* f = std::fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long long size = 0, resident = 0;
+    const int n = std::fscanf(f, "%llu %llu", &size, &resident);
+    std::fclose(f);
+    if (n != 2) return 0;
+    return (uint64_t) resident * (uint64_t) sysconf(_SC_PAGESIZE);
 }
 
 int disk_rotational(const std::string& path, std::string& dev) {

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -36,11 +37,9 @@ int64_t QfnEngine::kv_vram_room(int64_t live_free, int64_t reserve) const {
 }
 
 int64_t QfnEngine::read_kv_vram_room(int64_t reserve) const {
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess && repro_kv_budget_) {
-        (void) cudaGetLastError();
-        free_b = 0;
-    }
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable reading
+    // reads as 0 free (fail-closed), as the direct query's failure did
+    const uint64_t free_b = basalt::core::vram_room();
     return kv_vram_room((int64_t) free_b, reserve);
 }
 
@@ -509,11 +508,12 @@ int QfnEngine::resident_peers(const basalt::core::SessionState& self) {
 bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, const basalt::core::SessionState* self) {
     kv_short = false;
     if (kv_floor <= 0) return true;
-    size_t free_b = 0, total_b = 0;
-    // a failed query is an error, not a measurement of no room
-    if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
-        (void) cudaGetLastError();
-        e = std::string(what) + ": the free VRAM query failed (" + cudaGetErrorString(me) + ")";
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; a failed query is an
+    // error, not a measurement of no room
+    bool known = false;
+    const uint64_t free_b = basalt::core::vram_room(&known);
+    if (!known) {
+        e = basalt::core::vram_room_refusal(what ? what : "graph room");
         return false;
     }
     const int64_t reserve = (int64_t) o.vram_reserve_mib << 20;
@@ -554,12 +554,13 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
                       (double) add / 1048576.0, (long long) before, (long long) xcache.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (repro_kv_budget_) {
-        if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
+        size_t recheck_b = 0, total_b = 0;   // host truth: the recheck verifies what the card holds now
+        if (const cudaError_t me = basalt::core::gpu_mem_info(&recheck_b, &total_b); me != cudaSuccess) {
             (void) cudaGetLastError();
             e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
             return false;
         }
-        if (add > kv_vram_room((int64_t) free_b, reserve)) {
+        if (add > kv_vram_room((int64_t) recheck_b, reserve)) {
             e = std::string(what) + ": the cache cut did not leave enough VRAM above the reserve";
             kv_short = true;
             return false;

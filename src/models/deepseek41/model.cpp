@@ -1,7 +1,7 @@
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/device.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
@@ -361,10 +361,10 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
             for (int il = 0; il < g.n_layers; ++il)
                 if (card_of(il) == c && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
             core::OnDevice here(card_device(c));
-            uint64_t free_b = 0, total_b = 0;
-            std::string why;
-            if (!core::device_memory(-1, free_b, total_b, why)) {
-                err = "deepseek41: cannot query the free device memory: " + why;
+            bool vram_known = false;
+            const uint64_t free_b = core::vram_room(&vram_known);   // the primary card's budget remaining when budgeted
+            if (!vram_known) {
+                err = core::vram_room_refusal("deepseek41");
                 return false;
             }
             const ctxp::Plan p = ctxp::plan_context(requested, g.context_length, free_b, ratios, cache_format_);
@@ -378,10 +378,10 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
         ctx_ = least;
     } else {
         const std::vector<int> ratios = cache_ratios(g);
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = "deepseek41: cannot query the free device memory: " + why;
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);   // the primary card's budget remaining when budgeted
+        if (!vram_known) {
+            err = core::vram_room_refusal("deepseek41");
             return false;
         }
         const ctxp::Plan p = ctxp::plan_context(requested, g.context_length, free_b, ratios, cache_format_);
@@ -503,8 +503,9 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     uint64_t room_total = 0;
     for (const model::GpuCards::Card& card : c.cards) {
         core::OnDevice here(card.device);
-        size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        // the primary card's reading is the budget's remaining when budgeted, the card's own free VRAM (host truth)
+        // otherwise; 0 when the reading fails, as before
+        const uint64_t r = basalt::core::vram_room();
         split_room_.push_back(r);
         room_total += r;
     }
@@ -755,6 +756,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     // way to the caches as they grow
     const auto card_free = [&](int c, uint64_t& free_b) {
         core::OnDevice here(card_device(c));
+        if (c == 0) {
+            // the primary card's reading is the budget's remaining when budgeted, this card's free VRAM (host
+            // truth) otherwise; the peers keep device_memory's host-truth semantics and its worded fault
+            bool vram_known = false;
+            free_b = core::vram_room(&vram_known);
+            if (!vram_known) {
+                r = {model::Status::Error, core::vram_room_refusal("deepseek41")};
+                return false;
+            }
+            return true;
+        }
         uint64_t total_b = 0;
         std::string why;
         if (core::device_memory(-1, free_b, total_b, why)) return true;

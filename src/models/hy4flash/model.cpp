@@ -1,6 +1,7 @@
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
 // the routed experts to RAM.
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
 
@@ -271,8 +272,9 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     uint64_t room_total = 0;
     for (const model::GpuCards::Card& card : c.cards) {
         OnDevice here(card.device);
-        size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        // the primary card's reading is the budget's remaining when budgeted, the card's own free VRAM (host truth)
+        // otherwise; 0 when the reading fails, as before
+        const uint64_t r = basalt::core::vram_room();
         split_room_.push_back(r);
         room_total += r;
     }
@@ -524,8 +526,12 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 for (int l = 0; l < g.n_layers; ++l)
                     if (card_of(l) == c && !g.swa[(size_t) l]) ++sparse;
                 OnDevice here(card_device(c));
-                size_t free_b = 0, total_b = 0;
-                basalt::core::gpu_mem_info(&free_b, &total_b);
+                bool vram_known = false;
+                // the primary card's reading is the budget's remaining when budgeted, this card's free VRAM
+                // (host truth) otherwise
+                const uint64_t free_b = basalt::core::vram_room(&vram_known);
+                if (!vram_known)
+                    return {model::Status::Error, basalt::core::vram_room_refusal("hy4flash")};
                 const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
                 if (!p.error.empty())
                     return {model::Status::Error, "hy4flash: card " + std::to_string(c) + ": " + p.error};
@@ -533,8 +539,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             }
             ctx_ = least;
         } else {
-            size_t free_b = 0, total_b = 0;
-            basalt::core::gpu_mem_info(&free_b, &total_b);
+            bool vram_known = false;
+            const uint64_t free_b = basalt::core::vram_room(&vram_known);   // the primary card's budget remaining when budgeted
+            if (!vram_known)
+                return {model::Status::Error, basalt::core::vram_room_refusal("hy4flash")};
             int sparse = 0;
             for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
             const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, fp8_);
@@ -561,6 +569,17 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     // copies way to the caches as they grow (a session's own memory is reserved address space until it backs a position)
     const auto card_free = [&](int c, uint64_t& free_b) {
         OnDevice here(card_device(c));
+        if (c == 0) {
+            // the primary card's reading is the budget's remaining when budgeted, this card's free VRAM (host
+            // truth) otherwise; the peers keep the host-truth reading
+            bool known = false;
+            free_b = basalt::core::vram_room(&known);
+            if (!known) {
+                r = {model::Status::Error, basalt::core::vram_room_refusal("hy4flash")};
+                return false;
+            }
+            return true;
+        }
         size_t f = 0, t = 0;
         if (basalt::core::gpu_mem_info(&f, &t) != cudaSuccess) {
             r = {model::Status::Error, "hy4flash: cannot query the free device memory"};

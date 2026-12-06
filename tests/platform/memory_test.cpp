@@ -3,6 +3,7 @@
 #include "basalt/platform/memory.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -87,6 +88,98 @@ int ram_reserve_cases() {
         std::printf("ram guard %-62s -> %s%s\n", c.what, got ? "stop" : "run", got == c.low ? "" : "   <-- WRONG");
         fail |= got != c.low;
     }
+    return fail;
+}
+// The engine's own RAM cap (--ram-budget-mib): the pure budget_room, the flip of ram_budget()'s semantics, and the
+// guard's floor judged inside the budget
+int ram_budget_cases() {
+    using namespace basalt::platform;
+    int fail = 0;
+    auto check = [&](const char* what, uint64_t got, uint64_t want) {
+        const bool ok = got == want;
+        std::printf("ram budget %-62s %8llu%s\n", what, (unsigned long long) got, ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    };
+    const uint64_t G = (uint64_t) 1073741824;
+    // the pure helper: what a total-footprint cap leaves for a new allocation
+    check("the margin-0 room", budget_room(8 * G, 3 * G), (8 - 3) * G);
+    check("the RAM margin room", budget_room(8 * G, 3 * G, 2 * G), (8 - 3 - 2) * G);
+    check("own at the budget", budget_room(8 * G, 8 * G, 2 * G), 0);
+    check("own plus margin past the budget", budget_room(8 * G, 7 * G, 2 * G), 0);
+    check("own at zero", budget_room(8 * G, 0, 2 * G), (8 - 2) * G);
+
+    // the default is off
+    check("the default is off", ram_budget_bytes(), 0);
+    check("off: not budgeted", ram_budget_on() ? 1 : 0, 0);
+
+    set_ram_budget(8 * G);
+    check("the budget is set", ram_budget_bytes(), 8 * G);
+    check("on: budgeted", ram_budget_on() ? 1 : 0, 1);
+
+    // ram_budget() with the budget on: the budget minus this process's own, less the reserve; an unreadable own usage
+    // is fail-closed to 0 (not the off-mode UINT64_MAX).  The process's own RSS drifts between the room's internal
+    // reading and any later one, so the room is checked by the drift-independent invariant, not an exact number.
+    set_ram_reserve(2 * G);
+    bool known = false;
+    const uint64_t room = ram_budget(&known);
+    if (known) {
+        // the room plus the reserve never exceeds the budget (room = budget - own - reserve), independent of drift
+        const bool sane = room + 2 * G <= 8 * G;
+        const uint64_t own = (uint64_t) process_memory().rss_mib << 20;
+        std::printf("ram budget %-62s %8llu (own now %llu MiB)%s\n", "the budgeted room (room + reserve <= budget)",
+                    (unsigned long long) room, (unsigned long long) (own >> 20), sane ? "" : "   <-- WRONG");
+        fail |= !sane;
+    } else {
+        check("the budgeted room (no reading, fail-closed to 0)", room, 0);
+    }
+    set_ram_reserve(kDefaultRamReserveBytes);
+
+    // the guard's floor inside the budget: the guarded reading is the budget's remaining (one byte when exhausted, a 0
+    // reading meaning "no reading"), judged against the reserve by the unchanged ram_below_floor
+    check("exactly at the reserve is not below", ram_below_floor(2 * G, 2 * G) ? 1 : 0, 0);
+    check("the guard stops when the budget is exhausted", ram_below_floor(1, 2 * G) ? 1 : 0, 1);
+
+    set_ram_budget(0);
+    return fail;
+}
+// The guarded reading the RAM guard and the load watchdog sample (guarded_ram_room): the host free RAM off, the
+// budget's remaining when budgeted, and the 1-byte exhaustion sentinel when the budget is gone.
+int guarded_room_cases() {
+    using namespace basalt::platform;
+    int fail = 0;
+    auto check = [&](const char* what, uint64_t got, uint64_t want) {
+        const bool ok = got == want;
+        std::printf("guarded room %-60s %8llu%s\n", what, (unsigned long long) got, ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    };
+    // off: the host free-RAM reading (both read the host's free RAM; a little drift between the two reads is fine)
+    const uint64_t off_room = guarded_ram_room();
+    const uint64_t off_host = available_memory();
+    const bool off_ok = off_room >= off_host - (4ull << 20) && off_host >= off_room - (4ull << 20);
+    std::printf("guarded room %-60s %8llu vs %8llu%s\n", "off: the host free-RAM reading",
+                (unsigned long long) off_room, (unsigned long long) off_host, off_ok ? "" : "   <-- WRONG");
+    fail |= !off_ok;
+
+    // budget on, 1 byte: below any real process RSS, so exhausted, the 1-byte sentinel (never 0, which means "none");
+    // with an unreadable own RSS the reading is the budget minus 0, which is 1 too, so the expectation holds either way
+    const uint64_t own = (uint64_t) process_memory().rss_mib << 20;
+    set_ram_budget(1);
+    check("budget on, exhausted: exactly 1", guarded_ram_room(), 1);
+
+    // own_rss_bytes reads the process's own resident bytes: nonzero wherever the test runs
+    check("own_rss_bytes reads nonzero", own_rss_bytes() > 0 ? 1 : 0, 1);
+
+    // budget on, generous: the budget's remaining (own only rises during the test, so the room is bounded, not exact)
+    const uint64_t budget = own + (8ull << 30);
+    set_ram_budget(budget);
+    const uint64_t room = guarded_ram_room();
+    const uint64_t now = own_rss_bytes();   // byte-granular, the same reading the guarded room takes
+    const bool sane = now <= budget && room >= budget - now && room <= budget;
+    std::printf("guarded room %-60s %8llu (own now %llu MiB)%s\n", "budget on: the budget's remaining",
+                (unsigned long long) room, (unsigned long long) (now >> 20), sane ? "" : "   <-- WRONG");
+    fail |= !sane;
+
+    set_ram_budget(0);   // restore off
     return fail;
 }
 // The read-ahead seam on a real mapped file view. Whether the OS actually prefetched is not observable portably and
@@ -395,6 +488,30 @@ int exhausted_message_cases() {
     }
     return fail;
 }
+// The budget-on branch of ram_exhausted_message(): the exhausted reading is the budget's remaining (the 1-byte
+// sentinel when it is gone), and the fix is the budget itself: --resident-budget-gib is never offered
+int exhausted_message_budget_cases() {
+    using basalt::platform::ram_exhausted_message;
+    using basalt::platform::set_ram_budget;
+    int fail = 0;
+    auto check = [&](const char* what, bool ok) {
+        std::printf("ram message %-56s %s%s\n", what, ok ? "ok" : "", ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+    };
+    const uint64_t margin = gib(4.0);
+    set_ram_budget(gib(8.0));   // budget on; restored below
+    const std::string exhausted = ram_exhausted_message(1, true, gib(60.0), margin);   // the 1-byte exhaustion sentinel
+    const std::string some_left = ram_exhausted_message(512ull << 20, false, 0, margin);
+    set_ram_budget(0);   // restore off
+    check("exhausted names the budget's remaining (0 MiB)", exhausted.find("0 MiB left in the RAM budget") != std::string::npos);
+    check("exhausted says raise --ram-budget-mib", exhausted.find("raise --ram-budget-mib") != std::string::npos);
+    check("exhausted does not offer --resident-budget-gib", exhausted.find("--resident-budget-gib") == std::string::npos);
+    check("exhausted does not offer --mmap-experts", exhausted.find("--mmap-experts") == std::string::npos);
+    check("room left names the MiB (512)", some_left.find("512 MiB left in the RAM budget") != std::string::npos);
+    check("room left says raise --ram-budget-mib", some_left.find("raise --ram-budget-mib") != std::string::npos);
+    check("room left does not offer --resident-budget-gib", some_left.find("--resident-budget-gib") == std::string::npos);
+    return fail;
+}
 // Without a stall reading: samples every 100 ms through BelowFloorClock into ram_level
 int ram_level_sustained_cases() {
     using namespace basalt::platform;
@@ -606,6 +723,17 @@ int stop_message_cases() {
                              m_hard.find("RAM critical (400 MiB free < 512 MiB hard floor)") != std::string::npos;
         std::printf("ram stop --ram-reserve-mib 1024 messages                    -> %s\n", msgs_ok ? "ok" : "   <-- WRONG");
         fail |= !msgs_ok;
+    }
+    // with a RAM budget set, the "engine grew" stop names --ram-budget-mib (not --resident-budget-gib)
+    {
+        set_ram_budget(gib(8.0));
+        const std::string m = ram_stop_message(gib(3139.0 / 1024), floor, hard, none, gib(0.5), gib(1.5));
+        const bool names_budget_flag = m.find("raise --ram-budget-mib") != std::string::npos;
+        const bool names_old_flag = m.find("--resident-budget-gib") != std::string::npos;
+        const bool ok = names_budget_flag && !names_old_flag;
+        std::printf("ram stop (budget on, engine grew)                          -> %s%s\n", m.c_str(), ok ? "" : "   <-- WRONG");
+        fail |= !ok;
+        set_ram_budget(0);   // restore
     }
     return fail;
 }
@@ -943,9 +1071,10 @@ int collapse_cases() {
 }  // namespace
 
 int main() {
-    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
-                    guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
-                    admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
+    int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | ram_budget_cases() | guarded_room_cases() |
+                    read_ahead_cases() | drop_view_cases() | guard_reclaim_cases() | reclaim_due_cases() |
+                    exhausted_message_cases() | exhausted_message_budget_cases() | ram_level_cases() | admit_wait_cases() | guard_pause_cases() |
+                    stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)
                     memlock_limit_cases() |
 #endif

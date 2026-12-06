@@ -2,6 +2,7 @@
 // pack into the shared dense stack and hands out its sessions.
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "models/qwen35/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
@@ -131,9 +132,8 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
     const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
     model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) devices.size());
     for (size_t i = 0; i < devices.size(); ++i) {
-        size_t free_b = 0, total = 0;
         const core::OnDevice on(devices[i]);
-        basalt::core::gpu_mem_info(&free_b, &total);
+        const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining on the main card when budgeted
         const uint64_t keep = i == 0 ? reserve : kMargin;
         s.room.push_back(free_b > keep ? free_b - keep : 0);
     }
@@ -368,8 +368,7 @@ private:
                 return false;
             d.present = true;
         }
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
         basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in page-locked RAM; "
                           "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) tensor_payload_bytes(*te) / 1073741824.0,
                           (double) free_b / 1073741824.0);

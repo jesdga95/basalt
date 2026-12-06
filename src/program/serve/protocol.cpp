@@ -1,5 +1,5 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
-#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/protocol.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
@@ -448,11 +448,13 @@ int Runtime::init_protocol() {
     {
         // what is left once everything is allocated: a GPU filled to the brim may not fail but page, and a page-in
         // while the verify graph spins on a host flag stalls the request for good
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const uint64_t free_b = basalt::core::vram_room();   // the budget's headroom when budgeted, 0 when unreadable
         const int64_t free_mib = (int64_t) (free_b >> 20);
         if (free_mib >= vram_floor_mib()) {
             basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
+        } else if (basalt::core::vram_budget_on()) {
+            basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; the engine's VRAM budget is almost "
+                                 "used up, raise --vram-budget-mib or --vram-reserve-mib", (long long) free_mib);
         } else {
             basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
                                  "programs that use the GPU", (long long) free_mib);

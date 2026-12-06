@@ -214,13 +214,22 @@ int resident_plan(Context& context) {
         const auto topo = basalt::platform::detect_cpu_topology(true, basalt::platform::CpuAffinity::All);
         bp::AutoInputs in;
         in.ram_total = basalt::platform::total_physical_memory();
-        // the RAM copy is sized from the total RAM (a container's cap lowers it), not the free reading: the page
-        // cache the load drops is not free RAM.  A pinned copy is sized from what may be pinned instead.
-        uint64_t base_ram = o.resident_pin ? basalt::platform::pinnable_memory() : in.ram_total;
-        if (base_ram == 0) base_ram = basalt::platform::available_memory();
-        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm))
-            if (hm.cgroup_limit < base_ram) base_ram = hm.cgroup_limit;
-        in.ram_available = base_ram > 0 ? base_ram : basalt::platform::available_memory();
+        // beside a RAM budget (--ram-budget-mib) the copy's room is the budget's remaining: its pages are resident,
+        // so they spend the budget, and the machine's free RAM beside the budget is not the constraint then
+        // (fail-closed: an unreadable own usage plans the safe mode)
+        if (basalt::platform::ram_budget_on()) {
+            bool known = false;
+            in.ram_available = basalt::platform::ram_budget(&known);
+            if (!known) in.ram_available = 0;
+        } else {
+            // the RAM copy is sized from the total RAM (a container's cap lowers it), not the free reading: the page
+            // cache the load drops is not free RAM.  A pinned copy is sized from what may be pinned instead.
+            uint64_t base_ram = o.resident_pin ? basalt::platform::pinnable_memory() : in.ram_total;
+            if (base_ram == 0) base_ram = basalt::platform::available_memory();
+            if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm))
+                if (hm.cgroup_limit < base_ram) base_ram = hm.cgroup_limit;
+            in.ram_available = base_ram > 0 ? base_ram : basalt::platform::available_memory();
+        }
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();
@@ -243,9 +252,13 @@ int resident_plan(Context& context) {
         // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits
         in.extra_full = lent_bytes + spares_full;
         in.extra_peer_excl = lent_bytes + spares_excl;
+        // the RAM the copy leaves free: the reserve (beside a RAM budget a margin already inside `ram_available`,
+        // the budget's remaining) and the driver's tracking of the pages the copy pins
         in.floor_bytes = in.ram_available - basalt::core::ram_tier_room(
             in.ram_available,
-            std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())) +
+            (basalt::platform::ram_budget_on()
+                 ? 0
+                 : std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve()))) +
                 basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()),
             o.resident_pin);
         bp::AutoGiven& gv = in.given;

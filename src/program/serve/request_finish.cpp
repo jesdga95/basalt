@@ -101,8 +101,11 @@ Flow Request::complete() {
         const uint64_t rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
         const uint64_t own = rss > runtime_.ready_rss ? rss - runtime_.ready_rss : 0;
         const uint64_t drop = runtime_.ready_avail > avail ? runtime_.ready_avail - avail : 0;
+        // with the RAM budget on the drop can only be the engine's own growth (the budget's remaining shrinks with it),
+        // so "the others" is never blamed: the message names the budget
+        const uint64_t others = basalt::platform::ram_budget_on() ? 0 : (drop > own ? drop - own : 0);
         const std::string msg = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
-                                                                   stalls, drop > own ? drop - own : 0, own);
+                                                                   stalls, others, own);
         basalt::log::error("basalt", "%s", msg.c_str());
         std::printf("ERR %s\n", msg.c_str());
     }

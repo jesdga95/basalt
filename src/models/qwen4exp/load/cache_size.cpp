@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -67,9 +68,10 @@ int cache_size(Context& context) {
     int64_t peer_room_bytes = 0;   // what the peer's expert tier may hold
     if (o.peer_device >= 1) {
         int d0 = 0, count = 0;
-        size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
+        size_t f1 = 0, t1 = 0;
         cudaGetDevice(&d0);
-        basalt::core::gpu_mem_info(&f0, &t0);
+        // the primary card's reading is the budget's remaining when budgeted; the peer's stays host-truth
+        const uint64_t f0 = basalt::core::vram_room();
         if (cudaGetDeviceCount(&count) == cudaSuccess && o.peer_device < count && cudaSetDevice(o.peer_device) == cudaSuccess) {
             basalt::core::gpu_mem_info(&f1, &t1);
             (void) cudaSetDevice(d0);
@@ -109,8 +111,8 @@ int cache_size(Context& context) {
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        // the primary card's reading is the budget's remaining when budgeted
+        const uint64_t free_b = basalt::core::vram_room();
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
@@ -308,14 +310,19 @@ int cache_size(Context& context) {
                     ? ", a smaller --vram-reserve-mib (" + std::to_string(o.vram_reserve_mib) + " now; " +
                           std::to_string(kSmallReserveMib) + " is enough on a small card)"
                     : std::string();
+            // the tip matches the constraint: beside a VRAM budget the room is the budget's remaining, which
+            // closing other programs cannot grow - the budget itself is what raises it
+            const std::string room_tip = basalt::core::vram_budget_on()
+                ? ", or raise --vram-budget-mib"
+                : ", or close other programs that use the GPU";
             basalt::log::error("basalt generate", "no VRAM is left for the expert cache: it needs at least %lld slots "
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
                                  "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
                                  "--kv q4_0, a smaller draft vocabulary (the draft head takes "
-                                 "%lld MiB now)%s, images on the CPU, or close other programs that use the GPU%s",
+                                 "%lld MiB now)%s, images on the CPU%s%s",
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (draft_bind >> 20),
-                         reserve_tip.c_str(),
+                         reserve_tip.c_str(), room_tip.c_str(),
                          slot_kv_cuda0 == 0 ? "" : (", or a lower --max-running (the slot sessions take " +
                                                     std::to_string(slot_kv_cuda0 >> 20) + " MiB)").c_str());
         }
@@ -323,8 +330,7 @@ int cache_size(Context& context) {
         // an explicit cache size leaves room for the prompt path's buffers and the reserve, or the first prompt
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const uint64_t free_b = basalt::core::vram_room();
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
@@ -341,8 +347,7 @@ int cache_size(Context& context) {
     // IQ3_XXS experts than slots of the largest blob would.
     std::vector<int64_t> sized_slots;
     if (o.expert_cache > 0 && !profile.empty()) {
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const uint64_t free_b = basalt::core::vram_room();
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * cache_slot_bytes;   // what the uniform sizing granted
         const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
@@ -434,14 +439,12 @@ int cache_size(Context& context) {
             if (!auto_cache || attempt - failed >= 6) break;
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
             cudaDeviceSynchronize();
-            size_t free_b = 0, total_b = 0;
-            basalt::core::gpu_mem_info(&free_b, &total_b);
+            uint64_t free_b = basalt::core::vram_room();
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
             // Give free-memory accounting time to settle before giving back resident expert slots.
             for (int settle = 0; settle < 3 && (int64_t) free_b < want - (64ll << 20); ++settle) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                size_t fb2 = 0, tb2 = 0;
-                basalt::core::gpu_mem_info(&fb2, &tb2);
+                const uint64_t fb2 = basalt::core::vram_room();   // the same scale the sizing read (budget-aware)
                 if (fb2 > free_b) free_b = fb2;
                 else if (settle > 0) break;
             }

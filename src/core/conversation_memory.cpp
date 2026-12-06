@@ -30,6 +30,15 @@ std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
 }
 
 std::optional<uint64_t> conversation_available_memory() {
+    if (basalt::platform::ram_budget_on()) {
+        // with the RAM budget on, what the parking admission compares against is the budget's remaining, read the
+        // way every other budget site reads it (the own growth and the engine-wide reserve out): the parking's own
+        // min-free-mib floor is a margin beside it, not a replacement for it
+        bool known = false;
+        const uint64_t room = basalt::platform::ram_budget(&known);
+        if (!known) return {};   // the own usage is unreadable: admission fails closed
+        return room;
+    }
     basalt::platform::HostMemory m;
     if (basalt::platform::host_available_memory(m)) return m.available;
     const std::string path = basalt::platform::meminfo_path();
@@ -60,7 +69,11 @@ std::string conversation_refusal(const Admission& a) {
     const auto mib = [](uint64_t b) { return std::to_string(b >> 20); };
     switch (a.check) {
     case AdmitCheck::NoTelemetry:
-        return "host RAM telemetry unavailable";
+        // with the RAM budget on, `available` is the budget's remainder, which is unknown when the engine's own RSS
+        // is unreadable - not when the host's telemetry failed
+        return basalt::platform::ram_budget_on()
+            ? "the engine's own RAM usage is unreadable, so the RAM budget cannot be honoured"
+            : "host RAM telemetry unavailable";
     case AdmitCheck::BelowGuard:
         return "host free " + mib(a.available) + " MiB is below the RAM guard's " + mib(a.guard_floor) + " MiB floor";
     case AdmitCheck::Short:

@@ -2,6 +2,7 @@
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "models/inkling2/caches.hpp"
@@ -530,8 +531,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
             for (int c = 0; c < 2; ++c) {
                 cudaSetDevice(card_device(c));
-                size_t fb = 0, tb = 0;
-                basalt::core::gpu_mem_info(&fb, &tb);
+                const uint64_t fb = basalt::core::vram_room();   // the budget's remaining on the primary card when budgeted
                 if (model::Result r = size_pool(c, fb); !r.ok()) {
                     cudaSetDevice(device_);
                     return r;
@@ -543,9 +543,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // the experts: all on the card when they fit beside the slots' own buffers and the least pool; else the least routed
         // go to RAM, just enough (spill.hpp). --expert-cache N keeps at most N on the card (a diagnostic).
         {
-            size_t free_b = 0, total_b = 0;
-            if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+            bool read_ok = false;
+            uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted, host-truth otherwise
+            if (!read_ok)
+                return fail(basalt::core::vram_room_refusal("inkling2"));
             std::vector<uint64_t> stride;
             for (const LayerWeights& w : layers_) stride.push_back(w.expert_stride);
             const bool vmm = core::vmm::supported();
@@ -653,16 +654,20 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 compute_prefill_arena_();
                 if (!adaptive) {
                     if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
-                    if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                        return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+                    bool read_ok = false;
+                    free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+                    if (!read_ok)
+                        return fail(basalt::core::vram_room_refusal("inkling2"));
                     if (model::Result r = size_pool(0, free_b); !r.ok()) return r;
                     break;
                 }
                 core::LoadPlan expert_reads;
                 const int expert_file = expert_reads.file_fd(fd_);
                 if (model::Result r = load_experts(expert_reads, expert_file, experts); !r.ok()) return r;
-                if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                    return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+                read_ok = false;
+                free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+                if (!read_ok)
+                    return fail(basalt::core::vram_room_refusal("inkling2"));
                 const model::Result budget = size_pool(0, free_b);
                 if (budget.ok()) {
                     reads.append(expert_reads);
@@ -677,8 +682,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 expert_reads = {};
                 if (model::Result r = discard_start_experts(first_buffer); !r.ok()) return r;
                 experts = 0;
-                if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                    return fail(std::string("cannot read the card's memory after cleanup: ") + cudaGetErrorString(e));
+                read_ok = false;
+                free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+                if (!read_ok)
+                    return fail(basalt::core::vram_room_refusal("inkling2"));
                 short_b = std::max(short_b, short_now());
                 if (rank.empty() && !req.expert_profile.empty()) {
                     uint64_t pb = 0;
@@ -986,8 +993,7 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
                kCardSpare + shared_bytes(g, false, false, n_sess) + slot_rest * n_sess};
     for (const model::GpuCards::Card& card : c.cards) {
         cudaSetDevice(card.device);
-        size_t free_b = 0, total_b = 0;
-        s.room.push_back(basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0);
+        s.room.push_back(basalt::core::vram_room());   // 0 when the reading is unreadable, as before
     }
     cudaSetDevice(device_);
     return s;
@@ -1298,8 +1304,9 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     // that leaves less than the flag asks is refused rather than served at a smaller reserve, so a --vram-reserve-mib
     // that cannot be met is never silently served
     if (spare_) {
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
+        bool read_ok = false;
+        const uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+        if (read_ok && free_b < spare_) {
             return {model::Status::Error,
                     "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) + " MiB cannot be met after loading: only " +
                         std::to_string(free_b / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};
@@ -1369,8 +1376,9 @@ model::Result InklingModel::settle_start() {
         start_settled_ = true;
         return {};
     }
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {   // the count stays as it was
+    bool read_ok = false;
+    uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+    if (!read_ok) {   // the count stays as it was
         (void) cudaGetLastError();
         return {model::Status::Error, "inkling2: the card's free memory could not be read after the server took its buffers"};
     }
@@ -1395,8 +1403,7 @@ model::Result InklingModel::settle_start() {
 }
 
 void InklingModel::sync_room() {
-    size_t free_b = 0, total_b = 0;
-    room_ = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (int64_t) free_b : 0;
+    room_ = (int64_t) basalt::core::vram_room();   // 0 when the reading is unreadable
 }
 
 std::vector<size_t> InklingModel::copy_candidates() const {
@@ -1983,8 +1990,8 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     if (lend_keep_ == 0) lend_keep_ = std::max<uint64_t>(room0, 1);
     const uint64_t clamp = image_lend_clamp(spare_ != 0, elastic_keep());
     const uint64_t want = bytes + image_lend_keep(held_free(clamp), room0, clamp);
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise
+    uint64_t free_b = basalt::core::vram_room();
     if (has_spill_ && room0 < want && promoted() > 0) {
         const int64_t before = promoted();
         const int64_t before_total = card_copies();
@@ -1997,7 +2004,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
             err = "the expert copies could not go back to RAM for the image encoder";
             return false;
         }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = basalt::core::vram_room();
     }
     for (size_t i = ranges_.size(); i-- > 0 && free_b < want;) {
         Range& r = ranges_[i];
@@ -2013,7 +2020,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
         }
         r.handle = 0;
         lent_ranges_.push_back({i, std::move(keep)});
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = basalt::core::vram_room();
     }
     lend_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (free_b >= want) return true;

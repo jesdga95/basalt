@@ -248,6 +248,40 @@ says where the dumps go, and `--trace-gap-ms` lets a long decode gap dump it on 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
 - `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
+- `--vram-budget-mib N` caps the VRAM the engine itself holds on the primary card: the plans (the expert cache, the KV pool,
+  the session slots) spend the budget minus what the engine already holds, beside whatever VRAM other programs use, so other
+  programs on the card no longer shrink the engine's plans. `--vram-reserve-mib` stays a margin beside what the plans
+  allocate, now inside the budget; the budget never raises the reserve. Peer cards are not budgeted: they keep
+  `--peer-reserve-mib` against their own card's free VRAM. A budget above the card's total VRAM is refused, naming both
+  numbers. With the budget on, host-free VRAM may legitimately drop below the driver-paging floor: the budget's own cap
+  replaces the floor's purpose, and the driver's page reclaim remains the last line.
+- `own_vram()` is a baseline diff: the engine's own VRAM usage is the primary card's free VRAM at startup minus what is
+  free now, so VRAM other programs take from the free pool after startup is credited to the engine's own usage, and the
+  engine's room (the budget minus it) shrinks without the engine allocating a byte; VRAM they release afterwards reads as
+  the engine using less, the diff flooring at zero.
+- The `--vram-budget-mib` is per process, not per card: several engines on one card each hold the full budget, nothing is
+  shared or accounted between them.
+- `--ram-budget-mib N` caps the RAM the engine itself holds on this machine: the plans (the RAM expert tiers, the resident
+  copy, the conversation parking) spend the budget minus what the engine already holds, with `--ram-reserve-mib` a margin
+  inside it. The machine's free RAM beside the budget is not the constraint then: host RAM can run low by design, and the
+  kernel's OOM killer remains the last line of defense. A budget above the machine's effective RAM (the container's limit
+  when set) is refused at start, naming both numbers. Not to be confused with `--resident-budget-gib` (GiB, the experts'
+  RAM copy only): `--ram-budget-mib` is in MiB and covers the whole engine. The two compose: beside a RAM budget the
+  resident copy is also capped at the budget's remaining (its pages are resident, so they spend the budget), and an
+  engine at its budget trips the RAM guard even when the machine still has free RAM.
+- While serving, `--ram-budget-mib` puts the load watchdog's 1 GiB floor on the budget's remaining instead of the
+  machine's free RAM: an engine that grows to its budget stops mid-load with `raise --ram-budget-mib` even when the
+  machine still has free RAM, because the budget is the cap.
+- Sitting at the budget's cap is not "free RAM" for the RAM guard: its reading is the budget's remaining, so an engine
+  at its planned maximum (own usage at `budget - reserve`) reads its floor exactly, and ordinary growth past it trips
+  the guard's `RAM low` stops and the conversation parking's refusals even when the machine still has free RAM.  The
+  reading only comes back when the engine releases its own RAM -- that is the cap working, not a leak.
+- With either budget on, unreadable own-usage telemetry refuses the start instead of falling back to the host's free
+  memory: a budget that cannot be measured cannot be honoured.
+- `VRAM <mib>` while serving means "leave N MiB inside the engine's budget" when `--vram-budget-mib` is on and "leave N MiB
+  free on the card" otherwise. The server's `min_free_vram_mib` load admission stays host-based either way: beside a budget
+  it is a second net, refusing a load until the host's free VRAM clears it. The `--model-cache-mib` parking floor stays
+  derived from `--ram-reserve-mib` too.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
   the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy and top-up also leave 2 GiB beside the reserve

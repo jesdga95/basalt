@@ -62,6 +62,10 @@ struct ProcessMemory {
 };
 ProcessMemory process_memory();
 
+/// This process's own resident bytes (0 where the OS gives no reading). The budget's remaining readings sample it
+/// every tick, so it reads only the one line they need, not the full ProcessMemory reading.
+uint64_t own_rss_bytes();
+
 /// Whether the file at `path` is on a rotational disk (1), not (0) or unknown (-1); `dev` names the disk when known.
 int disk_rotational(const std::string& path, std::string& dev);
 

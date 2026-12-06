@@ -179,8 +179,14 @@ void Runtime::start_guard() {
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
     disk_floor = guard_floor + (1ull << 30);
     // what a stop's error compares against, to tell the engine's own growth from other programs'
-    ready_avail = basalt::platform::available_memory();
     ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
+    if (basalt::platform::ram_budget_on()) {
+        // with the RAM budget on this is the budget's remaining at READY (the guard watches the same number), so "the
+        // others" can never be blamed: the budget's remaining can only shrink with the engine's own growth
+        ready_avail = basalt::platform::budget_room(basalt::platform::ram_budget_bytes(), ready_rss);
+    } else {
+        ready_avail = basalt::platform::available_memory();
+    }
     shed_drop = 0;
 }
 

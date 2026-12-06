@@ -1,6 +1,8 @@
-#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+
+#include <cuda_runtime_api.h>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -43,10 +45,11 @@ int layer_plan(Context& context) {
     const int64_t kHeadMib = 600;        // the head, on the last stage
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
-        size_t fb = 0, tb = 0;
-        if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess)
+        bool read_ok = false;
+        const uint64_t fb = basalt::core::vram_room(&read_ok);   // the primary card's budget remaining when budgeted
+        if (!read_ok)
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
-                         cudaGetErrorString(e));
+                             cudaGetErrorString(cudaGetLastError()));
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_want ? kPairMibLater : 0) : 0) +
                                  extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);

@@ -89,12 +89,25 @@ int cache_fill(Context& context) {
             cache_bytes_now = std::min(cache_bytes_now, expert_total_bytes);
             const uint64_t vram = cuda0_fixed_bytes + cache_bytes_now;
             uint64_t outside = expert_total_bytes - cache_bytes_now;   // the experts no cache on the primary holds
-            uint64_t ram = basalt::core::ram_tier_room(
-                o.resident_pin ? std::min(*free_ram, basalt::platform::pinnable_memory()) : *free_ram,
-                std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())), o.resident_pin);
+            // the RAM copy's room, read the way its own sizing reads it (resident_load, the auto plan): beside a RAM
+            // budget `free_ram` is the budget's remaining - the reserve is a margin already inside that reading and
+            // the machine's free RAM beside the budget is not the constraint, so neither applies again; only the
+            // driver's tracking of the pages the copy pins does
+            uint64_t ram;
+            if (basalt::platform::ram_budget_on()) {
+                ram = basalt::core::ram_tier_room(*free_ram, basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()),
+                                                  o.resident_pin);
+            } else {
+                ram = basalt::core::ram_tier_room(
+                    o.resident_pin ? std::min(*free_ram, basalt::platform::pinnable_memory()) : *free_ram,
+                    std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())),
+                    o.resident_pin);
+            }
             if (o.resident_cpu_experts && (o.resident_budget > 0 || o.resident_soft)) {
-                const uint64_t margin = 256ull << 20;
-                ram = ram > margin ? ram - margin : 0;
+                if (!basalt::platform::ram_budget_on()) {   // the budget's remaining keeps its margin inside itself
+                    const uint64_t margin = 256ull << 20;
+                    ram = ram > margin ? ram - margin : 0;
+                }
                 if (o.resident_budget > 0) ram = std::min(ram, o.resident_budget);
             }
             // the peer tier holds experts too: what its card has free beyond its buffers and the reserve it leaves

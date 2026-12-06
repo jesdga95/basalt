@@ -548,8 +548,10 @@ class Service:
     def vram(self, reserve_mib: int | None) -> dict:
         """POST /v1/vram: keep `reserve_mib` of VRAM free (None: the starting reserve). Applied now when no request
         runs; otherwise queued ({"status": "pending"}), replacing an earlier queued one, and applied when the running
-        requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. Needs
-        --vram-elastic; an unloaded engine applies it on load."""
+        requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. The qwen4exp
+        engine needs --vram-elastic for it (the command then means the margin inside --vram-budget-mib when that
+        flag is on); the session models (ernie55, hy4flash, deepseek41, inkling2) resize without it. An unloaded
+        engine applies it on load."""
         if not hasattr(self.engine, "vram"):
             raise ValueError("this engine cannot resize its VRAM use")
         mine = {"reserve_mib": reserve_mib}

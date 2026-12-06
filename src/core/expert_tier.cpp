@@ -12,6 +12,7 @@
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include <cstdio>
 #include <optional>
 
@@ -106,10 +107,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             fetch_scratch_cap_ = 0;
         }
     }
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining on the primary card when budgeted,
+                                                     // this card's free VRAM (host-truth) otherwise
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     one_each_ = one_each;
@@ -145,9 +147,23 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // The prompt and image buffers first, so the free memory the tier reads already lacks them. The ring of file reads
     // comes only when experts may stay in the file.
     platform::HostMemory hm;
-    auto available = [&] { return platform::host_available_memory(hm) ? hm.pinnable : 0; };
+    auto available = [&] {
+        // the host read always runs: its cgroup limit feeds the machine's `total` below even in budget mode
+        uint64_t a;
+        if (platform::ram_budget_on()) {
+            // budget mode: the tier's room is the budget's remainder, not the machine's free RAM
+            bool known = false;
+            a = platform::ram_budget(&known);
+            if (!known) a = 0;   // fail-closed: the engine's own RSS is unreadable
+        } else {
+            a = platform::host_available_memory(hm) ? hm.pinnable : 0;
+        }
+        return a;
+    };
     const uint64_t ram_reserve = platform::ram_reserve();
-    uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
+    // budget mode leaves the reserve margin free inside available() (the budget's remainder is budget - own -
+    // reserve), so the tier's own line is 0 there; off mode sizes from the reserve as before
+    uint64_t tier_reserve = platform::ram_budget_on() ? 0 : ram_reserve;   // and the file cache's floor once experts stay in the file
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
@@ -216,11 +232,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // reads, so only the layers count)
         core::FileCache cache;
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
-        if (!ram_given)
-            tier_reserve = ram_reserve + core::pinned_cache_keep(
-                core::file_cache_keep(avail, ram_reserve, true,
-                                      (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
-                hm.available - hm.pinnable);
+        if (!ram_given) {
+            const uint64_t keep = core::file_cache_keep(avail, tier_reserve, true,
+                                                        (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache);
+            // budget mode: the margin is inside `avail` (0 tier_reserve) and the budget's remaining is the room
+            // either way, so the pinned extra (the pinnable gap a pin cannot take) is off-budget only
+            tier_reserve += platform::ram_budget_on() ? keep
+                                                      : core::pinned_cache_keep(keep, hm.available - hm.pinnable);
+        }
         ram_slots = ram_in();
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
@@ -2143,9 +2162,9 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
 
 bool ExpertTier::lend(uint64_t bytes) {
     if (!partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!vram_known) return false;
     if (free_b >= bytes + free_floor_) return true;
     const uint64_t miss = bytes + free_floor_ - free_b;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
@@ -2193,10 +2212,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
     const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
     if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_bytes()) {   // a bounded lend: map the tail again
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = s_.name + ": cannot query the free device memory: " + why;
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+        if (!vram_known) {
+            err = core::vram_room_refusal(s_.name);
             return false;
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
@@ -2215,9 +2234,9 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
     if (lent_per_layer_ == 0 && per_layer_ > 0 && per_layer_ < planned_per_layer_) {
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (core::device_memory(-1, free_b, total_b, why)) {
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+        if (vram_known) {
             const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes();
             const int64_t could = tiered_copies
                 ? fit_tiered_slots(avail, reclaim_room, free_floor_, planned_per_layer_)
@@ -2227,10 +2246,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     }
     if (lent_per_layer_ == 0) return true;
     const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     const int64_t n = tiered_copies
@@ -2253,10 +2272,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
 // held for good (a prompt's shrink and grow open the same size again). An exact --expert-cache the card cannot hold
 // stops the start.
 bool ExpertTier::plan_ext(std::string& err) {
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     ext_n_ = per_layer_ >= n_expert_ || !cache_.valid()
@@ -2274,10 +2293,10 @@ bool ExpertTier::plan_ext(std::string& err) {
 bool ExpertTier::replan(int64_t mib, std::string& err) {
     set_free_floor(mib);
     lend_all();
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     if (lent_per_layer_ > 0) {
@@ -2286,8 +2305,10 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
         if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
         if (n >= 1) planned_per_layer_ = n;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = s_.name + ": cannot query the free device memory: " + why;
+        bool vram_known2 = false;
+        free_b = core::vram_room(&vram_known2);
+        if (!vram_known2) {
+            err = core::vram_room_refusal(s_.name);
             return false;
         }
     }

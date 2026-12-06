@@ -285,11 +285,23 @@ int prompt_split(Context& context) {
                                       2ull * (uint64_t) pstages.size() * (uint64_t) hand_rows * (uint64_t) (g.hc * g.n_embd) *
                                           sizeof(float);
                 const uint64_t keep = basalt::platform::ram_reserve();
-                const uint64_t avail = basalt::platform::pinnable_memory() + basalt::core::host_plan_bytes();
-                if (avail < need + keep) {
+                // with a RAM budget the room is the budget's remaining (plus the pinned bytes already held, which a new
+                // image can reuse), not the host's pinnable RAM; off it stays the host reading the split is checked against
+                const uint64_t avail = (basalt::platform::ram_budget_on() ? basalt::platform::ram_budget()
+                                                                         : basalt::platform::pinnable_memory()) +
+                                       basalt::core::host_plan_bytes();
+                // the gate leaves `keep` free in off mode; in budget mode the reserve margin already sits inside
+                // ram_budget()'s remainder (budget - own - reserve), so a second reserve in the comparison would
+                // shrink the gate twice
+                const uint64_t gated_keep = basalt::platform::ram_budget_on() ? 0 : keep;
+                if (avail < need + gated_keep) {
                     char why[160];
-                    std::snprintf(why, sizeof why, "RAM: %.1f GiB pinnable, it takes %.1f GiB beside %.1f GiB kept",
-                                  (double) avail / 1073741824.0, (double) need / 1073741824.0, (double) keep / 1073741824.0);
+                    if (basalt::platform::ram_budget_on())
+                        std::snprintf(why, sizeof why, "RAM: the budget leaves %.1f GiB, it takes %.1f GiB",
+                                      (double) avail / 1073741824.0, (double) need / 1073741824.0);
+                    else
+                        std::snprintf(why, sizeof why, "RAM: %.1f GiB pinnable, it takes %.1f GiB beside %.1f GiB kept",
+                                      (double) avail / 1073741824.0, (double) need / 1073741824.0, (double) keep / 1073741824.0);
                     basalt::core::log_prompt_split_off("basalt generate", why);
                 } else {
                     split_stages = (int) pstages.size() + 1;

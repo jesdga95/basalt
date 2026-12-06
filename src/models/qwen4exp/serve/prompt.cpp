@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/prompt.cpp - prompt operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
@@ -158,8 +159,9 @@ int QfnEngine::init_prompt() {
             if (pf_parts.size() > 1) {
                 for (PfPart& p : pf_parts) {
                     const basalt::core::OnDevice on(p.dev);
-                    size_t fb = 0, tb = 0;
-                    if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                    bool read_ok = false;
+                    const uint64_t fb = basalt::core::vram_room(&read_ok);
+                    if (!read_ok) { (void) cudaGetLastError(); continue; }
                     const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
                     if ((uint64_t) fb >= need + (3ull << 29)) {
                         basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
@@ -217,8 +219,7 @@ int QfnEngine::init_prompt() {
                 if (loan) continue;
                 const int dev = i == 0 ? -1 : stages[i - 1]->dev;
                 const basalt::core::OnDevice on(dev);
-                size_t fb = 0, tb = 0;
-                basalt::core::gpu_mem_info(&fb, &tb);
+                const uint64_t fb = basalt::core::vram_room();
                 const int64_t need = (int64_t) basalt::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c);
                 if (need + kHeadroom > (int64_t) fb) {
                     dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
@@ -321,8 +322,7 @@ int QfnEngine::init_prompt() {
     for (size_t j = 0; split_ready && j < pstages.size(); ++j) {
         PromptStage& st = *pstages[j];
         const basalt::core::OnDevice on(st.dev);
-        size_t fb0 = 0, tb0 = 0;
-        basalt::core::gpu_mem_info(&fb0, &tb0);
+        const uint64_t fb0 = basalt::core::vram_room();
         uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
         // (a read of the longest prompt the start sizes the regions for must fit; a longer one checks its own fit)
         bool ok = split_chunk_max >= 1024 &&
@@ -341,11 +341,16 @@ int QfnEngine::init_prompt() {
         // a read's kernels and small buffers load on the card outside the lent slots: a card without room for them
         // beside its stage declines here, before a read could fail on them
         constexpr size_t kStageFreeMin = 256ull << 20;
-        size_t fb = 0, tb = 0;
-        if (ok && basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess && fb < kStageFreeMin) {
+        const uint64_t fb = basalt::core::vram_room();
+        if (ok && fb < kStageFreeMin) {
             ok = false;
-            err = std::to_string(fb >> 20) + " MiB free beside its stage, a read needs " +
-                  std::to_string(kStageFreeMin >> 20) + "; --peer-reserve-mib";
+            // the primary card's reading is the budget's remaining when a VRAM budget is on: the constraint there is
+            // the budget itself; a peer stage's reading is that card's own free VRAM, which the budget does not cover
+            err = basalt::core::vram_budget_on() && st.dev == 0
+                ? "VRAM budget exhausted (" + std::to_string(fb >> 20) + " MiB left, a read needs " +
+                      std::to_string(kStageFreeMin >> 20) + " MiB); raise --vram-budget-mib"
+                : std::to_string(fb >> 20) + " MiB free beside its stage, a read needs " +
+                      std::to_string(kStageFreeMin >> 20) + "; --peer-reserve-mib";
         }
         if (ok) {
             st.sp.set_ring_remote(host_res.data(), &xcache, 0);

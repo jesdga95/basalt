@@ -1,6 +1,6 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/on_device.hpp"
 #include "internal.hpp"
 
@@ -649,8 +649,8 @@ bool Model::ensure_chunk(std::string& err) {
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
-        size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        // the budget's remaining when budgeted, the card's free VRAM otherwise; an unreadable reading halves on
+        if (fits && (fixed || basalt::core::vram_room() >= kChunkHeadroom)) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;
@@ -768,8 +768,7 @@ uint64_t pool_position_bytes(const Model& m) {
     return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
 }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
-    size_t free_b = 0, total_b = 0;
-    core::gpu_mem_info(&free_b, &total_b);
+    const uint64_t free_b = core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
     return free_b > spare ? free_b - spare : 0;
 }

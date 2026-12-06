@@ -72,6 +72,10 @@ struct CommonOptions {
     /// this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
     bool vram_reserve_given = false;   // --vram-reserve-mib on the command line (no smaller automatic reserve)
+    /// --vram-budget-mib: the VRAM the engine may hold on the primary card, beside whatever VRAM other programs use
+    /// (core::vram_room plans from the budget's remaining).  0 and unset (the default) = off: the card's free VRAM is
+    /// the constraint, as before.  It never raises the reserve; the two are independent.
+    int64_t vram_budget_mib = 0;
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.
     bool grammar = false;
@@ -94,6 +98,10 @@ struct CommonOptions {
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
     int64_t ram_reserve_mib = (int64_t) (basalt::platform::kDefaultRamReserveBytes >> 20);
+    /// --ram-budget-mib: the RAM the engine may hold on this machine (platform::ram_budget plans from the budget's
+    /// remaining, the reserve staying a margin inside it).  0 and unset (the default) = off: the machine's free RAM
+    /// less the reserve is the constraint, as before.
+    int64_t ram_budget_mib = 0;
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.

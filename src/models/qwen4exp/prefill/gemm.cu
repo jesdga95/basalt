@@ -2,6 +2,7 @@
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -342,9 +343,10 @@ bool Gemm::prepare_handle(std::string& err) {
     // for a long M than for a short one: each distinct kernel loads on its first launch (about ten milliseconds the first
     // long one).  Warm a short and the long sizes a prompt chunk reaches; the long ones when the card has the room.
     const int64_t T16 = 256, N16 = 8192, K16 = 2048, E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
-    size_t free_b = 0, total_b = 0;
-    const bool have_mem = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
-    if (!have_mem) (void) cudaGetLastError();
+    // the budget's remaining when budgeted, the card's free VRAM otherwise; an unreadable reading skips the warm-up
+    bool have_mem = false;
+    const uint64_t free_b = basalt::core::vram_room(&have_mem);
+    if (!have_mem) return true;
     auto warm_need = [&](int64_t t) -> size_t {
         return (size_t) t * std::max(HD, E) * 4 + (size_t) t * std::max(K16, E) * 2 +
                (size_t) std::max(N16 * K16, HD * E) * 2 + (96u << 20);
@@ -390,12 +392,11 @@ void Gemm::warm_ple_products(int64_t rows) {
     }
     const int64_t E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
     auto query_free = [](size_t& free_b) -> bool {
-        size_t total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return true;
+        // the budget's remaining when budgeted, the card's free VRAM otherwise; an unreadable reading schedules
+        // no warm-up, as the failed host-truth read did
+        bool known = false;
+        free_b = basalt::core::vram_room(&known);
+        return known;
     };
     ple_warm_gate().try_schedule(dev, rows, E, HD, query_free, [dev, rows, E, HD](const detail::PleWarmPlan& plan) {
         return std::async(std::launch::async, [dev, rows, E, HD, plan] {
@@ -403,12 +404,12 @@ void Gemm::warm_ple_products(int64_t rows) {
                 (void) cudaGetLastError();
                 return;
             }
-            size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
-                !detail::ple_warm_fits(free_b, plan.need_bytes)) {
-                (void) cudaGetLastError();
+            // the budget's remaining when budgeted, the card's free VRAM otherwise; an unreadable reading warms
+            // nothing, as the failed host-truth read did
+            bool known = false;
+            const uint64_t free_b = basalt::core::vram_room(&known);
+            if (!known || !detail::ple_warm_fits(free_b, plan.need_bytes))
                 return;
-            }
             cublasHandle_t h = nullptr;
             cudaStream_t st = nullptr;
             uint8_t* tmp = nullptr;
