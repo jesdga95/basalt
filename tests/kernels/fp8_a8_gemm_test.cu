@@ -7,10 +7,12 @@
 //     epilogue's BF16 staging;
 //   - the zero token's outputs are +0;
 //   - a token's outputs are the same bits at every call length (the token tiers Thin, Mid and Bulk, a partial tile);
-//   - nothing past the last token is written.
+//   - nothing past the last token is written;
+//   - the longest call repeated beside copy traffic on another stream (host-to-device and device-to-device) keeps its
+//     quiet bits: a stage refilled before every consumer's shared reads completed shows up only under such timing.
 // `hash` lines give an FNV-1a hash of each call's output for comparing builds.
-// --bench: the long call timed, us a call.  --tiers (with --bench): tile schedules timed through the same launcher, each
-// checked bitwise against the first.  Exit 77 without a GPU.
+// --stress N: that repeat count (default 100).  --bench: the long call timed, us a call.  --tiers (with --bench): tile
+// schedules timed through the same launcher, each checked bitwise against the first.  Exit 77 without a GPU.
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
@@ -203,9 +205,11 @@ struct Bench {
 
 int main(int argc, char** argv) {
     bool bench = false, tiers = false;
+    int stress = 100;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench")) bench = true;
         else if (!std::strcmp(argv[i], "--tiers")) tiers = true;
+        else if (!std::strcmp(argv[i], "--stress") && i + 1 < argc) stress = std::atoi(argv[++i]);
     }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
@@ -275,6 +279,48 @@ int main(int argc, char** argv) {
     }
     std::printf("ok: CPU product, worst error %.3f of the bound; zero token; same bits at every call length; nothing past "
                 "the last token\n", worst);
+
+    {
+        cudaStream_t s1 = nullptr, s2 = nullptr;
+        ck(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking), "stream");
+        ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "stream");
+        const size_t nb = (size_t) 64 << 20;
+        void *host = nullptr, *d1 = nullptr, *d2 = nullptr;
+        ck(cudaHostAlloc(&host, nb, cudaHostAllocDefault), "host alloc");
+        ck(cudaMalloc(&d1, nb), "malloc");
+        ck(cudaMalloc(&d2, nb), "malloc");
+        std::memset(host, 0x5a, nb);
+        const size_t n = (size_t) TMAX * ROWS;
+        std::vector<float> out(n);
+        int differ = 0;
+        size_t first = n;
+        g.tokens = TMAX;
+        for (int i = 0; i < stress; ++i) {
+            for (int c = 0; c < 4; ++c) {
+                ck(cudaMemcpyAsync(d1, host, nb, cudaMemcpyHostToDevice, s2), "copy");
+                ck(cudaMemcpyAsync(d2, d1, nb, cudaMemcpyDeviceToDevice, s2), "copy");
+            }
+            ck(cudaMemsetAsync(dy, 0xff, n * 4, s1), "memset");
+            bk::fp8_a8_gemm_f32(g, dy, s1);
+            ck(cudaStreamSynchronize(s1), "gemm beside copies");
+            ck(cudaMemcpy(out.data(), dy, n * 4, cudaMemcpyDeviceToHost), "download");
+            ck(cudaStreamSynchronize(s2), "copies");
+            if (std::memcmp(out.data(), full.data(), n * 4) == 0) continue;
+            ++differ;
+            for (size_t j = 0; j < n && first == n; ++j)
+                if (std::memcmp(&out[j], &full[j], 4) != 0) first = j;
+        }
+        if (differ)
+            FAIL("%d of %d calls (%d tokens) beside copy traffic differ from the quiet call, first at token %zu row %zu",
+                 differ, stress, TMAX, first / ROWS, first % ROWS);
+        else
+            std::printf("ok: %d calls (%d tokens) beside copy traffic, every one the quiet call's bits\n", stress, TMAX);
+        cudaFree(d1);
+        cudaFree(d2);
+        cudaFreeHost(host);
+        cudaStreamDestroy(s1);
+        cudaStreamDestroy(s2);
+    }
 
     if (bench) {
         g.tokens = TMAX;
