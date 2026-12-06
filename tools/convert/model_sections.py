@@ -643,15 +643,11 @@ PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
                   "iq4_nl": "blocks of 32 (nearest codebook entry, d = amax / 127)"}
 
 
-def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float, chunk: int = 8192) -> bytes:
-    """Rows of PLE_DIM FP8 codes times the tensor's scale -> IQ4_NL rows (5 blocks of 18 bytes each).
-
-    The nearest codebook entry per value against a per-32 scale of amax / 127, the layout of ggml block_iq4_nl. Bounded
-    to `chunk` rows at a time: the codebook distance pass is 32 x 16 per row, and the PLE job's rows run into millions."""
-    x = fp8_e4m3_table()[raw.reshape(-1)] * np.float32(scale)
-    if not np.isfinite(x).all():
-        raise ConvertError("the FP8 table holds a non-finite value")
-    b = x.reshape(-1, 32)
+def iq4_nl(x: np.ndarray, chunk: int = 8192) -> bytes:
+    """float32 values (a multiple of 32) -> IQ4_NL blocks of 18 bytes: the nearest codebook entry per value against a
+    per-32 scale of amax / 127, the layout of ggml block_iq4_nl. Bounded to `chunk` blocks at a time: the codebook
+    distance pass is 32 x 16 per block, and the PLE job's rows run into millions."""
+    b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
     out = np.empty((b.shape[0], 18), np.uint8)
     for i in range(0, b.shape[0], chunk):
         blk = b[i:i + chunk]
@@ -660,6 +656,14 @@ def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float, chunk: int = 8192) -> byte
         out[i:i + chunk, :2] = d.view(np.uint8).reshape(-1, 2)
         out[i:i + chunk, 2:] = q[:, :16] | (q[:, 16:] << 4)
     return out.tobytes()
+
+
+def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
+    """Rows of PLE_DIM FP8 codes times the tensor's scale -> IQ4_NL rows (5 blocks of 18 bytes each)."""
+    x = fp8_e4m3_table()[raw.reshape(-1)] * np.float32(scale)
+    if not np.isfinite(x).all():
+        raise ConvertError("the FP8 table holds a non-finite value")
+    return iq4_nl(x)
 
 
 def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:

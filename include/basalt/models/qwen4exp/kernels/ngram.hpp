@@ -152,6 +152,19 @@ struct PleIoOptions {
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag the file reader and the I/O ring into every
 /// translation unit that wants the hash.
+/// What a device gather needs of a table held in host memory (PleTable::host_view): the rows, their format, and an
+/// EXL3 table's codebook by byte sum and head biases, so the GPU decodes exactly what `read_row` returns.
+struct PleHostView {
+    const uint8_t* data = nullptr;   ///< row r at data + r * row_bytes
+    uint64_t n_rows = 0;
+    uint32_t row_bytes = 0;
+    int hd = 0;
+    int fmt = -1;                    ///< 0 IQ4_NL, 1 EXL3, 2 Q8_0 (other formats have no device decode)
+    int exl3_k = 0;
+    const float* head_bias = nullptr;   ///< EXL3: 16 x hd
+    const float* mul1_by_sum = nullptr; ///< EXL3: 1021 values
+};
+
 class PleTable {
 public:
     PleTable();
@@ -168,6 +181,11 @@ public:
     bool collect(float* out2560, std::string& err);
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
+    /// Non-blocking prefetch of a window's `n_tokens` tokens (16 rows each, token-major) as one reader request, so
+    /// that `gather_batch` of the same rows collects it. Tokens already at the front of the ring (prefetched one by
+    /// one) are not read again. Never waits for a read: when the ring holds other tokens, or the window is longer than
+    /// 64 tokens, it issues nothing and `gather_batch` reads the window itself.
+    void prefetch_batch(const uint32_t* rows, size_t n_tokens);
     void wait_prefetches();
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
@@ -220,6 +238,8 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+    /// The table as host memory a device gather can read: false in Direct mode, or for a format with no device decode.
+    bool host_view(PleHostView& v) const;
 
 private:
     struct Impl;

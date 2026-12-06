@@ -55,9 +55,17 @@ READER_SQL = ("SELECT data FROM runs WHERE gen = (SELECT CAST(value AS INTEGER) 
 UPSERT_META = "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value"
 
 
+def stored_row(row):
+    """The row as the table stores it: the registry's label for a pack it could not identify is "Unknown", and a run file from
+    before that wrote it in lower case."""
+    return {**row, "quant": "Unknown"} if row.get("quant") == "unknown" else row
+
+
 def run_rows(runs):
-    """[(id, model, data)] for the (relative path, row) pairs of check_benchmarks.check_dir: data is the row as compact JSON."""
-    return [(Path(rel).stem, row["model"], json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)) for rel, row in runs]
+    """[(id, model, data)] for the (relative path, row) pairs of check_benchmarks.check_dir: data is the row as compact JSON
+    (stored_row's)."""
+    return [(Path(rel).stem, row["model"], json.dumps(stored_row(row), ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+            for rel, row in runs]
 
 
 def insert_statements(gen, rows):

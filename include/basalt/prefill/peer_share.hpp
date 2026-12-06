@@ -108,32 +108,62 @@ struct ShareRates {
     double rows0 = 0, rows1 = 0;   ///< (token, slot) rows per second each card's products run for this layer's formats
     double sm_hz0 = 0;             ///< the main card's SMs x clock, which prices its work before the routing
 };
+/// One layer's rates from two cards' links and clocks and the geometry: `link0`/`link1` and the main card's
+/// `sm_hz0` pass through; each card's products run `sm_hz * kMmqMacsPerSmCycle / (3.0 * n_embd * n_ff)` rows (a row of a
+/// layer's products is three matrices of `n_embd x n_ff` multiply-adds).
+inline ShareRates share_rates(double link0, double sm_hz0, double link1, double sm_hz1, int64_t n_embd, int64_t n_ff) {
+    ShareRates r;
+    r.link0 = link0;
+    r.link1 = link1;
+    r.sm_hz0 = sm_hz0;
+    const double macs = 3.0 * (double) n_embd * (double) n_ff;
+    r.rows0 = sm_hz0 * kMmqMacsPerSmCycle / macs;
+    r.rows1 = sm_hz1 * kMmqMacsPerSmCycle / macs;
+    return r;
+}
 /// `ram_rows[i]`: the rows of the i-th expert from pinned host memory that the second card may take, in the order it
 /// takes them; `main_rows`, `main_bytes`: the rows and bus bytes the main card has anyway; `peer_rows`: the rows of the
 /// second card's own experts. `blob`: an expert's bytes; `in_row`, `out_row`: the bytes of one row crossing to the second
-/// card and back (the second card's link carries both, the main card's the way back); `lead`: the main card's head start. Returns how many of `ram_rows` (from the front) the second card takes.
-inline int peer_take(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
-                     int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0) {
-    if (r.link0 <= 0 || r.link1 <= 0 || r.rows0 <= 0 || r.rows1 <= 0) return 0;
+/// card and back (the second card's link carries both, the main card's the way back); `lead`: the main card's head start.
+/// `peer_blob`: the bytes of one expert the second card pays itself; negative means `blob`.
+struct SharePlan {
+    int take = 0;               ///< the winning `k` (rows taken from the front of `ram_rows`)
+    double best_seconds = 0;    ///< the minimum of the layer's time over all `k`
+    double none_seconds = 0;    ///< the `k = N` corner's time (the only no-arena future)
+};
+inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
+                           int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0,
+                           double peer_blob = -1.0) {
+    // Non-positive rates: nothing is taken and no `t` is computed, so every field is 0 - including `none_seconds`,
+    // which would be the `k = N` corner's time had the loop run.
+    if (r.link0 <= 0 || r.link1 <= 0 || r.rows0 <= 0 || r.rows1 <= 0) return {0, 0, 0};
     int64_t all = 0;
     for (int64_t n : ram_rows) all += n;
     const size_t N = ram_rows.size();
     int best = 0;
     double best_t = 0;
+    double none_t = 0;
     int64_t taken = 0;
     for (size_t k = 0; k <= N; ++k) {
         if (k > 0) taken += ram_rows[k - 1];
         const int64_t p_rows = peer_rows + taken, m_rows = main_rows + (all - taken);
         const double m_bytes = main_bytes + (double) (N - k) * blob + (double) p_rows * out_row;
-        const double p_bytes = (double) k * blob + (double) p_rows * (in_row + out_row);
+        const double p_bytes = (double) k * (peer_blob < 0.0 ? blob : peer_blob) + (double) p_rows * (in_row + out_row);
         const double t = std::max(std::max(m_bytes / r.link0 - lead, (double) m_rows / r.rows0),
                                   std::max(p_bytes / r.link1, (double) p_rows / r.rows1));
         if (k == 0 || t < best_t) {
             best_t = t;
             best = (int) k;
         }
+        if (k == N) none_t = t;
     }
-    return best;
+    return {best, best_t, none_t};
+}
+
+/// The winning `k` of `peer_plan` - the second card's share of the layer's RAM experts, from the front.
+inline int peer_take(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
+                     int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0, double peer_blob = -1.0) {
+    return peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, peer_blob).take;
 }
 
 }  // namespace basalt::prefill

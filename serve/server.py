@@ -35,6 +35,7 @@ from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
+from serve.engine import lifeline  # noqa: E402
 from serve.engine import suspend  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
@@ -146,6 +147,44 @@ def model_file_problems(settings) -> list[str]:
     return out
 
 
+def pool_plans(engine_bin, model, gpu, words) -> list[dict]:
+    """Resolve each replica as a single-GPU engine, including CUDA visibility and model flag validation."""
+    requested = gpu_text(gpu)
+    if requested == "all":
+        first = model_plan(engine_bin, model, "0", words)
+        count = first.get("visible_count", 0)
+        if count < 2:
+            raise ValueError("gpu-mode pool: gpu all needs two or more visible GPUs")
+        plans = [first] + [model_plan(engine_bin, model, str(i), words) for i in range(1, count)]
+    else:
+        plans = [model_plan(engine_bin, model, card.strip(), words) for card in requested.split(",")]
+    cards = [plan["cards"][0] for plan in plans]
+    identities = [card["smi"] if card["smi"] >= 0 else card["token"] for card in cards]
+    if len(set(identities)) != len(cards):
+        raise ValueError("gpu-mode pool: GPU selections must refer to distinct physical GPUs")
+    return plans
+
+
+def replica_configs(cfg: dict) -> list[dict]:
+    """Give each replica its own CUDA view, engine log and disk conversation cache."""
+    if "pool_plans" not in cfg:
+        return [cfg]
+    replicas = []
+    for plan in cfg["pool_plans"]:
+        card = plan["cards"][0]
+        suffix = f"gpu-{card['smi'] if card['smi'] >= 0 else card['visible']}"
+        log = Path(cfg["log"])
+        args = cfg["args"] + ["--gpu", "0"]
+        where = flag_value(args, "--conversation-cache-dir")
+        if where:
+            args += ["--conversation-cache-dir", str(Path(where) / suffix)]
+        replicas.append({**cfg, "gpu": plan["devices"], "gpu_smi": [card["smi"]], "args": args,
+                         "log": str(log.with_stem(f"{log.stem}-{suffix}")),
+                         "start_lines": plan.get("notes") or [],
+                         "items": [*cfg["items"], f"pool replica {suffix}"]})
+    return replicas
+
+
 def pack_model(a) -> bool:
     """Whether the model is a pack the engine loads (the scripted engine of a config file reads no model files)."""
     return bool(a.model) and not (a.mock_engine and a.config)
@@ -157,6 +196,9 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
         check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
     except ValueError as e:
         fail(str(e))
+    pool = gpu_text(a.gpu_mode) == "pool"
+    if pool and a.mock_engine:
+        fail("gpu-mode pool needs the engine, not --mock-engine")
     if not a.mock_engine and not (a.model and a.engine_bin):
         fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
@@ -177,6 +219,8 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
     if not pack_model(a) or a.mock_engine:
         return None
     try:
+        if gpu_text(a.gpu_mode) == "pool":
+            return pool_plans(a.engine_bin, a.model, a.gpu, file_engine + cli_engine)
         return model_plan(a.engine_bin, a.model, a.gpu, file_engine + cli_engine, a.gpu_mode, a.gpu_share)
     except ValueError as e:
         return e
@@ -208,6 +252,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             # main first
             if isinstance(plan, ValueError):
                 raise ModelError(f"{a.model}: {plan}")
+            if isinstance(plan, list):
+                cfg["pool_plans"], plan = plan, plan[0]
             card = vision_card(mode)
             if card is not None:                       # a numbered sidecar card: the engine's sm_120 rule is the
                 if gpu_card_name(card) is None:        # engine's; the sidecar is its own build and says whether
@@ -219,10 +265,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
-            cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
-            for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
-                if value:                                  # the engine checks them again on the cards it was given
-                    cfg["args"] += [flag, value]
+            if "pool_plans" not in cfg:
+                cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
+                for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
+                    if value:
+                        cfg["args"] += [flag, value]
     for flag in a.skipped:
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
@@ -405,21 +452,23 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     return svc
 
 
-def check_models(services: list[Service]) -> None:
+def check_models(services: list[Service], pools: dict[Service, list[Service]] | None = None) -> None:
     """Refuse aliases that answer for two entries, and one conversation folder shared by two: each model's chats keep
     their own budget. The model file's name is a request route too (docs/configuration/models.md), not an identity:
     several profiles of one file each have their own alias, so only the alias is checked here. ModelError names the
     last of the models given, the one that clashes with those before it."""
+    pools = pools or {}
     seen: dict[str, Service] = {}
     folders: dict[str, str] = {}
     for svc in services:
         if seen.setdefault(svc.model, svc) is not svc:
             raise ModelError(f"--config: {svc.model!r} names two models: give each its own alias")
-        args = getattr(svc.engine, "spawn", (None, []))[1]
-        where = flag_value(args, "--conversation-cache-dir")
-        if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
-                folders.setdefault(where, svc.model) != svc.model:
-            raise ModelError(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
+        for replica in pools.get(svc, [svc]):
+            args = getattr(replica.engine, "spawn", (None, []))[1]
+            where = flag_value(args, "--conversation-cache-dir")
+            if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
+                    folders.setdefault(where, svc.model) != svc.model:
+                raise ModelError(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
 
 
 RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve while models are parked
@@ -459,7 +508,17 @@ def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
     return a.model_cache_mib, floor
 
 
+def _use_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> int:
+    _use_utf8_streams()
     ap = build_parser()
     engine_bin = ap.parse_known_args(sys.argv[1:])[0].engine_bin
     try:                                                # the engine's say on each flag comes with the registration below
@@ -520,6 +579,7 @@ def main() -> int:
         return 2
     try:
         shared.cors_origins = origins_of(a.cors_origin, "--cors-origin", wildcard=True)
+        shared.session_headers = tuple(h.strip().lower() for h in (a.session_headers or "").split(",") if h.strip())
         shared.allowed_hosts = allowed_hosts_of(a.allowed_host)
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
@@ -538,8 +598,10 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m[0].alias or (Path(m[0].model).name if m[0].model else "basalt"),
-                          Path(m[0].model).name if m[0].model else "basalt") for m in settings])
+    registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
+                          Path(m.model).name if m.model else "basalt",
+                          int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
+                         for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry)
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
@@ -620,8 +682,13 @@ def main() -> int:
             m = checked[i][0]
             cfgs[i]["shared_items"], cfgs[i]["name_width"] = shared_items, width
             try:
-                s = build_model(m, cfgs[i], logs, multi, known)
-                check_models([*router.services, s])
+                configs = replica_configs(cfgs[i])
+                replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
+                s = replicas[0]
+                pool = replicas if len(replicas) > 1 else []
+                check_models([*router.services, s], {**router.pools, s: replicas})
+                for replica in replicas[1:]:
+                    replica.share_model_state(s)
                 tp = totals_path_of(a.totals_file, a.config)
                 if tp and multi:
                     tp = totals_path_for_model(tp, s.model)
@@ -643,10 +710,11 @@ def main() -> int:
                         print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
                 s.totals_path = tp
                 s.load_totals(pricing_cli)
-            s.start_idle_unload(unloader=lambda idle_for=None, s=s: router.unload(s, idle_for=idle_for))
-            s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
-            s.on_loaded = announcer(s, m)
-            router.add_service(s, i)
+            for replica in replicas:
+                replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
+                replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
+                replica.on_loaded = announcer(replica, m)
+            router.add_service(s, i, pool)
         services = list(router.services)
         if not services:
             return give_up("no model passed its checks")
@@ -664,7 +732,7 @@ def main() -> int:
             for s in services:
                 s.on_loaded()
         if not a.mock_engine and not a.lazy and first is not None:
-            if multi:
+            if multi or first in router.pools:
                 router.preload(first)                   # the first entry; a failed load leaves the others servable
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
@@ -696,6 +764,9 @@ def main() -> int:
         raise KeyboardInterrupt
     try:
         signal.signal(signal.SIGTERM, on_sigterm)
+        # a shell that starts the server in the background leaves SIGINT ignored, and Python then raises no
+        # KeyboardInterrupt for it: Ctrl+C's path is installed whatever the server inherited
+        signal.signal(signal.SIGINT, signal.default_int_handler)
     except (ValueError, OSError, AttributeError):         # not the main thread
         pass
     rc = 0
@@ -716,18 +787,28 @@ def main() -> int:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         services = list(router.services)
         closers = [router.stop, httpd.shutdown]
-        for s in services:
+        for s in router.engines:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):
             try:
                 close()
             except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
-                for s in services:
+                for s in router.engines:
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
+            except Exception as exc:                    # an engine that would not end (EngineStuck): the rest still close
+                print(f"[server] warning: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        # no engine outlives a server that says it stopped: whatever one an engine object no longer holds ends here
+        if lifeline.reap():
+            print("[server] an engine was still running and was ended", file=sys.stderr, flush=True)
         print("[server] stopped", flush=True)
     return rc
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    # a thread still busy with a late request must not keep a server that has stopped alive
+    exiter = threading.Timer(10.0, os._exit, [code if isinstance(code, int) else 1])
+    exiter.daemon = True
+    exiter.start()
+    sys.exit(code)

@@ -88,6 +88,18 @@ int run_prefix_anchor_test() {
     check(meet({10, 11, 3, 4}, {10, 11, 1, 2}, false).held == 0, "without a tokenizer table only a prefix meets");
     check(meet({10, 11, 3, 4}, {10, 11, 1, 12}).held == 0, "an id without bytes (a picture's): the prompt is as it is");
     check(meet({10, 11, 12, 4}, {10, 11, 1, 2}).held == 0, "a prompt id without bytes: the prompt is as it is");
+    {   // a respelled reply from an earlier turn, followed by a turn marker (no bytes) and another turn
+        const Ids held = {10, 11, 1, 2, 12, 6}, prompt = {10, 11, 3, 12, 6, 4};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 6 && m.resume == 5 && m.respelled(), "an earlier respelled reply stays respelled past turn markers");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 11, 1, 2, 12, 6, 4}), "the held ids, then the prompt from the boundary");
+        // a different marker id (13 != 12) does not match
+        check(meet({10, 11, 3, 13, 6, 4}, held).held == 0, "a different id without bytes does not match");
+        // a marker at the end of held still leaves room for the prompt's last token
+        check(meet({10, 11, 3, 12}, {10, 11, 1, 2, 12}).held == 0, "a trailing marker at the prompt's end does not meet");
+    }
     {   // a reply of 1<<17 + 1 pieces is another conversation, not a reply sent back
         Ids held = {10, 11}, prompt = {10, 11};
         for (int i = 0; i < (1 << 17) + 1; ++i) held.push_back(5);

@@ -2,10 +2,13 @@
 // pictures' rows through the prompt path, and every slot's own rows of the image position table.
 //
 // The rope kernels read a cell's (t, h, w) from one table (basalt/kernels/mrope.hpp).  It holds an identity range, which
-// every slot without a picture reads, and a range for each slot that holds a conversation with pictures (kMropeSlots of
-// them): a slot's windows stage their rotary positions as `range * cells + cell`, and its prompt reads select the range as
-// the table.  A range follows from the slot's pictures alone (their rows, their grids), which is what its running state
-// names, so a conversation parked, restored or continued finds its positions again.
+// every slot without a picture reads, and ranges for the slots whose prompt reads take picture rows (kMropeSlots of them):
+// a slot's windows stage their rotary positions as `offset + cell`, and its prompt reads select the rows from `offset` on
+// as the table.  With a range the offset is `range * cells`.  A text cell past a slot's pictures rotates by the cell
+// shifted by what its pictures take away, which the identity rows hold too: once its prompt is read, a slot gives its
+// range back and its offset is that shift, so ranges are held only while pictures are read.  Both follow from the slot's
+// pictures alone (their rows, their grids), which is what its running state names, so a conversation parked, restored
+// or continued finds its positions again.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -21,41 +24,43 @@ using basalt::model::Status;
 
 // ---- the table's rows
 
-// the slot's pictures as given; its range follows (none left: the identity rows)
-bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, std::string& e) {
+bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
     SlotVision& sv = vis_slot[(size_t) b];
-    if (imgs.empty() && sv.range == 0) { sv.imgs.clear(); return true; }
     const int64_t cells = mrope_cells();
     const int ranges = (int) ((int64_t) mrope_host.size() / 3 / cells);
-    if (imgs.empty()) {   // the slot reads the identity again; the range it leaves is the next picture's
-        sv.imgs.clear();
+    if (!rows || imgs.empty()) {   // the identity rows, shifted past the pictures; the range it leaves is the next read's
+        int64_t shift = 0;
+        for (const VisImg& im : imgs)
+            if (im.grid()) shift += std::max(im.nx, im.ny) - im.n;
+        sv.imgs = std::move(imgs);
         sv.range = 0;
-        ver.set_slot_rope_offset(b, 0);
-        if (mtp_on) mtp.set_rope_offset(b, 0);
+        sv.off = (int32_t) shift;
+        ver.set_slot_rope_offset(b, sv.off);
+        if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
     }
-    if (sv.range == 0) {
+    int range = sv.range;
+    if (range == 0) {
         std::vector<uint8_t> used((size_t) ranges, 0);
         for (const SlotVision& o2 : vis_slot) used[(size_t) o2.range] = 1;
         int r = 1;
         while (r < ranges && used[(size_t) r]) ++r;
         if (r >= ranges) {
-            e = "no free rows of the image position table: " + std::to_string(ranges - 1) + " slots hold pictures";
+            e = "no free rows of the image position table: " + std::to_string(ranges - 1) + " slots read pictures";
             return false;
         }
-        sv.range = r;
+        range = r;
     }
-    sv.imgs = std::move(imgs);
     // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
-    int32_t* t = mrope_host.data() + (size_t) sv.range * (size_t) cells * 3;
+    int32_t* t = mrope_host.data() + (size_t) range * (size_t) cells * 3;
     int64_t delta = 0, c = 0;
     const auto text_to = [&](int64_t end) {
         for (; c < end && c < cells; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
     };
-    for (const VisImg& im : sv.imgs) {
+    for (const VisImg& im : imgs) {
         text_to(im.start);
         const int64_t p = im.start + delta;
-        const bool grid = im.nx > 0 && im.ny > 0 && (int64_t) im.nx * im.ny == im.n;
+        const bool grid = im.grid();
         for (int64_t j = 0; j < im.n && c < cells; ++j, ++c) {
             t[c * 3] = (int32_t) (grid ? p : p + j);
             t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
@@ -64,7 +69,7 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, std::string& e) {
         if (grid) delta += std::max(im.nx, im.ny) - im.n;
     }
     text_to(cells);
-    const size_t off = (size_t) sv.range * (size_t) cells * 3, bytes = (size_t) cells * 3 * sizeof(int32_t);
+    const size_t off = (size_t) range * (size_t) cells * 3, bytes = (size_t) cells * 3 * sizeof(int32_t);
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     bool ok = true;
     {
@@ -76,14 +81,19 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, std::string& e) {
         ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (!ok) { e = "the image position upload failed"; return false; }
-    ver.set_slot_rope_offset(b, (int32_t) (sv.range * cells));
-    if (mtp_on) mtp.set_rope_offset(b, (int32_t) (sv.range * cells));
+    sv.imgs = std::move(imgs);
+    sv.range = range;
+    sv.off = (int32_t) (range * cells);
+    ver.set_slot_rope_offset(b, sv.off);
+    if (mtp_on) mtp.set_rope_offset(b, sv.off);
     return true;
 }
 
-// the prompt path's rope kernels read the slot's rows as their table, until vis_unselect
+// the prompt path's rope kernels read the slot's rows as their table, until vis_unselect.  A shift (a negative offset)
+// starts the table before the identity rows, but a read takes text cells past the slot's pictures only, and those
+// pictures hold at least as many cells as the shift takes away, so no cell reads before the table's start.
 void QfnEngine::vis_select(int b) {
-    const int64_t off = (int64_t) vis_slot[(size_t) b].range * mrope_cells() * 3;
+    const int64_t off = (int64_t) vis_rope_offset(b) * 3;
     {
         const basalt::core::OnDevice on0(0);
         basalt::kernels::mrope_table_set(d_mrope + off);
@@ -124,10 +134,12 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
     if (pos == 0 && !zero_slot(b, e)) return {Status::Error, e};
     std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
     imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= pos; }), imgs.end());
+    const std::vector<VisImg> previous_imgs = imgs;
+    const bool previous_rows = vis_slot[(size_t) b].range != 0;
     if ((int) imgs.size() >= kVisMaxImages)
         return {Status::Refused, "the conversation holds " + std::to_string(kVisMaxImages) + " pictures already"};
     imgs.push_back({(int32_t) pos, n_rows, grid.nx, grid.ny});
-    if (!vis_set(b, std::move(imgs), e)) return {Status::Refused, e};
+    if (!vis_set(b, std::move(imgs), true, e)) return {Status::Refused, e};
     // the rows by position, for the prompt path; the tokens are pads (the path takes the rows in their place)
     row_ptr.assign((size_t) (pos + n_rows), nullptr);
     for (int j = 0; j < n_rows; ++j) row_ptr[(size_t) (pos + j)] = rows + (size_t) j * (size_t) g.n_embd;
@@ -143,7 +155,12 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
     const int64_t bad = slot_read(b, r, e);
     embedding_read_ = false;
     sp.embd_rows = nullptr;
-    if (bad != 0) return {Status::Error, e};
+    if (bad != 0) {
+        std::string restore_error;
+        if (!vis_set(b, previous_imgs, previous_rows, restore_error))
+            e += "; restoring image state failed: " + restore_error;
+        return {Status::Error, e};
+    }
     return {};
 }
 

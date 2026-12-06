@@ -372,7 +372,8 @@ void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream)
 }
 
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
-                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err) {
+                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
+                        const DeviceCopy2D& copy_2d) {
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I;   // the GDN ordinals of the range
     const int64_t q0 = layer_lo / I, q1 = layer_hi / I;                         // and the QSA ones
@@ -388,7 +389,8 @@ bool session_copy_state(SessionState& dst, const SessionState& src, const ModelG
         return false;
     }
     for (int64_t q = q0; q < q1; ++q)
-        if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err)) return false;
+        if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err, copy_2d))
+            return false;
     if (layer_lo <= 1 && 1 < layer_hi && !copy(dst.ple_hist, src.ple_hist, ple_hist_bytes())) {
         err = "a session state copy could not be queued";
         return false;

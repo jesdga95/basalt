@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace basalt::platform {
 
@@ -35,8 +36,87 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 void free_aligned(void* p);
 
 /// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
-/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored.
+/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux,
+/// under a stalling defrag policy (`madvise`, `defer+madvise`, `always`), the hint is budgeted to the kernel's ready
+/// contiguous 2 MiB pages (outside CMA, within cgroup non-reclaim headroom, minus a watermark margin and prior
+/// unfaulted grants) so faults stay on the fast path instead of triggering synchronous reclaim and compaction. When
+/// both `enabled` and `defrag` are `always`, any unbudgeted tail receives MADV_NOHUGEPAGE so default faults do not
+/// stall either.
 void advise_hugepages(void* p, uint64_t bytes);
+/// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
+/// Windows).
+void advise_no_hugepages(void* p, uint64_t bytes);
+
+/// Whether the huge-page hint is held back from (all or part of) a region that is about to be filled (the defrag
+/// policy would stall the fill): what is not hinted fills on base pages, and `collapse_hugepages` gives it its huge
+/// pages afterwards.
+bool hugepage_hint_withheld();
+
+/// What `collapse_hugepages` did.
+enum class Collapse {
+    Done,        ///< the range's 2 MiB parts were collapsed into huge pages (MADV_COLLAPSE)
+    Deferred,    ///< MADV_COLLAPSE is not available: the range is marked MADV_HUGEPAGE for khugepaged to collapse
+    Unavailable  ///< no transparent huge pages here (not Linux, THP off) or the kernel refused
+};
+
+/// Collapses the 2 MiB-aligned part of [p, p + bytes), a filled anonymous region, into transparent huge pages once
+/// its fill is done, so the fill itself never waits on compaction. Blocks while the kernel compacts: call it from a
+/// thread the load does not wait for. Pages the kernel cannot move (pinned for the GPU) stay as they are.
+Collapse collapse_hugepages(void* p, uint64_t bytes);
+
+/// The transparent-hugepage mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/{defrag,enabled}
+/// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
+/// names none.
+std::string thp_defrag_mode(std::string_view line);
+
+/// Whether a huge-page fault that finds no free huge page would reclaim and compact memory synchronously in the
+/// faulting thread under the defrag mode `mode`: `always` does it for every fault, `madvise` and
+/// `defer+madvise` for MADV_HUGEPAGE ranges. `defer` and `never` fail fast and leave the work to kcompactd, and
+/// an unknown mode reads as no stall.
+bool thp_defrag_stalls(std::string_view mode);
+
+/// Whether unmarked anonymous faults also reclaim and compact synchronously when no free huge page is ready
+/// (`enabled == "always"` and `defrag == "always"`).
+bool thp_default_faults_stall(std::string_view enabled, std::string_view defrag);
+
+/// Ready contiguous huge-page bytes of size `huge_size` (default 2 MiB; read from `hpage_pmd_size` on Linux so
+/// 4 KiB / 16 KiB / 64 KiB kernels all check their real PMD order) parsed from `/proc/buddyinfo` given base
+/// `page_size`. Skips `zone DMA`, and skips `zone DMA32` on nodes that have `Normal`/`Movable`/`HighMem` (where
+/// `lowmem_reserve` protects `DMA32` from user THP faults); across multiple populated NUMA nodes, returns the
+/// smallest populated node's ready bytes times the populated node count so one fragmented node cannot stall faults.
+/// Returns 0 on malformed text or invalid `page_size` / `huge_size`.
+uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size, uint64_t huge_size = 2ull << 20);
+
+/// Inputs for deciding how many bytes of a huge-page request can safely take MADV_HUGEPAGE without triggering
+/// synchronous reclaim or compaction under a stalling defrag policy.
+struct ThpBudgetInput {
+    std::string_view enabled;
+    std::string_view defrag;
+    uint64_t request = 0;
+    uint64_t ready_huge = 0;
+    uint64_t mem_free = 0;
+    uint64_t cma_free = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
+    uint64_t total_ram = 0;
+    uint64_t outstanding = 0;
+    uint64_t huge_size = 2ull << 20;
+};
+
+/// How many bytes (a multiple of `in.huge_size`, at most `in.request`) may safely receive MADV_HUGEPAGE without stalling.
+uint64_t thp_safe_huge_bytes(const ThpBudgetInput& in);
+
+/// Tracks unfaulted THP grants across sequential allocations before demand-faulting fills them. Uses this process's
+/// resident size (`rss_bytes`) growth and virtual size (`vsize_bytes`) shrinkage to retire materialized or unmapped
+/// grants without being skewed by other processes' memory changes.
+struct ThpBudgetTracker {
+    bool initialized = false;
+    uint64_t last_rss = 0;
+    uint64_t last_vsize = 0;
+    uint64_t outstanding = 0;
+
+    uint64_t reserve(ThpBudgetInput in, uint64_t rss_bytes, uint64_t vsize_bytes);
+    void release(uint64_t bytes);
+};
 
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
@@ -102,10 +182,17 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
 
 /// the RAM this process can get.  `available`: MemAvailable, lowered to the room under the tightest cgroup limit;
 /// `cgroup_limit`: that tightest limit itself (v2 memory.max of the group and its ancestors, or v1
-/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.
+/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.  `pinnable`: the part of
+/// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
+/// since a long-term pin moves its pages out of them and never into them.  `free`, `cma_free` and `cma_total`: the
+/// host's free pages (MemFree), the free pages in its CMA pageblocks (CmaFree) and their size (CmaTotal), 0 where the
+/// OS gives none of them; they are read even when a cgroup file is malformed.
 struct HostMemory {
     uint64_t available = 0;
     uint64_t cgroup_limit = ~uint64_t{0};
+    uint64_t pinnable = 0;
+    uint64_t free = 0, cma_free = 0, cma_total = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
@@ -121,6 +208,9 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const
 /// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
 /// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();
+/// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
+/// fails.
+uint64_t pinnable_memory();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
@@ -132,9 +222,9 @@ inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 /// chunk is sized to stay within it).
 inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 
-/// The RAM a page-locked or fully resident allocation may take now: available_memory() less ram_reserve().  `known`
-/// is false when the OS gives no reading (nothing is refused then).
-uint64_t ram_budget(bool* known = nullptr);
+/// The RAM a page-locked or fully resident allocation may take now: HostMemory::pinnable (`available` when it is not
+/// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
+uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
 /// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.

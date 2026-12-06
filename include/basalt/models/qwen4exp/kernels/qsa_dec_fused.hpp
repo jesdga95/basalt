@@ -30,6 +30,7 @@ struct QsaDecKvPost {
     /// same launch. Mode 0 only (the streaming copy keeps the per-token path).
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16) instead of Q4_0
+    uint8_t *k_q80 = nullptr, *v_q51 = nullptr;     ///< K8V5 (`--kv k8v5`): rotated Q8_0 K + rotated Q5_1 V
     uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< FP16 pools when k_q is null (a resident FP16 batch window)
     const int32_t* page_table = nullptr;
     KvHostPools host;                   ///< the host copy, when the cache streams
@@ -54,6 +55,8 @@ struct QsaDecQPost {
     float eps = 1e-6f;
     /// Rotate the attention query after its RoPE, for a `--kv q4_0` cache whose keys are stored rotated
     bool rot = false;
+    /// 0: the query and indexer query heads; 1: only the query heads; 2: only the indexer query heads (the same bits)
+    int part = 0;
 };
 
 bool qsa_dec_fused_supported(const QsaShapes& s);

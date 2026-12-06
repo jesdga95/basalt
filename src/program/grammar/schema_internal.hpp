@@ -91,6 +91,7 @@ struct SchemaNode {
     std::vector<SchemaProperty> properties;
     SchemaPtr additional_properties;   ///< null when not allowed
     bool keys_in_order = false;        ///< the keys come in the listed order, the required ones in place
+    bool keys_any_order = false;       ///< keys may come in any order (tool-call objects without a fixed key order)
 };
 
 struct SchemaDocument {
@@ -113,6 +114,10 @@ public:
     std::string add_rule(const std::string& name, const std::string& rule);
     /// Adds the rules for a schema under `name` ("" for the root) and returns the rule name.
     std::string add_schema(const std::string& name, const SchemaNode& schema);
+    /// Excludes `tag` (a tool parameter's closing delimiter) from JSON string terminals emitted by subsequent
+    /// add_schema() calls; an empty string (or a tag containing a character already forbidden raw in JSON strings)
+    /// restores the standard JSON string rules.
+    void set_excluded_string_tag(const std::string& tag);
     /// Throws std::invalid_argument when the schema produced errors.
     void check_errors();
     std::string format_grammar() const;

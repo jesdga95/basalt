@@ -5,7 +5,9 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <exception>
@@ -21,8 +23,12 @@ bool Verifier::WindowRecorder::ple_fork() {
     try {
         cudaEventRecord(v_.ev_ple_fork_, cs);
         cudaStreamWaitEvent(v_.ple_s_, v_.ev_ple_fork_, 0);
-        wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
-        copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
+        if (v_.ple_dev_ != nullptr) {
+            ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, v_.ple_s_);
+        } else {
+            wait_flag_ge(v_.m_flag_ + 8, 1, v_.ple_s_);
+            copy_from_mapped(v_.ple_, v_.m_ple_, (int64_t) T * N, v_.ple_s_);
+        }
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.key_bf16, v_.ple_key_, HC * N, N, HC * N, T, v_.ple_s_);
         bf16_gemv_fp32_mmvf_multi(v_.ple_, N, ss.ple.w.value_bf16, v_.ple_val_, N, N, N, T, v_.ple_s_);
         cudaEventRecord(v_.ev_ple_join_, v_.ple_s_);
@@ -34,12 +40,18 @@ bool Verifier::WindowRecorder::ple_fork() {
     return true;
 }
 
+// --exp ple_side_ar: the side branch in the zero-doorbell graph too (ar_handoff raises the rows' flag with its own)
+static bool ple_side_ar() {
+    static const bool on = basalt::core::exp_flag("ple_side_ar", 0) != 0;
+    return on;
+}
+
 bool Verifier::WindowRecorder::inputs() {
     using namespace basalt::kernels;
     if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (g.n_layers * kProfPer + 2), cs);
     // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked once no mid chain is
     // left before layer 1's join (ple_fork), so its spin kernel never holds an SM the mid chain needs
-    ple_side = ple_on && !v_.batch_rec_ && dm && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
+    ple_side = ple_on && !v_.batch_rec_ && (dm || (v_.ar_on() && ple_side_ar())) && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
                           v_.ple_s_ != nullptr && v_.ev_ple_fork_ != nullptr && v_.ev_ple_join_ != nullptr &&
                           ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr;
     if (!v_.batch_rec_) v_.ple_side_ = ple_side;
@@ -54,13 +66,21 @@ bool Verifier::WindowRecorder::inputs() {
         if (fa.n_layers > 0) gdn_commit_finish(fa, v_.commit_ctl_, cs, v_.fin_blocks_);
     }
     // ---- the window's inputs, from mapped staging
-    copy_i32x3_from_mapped(v_.tok_, v_.m_tok_, T, v_.step_, v_.m_step_, (int64_t) T * kStepCount, v_.pos_, v_.m_pos_,
-                           (int64_t) MT * (NH + NKV + IQ), cs);
+    {   // the window's rows of each section only (the position sections are MT rows apart)
+        MappedSegs sg;
+        sg.add(v_.tok_, v_.m_tok_, T);
+        sg.add(v_.step_, v_.m_step_, (int64_t) T * kStepCount);
+        sg.add(v_.pos_, v_.m_pos_, (int64_t) T * NH);
+        sg.add(v_.pos_ + MT * NH, v_.m_pos_ + MT * NH, (int64_t) T * NKV);
+        sg.add(v_.pos_ + MT * (NH + NKV), v_.m_pos_ + MT * (NH + NKV), (int64_t) T * IQ);
+        copy_i32_segs_from_mapped(sg, cs);
+    }
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped
     // word crosses the link
     if (!v_.batch_rec_ && v_.head_from_d_ != nullptr) copy_i32_from_mapped(v_.head_from_d_, v_.m_head_from_, 1, cs);
     if (v_.batch_rec_) {   // the segment tables: which slot each row is
         copy_i32_from_mapped((int32_t*) v_.segb_, (const int32_t*) v_.m_segb_, (int64_t) T * kSegRowWords, cs);
+        copy_i32_from_mapped((int32_t*) v_.segf_, (const int32_t*) v_.m_segf_, (int64_t) std::min(T, v_.segf_cap_) * kSegRowWords, cs);
         copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (kQsaSegMaxRows + kVerifyMaxT) * kQsaSegWords, cs);
         if (ple_on) ple_hist_gather(v_.ple_work_, v_.d_ple_slots_, v_.segb_, HS, T, cs);
     }
@@ -108,7 +128,7 @@ bool Verifier::WindowRecorder::inputs() {
     // a lazy GDN layer: one after the stage's first, in a solo window (lazy_on)
     gdn_first = -1;
     for (int64_t l = v_.lb_; l < v_.le_ && gdn_first < 0; ++l) gdn_first = gdn_idx[(size_t) l];
-    lazy = v_.lazy_on() && !v_.batch_rec_ && !v_.prof_on_ && cs == v_.cs_ && dm;
+    lazy = v_.lazy_on() && !v_.batch_rec_ && cs == v_.cs_ && dm;
     lazy_args = lazy ? v_.commit_gdn_lazy_args() : GdnCommitLayers{};
     lz_open = false;
     return true;

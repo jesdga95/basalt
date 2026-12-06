@@ -245,6 +245,36 @@ int run_conversation_cache_test() {
               "an oversized put drops nothing");
     }
     {
+        // two conversations that share a system prompt and then differ: a request of one reaches the other's parked
+        // image only through the root checkpoint, and that image stays parked for its own next turn
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        const std::vector<int32_t> root = {1, 2, 3, 4};
+        ConversationCache cache(1 << 20, 4);
+        SavedConversation a = image({1, 2, 3, 4, 10, 11, 12, 13});
+        a.checkpoints = {cp(root), cp({1, 2, 3, 4, 10, 11})};       // the root, then A's last turn boundary
+        cache.put_slot(std::move(a), 4);
+        const std::vector<int32_t> b_prompt = {1, 2, 3, 4, 20, 21, 22};
+        const std::vector<int32_t> a_next = {1, 2, 3, 4, 10, 11, 30, 31};
+        const auto mb = cache.best(b_prompt, {}, true);
+        check(mb.tokens == 4 && !mb.live && cache.shares_start_only(mb), "B shares only A's system prompt");
+        const auto ma = cache.best(a_next, {}, true);
+        check(ma.tokens == 6 && !cache.shares_start_only(ma), "A's next turn continues A from its last turn boundary");
+        const auto ml = cache.best(std::vector<int32_t>{1, 2, 3, 4, 10, 11, 12, 13, 14}, {}, true);
+        check(ml.live && !cache.shares_start_only(ml), "a prompt past A's live tokens continues A");
+        check(!cache.shares_start_only({}) && !cache.shares_start_only({9, 4, false}), "no match shares nothing");
+        // B's request borrows the image for the root's state and gives it back: A restores as before
+        SavedConversation lent = cache.take(mb.index);
+        cache.put_slot(std::move(lent), 4);
+        check(cache.size() == 1 && cache.slot_size() == 1 && cache.best(a_next, {}, true).tokens == 6,
+              "A is still parked after B's request and resumes from its turn boundary");
+        // an image with the root alone has nothing deeper to keep it for
+        ConversationCache lone(1 << 20, 4);
+        SavedConversation r = image({1, 2, 3, 4, 40});
+        r.checkpoints = {cp(root)};
+        lone.put_slot(std::move(r), 4);
+        check(!lone.shares_start_only(lone.best(b_prompt, {}, true)), "a root-only image is taken as before");
+    }
+    {
         ConversationCache disabled(0,4), no_slots(1024,0);
         check(!disabled.enabled() && !no_slots.enabled(), "both disable switches");
         check(!disabled.put(image({1,2,3})) && !no_slots.put(image({1,2,3})), "disabled cache stores nothing");
@@ -289,6 +319,19 @@ int run_conversation_cache_test() {
         cache.put_slot(std::move(older), 4);
         cache.put_slot(std::move(turn), 4);
         check(cache.superseded() == 1 && cache.slot_size() == 2, "a later turn of the same conversation supersedes its copy");
+    }
+    {   // serial multi-session workflow (e.g. max-running=1, keep=1) with a configured cache budget keeps up to slots_
+        // distinct parked conversations within budget_ instead of capping at keep=1
+        const size_t one = image({1, 2, 3}).bytes();
+        ConversationCache cache(one * 3, 4);
+        cache.put_slot(image({1, 2, 3}), 1);
+        cache.put_slot(image({4, 5, 6}), 1);
+        cache.put_slot(image({7, 8, 9}), 1);
+        check(cache.slot_size() == 3, "put_slot(keep=1) with budget keeps 3 distinct conversations within budget");
+        cache.put_slot(image({10, 11, 12}), 1);
+        check(cache.slot_size() == 3 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 0 &&
+                  cache.best(std::vector<int32_t>{4, 5, 6, 99}, {}, true).tokens == 3,
+              "put_slot(keep=1) evicts oldest when slot_bytes exceeds budget");
     }
     {
         // layer-split parking: checkpoints moved apart into stage parts and put back, no running state copied
