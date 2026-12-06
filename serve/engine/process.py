@@ -8,11 +8,12 @@ Protocol (one line each):
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`.
   * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X]`, the conversation cache's
     figures after a park or a restore (never a reply line, like INFO).
-  * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]`, a newline, then nbytes of
-    raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text) and answers like a GEN, with
+  * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]`, a newline, then
+    nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
+    afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
     `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
-  * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
+  * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
     `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
     <handle> <match>:<held> ...`, one pair per slot: the tokens of the prompt the slot's idle conversation continues
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
@@ -1882,9 +1883,7 @@ class ProcessEngine:
                     q, gen, proc = self.prompt_q, self.gen, self.proc
                     if isinstance(ids, PromptText):
                         body = ids.text
-                        spans = ids.byte_spans()
-                        plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
-                        self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{plain}\n{body}")
+                        self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{ids.header_words()}\n{body}")
                     else:
                         self.proc.stdin.write("PROMPTI" + (" img" if embeddings else "") + " " +
                                               ",".join(str(int(t)) for t in ids) + "\n")
@@ -2029,11 +2028,9 @@ class ProcessEngine:
         try:
             if text is not None:
                 body = text.text
-                spans = text.byte_spans()
-                plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
                 self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
-                                      f"{len(body.encode('utf-8'))}{plain}\n{body}")
+                                      f"{len(body.encode('utf-8'))}{text.header_words()}\n{body}")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()

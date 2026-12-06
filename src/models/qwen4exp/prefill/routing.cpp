@@ -21,15 +21,15 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;
-        if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}}, err,
-                 i8::Epilogue::StoreBF16))
+        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
+                        err, i8::Epilogue::StoreBF16))
             return false;
-        if (wd->i8 != nullptr) {
+        if (!g.native_dense) {
             swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
-            return i8_proj(m.gemm, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
+            return dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
         }
         swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, g.n_ff, m.cs);   // native GGUF blocks: the FP16 rows of the product
-        return i8_proj(m.gemm, v, m.sgate, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
+        return dense_proj(m.gemm, true, v, m.sgate, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
     }
     // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),

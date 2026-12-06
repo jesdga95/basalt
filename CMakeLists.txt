@@ -760,7 +760,8 @@ if(BUILD_TESTING)
     if(BASALT_MODEL_QWEN4EXP)
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
                --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
-               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:model_qwen4exp_kernels> COMMAND_EXPAND_LISTS)
+               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
+               COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
     endif()
   endif()
@@ -1319,6 +1320,15 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/reply_checkpoint_test.py
                           $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
   set_tests_properties(reply_checkpoint_test PROPERTIES TIMEOUT 600)
+endif()
+
+# a conversation restored into a slot that served another continues as it did in place (same model variable as above;
+# its args may hold a layer split's --gpu and --gpu-mode)
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME conversation_restore_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/conversation_restore_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
 endif()
 
 # a seeded reply continued in a new run (solo, batch slot, a pass after a thinking budget) draws what one run draws

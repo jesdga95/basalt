@@ -826,8 +826,9 @@ __device__ bool mtp_chain_keep(const float* hist, float p, int j, const int32_t*
         return basalt::core::draft_rule_keep(pr, j, *r);
     }
     float c = 1.0f;
-    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(((const volatile float*) hist)[i]);
-    c = c * basalt::core::draft_cum_acc(p);
+    constexpr basalt::core::DraftCumTable kTable = basalt::core::DraftCumTable::Mtp;   // the MTP chain's bins
+    for (int i = 0; i < j; ++i) c = c * basalt::core::draft_cum_acc(kTable, ((const volatile float*) hist)[i]);
+    c = c * basalt::core::draft_cum_acc(kTable, p);
     return c >= __int_as_float(*th_bits);
 }
 }  // namespace

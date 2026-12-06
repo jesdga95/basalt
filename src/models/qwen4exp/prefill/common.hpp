@@ -79,21 +79,21 @@ template <class RT>
 void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const RT* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err);
-/// One output of i8_proj: the weight (its name in the layer, for the error) and where its rows go (ldy 0: the weight's
-/// row count).
-struct I8Proj {
+/// One output of dense_proj: the weight (its name in the layer, for the error) and where its rows go (ldy 0: the
+/// weight's row count).
+struct DenseOut {
     const char* suffix;
     const core::WeightRef* w;
     void* Y;   ///< FP32, or BF16 with Epilogue::StoreBF16
     int64_t ldy = 0;
 };
-/// The products of one FP16 X against weights of one input width, from their int8 copies (WeightRef::i8, the pack's
-/// dense_i8 section), X rounded once and one launch; false (nothing run, err set) when one of them has none.
-bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, std::initializer_list<I8Proj> outs,
-             std::string& err, prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
-/// A projection from its int8 copy; false (err set) when it has none.
-bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0);
+/// The products of one FP16 X against dense projections of one input width, in the one form the pack holds them
+/// (`native`: ModelGeometry::native_dense, set at load from the pack's sections).  int8 copies (WeightRef::i8, the
+/// dense_i8 section): X rounded once and one launch (X null: the bound plane already holds it).  Native GGUF blocks
+/// (Q6_K, Q8_0): each weight dequantized to FP16 against X.  False (nothing run, err set) when a weight lacks that form.
+bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
+                std::initializer_list<DenseOut> outs, std::string& err,
+                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
 extern double g_pinned_share;

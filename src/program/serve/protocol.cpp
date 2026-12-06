@@ -293,11 +293,12 @@ int Runtime::init_protocol() {
             buf.erase(0, n);
             return true;
         };
-        // PROMPT <nbytes> [plain=a:b,...] + nbytes of text: the same, held by handle and answered at once "PROMPT
-        // <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
-        // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] + nbytes of UTF-8: tokenize here and hand
-        // the main loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends
-        // inside the payload.
+        // PROMPT <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of text: the same, held by handle and answered at once
+        // "PROMPT <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
+        // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of UTF-8: tokenize
+        // here (`plain` byte spans are text; pre-tokenizing starts afresh at each `cut` byte offset) and hand the main
+        // loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends inside the
+        // payload.
         auto take_text = [&](const std::string& head_line, std::string& line_out) -> bool {
             std::vector<std::string> tk;
             {
@@ -307,11 +308,12 @@ int Runtime::init_protocol() {
             const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
-            std::string plain_text;
+            std::string plain_text, cut_text;
             bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
+                else if (tk[i].rfind("cut=", 0) == 0) cut_text = tk[i].substr(4);
                 else if (tk[i] == "sp=0") sp = false;
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
                 else if (nbytes < 0) {
@@ -322,7 +324,7 @@ int Runtime::init_protocol() {
                 }
             }
             if (tk.size() < lead || nbytes < 0 || nbytes > (1LL << 31)) {
-                line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
+                line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]";
                 return true;
             }
             std::string payload;
@@ -339,9 +341,21 @@ int Runtime::init_protocol() {
                 p = (size_t) (e2 - plain_text.c_str());
                 if (p < plain_text.size() && plain_text[p] == ',') ++p;
             }
+            std::vector<size_t> cuts;
+            for (size_t p = 0; p < cut_text.size();) {
+                char* e = nullptr;
+                const unsigned long long c = std::strtoull(cut_text.c_str() + p, &e, 10);
+                if (e == cut_text.c_str() + p || (!cuts.empty() && c <= cuts.back()) || c > payload.size()) {
+                    line_out = "ERR_GENT bad cut list: ascending byte offsets into the text";
+                    return true;
+                }
+                cuts.push_back((size_t) c);
+                p = (size_t) (e - cut_text.c_str());
+                if (p < cut_text.size() && cut_text[p] == ',') ++p;
+            }
             std::vector<int32_t> tids;
             std::string terr;
-            if (!text_tokenizer.encode(payload, sp, spans, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+            if (!text_tokenizer.encode(payload, sp, spans, cuts, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
             if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();

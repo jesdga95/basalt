@@ -1005,7 +1005,11 @@ bool PleReader::collect(Ticket t, std::string& err) {
     }
     it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-    if (!m.error.empty()) { err = m.error; return false; }
+    if (!m.error.empty()) {   // the ticket's reads are done: it goes, as on success
+        err = m.error;
+        m.tickets.erase(it);
+        return false;
+    }
     for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);

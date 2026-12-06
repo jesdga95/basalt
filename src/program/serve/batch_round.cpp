@@ -464,15 +464,26 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;
-    if (!sl.cached) {
-        sl.ids.clear();
-        sl.imgs.clear();
-        sl.checks.clear();
-        slot_session(b).kv_trim(0);   // nothing keeps the conversation: its cells go back to the KV pool
-        if (b == 0 && slot0_solo()) clear_solo_book();
-    }
+    if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();
+}
+
+void Runtime::drop_slot(int b) {
+    BSlot& sl = bs[(size_t) b];
+    sl.ids.clear();
+    sl.imgs.clear();
+    sl.checks.clear();
+    slot_session(b).kv_trim(0);
+    if (b == 0 && slot0_solo()) clear_solo_book();
+}
+
+void Runtime::release_unheld_slots() {
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        const BSlot& sl = bs[(size_t) b];
+        if (sl.active || sl.cached || (b == 0 && slot0_solo() && (live_ok || !checks.empty()))) continue;
+        drop_slot(b);
+    }
 }
 
 namespace {
@@ -953,8 +964,8 @@ bool Runtime::batch_round() {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
-        SlotWin w;
         for (const int b : act) {
+            SlotWin w;   // each slot's own record: a window's marks (its emit, its reading) are not the next slot's
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin();
@@ -989,15 +1000,16 @@ bool Runtime::batch_round() {
         return false;
     }
     const Clock::time_point round0 = Clock::now();
-    // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
-    // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
+    // `cap`: the drafts' rows (round_rows, past batch_cap when the round runs several full windows), or one row a slot when
+    // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
+    // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
     if (draft_cost_on()) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
     const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
-    const int cap = std::min(batch_cap, spec ? slot_session(act[0]).round_rows(n_act) : n_act);
+    const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
