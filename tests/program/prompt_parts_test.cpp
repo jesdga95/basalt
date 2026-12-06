@@ -281,6 +281,43 @@ int run_prompt_parts_test() {
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
     }
+    {
+        // another slot's start of a prompt: a decoding slot's turn checkpoint, the cells below it unchanged
+        struct FakeSlot {
+            bool active = false, cached = false, cvec = true;
+            std::vector<int32_t> ids, imgs;
+            std::vector<FakeCk> checks;
+        };
+        const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        const auto starts = [&](const std::vector<int32_t>& ids, const std::vector<int32_t>& imgs) {
+            return imgs.empty() && ids.size() <= prompt.size() && std::equal(ids.begin(), ids.end(), prompt.begin());
+        };
+        std::vector<FakeSlot> slots(3);
+        slots[0].active = true;   // decodes on past its turn checkpoint
+        slots[0].ids = {1, 2, 3, 4, 5, 6, 9, 9, 9};
+        slots[0].checks = {{{1, 2}, {}}, {{1, 2, 3, 4, 5, 6}, {}}, {{1, 2, 3, 9}, {}}};
+        auto s = basalt::program::serve::slot_start(slots, 1, true, 0, false, starts);
+        check(s.slot == 0 && s.tokens == 6 && s.at == &slots[0].checks[1],
+              "a decoding slot's turn checkpoint starts a request in another slot; another branch's does not");
+        check(basalt::program::serve::slot_start(slots, 0, true, 0, false, starts).slot == -1, "the request's own slot is no source");
+        check(basalt::program::serve::slot_start(slots, 1, false, 0, false, starts).slot == -1, "another control vector setting: none");
+        check(basalt::program::serve::slot_start(slots, 1, true, 6, false, starts).slot == -1, "nothing longer than the start already held");
+        check(basalt::program::serve::slot_start(slots, 1, true, 0, true, starts).at == &slots[0].checks[1],
+              "a decoding slot's live end is never a source");
+        slots[0].active = false;
+        check(basalt::program::serve::slot_start(slots, 1, true, 0, false, starts).slot == -1, "a slot that neither decodes nor keeps its conversation: none");
+        slots[2].cached = true;   // idle, its whole conversation a start of the prompt
+        slots[2].ids = {1, 2, 3, 4, 5, 6, 7};
+        slots[2].checks = {{{1, 2, 3, 4}, {}}};
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, starts);
+        check(s.slot == 2 && s.tokens == 4 && s.at == &slots[2].checks[0], "without live ends an idle slot gives its checkpoint");
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, true, starts);
+        check(s.slot == 2 && s.tokens == 7 && s.at == nullptr, "with live ends an idle slot gives its whole conversation");
+        slots[0].active = true;
+        slots[2].checks = {{{1, 2, 3, 4, 5, 6}, {}}};
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, starts);
+        check(s.slot == 0 && s.at == &slots[0].checks[1], "two slots with the same start: the first one");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

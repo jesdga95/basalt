@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -86,6 +87,34 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     std::sort(keep.begin(), keep.end());
     for (auto i = keep.rbegin(); i != keep.rend(); ++i)   // the later ones first: the earlier stay put
         checks.erase(checks.begin() + (std::ptrdiff_t) *i);
+}
+
+/// Another slot's start of a prompt: `slot` -1 for none; `at` the slot's checkpoint, null for its whole conversation.
+template <class Checkpoint>
+struct SlotStart {
+    int slot = -1;
+    int64_t tokens = 0;
+    const Checkpoint* at = nullptr;
+};
+
+/// The longest start of the prompt past `floor` tokens that a slot other than `own` holds with the request's control
+/// vector `cvec`: a checkpoint of a slot that decodes or keeps its conversation (the cells below a checkpoint never
+/// change), or with `live_ends` an idle slot's whole conversation.  `starts(ids, imgs)`: they begin the prompt.  The first
+/// slot wins a tie.
+template <class Slot, class Starts>
+auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floor, bool live_ends, Starts starts) {
+    using Checkpoint = typename std::decay_t<decltype(std::declval<const Slot&>().checks)>::value_type;
+    SlotStart<Checkpoint> best;
+    for (int b = 0; b < (int) slots.size(); ++b) {
+        const Slot& sl = slots[(size_t) b];
+        if (b == own || (!sl.active && !sl.cached) || sl.cvec != cvec) continue;
+        if (live_ends && !sl.active && (int64_t) sl.ids.size() > std::max(floor, best.tokens) && starts(sl.ids, sl.imgs))
+            best = {b, (int64_t) sl.ids.size(), nullptr};
+        for (const Checkpoint& c : sl.checks)
+            if ((int64_t) c.ids.size() > std::max(floor, best.tokens) && starts(c.ids, c.imgs))
+                best = {b, (int64_t) c.ids.size(), &c};
+    }
+    return best;
 }
 
 /// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there, and

@@ -164,23 +164,13 @@ Flow Request::restore() {
     // A decoding slot's checkpoints are sources too: the K/V before a checkpoint never changes, so requests that
     // share a start (a system prompt, a conversation that goes on in another slot) read it once, whichever slot holds it.
     // Slots with sessions of their own copy only a checkpoint.
-    if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints())
-        for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
-            const BSlot& sl = runtime_.bs[(size_t) b];
-            if (b == own_slot || (!sl.active && !sl.cached) || sl.cvec != want_cvec) continue;
-            if (runtime_.slots_share_cells() && !in_slot && !sl.active && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) &&
-                starts_with(sl.ids, sl.imgs)) {
-                slot_source = b;
-                slot_tokens = (int64_t) sl.ids.size();
-                slot_ck = nullptr;
-            }
-            for (const ConvCheckpoint& c : sl.checks)
-                if ((int64_t) c.ids.size() > std::max(resume, slot_tokens) && starts_with(c.ids, c.imgs)) {
-                    slot_source = b;
-                    slot_tokens = (int64_t) c.ids.size();
-                    slot_ck = &c;
-                }
-        }
+    if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints()) {
+        const auto from = slot_start(runtime_.bs, own_slot, want_cvec, resume, runtime_.slots_share_cells() && !in_slot,
+                                     [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs) { return starts_with(ids, imgs); });
+        slot_source = from.slot;
+        slot_tokens = from.tokens;
+        slot_ck = from.at;
+    }
     // a request in another slot: the solo session's chain is slot 0's conversation, a source like the rest
     if (runtime_.o.prompt_cache > 0 && runtime_.slots_share_cells() && in_slot && runtime_.slot0_solo() && solo_book.cvec == want_cvec)
         for (const ConvCheckpoint& c : solo_book.checks)
