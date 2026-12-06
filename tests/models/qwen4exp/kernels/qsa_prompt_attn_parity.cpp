@@ -9,15 +9,20 @@
 //   2. the new and old outputs agree to a relative 1e-4 of the output scale (int8 and fp16 KV: 2e-3);
 //   3. a query's output is bitwise the same when it is computed in a different batch at a different position (nine
 //      sub-batches: off the tile grid, a batch of one, the chunk's tail);
-//   4. int8 and fp16 KV: the gated entry (`qsa_prompt_attn_gated`) is bitwise the new kernel followed by the prompt
-//      path's `gate_attn`;
+//   4. int8, fp16 and NVFP4 KV: the gated entry (`qsa_prompt_attn_gated`) is bitwise the unfused sequence - for
+//      NVFP4 rotate q, the warp kernel on the rotated copy, rotate the output back, `gate_attn` - and for NVFP4
+//      both sides are timed;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
+// NVFP4 KV runs once per case on the v3 warp kernel with int8/fp16's thresholds (vs FP64 <= 1.5e-3 x scale,
+// new vs old <= 2e-3 x scale). It takes batch independence bitwise and prints its output hash; the other
+// formats' hashes must not move.
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "nvfp4_oracle.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -45,13 +50,26 @@ template <typename T> T* up(const std::vector<T>& h) {
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
-    if (fmt == 2) {   // mode 4 (Q4_0 KV) needs int8 tensor cores: without them the dispatcher keeps the old kernel
+// 64-bit FNV-1a over the buffer's bytes: the output must survive kernel changes bit-identically
+uint64_t fnv1a(const void* p, size_t bytes) {
+    const unsigned char* b = (const unsigned char*) p;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= b[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+int run(int fmt, int64_t ctx, int64_t nq, int reps) {
+    // fmt 1 int8, 0 fp16, 2 q4_0, 3 NVFP4
+    if (fmt == 2 || fmt == 3) {   // Q4_0 and NVFP4 KV need int8 tensor cores: without them the dispatcher keeps the old kernel
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
         if (major < 8) {
-            std::printf("SKIP q4_0 ctx %lld: the tensor-core kernel takes Q4_0 KV with int8 tensor cores only (this device: compute capability major %d)\n",
+            std::printf("SKIP %s ctx %lld: the tensor-core kernel needs int8 tensor cores (this device: compute capability major %d)\n",
+                        fmt == 3 ? "nvfp4" : "q4_0",
                         (long long) ctx, major);
             return 0;
         }
@@ -66,14 +84,25 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     // pools; page table a shuffled permutation (the readers must follow it)
     std::vector<int8_t> kq, vq;
     std::vector<uint16_t> ks, vs, kh, vh;
-    std::vector<uint8_t> k4, v4;   // q4_0: 8 blocks of {fp16 d, 16 code bytes} per row (kv_q4.hpp)
+    std::vector<uint8_t> k4, v4;   // q4_0 / NVFP4: 8 blocks of 18 bytes per row (kv_q4.hpp)
+    std::vector<k::block_q4_0> kf4, vf4;   // NVFP4: the same slots holding valid blocks (nvfp4_oracle.hpp)
     constexpr int64_t B4 = 18, ROW4 = 8 * B4;
-    if (fmt == 2) {
+    if (fmt == 2 || fmt == 3) {
         std::uniform_int_distribution<int> byte(0, 255);
         // the scales as a q4_0 pool holds them: signed (ggml's d = max / -8) and spread over two decades, so a chunk's
         // cells mix signs and magnitudes (a positive-only bound on them overflowed FP16 on real K/V)
         std::uniform_real_distribution<float> lg(std::log(0.01f), std::log(1.0f));
         auto sc4 = [&](std::mt19937& r) { return std::exp(lg(r)) * (byte(r) & 1 ? -1.0f : 1.0f); };
+        if (fmt == 3) {   // NVFP4: random normals packed with the encoder the append kernels use, so the pools hold
+                          // what a real run would (nvfp4_oracle.hpp mirrors kv4_group_scale / kv4_group_code)
+            kf4.resize(rows * 8); vf4.resize(rows * 8);
+            std::vector<float> vals(32);
+            for (auto* pool : {&kf4, &vf4})
+                for (auto& b : *pool) {
+                    for (auto& x : vals) x = nd(rng) * 1.5f;
+                    nvfp4::block_from_values(vals.data(), b);
+                }
+        }
         k4.resize(rows * ROW4); v4.resize(rows * ROW4);
         for (auto* pool : {&k4, &v4})
             for (int64_t b = 0; b < rows * 8; ++b) {
@@ -130,6 +159,11 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     }
     k::QsaAttnPools pl;
     if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
+    else if (fmt == 3) {
+        pl.k_q4 = reinterpret_cast<uint8_t*>(up(kf4));
+        pl.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
+        pl.kv_fp4 = true;
+    }
     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
     else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
     // a q4_0 value: block d / 32 of the row, element j = d % 32 in the low nibble of byte j (j < 16), else the high
@@ -141,6 +175,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         const int j = (int) (d % 32);
         const int code = j < 16 ? (blk[2 + j] & 0x0F) : (blk[2 + j - 16] >> 4);
         return (double) (code - 8) * h2f(sc);
+    };
+    // an NVFP4 value: decoded the way a reader does (nvfp4_oracle.hpp value_of, mirroring the gather/attention decode)
+    auto f4v = [&](const std::vector<k::block_q4_0>& pool, int64_t row, int64_t d) {
+        return nvfp4::value_of(pool[row * 8 + d / 32], (int) (d % 32));
     };
     pl.page_table = up(table);
     const int32_t* d_ids = up(ids);
@@ -181,7 +219,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
                 double a = 0;
                 for (int64_t d = 0; d < HD; ++d) {
-                    const double kv = fmt == 2 ? q4v(k4, row, d)
+                    const double kv = fmt == 3 ? f4v(kf4, row, d)
+                                      : fmt == 2 ? q4v(k4, row, d)
                                       : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
                     a += (double) q[(i * NH + h) * HD + d] * kv;
                 }
@@ -194,7 +233,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 double a = 0;
                 for (int64_t c = 0; c < w; ++c) {
                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
-                    const double vv = fmt == 2 ? q4v(v4, row, d)
+                    const double vv = fmt == 3 ? f4v(vf4, row, d)
+                                      : fmt == 2 ? q4v(v4, row, d)
                                       : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
                     a += sco[c] * vv;
                 }
@@ -246,34 +286,86 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         same &= eq;
         cudaFree(d_sub);
     }
-    // 4. the gate fused into the epilogue
+    // 4. the gate fused into the epilogue. int8 and fp16: the gated entry against the kernel's fp32 output plus
+    // gate_attn. NVFP4: the gated entry takes the UNROTATED q and rotates q and the output itself, so it runs
+    // against the whole unfused sequence, and both sides are timed.
     bool gate_same = true;
-    if (fmt <= 1) {
+    if (fmt <= 1 || fmt == 3) {
         std::vector<float> qf((size_t) (nq * NH * 2 * HD));
         for (auto& x : qf) x = 3.0f * nd(rng);
         const float* d_qf = up(qf);
         uint16_t *d_a = nullptr, *d_b = nullptr;
         ck(cudaMalloc(&d_a, nq * NH * HD * 2), "malloc");
         ck(cudaMalloc(&d_b, nq * NH * HD * 2), "malloc");
-        if (!k::qsa_prompt_attn_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_a, nq, nullptr)) {
-            std::fprintf(stderr, "qsa_prompt_attn_gated refused the pools\n");
-            std::exit(2);
+        float *d_qr = nullptr, *d_at = nullptr;   // NVFP4: the rotated q and the attention's fp32 output
+        if (fmt == 3) {
+            ck(cudaMalloc(&d_qr, nq * NH * HD * 4), "malloc");
+            ck(cudaMalloc(&d_at, nq * NH * HD * 4), "malloc");
         }
-        basalt::prefill::gate_attn(d_new, d_qf, d_b, nq, nullptr);
+        auto fused_run = [&]() {
+            if (!k::qsa_prompt_attn_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_a, nq, nullptr)) {
+                std::fprintf(stderr, "qsa_prompt_attn_gated refused the pools\n");
+                std::exit(2);
+            }
+        };
+        auto ref_run = [&]() {
+            if (fmt == 3) {   // rotate q, run the kernel on the rotated copy, rotate the output back, gate
+                k::fwht256_cuda(d_q, d_qr, nq * NH, nullptr);
+                if (!k::qsa_prompt_attn_batch(d_qr, pl, d_ids, d_steps, cap, s, d_at, nq, nullptr)) {
+                    std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
+                    std::exit(2);
+                }
+                k::fwht256_inplace_cuda(d_at, nq * NH, nullptr);
+                basalt::prefill::gate_attn(d_at, d_qf, d_b, nq, nullptr);
+            } else {
+                basalt::prefill::gate_attn(d_new, d_qf, d_b, nq, nullptr);
+            }
+        };
+        fused_run();
+        ref_run();
         std::vector<uint16_t> ga((size_t) (nq * NH * HD)), gb(ga.size());
         ck(cudaMemcpy(ga.data(), d_a, ga.size() * 2, cudaMemcpyDeviceToHost), "down");
         ck(cudaMemcpy(gb.data(), d_b, gb.size() * 2, cudaMemcpyDeviceToHost), "down");
         const bool eq = ga == gb;
         if (!eq) std::printf("  the gated entry differs from attention + gate_attn\n");
         gate_same = eq;
-        cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b);
+        if (fmt == 3) {   // reps of each, interleaved, so any other load on the GPU hits both sides alike
+            cudaEvent_t g0, g1;
+            cudaEventCreate(&g0);
+            cudaEventCreate(&g1);
+            float t_ref = 0.0f, t_fused = 0.0f;
+            for (int r = 0; r < reps; ++r) {
+                cudaEventRecord(g0);
+                ref_run();
+                cudaEventRecord(g1);
+                ck(cudaEventSynchronize(g1), "time");
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, g0, g1);
+                t_ref += ms;
+                cudaEventRecord(g0);
+                fused_run();
+                cudaEventRecord(g1);
+                ck(cudaEventSynchronize(g1), "time");
+                cudaEventElapsedTime(&ms, g0, g1);
+                t_fused += ms;
+            }
+            std::printf("nvfp4 gate: unfused %.3f ms, fused %.3f ms per chunk\n", t_ref / (float) reps, t_fused / (float) reps);
+            cudaEventDestroy(g0);
+            cudaEventDestroy(g1);
+        }
+        cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b); cudaFree(d_qr); cudaFree(d_at);
     }
-    const bool ok1 = fmt <= 1 ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
-    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+    const bool tc_bounds = fmt != 2;   // int8, fp16 and NVFP4 take the tensor-core bounds, q4_0 the looser 4-bit ones
+    const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
+    const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+    const uint64_t hash = fnv1a(nw.data(), nw.size() * sizeof(float));
+    const char* name = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
-                "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
-                ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
-                err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new);
+                "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx\n",
+                ok1 && ok2 ? "PASS" : "FAIL", name,
+                (long long) ctx, (long long) nq, err_old,
+                err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new,
+                (unsigned long long) hash);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
@@ -297,6 +389,9 @@ int main(int argc, char** argv) {
     fails += run(0, ctx, nq, reps);   // FP16 KV
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
+    // NVFP4 KV: the v3 warp kernel, bounded by int8/fp16's thresholds.
+    fails += run(3, ctx, nq, reps);
+    fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
     std::printf("FAILURES: %d\n", fails);
