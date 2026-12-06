@@ -39,6 +39,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <vector>
 #include "basalt/log.hpp"
 namespace basalt::core {
@@ -475,6 +478,27 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
 bool kv_elastic_state(const QsaShapes& s, const KvPlan& p) {
     return g_kv_elastic > 0 && p.mode == 0 && s.idx_block > 0 && s.page_size % s.idx_block == 0;
 }
+// A whole-in-VRAM state's page table is the identity (logical page p at p * page_mul) and nothing writes it: one table per
+// (device, pages, multiplier) serves every such state of the process, so a session's layers and all its slots read one
+// table and a long context does not cost a table per layer of every slot.  Null when the device has no memory for it.
+int32_t* identity_page_table(int64_t pages, int64_t mul) {
+    static std::mutex mu;
+    static std::map<std::tuple<int, int64_t, int64_t>, int32_t*> tables;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    const std::lock_guard<std::mutex> lock(mu);
+    int32_t*& t = tables[{dev, pages, mul}];
+    if (t != nullptr) return t;
+    std::vector<int32_t> tab((size_t) pages);
+    for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) (i * mul);
+    if (cudaMalloc((void**) &t, std::max<size_t>(tab.size() * 4, 4)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        t = nullptr;
+        return nullptr;
+    }
+    basalt::core::device_copy(t, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
+    return t;
+}
 uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid, bool int8) {
     if (k8v5) {   // K8V5: the rotated Q8_0 K blocks plus the rotated Q5_1 V blocks (kv_k8v5.hpp)
         const uint64_t rows = (uint64_t) pages * s.page_size * s.n_head_kv;
@@ -503,7 +527,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (!elastic)
         n += kv_pool_bytes(s, p.slots, g_kv_k8v5 && ring_cells <= 0, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
-    n += (uint64_t) p.pages * 4;                                               // page_table
+    if (p.mode != 0) n += (uint64_t) p.pages * 4;                              // page_table (whole: the shared identity)
     if (p.mode == 1) n += basalt::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
@@ -706,7 +730,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.k_pool = c.take<uint16_t>(rows * s.head_dim);
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
     }
-    st.page_table = c.take<int32_t>((uint64_t) pages);
+    st.page_table = p.mode == 0 ? identity_page_table(pages, st.page_mul) : c.take<int32_t>((uint64_t) pages);
+    if (st.page_table == nullptr) {
+        basalt::log::error("basalt", "QSA state: no device memory for the %lld-page table", (long long) pages);
+        qsa_state_release(st);
+        return 0;
+    }
     st.n_pages = pages;
     st.max_cells = max_cells;
     st.map = basalt::kernels::KvStreamMap{};
@@ -796,15 +825,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (s.n_rot == 64)   // the native and prompt-path rope kernels read it (mrope.hpp)
             basalt::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, basalt::kernels::rope_scaling());
     }
-    // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
-    // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
-    if (p.mode == 0) {
-        std::vector<int32_t> tab((size_t) pages);
-        for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) (i * st.page_mul);
-        if (!g_kv_lazy) basalt::core::device_copy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);   // (a lazy state: slot_state_remap, once backed)
-    } else if (p.mode == 1) {
+    // a whole state's page table is the shared IDENTITY (identity_page_table), the simplest legal mapping; a streamed
+    // state starts with nothing resident, a ring at `block % n_slots`.
+    if (p.mode == 1) {
         basalt::kernels::kv_stream_reset(st.map, nullptr);
-    } else {
+    } else if (p.mode == 2) {
         basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
     cudaDeviceSynchronize();

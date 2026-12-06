@@ -195,14 +195,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
 }
 
 void slot_state_remap(SessionState& s) {
-    // the state's ranges were backed again, zeroed: the page tables start as the identity, as qsa_state_init left them
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
-        QsaState& st = s.qsa_states[s.qsa_ord0 + j];
-        if (st.kv_mode != 0 || st.page_table == nullptr || st.n_pages <= 0) continue;
-        std::vector<int32_t> tab((size_t) st.n_pages);
-        for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) (i * st.page_mul);
-        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
-    }
+    // the state's ranges were backed again, zeroed (its page tables are the shared identity, outside them)
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
