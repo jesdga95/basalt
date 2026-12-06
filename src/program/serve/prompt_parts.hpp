@@ -1,6 +1,8 @@
 // src/program/serve/prompt_parts.hpp - where a prompt's read stops for a checkpoint (header-only, no GPU).
 #pragma once
 
+#include "basalt/program/conv_cache.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -59,28 +61,38 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
 }
 
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
-/// which other requests may share) and longest (its next turn).  Includes a checkpoint whose length equals `live.size()`,
-/// which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.
-/// Moved, not copied: a checkpoint is the model's whole running state, and the admission waits for its copy.
+/// which other requests may share) and its longest ones, conv_cache::kSlotCheckpoints in all (its next turn, and the
+/// turn before it, where the next turn resumes when a side request ran in between).  Includes a checkpoint whose length
+/// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
+/// before any decode step runs.  `out` takes them shortest first, as a chain holds them (conv_cache.hpp); the others
+/// stay in `checks`, in their order.  Moved, not copied: a checkpoint is the model's whole running state, and the
+/// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
                              std::vector<Checkpoint>& out) {
-    size_t best = checks.size(), root = checks.size();
+    std::vector<size_t> on;   // the checkpoints on live's path
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
-        if (!c.ids.empty() && c.ids.size() <= live.size() && ids_equal(c.ids.data(), c.ids.size(), live.data())) {
-            if (best == checks.size() || c.ids.size() > checks[best].ids.size()) best = i;
-            if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
-        }
+        if (!c.ids.empty() && c.ids.size() <= live.size() && ids_equal(c.ids.data(), c.ids.size(), live.data()))
+            on.push_back(i);
     }
-    if (best == checks.size()) return;
-    if (root != best) out.push_back(std::move(checks[root]));
-    out.push_back(std::move(checks[best]));
-    checks.erase(checks.begin() + (std::ptrdiff_t) std::max(root, best));   // the later one first: the earlier stays put
-    if (root != best) checks.erase(checks.begin() + (std::ptrdiff_t) std::min(root, best));
+    if (on.empty()) return;
+    std::stable_sort(on.begin(), on.end(),
+                     [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
+    constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints;
+    std::vector<size_t> keep{on.front()};   // the root, then the longest ones
+    for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
+    for (const size_t i : keep) out.push_back(std::move(checks[i]));
+    std::sort(keep.begin(), keep.end());
+    for (auto i = keep.rbegin(); i != keep.rend(); ++i)   // the later ones first: the earlier stay put
+        checks.erase(checks.begin() + (std::ptrdiff_t) *i);
 }
 
-/// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there.
+/// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there, and
+/// keeps the chain shortest first, as conv_cache.hpp has it: the evictors pin a chain's first checkpoint as its root.
+/// Appended, the slot's root would sit behind the turn ends its admission left in the chain, unpinned and with the
+/// stalest stamp of all (a turn that continues the conversation never mounts it): the first to leave once the chain
+/// passes --prompt-cache, and a new chat would read the whole system prompt again.
 template <class Checkpoint, class IdsEqual>
 void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint>& dst, IdsEqual ids_equal) {
     for (Checkpoint& c : src) {
@@ -91,6 +103,8 @@ void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint
         if (!have) dst.push_back(std::move(c));
     }
     src.clear();
+    std::stable_sort(dst.begin(), dst.end(),
+                     [](const Checkpoint& a, const Checkpoint& b) { return a.ids.size() < b.ids.size(); });
 }
 
 /// Moves checkpoints from `src` that are valid prefixes of (`live`, `live_imgs`) into `dst`, skipping duplicates,

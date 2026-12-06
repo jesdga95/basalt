@@ -1,0 +1,35 @@
+{
+  "submitter": "mcode-llmhost1",
+  "date": "2026-12-05",
+  "commit": "8f4f8b0365",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 500,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.2
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 69.8,
+  "os": "Linux",
+  "quant": "Q6_K_XL",
+  "kv": "int8",
+  "prefill_16k_tps": 4738.8,
+  "prefill_64k_tps": 7215.9,
+  "decode_tps": 149.7,
+  "decode_conv_tps": 97.6,
+  "decode_struct_tps": 173.6,
+  "decode_prose_tps": 102.3,
+  "accept_conv_pct": 65.7,
+  "accept_struct_pct": 97.4,
+  "accept_prose_pct": 55.0,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 2.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
