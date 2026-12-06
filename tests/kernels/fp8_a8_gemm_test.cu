@@ -119,7 +119,7 @@ Inputs make_inputs() {
 }
 
 // out[t][r] against the exact product: the FP32 accumulation of K products (K u sum|p|), the two scale products and the
-// BF16 staging (half an ulp of BF16, 2^-9 relative)
+// BF16 staging (half an ulp of BF16: at most 2^-8 of the staged value)
 void check_ref(const Inputs& in, const std::vector<float>& out, const std::vector<int>& tokens, int T, double& worst) {
     std::vector<double> wr((size_t) tokens.size(), 0.0);
     std::vector<int> bad((size_t) tokens.size(), 0);
@@ -136,8 +136,8 @@ void check_ref(const Inputs& in, const std::vector<float>& out, const std::vecto
             }
             const double sc = (double) in.xs[(size_t) t] * (double) bf16f(in.ws[(size_t) r]);
             const double ref = s * sc;
-            const double tol = (K * std::ldexp(1.0, -24) * a * sc) * (1.0 + std::ldexp(1.0, -8)) +
-                               std::ldexp(1.0, -9) * std::fabs(ref) * 1.01 + 1e-30;
+            const double acc = (K * std::ldexp(1.0, -24) * a * sc) * (1.0 + std::ldexp(1.0, -8));
+            const double tol = acc + std::ldexp(1.0, -8) * (std::fabs(ref) + acc) * 1.01 + 1e-30;
             const double got = out[(size_t) t * ROWS + r];
             const double e = std::fabs(got - ref) / tol;
             if (!(e <= 1.0)) ++bad[(size_t) i];
