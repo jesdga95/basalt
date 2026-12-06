@@ -38,21 +38,34 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
+    const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
+    auto indexer_bf16 = [&]() {
+        return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
+               bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
+    };
     if (m.qsa_bf16) {
-        // q_full, K and V leave the int8 product as BF16 rows; the indexer's two products reuse the plane the first one
+        // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled and stay FP32 (their rows are small)
         if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
                                                {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
-            !i8_proj(m.gemm, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                             {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+            !(idx_i8 ? i8_proj(m.gemm, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                       {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                     : indexer_bf16()))
             return false;
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
-        if (!i8_proj(m.gemm, v, m.mixed_h, T,
-                     {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
-                      {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+        if (idx_i8) {
+            if (!i8_proj(m.gemm, v, m.mixed_h, T,
+                         {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
+                          {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+                return false;
+        } else if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc},
+                                                      {"attn_v.weight", wv, m.Vc}}, err) ||
+                   !indexer_bf16()) {
             return false;
+        }
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -240,17 +253,18 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
     // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
     void* plane = wo->i8 != nullptr ? m.gemm.i8_plane() : nullptr;
-    if (m.qsa_bf16 && (plane == nullptr || !basalt::kernels::qsa_prompt_attn_union_bf16(
+    if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
-                                               tp_bytes, m.cs, (int8_t*) plane, i8::plane_scales(plane, T, ZV)))) {
+                                               tp_bytes, m.cs, (int8_t*) plane,
+                                               plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr))) {
         err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
         return false;
     }
-    const bool rows_i8 = m.qsa_bf16 || (!st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
                          basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
                                                                 (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
-    const bool gated = rows_i8 ||
+    const bool gated = m.qsa_bf16 || rows_i8 ||
                        (!st.kv_rot && !st.kv_hybrid &&
                         (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
@@ -270,13 +284,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (rows_i8) {
         const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
         m.gemm.i8_multi(nullptr, 1, T, ZV, &o, 1, i8::Epilogue::StoreBF16);
-    } else {
-        if (wo->i8 == nullptr) {
-            err = "prefill: " + v.name("attn_output.weight") + " has no int8 copy (the pack's dense_i8 section)";
-            return false;
-        }
+    } else if (wo->i8 != nullptr) {
         const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
         m.gemm.i8_multi(m.attn_h, 1, T, ZV, &o, 1, i8::Epilogue::StoreBF16);
+    } else if (wo->native_data != nullptr) {   // native GGUF blocks, against the FP16 attention rows
+        m.gemm.native_bf16(m.attn_h, wo->native_type, wo->native_data, m.bo, T, wo->ne1, ZV);
+    } else {
+        err = "prefill: " + v.name("attn_output.weight") + " has neither an int8 copy (the pack's dense_i8 section) nor native GGUF blocks";
+        return false;
     }
     ++qsa_index;
     return true;

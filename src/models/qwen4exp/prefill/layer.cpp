@@ -59,19 +59,24 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                               *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
         if (!wn || !wd || !wu || !wi) return false;
         if (!hc_read_ok(wn, wi, si, err)) return false;
-        // the 2048-wide shape's matrices are the pack's FP8 rows (their only form), the others' the int8 copies
+        // the matrices are the pack's FP8 rows (hc_fp8), its int8 copies (dense_i8) or BF16 (a BF16 tensor, or its 8-bit
+        // copy: hc8), whichever the pack holds
         const bool f8 = wd->fp8_scales != nullptr;
-        if (f8 != (wu->fp8_scales != nullptr) || (!f8 && (wd->i8 == nullptr || wu->i8 == nullptr))) {
+        const bool bf = !f8 && wd->i8 == nullptr;
+        if (f8 != (wu->fp8_scales != nullptr) || (!f8 && bf != (wu->i8 == nullptr))) {
             err = "prefill: " + v.name(sd.c_str()) + " and " + v.name(su.c_str()) +
-                  " have neither both FP8 rows (hc_fp8) nor both int8 copies (dense_i8)";
+                  " are not both FP8 rows (hc_fp8), both int8 copies (dense_i8) or both BF16";
             return false;
         }
         // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 (FP8) image for
-        // the hc down product
+        // the hc down product (BF16 matrices: their BF16 image)
         if (!normed) {
             if (f8)
                 hc_read_f8(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
                            (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
+            else if (bf)
+                hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, m.xn16,
+                        nullptr, nullptr, T, m.cs);
             else
                 hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, nullptr,
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
@@ -87,6 +92,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             fg.k = (int) D;
             fg.tokens = (int) T;
             basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
+        } else if (bf) {
+            if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+            gr_silu(m.lo, m.lo16, T, m.cs);
+            if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
+                err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
+                return false;
+            }
         } else {
             const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
             m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
@@ -100,7 +112,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         float* mixed32 = tap < 0 ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
-        if (f8)
+        if (bf)
+            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
+                   (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
+        else if (f8)
             gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
                          (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs, (const float*) wn->data,
                          mixed32, mixed_bf, m.mixed_h, T, m.cs);
@@ -135,14 +150,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
                                   *win = need(vn, ni.c_str(), err);
             if (!wnn || !wdn || !win || !hc_read_ok(wnn, win, ni, err)) return false;
-            if (wdn->fp8_scales == nullptr && wdn->i8 == nullptr) {
-                err = "prefill: " + vn.name(nd.c_str()) + " has neither FP8 rows (hc_fp8) nor an int8 copy (dense_i8)";
-                return false;
-            }
             if (wdn->fp8_scales != nullptr)
                 hc_read_f8(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
                            (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
                            m.comb.Dm != nullptr ? &m.comb : nullptr);
+            else if (wdn->i8 == nullptr)   // BF16 matrices: the BF16 image of the normed rows
+                hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16,
+                        nullptr, nullptr, T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr);
             else
                 hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, nullptr,
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,

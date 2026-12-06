@@ -1,4 +1,4 @@
-// include/basalt/kernels/nf/fp8_gemm.cuh - NInfer's row-scaled E4M3 x E4M3 tensor-core GEMM (Apache-2.0, see
+// include/basalt/kernels/fp8_tma/fp8_gemm.cuh - NInfer's row-scaled E4M3 x E4M3 tensor-core GEMM (Apache-2.0, see
 // THIRD_PARTY_LICENSES), ported verbatim: the schedules, the shared MMA stage and tile epilogue, the TMA-fed
 // producer/consumer kernel with its split-K tail, and the cp.async kernel.  Fused callers (the hyper-connection mix)
 // instantiate it with their own epilogues; plain callers use include/basalt/kernels/fp8_gemm.hpp.
@@ -9,12 +9,12 @@
 // BF16 scale per row; out[token][row] = sum_k x[token][k] * w[row][k] * x_scale[token] * w_scale[row].
 #pragma once
 
-#include "basalt/kernels/nf/common.cuh"
+#include "basalt/kernels/fp8_tma/common.cuh"
 
 #include <cstring>
 #include <type_traits>
 
-namespace basalt::kernels::nf {
+namespace basalt::kernels::fp8_tma {
 
 // ---- schedules ----------------------------------------------------------------------------------------------------
 
@@ -401,7 +401,8 @@ struct alignas(64) TmaMap {
 };
 static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the descriptor's size");
 
-struct alignas(128) Fp8TmaDescriptors {
+// aligned to the maps' own 64-byte boundary: MSVC cannot pass a by-value kernel argument aligned to 128
+struct alignas(64) Fp8TmaDescriptors {
     TmaMap activation;
     TmaMap weight;
 };
@@ -612,11 +613,11 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
             const int grid = Split ? plan.full_tiles + plan.split_ctas : blocks;
             kernel<<<grid, Schedule::kThreads, dynamic, stream>>>(descriptors, p, output, epilogue, row_policy, offset,
                                                                   count, plan, partials);
-            NF_CUDA_CHECK(cudaGetLastError());
+            FP8_TMA_CUDA_CHECK(cudaGetLastError());
             if constexpr (Split) {
                 fp8_a8_tma_split_k_reduce<Schedule><<<plan.tail_tiles * Schedule::kReductionBlocks, 256, 0, stream>>>(
                     p, partials, output, epilogue, row_policy, plan, offset, count);
-                NF_CUDA_CHECK(cudaGetLastError());
+                FP8_TMA_CUDA_CHECK(cudaGetLastError());
             }
         };
         if constexpr (Schedule::kSplitWaveCtas > 0) {
@@ -743,7 +744,7 @@ void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
             constexpr auto kernel = fp8_a8_mma_kernel<Schedule, Full, Epilogue, Output, Rows>;
             const int bytes = prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>();
             kernel<<<blocks, Schedule::kThreads, bytes, stream>>>(p, output, epilogue, rows, offset, count);
-            NF_CUDA_CHECK(cudaGetLastError());
+            FP8_TMA_CUDA_CHECK(cudaGetLastError());
         };
         if (count % Schedule::kBlockTokens == 0)
             launch.template operator()<true>();
@@ -911,4 +912,4 @@ struct SharedA8Epilogue {
 using Fp8A8T16R64K128 = Fp8A8MmaSchedule<16, 64, 128, 1, 2, 2, 4, Cache::cg, Cache::cg,
                                          Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>;
 
-}  // namespace basalt::kernels::nf
+}  // namespace basalt::kernels::fp8_tma

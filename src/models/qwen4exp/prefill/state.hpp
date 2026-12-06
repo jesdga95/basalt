@@ -50,6 +50,12 @@ struct Prefill::Impl {
     // the MoE half's combine, left to the next hc read (hc_read's cb) instead of written to bo; comb.Dm null: none
     HcCombine comb;
     float* mixed32(int64_t T, void* stream);
+    // the BF16 hyper-connection matrices' rows (a pack without int8 or FP8 ones): the normed rows' BF16 image, the
+    // bottleneck's, the gated rows
+    uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    float* gated = nullptr;
+    float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
+    uint16_t* yn = nullptr;   // the GDN norm's BF16 rows for a native out projection
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm

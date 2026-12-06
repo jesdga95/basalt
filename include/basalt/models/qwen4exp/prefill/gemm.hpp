@@ -69,6 +69,14 @@ public:
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
 
+    /// The caller-owned FP32 buffer `native_bf16` runs its products in (`elems` floats), for a pack that holds its dense
+    /// projections as native GGUF blocks.
+    void bind_native(float* buf, int64_t elems) { nat_ = buf; nat_elems_ = elems; }
+    /// `native`, the rows leaving as BF16 (the FP32 product rounded once, as the int8 products' StoreBF16 epilogue rounds
+    /// theirs) at row stride ldy (0: N); a token's rows do not depend on how many share the product.
+    void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+                     int64_t ldy = 0);
+
     /// Y = X . W^T on the int8 tensor cores (prefill/i8_gemm.hpp): X (`x_type` 1 FP16, 2 BF16) rounded to int8 per
     /// token, W int8 codes [N][K] with FP32 row scales (N, K multiples of 128). `beta` 0 or 1.
     void i8(const uint16_t* X, int x_type, const void* codes, const void* scales, float* Y, int64_t T, int64_t N, int64_t K,
@@ -102,6 +110,8 @@ private:
     void product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                  float beta, const char* what);
 
+    float* nat_ = nullptr;        ///< native_bf16's FP32 products (bind_native)
+    int64_t nat_elems_ = 0;
     void* i8_act_ = nullptr;      ///< the activations' int8 plane (bind_i8)
     size_t i8_act_bytes_ = 0;
 
@@ -117,5 +127,10 @@ private:
 };
 
 
+
+/// The BF16 rows of `n` values as FP16 (exact where the value is in FP16's range), in place when in == out.
+void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream);
+/// fp16(silu(g) * u), saturated, of `rows` rows of `width` BF16 values (out may be g or u).
+void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream);
 
 }  // namespace basalt::prefill

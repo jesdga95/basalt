@@ -80,6 +80,9 @@ struct Map {   // a chunk's column c -> its source row
     }
 };
 
+// a list's entry is the head row of its position (a negative one: no row); without a list the position is the row
+__device__ __forceinline__ int head_row(const int32_t* __restrict__ ids, int position) { return ids != nullptr ? ids[position] : position; }
+
 using WarpSort = cub::WarpMergeSort<uint64_t, 2, 32>;
 
 template <int TileColumns, int kBlockK>
@@ -109,8 +112,8 @@ union alignas(16) Storage {
 template <int TileColumns, int kBlockK>
 __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void topk_mma_kernel(
     const __nv_bfloat16* __restrict__ hidden, Map map, const uint8_t* __restrict__ weight_codes,
-    const float* __restrict__ row_scales, int valid_rows, uint64_t* __restrict__ partial_keys, int producer_groups,
-    int columns) {
+    const float* __restrict__ row_scales, const int32_t* __restrict__ row_ids, int valid_rows,
+    uint64_t* __restrict__ partial_keys, int producer_groups, int columns) {
     constexpr int kKTiles = kHidden / kBlockK;
     constexpr int kBlockRows = kRowsPerProducer;
     constexpr int kSortItems = 2;
@@ -163,7 +166,7 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
             for (int item = tid; item < kChunks; item += kThreads) {
                 const int local_row = item / (kBlockK / 16);
                 const int chunk = item - local_row * (kBlockK / 16);
-                const int row = min(row_begin + local_row, valid_rows - 1);
+                const int row = max(head_row(row_ids, min(row_begin + local_row, valid_rows - 1)), 0);
                 cp_async_cg(&mainloop.codes[local_row][chunk * 16], weight_codes + (int64_t) row * kHidden + k_begin + chunk * 16);
             }
         };
@@ -238,8 +241,10 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
         auto& scores = reusable.reduction.scores;
         const int local_row0 = warp_row * 16 + gid;
         const int local_row1 = local_row0 + 8;
-        const float scale0 = row_begin + local_row0 < valid_rows ? row_scales[row_begin + local_row0] : 0.0f;
-        const float scale1 = row_begin + local_row1 < valid_rows ? row_scales[row_begin + local_row1] : 0.0f;
+        const int head0 = row_begin + local_row0 < valid_rows ? head_row(row_ids, row_begin + local_row0) : -1;
+        const int head1 = row_begin + local_row1 < valid_rows ? head_row(row_ids, row_begin + local_row1) : -1;
+        const float scale0 = head0 >= 0 ? row_scales[head0] : 0.0f;
+        const float scale1 = head1 >= 0 ? row_scales[head1] : 0.0f;
 #pragma unroll
         for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
             const int column0 = warp_col * kWarpColumns + token_mma * 8 + 2 * lid;
@@ -259,7 +264,8 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
         for (int item = 0; item < 2; ++item) {
             const int local_row = reducer_lane * 2 + item;
             const int row = row_begin + local_row;
-            if (row < valid_rows) keys[item] = order_key(reusable.reduction.scores[column][local_row], row);
+            const int head = row < valid_rows ? head_row(row_ids, row) : -1;
+            if (head >= 0) keys[item] = order_key(reusable.reduction.scores[column][local_row], head);
         }
         WarpSort(reusable.reduction.sort[reducer_warp]).Sort(keys, Greater{});
 #pragma unroll
@@ -332,7 +338,8 @@ using PairSort = cub::WarpMergeSort<uint64_t, 1, 32>;
 template <int Capacity>
 __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const __nv_bfloat16* __restrict__ hidden, Map map,
                                                                          const uint8_t* __restrict__ weight_codes,
-                                                                         const float* __restrict__ row_scales, int valid_rows,
+                                                                         const float* __restrict__ row_scales,
+                                                                         const int32_t* __restrict__ row_ids, int valid_rows,
                                                                          uint64_t* __restrict__ partial_keys, int producer_groups,
                                                                          int columns) {
     constexpr int kTileK = kSlicedTileK, kWarps = kSlicedWarps, kRows = kSlicedTileRows;
@@ -375,7 +382,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
 #pragma unroll
             for (int row_item = 0; row_item < kRowsPerLoaderWarp; ++row_item) {
                 const int local_row = warp * kRowsPerLoaderWarp + row_item;
-                const int row = row_begin + local_row;
+                const int row = max(head_row(row_ids, row_begin + local_row), 0);
                 for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
                     const int swizzled_chunk = chunk ^ (local_row & 7);
                     cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
@@ -448,8 +455,9 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
         }
         __syncthreads();
         if (warp == 0) {
-            const float top_scale = row_scales[row_begin + gid];
-            const float bot_scale = row_scales[row_begin + gid + 8];
+            const int top_row = head_row(row_ids, row_begin + gid), bot_row = head_row(row_ids, row_begin + gid + 8);
+            const float top_scale = top_row >= 0 ? row_scales[top_row] : 0.0f;
+            const float bot_scale = bot_row >= 0 ? row_scales[bot_row] : 0.0f;
 #pragma unroll
             for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                 float4 sum = make_float4(accumulators[token_mma][0], accumulators[token_mma][1], accumulators[token_mma][2],
@@ -478,7 +486,8 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
             uint64_t key[1] = {0};
             if (lane < kTop) {
                 const int row = row_begin + lane;
-                if (row < valid_rows) key[0] = order_key(partial[lane * kTileCols + column], row);
+                const int head = row < valid_rows ? head_row(row_ids, row) : -1;
+                if (head >= 0) key[0] = order_key(partial[lane * kTileCols + column], head);
             } else {
                 key[0] = topk.top_keys[column][lane - kTop];
             }
@@ -494,11 +503,11 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
 }
 
 template <int Capacity>
-void launch_sliced(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, int rows,
-                   uint64_t* partial, int producers, cudaStream_t s) {
+void launch_sliced(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
+                   int rows, uint64_t* partial, int producers, cudaStream_t s) {
     topk_sliced_kernel<Capacity><<<(unsigned) producers, kSlicedWarps * 32, 0, s>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, rows, partial, producers,
-        columns);
+        reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows, partial,
+        producers, columns);
 }
 
 struct Groups {
@@ -517,8 +526,8 @@ Groups groups_for(int64_t rows, int columns) {
 }
 
 template <int TileColumns, int kBlockK>
-void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, int rows,
-                uint64_t* partial, int producers, cudaStream_t s) {
+void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
+                int rows, uint64_t* partial, int producers, cudaStream_t s) {
     constexpr int smem = (int) sizeof(Storage<TileColumns, kBlockK>);
     static bool attr = false;
     if (!attr) {
@@ -527,7 +536,7 @@ void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, co
     }
     const dim3 grid((unsigned) producers, (unsigned) ((columns + TileColumns - 1) / TileColumns));
     topk_mma_kernel<TileColumns, kBlockK><<<grid, Schedule<TileColumns, kBlockK>::kThreads, smem, s>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, rows, partial,
+        reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows, partial,
         producers, columns);
 }
 
@@ -539,8 +548,8 @@ size_t scratch_bytes(int64_t rows, int max_columns) {
     return ((size_t) g.producer + g.merge + g.secondary) * c * kTop * sizeof(uint64_t);
 }
 
-void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales, int64_t rows,
-         float* out, int stride, void* scratch, void* stream) {
+void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     for (int first = 0; first < columns; first += kMaxChunk) {
         const int n = columns - first < kMaxChunk ? columns - first : kMaxChunk;
@@ -550,14 +559,14 @@ void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes
         uint64_t* secondary = merged + (size_t) g.merge * n * kTop;
         const Map map{first, block, per};
         if (sliced(rows, n)) {
-            if (n <= 8) launch_sliced<8>(x, map, n, codes, row_scales, (int) rows, partial, g.producer, s);
-            else if (n <= 16) launch_sliced<16>(x, map, n, codes, row_scales, (int) rows, partial, g.producer, s);
-            else launch_sliced<24>(x, map, n, codes, row_scales, (int) rows, partial, g.producer, s);
-        } else if (n <= 32) launch_mma<32, 128>(x, map, n, codes, row_scales, (int) rows, partial, g.producer, s);
-        else if (n <= 64) launch_mma<64, 128>(x, map, n, codes, row_scales, (int) rows, partial, g.producer, s);
-        else if (n <= 96) launch_mma<96, 64>(x, map, n, codes, row_scales, (int) rows, partial, g.producer, s);
-        else if (n <= 112) launch_mma<112, 64>(x, map, n, codes, row_scales, (int) rows, partial, g.producer, s);
-        else launch_mma<128, 64>(x, map, n, codes, row_scales, (int) rows, partial, g.producer, s);
+            if (n <= 8) launch_sliced<8>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+            else if (n <= 16) launch_sliced<16>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+            else launch_sliced<24>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+        } else if (n <= 32) launch_mma<32, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+        else if (n <= 64) launch_mma<64, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+        else if (n <= 96) launch_mma<96, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+        else if (n <= 112) launch_mma<112, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+        else launch_mma<128, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
         const uint64_t* final_input = partial;
         int final_groups = g.producer;
         if (g.producer > kMergeFanIn) {

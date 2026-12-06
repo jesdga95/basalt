@@ -1349,7 +1349,7 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
         err = "lm_head: an output_hc_* weight is missing";
         return false;
     }
-    // (the 2048-wide shape's down and up matrices are FP8 rows, gr_read reads them through hc_nf)
+    // (the 2048-wide shape's down and up matrices are FP8 rows, gr_read reads them through hc_fp8)
     const auto mix_form = [](const WeightRef* w) { return w->kind == WeightKind::Bf16InF32 || w->fp8_scales != nullptr; };
     if (wn->kind != WeightKind::F32 || !mix_form(wd) || !mix_form(wu)) {
         err = "lm_head: the output_hc_* weights have the wrong engine forms";
@@ -1482,7 +1482,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
 const char* pre[2] = {"hc_attn_", "hc_ffn_"};    const WeightRef* w_norm[2];    const WeightRef* w_down[2];    const WeightRef* w_up[2];    const WeightRef* w_inject[2];    for (int h = 0; h < 2; ++h) {        const std::string a = std::string(pre[h]) + "norm.weight";        const std::string d = std::string(pre[h]) + "down.weight";        const std::string u = std::string(pre[h]) + "up.weight";        const std::string i = std::string(pre[h]) + "inject.weight";        w_norm[h] = v.get(a.c_str());        w_down[h] = v.get(d.c_str());        w_up[h] = v.get(u.c_str());        w_inject[h] = v.get(i.c_str());        if (!w_norm[h] || !w_down[h] || !w_up[h] || !w_inject[h]) {            err = v.name((std::string(pre[h]) + "{norm,down,up,inject}.weight").c_str()) + " is missing";            return false;        }
 // The GR weights are BF16 and the arena holds them re-rounded to 2 B/elem.  `gr_read` wants exactly that; handing it
 // f32 bytes would walk 2x the tensor inside the arena without faulting.
-// (the 2048-wide shape's down and up matrices are FP8 rows: its reads take them through hc_nf)
+// (the 2048-wide shape's down and up matrices are FP8 rows: its reads take them through hc_fp8)
 if ((w_down[h]->kind != WeightKind::Bf16InF32 && w_down[h]->fp8_scales == nullptr) ||
     (w_up[h]->kind != WeightKind::Bf16InF32 && w_up[h]->fp8_scales == nullptr) ||            w_inject[h]->kind != WeightKind::Bf16InF32 || w_norm[h]->kind != WeightKind::F32) {            err = v.name(pre[h]) + "has the wrong engine forms (norm must be F32, the other three bf16)";            return false;        }    }
 // ---- half 1: the mixer

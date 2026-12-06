@@ -18,11 +18,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-    if (wo->i8 == nullptr) {
-        err = "prefill: " + v.name("ssm_out.weight") + " has no int8 copy (the pack's dense_i8 section)";
-        return false;
-    }
-    // qkv and z leave the int8 product as BF16 rows
+    // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native GGUF blocks, the FP16 product's)
     if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}}, err,
                  i8::Epilogue::StoreBF16))
         return false;
@@ -38,14 +34,25 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     }
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
-    // the norm writes ssm_out's int8 activations into the bound plane
     const int64_t K = HV * g.ssm_state_size;
-    void* plane = m.gemm.i8_plane();
-    gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                        m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
-                        i8::plane_scales(plane, T, K));
-    const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
-    m.gemm.i8_multi(nullptr, 1, T, K, &o, 1, i8::Epilogue::StoreBF16);
+    if (wo->i8 != nullptr) {
+        // the norm writes ssm_out's int8 activations into the bound plane
+        void* plane = m.gemm.i8_plane();
+        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
+                            i8::plane_scales(plane, T, K));
+        const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
+        m.gemm.i8_multi(nullptr, 1, T, K, &o, 1, i8::Epilogue::StoreBF16);
+    } else if (wo->native_data != nullptr) {
+        // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
+        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, m.yn, nullptr, (int) HV, nullptr, nullptr);
+        bf16_to_f16(m.yn, m.yn, T * K, m.cs);
+        m.gemm.native_bf16(m.yn, wo->native_type, wo->native_data, m.bo, T, wo->ne1, K);
+    } else {
+        err = "prefill: " + v.name("ssm_out.weight") + " has neither an int8 copy (the pack's dense_i8 section) nor native GGUF blocks";
+        return false;
+    }
     ++gdn_index;
     return true;
 }
