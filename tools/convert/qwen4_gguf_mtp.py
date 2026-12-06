@@ -235,8 +235,8 @@ class Qwen4GgufMtp:
             raise S.ConvertError(f"{target}: {len(data)} bytes, the index's {rows}x{cols} {kind} is {want}")
         dst = {"q8_0": "Q8_0", "f32": "F32", "bf16": "BF16"}[kind]
         if t.type_name != dst:
-            values = S._dequantize(np.ascontiguousarray(raw), t.type_name)
-            got = S._dequantize(np.frombuffer(data, dtype=np.uint8), dst)
+            values = S._dequantize(np.ascontiguousarray(raw).reshape(-1), t.type_name).reshape(-1)
+            got = S._dequantize(np.frombuffer(data, dtype=np.uint8), dst).reshape(-1)
             self.records.append({
                 "name": target, "shard": Path(self.model.where[self._name(source)][2]).name,
                 "src_type": t.type_name, "dst_type": dst,
