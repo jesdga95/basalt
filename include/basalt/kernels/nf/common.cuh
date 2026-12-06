@@ -5,6 +5,7 @@
 // src/core/pdl.cuh, src/ops/common/host/launch.h.
 #pragma once
 
+#include "basalt/log.hpp"
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -26,7 +27,7 @@ enum class Cache { ca, cg };
 /// A failed CUDA call in host launch code: report and stop (the engine's launch paths have no recovery).
 inline void cuda_check(cudaError_t e, const char* what, const char* file, int line) {
     if (e == cudaSuccess) return;
-    std::fprintf(stderr, "basalt nf: %s failed at %s:%d: %s\n", what, file, line, cudaGetErrorString(e));
+    basalt::log::error("basalt", "%s failed at %s:%d: %s", what, file, line, cudaGetErrorString(e));
     std::abort();
 }
 #define NF_CUDA_CHECK(expr) ::basalt::kernels::nf::cuda_check((expr), #expr, __FILE__, __LINE__)

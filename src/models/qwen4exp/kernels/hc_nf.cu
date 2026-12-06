@@ -17,6 +17,7 @@
 // the block output are FP32 rows (the block output may be the routed experts' combine, formed here), the injection
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
+#include "basalt/log.hpp"
 #include "basalt/kernels/nf/fp8_gemm.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -920,7 +921,7 @@ char* scratch_base(bool allocate) {
     char*& base = g_scratch[dev];
     if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) base = nullptr;
     if (base == nullptr) {
-        std::fprintf(stderr, "basalt hc_nf: no VRAM for the reads' scratch on CUDA%d\n", dev);
+        basalt::log::error("basalt", "hc read: no VRAM for the reads' scratch on CUDA%d", dev);
         std::abort();
     }
     return base;
@@ -1097,7 +1098,7 @@ bool hc_nf_read(const HcFusedArgs& a, void* stream_) {
     }
     if (a.T < 1 || a.T > kMaxColumns || a.n_embd != G::kWidth || (a.apply && a.inj_prev == nullptr) ||
         (a.w_inject != nullptr && a.inject_out == nullptr)) {
-        std::fprintf(stderr, "basalt hc_nf: invalid read (%d tokens at width %d)\n", a.T, a.n_embd);
+        basalt::log::error("basalt", "hc read: invalid read (%d tokens at width %d)", a.T, a.n_embd);
         std::abort();
     }
     r.in = Inputs{a.R, a.R_out, a.bo_prev, a.c_parts, a.c_w, a.c_shared, a.c_k, a.inj_prev, a.w_norm, a.eps, a.T};
