@@ -66,12 +66,6 @@ bool i8_proj(Gemm& gm, const core::LayerView& v, const uint16_t* X, int64_t T, s
     }
     return true;
 }
-bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy) {
-    if (w->i8 == nullptr) { err = "prefill: " + name + " has no int8 copy (the pack's dense_i8 section)"; return false; }
-    gm.i8(X, 1, w->i8, w->i8_scales, Y, T, w->ne1, w->ne0, ldy);
-    return true;
-}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy) {
     if (w->i8 != nullptr) {
