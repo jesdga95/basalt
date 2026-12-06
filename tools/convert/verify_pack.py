@@ -103,7 +103,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
-    arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
+    # The block was kept for the MTP writer when the pack has no base; a pack made with --sections-from dropped it.
+    keep_nextn = "sections_from" not in meta and str((meta.get("mtp") or {}).get("from", "")).startswith("gguf")
+    arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()}, drop_nextn=not keep_nextn)
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}

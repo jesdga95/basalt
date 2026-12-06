@@ -48,9 +48,10 @@ class Arch:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
 
-    def split_source(self, model, kv: dict) -> None:
+    def split_source(self, model, kv: dict, drop_nextn: bool = True) -> None:
         """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
-        of the pack)."""
+        of the pack). `drop_nextn`: leave a GGUF's next-n blocks out (the drafter comes from a base pack) instead of
+        keeping them for an arch that builds the engine's MTP sections from them."""
 
     def mtp_layers(self, kv: dict) -> list[int]:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""

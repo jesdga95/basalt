@@ -846,7 +846,22 @@ def convert(a) -> None:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
-        arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
+        raw_kv = {k: v for g in model.files for k, v in g.metadata.items()}
+        # The next-n block is the drafter when the arch can build the engine's MTP sections from it and no base pack or
+        # fetched drafter supplies one; otherwise it is left out of the trunk (drop_nextn) and the base's drafter is used,
+        # or the pack has none.
+        if a.mtp_source and arch.mtp_layers(raw_kv) and type(arch).gguf_mtp is not A.Arch.gguf_mtp:
+            raise S.ConvertError("the GGUF's last block is the drafter; drop --mtp-source")
+        # The block is kept for the probe and the split of its merged weights; without a base that can build the MTP
+        # sections from it, it is then dropped the way a base-pack conversion always did.
+        arch.split_source(model, raw_kv, drop_nextn=False)
+        keep_nextn = False
+        if base is None and not a.mtp_source and arch.mtp_layers(raw_kv):
+            # no base: the block is the drafter, and a block that is not the engine's MTP form is an error, not a
+            # silent pack without one
+            keep_nextn = arch.gguf_mtp(model, raw_kv, a.compat_bf16) is not None
+        if not keep_nextn:
+            arch.split_source(model, raw_kv, drop_nextn=True)
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:

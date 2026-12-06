@@ -107,12 +107,14 @@ class Qwen4Exp(Arch):
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)
 
-    def split_source(self, model, kv):
+    def split_source(self, model, kv, drop_nextn=True):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the
         checkpoint is not pre-quantized: `attn_qkv_gate`, `ssm_beta_alpha`, `hc_attn_down_inject`, `hc_ffn_down_inject`. The pack
         keeps them apart as Flash-Next's GGUFs did: each half is the rows of the merged tensor, a view of the same bytes.
-        A GGUF that carries the model's next-n (MTP) layers as its last blocks has them left out first (drop_nextn)."""
-        kv = self.drop_nextn(model, kv)
+        `drop_nextn`: a base pack supplies the drafter, so the GGUF's next-n blocks are left out first; keeping them lets
+        `gguf_mtp` build the engine's MTP sections from the last one."""
+        if drop_nextn:
+            kv = self.drop_nextn(model, kv)
         S = int(kv.get("qwen4exp.ssm.state_size", 0))
         k_heads, v_heads = int(kv.get("qwen4exp.ssm.group_count", 0)), int(kv.get("qwen4exp.ssm.time_step_rank", 0))
         lowrank, hc = int(kv.get("qwen4exp.hyper_connection.low_rank", 0)), int(kv.get("qwen4exp.hyper_connection.count", 0))

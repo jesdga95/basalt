@@ -131,7 +131,15 @@ class NextnTest(unittest.TestCase):
     def test_no_main_layer_left_is_refused(self):
         with self.assertRaises(S.ConvertError):
             A.for_architecture("qwen4exp").split_source(self.model(self.tensors()), {**self.MD, "qwen4exp.nextn_predict_layers": 3})
-
+    def test_keeping_the_nextn_block_for_the_mtp_writer(self):
+        m = self.model(self.tensors())
+        kv = dict(self.MD)
+        A.for_architecture("qwen4exp").split_source(m, kv, drop_nextn=False)
+        self.assertIn("blk.2.nextn.eh_proj.weight", m.where)
+        self.assertIn("blk.2.ffn_gate_exps.weight", m.where)
+        self.assertEqual(kv["qwen4exp.block_count"], 3)
+        self.assertEqual(kv["qwen4exp.nextn_predict_layers"], 1)
+        self.assertEqual(m.files[0].metadata, self.MD)
 
 @unittest.skipUnless(os.environ.get("BASALT_QWEN4_GGUF_DIR"), "set BASALT_QWEN4_GGUF_DIR to convert llama.cpp's tiny Qwen4 GGUFs")
 class TinyGgufTest(unittest.TestCase):
