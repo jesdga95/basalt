@@ -1273,16 +1273,22 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * S::kCols;
             const int ntiles = min(S::bt, (cnt - first + kTileTokens - 1) / kTileTokens);
             const CUtensorMap* wm = reinterpret_cast<const CUtensorMap*>(&maps.w[j]);
-            const uint8_t* code[S::bt * 2] = {};
+            // GATE: a lane pair copies whole 32-byte sectors of a row's codes (row (lane >> 1) + 16 i, the lane's
+            // 16-byte half lane & 1); a lane copies the scales of row lane + 32 i
+            int ctok[S::bt * 4] = {};
             const uint8_t* scale[S::bt * 2] = {};
             const uint8_t* a_src = nullptr;
             if constexpr (GATE) {
+                // a padded row reads the block's first token: its outputs are never stored
+#pragma unroll
+                for (int i = 0; i < S::bt * 4; ++i) {
+                    const int r = (lane >> 1) + 16 * i;
+                    ctok[i] = a.ids[row0 + first + (first + r < cnt ? r : 0)];
+                }
 #pragma unroll
                 for (int i = 0; i < S::bt * 2; ++i) {
                     const int r = lane + 32 * i;
-                    // a padded row reads the block's first token: its outputs are never stored
                     const int tok = a.ids[row0 + first + (first + r < cnt ? r : 0)];
-                    code[i] = a.a4 + (size_t) tok * (size_t) (a.k / 2);
                     scale[i] = a.a4s + (size_t) tok * (size_t) (a.k / 16);
                 }
             } else {
@@ -1300,22 +1306,30 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                         tma_load_2d(bs + b * S::features * kStepBytes, wm, kt * kStepBytes,
                                     (b ? a.half : 0) + rb * S::features, full + stage);
                 }
+                if constexpr (GATE) {
+                    // a row's code bytes of the stage as four sectors: sector v holds 16-byte chunks 2 (v % 2) and 2 (v % 2) + 1 of k-tile v / 2
 #pragma unroll
-                for (int u = 0; u < 2; ++u) {
-                    const int ka = 2 * kt + u;
-                    if constexpr (GATE) {
+                    for (int i = 0; i < S::bt * 4; ++i) {
+                        const int r = (lane >> 1) + 16 * i;
+                        if (r >= ntiles * kTileTokens) continue;
+                        const int q = r % kTileTokens;
+                        const uint8_t* src = a.a4 + (size_t) ctok[i] * (size_t) (a.k / 2) + (size_t) kt * (kStep / 2) + 16 * (lane & 1);
 #pragma unroll
-                        for (int i = 0; i < S::bt * 2; ++i) {
-                            const int r = lane + 32 * i;
-                            if (r >= ntiles * kTileTokens) continue;
-                            const int q = r % kTileTokens;
+                        for (int v = 0; v < 4; ++v) {
+                            const int u = v >> 1, c = 2 * (v & 1) + (lane & 1);
                             uint8_t* dst = as + (u * S::bt + r / kTileTokens) * kAStage;
-#pragma unroll
-                            for (int c = 0; c < 4; ++c)
-                                cp_async16(dst + q * 64 + ((c ^ ((q >> 1) & 3)) << 4), code[i] + (size_t) ka * 64 + 16 * c);
-                            if (u == 0) cp_async16(bs + S::b_bytes + r * 16, scale[i] + (size_t) kt * 16);
+                            cp_async16(dst + q * 64 + ((c ^ ((q >> 1) & 3)) << 4), src + 32 * v);
                         }
-                    } else {
+                    }
+#pragma unroll
+                    for (int i = 0; i < S::bt * 2; ++i) {
+                        const int r = lane + 32 * i;
+                        if (r < ntiles * kTileTokens) cp_async16(bs + S::b_bytes + r * 16, scale[i] + (size_t) kt * 16);
+                    }
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        const int ka = 2 * kt + u;
                         for (int c = lane; c < ntiles * (kAStage / 16); c += 32) {
                             const int tt = c / (kAStage / 16), off = c % (kAStage / 16);
                             cp_async16(as + (u * S::bt + tt) * kAStage + 16 * off,
