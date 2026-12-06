@@ -401,10 +401,12 @@ struct alignas(64) TmaMap {
 };
 static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the descriptor's size");
 
-struct alignas(128) Fp8TmaDescriptors {
+// passed by value to the kernel: 64 is what each map needs and the most MSVC aligns a parameter to
+struct alignas(64) Fp8TmaDescriptors {
     TmaMap activation;
     TmaMap weight;
 };
+static_assert(sizeof(Fp8TmaDescriptors) == 2 * sizeof(TmaMap), "the two maps, back to back");
 
 /// A 2D E4M3 tensor map over [rows][k] with a [block_rows][block_k] box (128B swizzle for 128-byte K boxes).
 /// Aborts when the driver cannot encode it.
