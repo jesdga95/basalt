@@ -177,6 +177,19 @@ int cache_fill(Context& context) {
             used += b;
             sized.push_back((int64_t) lay.blob_bytes(pr.first));
         }
+        // as CUDA0 (cache_size.cpp): the elastic KV's tail of this stage's sessions (--vram-elastic stays off under a split)
+        const int64_t kv_floor = *context.kv_floor;
+        if (kv_floor > 0) {
+            int64_t tail = 0;
+            auto add = [&](const basalt::core::SessionState& s) {
+                tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+            };
+            add(st.ss);
+            const size_t bk = (size_t) (&stp - stages.data()) + 1;   // bslot_ss[0] is CUDA0's slots
+            if (bk < context.bslot_ss->size())
+                for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
+            st.cache.set_elastic_tail(tail);
+        }
         if (sized.empty() ||
             !st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: %s", st.dev,
