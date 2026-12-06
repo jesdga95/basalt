@@ -1577,6 +1577,7 @@ int main(int argc, char** argv) {
         crow.submitter = o.submitter;
         crow.date = day;
         crow.commit = BASALT_BENCH_GIT;
+        crow.engine_version = BASALT_VERSION;
         crow.preset = "community-1";
         crow.model = community_model;
         if (!info.count("kv") || info["kv"].empty()) {
