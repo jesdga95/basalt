@@ -19,14 +19,22 @@
 //     route's two kernels alone (plain back-to-back launches) next to an empty kernel's launch floor.
 // --dump FILE writes every read's outputs (all modes, widths and tokens, in a fixed order); --compare FILE checks this
 // build's outputs against such a file bit for bit, so one build's file is the reference for another.
-// The source is compiled into this program so the test reaches the route's kernels.  Exit 77 without an sm_120 GPU.
+// The routes past the dispatch come from hc_fp8_mix_internal.hpp.  Exit 77 without an sm_120 GPU.
 //
 //     build/hc_fp8_mix_parity [--bench] [--reps N] [--dump FILE | --compare FILE]
-#include "../../../../src/models/qwen4exp/kernels/hc_fp8_mix.cu"
+#include "../../../../src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -43,9 +51,14 @@
 
 namespace basalt::kernels::hc_test {
 
-constexpr int H = G::kWidth, S4 = G::kStreams, D = G::kTotal, LR = G::kRank, TM = 8, CK_PARTS = 8;
-constexpr int kColdSets = 24;              // more weight bytes than L2 holds
-constexpr int kStreamKernelColumns = 4;   // the widest window launch_stream's kernels take
+namespace hi = hc_fp8_mix_internal;
+using hi::kDownParts;
+using hi::kStreamColumns;
+using hi::kStreamKernelColumns;
+constexpr int H = hi::kWidth, S4 = hi::kStreams, D = hi::kTotal, LR = hi::kRank, TM = 8, CK_PARTS = 8;
+constexpr int kColdSets = 24;   // more weight bytes than L2 holds
+
+enum class Mode { None, Block, Parts };   // R' = R; R + bo * gate; R + (sum_j w_j parts_j + shared) * gate
 
 // ---- host rounding --------------------------------------------------------------------------------------------------
 
@@ -311,53 +324,6 @@ double graph_us(cudaStream_t st, int n, int reps, F&& body) {
     return ms[ms.size() / 2] * 1e3 / n;
 }
 
-Read read_of(const HcFusedArgs& a, const Dev& d, int set) {
-    Read r{};
-    r.down = Fp8Copy{d.sets[set].dc, d.sets[set].ds};
-    r.up = Fp8Copy{d.sets[set].uc, d.sets[set].us};
-    r.in = Inputs{a.R, a.R_out, a.bo_prev, a.c_parts, a.c_w, a.c_shared, a.c_k, a.inj_prev, a.w_norm, a.eps, a.T};
-    r.inject = reinterpret_cast<const Bf*>(a.w_inject);
-    r.inject_out = a.inject_out;
-    r.mixed = a.mixed;
-    return r;
-}
-
-// the stream route's two launches as launch_stream makes them (plain launches)
-void launch_down(int m, Mode mode, const Read& r, Scratch s, cudaStream_t st) {
-    with_mode(mode, [&]<Mode M>() {
-        const auto go = [&]<int Columns, bool Inject>() {
-            constexpr auto kernel = combine_stream_down<Columns, M, Inject>;
-            const int bytes = prepare_shared<stream_down_shared_bytes<Columns>(), kernel, true>();
-            kernel<<<G::kRank / kDownRowsPerCta, 1024, bytes, st>>>(r.in, r.down.codes,
-                                                                     reinterpret_cast<const Bf*>(r.down.scales), r.inject,
-                                                                     s.staged, s.normalized, s.partials, r.inject_out);
-            CK(cudaGetLastError());
-        };
-        const auto columns = [&]<bool Inject>() {
-            switch (m) {
-            case 1: return go.template operator()<1, Inject>();
-            case 2: return go.template operator()<2, Inject>();
-            case 3: return go.template operator()<3, Inject>();
-            default: return go.template operator()<4, Inject>();
-            }
-        };
-        if (r.inject != nullptr)
-            columns.template operator()<true>();
-        else
-            columns.template operator()<false>();
-    });
-}
-void launch_up(int m, const Read& r, Scratch s, cudaStream_t st) {
-    using Sg = Segment<16, 16>;
-    using S = GroupedUpSchedule<Sg, 16>;
-    constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
-    const int bytes = prepare_shared<S::kSharedBytes, kernel>();
-    kernel<<<G::kTotal / S::kBlockRows, S::kThreads, bytes, st>>>(
-        (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales),
-        UpOutput{s.normalized, r.mixed, m}, (const float*) s.partials, (const float*) s.staged, r.in.R_out);
-    CK(cudaGetLastError());
-}
-
 // The read on a chosen route: 0 the dispatch's, 1 the stream route (to 4 tokens), 2 the encoded route, 3 the encoded
 // route with down_small's plain launch
 void read_route(const HcFusedArgs& a, int route, cudaStream_t st) {
@@ -365,19 +331,8 @@ void read_route(const HcFusedArgs& a, int route, cudaStream_t st) {
         if (!hc_fp8_mix_read(a, st)) std::exit(1);
         return;
     }
-    Read r{};
-    r.down = g_copies.at(a.w_down);
-    r.up = g_copies.at(a.w_up);
-    r.in = Inputs{a.R, a.R_out, a.bo_prev, a.c_parts, a.c_w, a.c_shared, a.c_k, a.inj_prev, a.w_norm, a.eps, a.T};
-    r.inject = reinterpret_cast<const Bf*>(a.w_inject);
-    r.inject_out = a.w_inject != nullptr ? a.inject_out : nullptr;
-    r.mixed = a.mixed;
-    const Mode mode = !a.apply ? Mode::None : a.c_parts != nullptr ? Mode::Parts : Mode::Block;
-    const Scratch s = scratch();
-    if (route == 1)
-        launch_stream(r, mode, s, st);
-    else
-        launch_encoded(r, mode, s, st, route == 2);
+    const hi::Route r = route == 1 ? hi::Route::Stream : route == 2 ? hi::Route::Encoded : hi::Route::EncodedPlain;
+    if (!hi::read_on(a, r, st)) std::exit(1);
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, st);
     CK(cudaGetLastError());
 }
@@ -539,17 +494,14 @@ void bench(const Dev& d, int reps) {
     for (int m = 1; m <= kStreamKernelColumns; ++m) {
         double v[2][2];   // [cold][down, up]
         for (int cold = 0; cold < 2; ++cold) {
-            const Scratch s = scratch();
             // fill the scratch the up kernel reads with a full read's values
-            launch_down(m, Mode::Parts, read_of(args(d, m, Mode::Parts, true, 0, 0, false), d, 0), s, st);
+            if (!hi::stream_kernel(args(d, m, Mode::Parts, true, 0, 0, false), false, st)) std::exit(1);
             CK(cudaStreamSynchronize(st));
             for (int k = 0; k < 2; ++k)
                 v[cold][k] = graph_us(st, kN, reps, [&] {
-                    for (int i = 0; i < kN; ++i) {
-                        const int set = cold ? i % kColdSets : 0;
-                        const Read r = read_of(args(d, m, Mode::Parts, true, 0, set, false), d, set);
-                        k == 0 ? launch_down(m, Mode::Parts, r, s, st) : launch_up(m, r, s, st);
-                    }
+                    for (int i = 0; i < kN; ++i)
+                        if (!hi::stream_kernel(args(d, m, Mode::Parts, true, 0, cold ? i % kColdSets : 0, false), k == 1, st))
+                            std::exit(1);
                 });
         }
         std::printf("  %d  %8.2f  %6.2f  %9.2f  %7.2f\n", m, v[0][0], v[0][1], v[1][0], v[1][1]);

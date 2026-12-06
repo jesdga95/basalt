@@ -1651,11 +1651,12 @@ add_executable(hc_fused_parity tests/models/qwen4exp/kernels/hc_fused_parity.cpp
 target_include_directories(hc_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fused_parity COMMAND hc_fused_parity 20 1 8 --check-only --stress 200)
-# the 2048-wide hc read (hc_fp8_mix.cu, compiled in with the engine library's flags) against a CPU reference, width
-# invariance bitwise (GPU, synthetic, no model; --bench adds timings)
+# the 2048-wide hc read (hc_fp8_mix.cu, its engine library) against a CPU reference, width invariance bitwise (GPU,
+# synthetic, no model; --bench adds timings)
 add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cu)
 set_target_properties(hc_fp8_mix_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
-target_link_libraries(hc_fp8_mix_parity PRIVATE fp8_tma $<LINK_ONLY:kernels> ${_gpu_runtime_target})
+target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_hc_fp8_mix $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
 set_tests_properties(hc_fp8_mix_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
