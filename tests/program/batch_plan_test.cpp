@@ -167,6 +167,8 @@ void prompt_yield() {
         }
     }
     check(same, "resuming every chunk of uneven prompt parts preserves every original boundary without rereading rows");
+    check(prefill_chunk_rows(22035, 4096, 7346) == 3673,
+          "a wide read resuming in prompt windows partitions its remainder to fit them");
 }
 
 using Groups = std::vector<std::vector<size_t>>;
