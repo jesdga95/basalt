@@ -630,15 +630,16 @@ private:
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }
     // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
-    // value policy a budgeted entry's is the lowest score instead -- expected prefill tokens saved per MiB of RAM
-    // kept, (1 + hits) over the hours idle since the last take. Slot entries always keep the oldest-first rule.
-    // False when there is none of that kind.
+    // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
+    // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
+    // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
+    // that kind.
     bool evict_oldest(bool from_slot) {
         size_t pick = entries_.size();
         double best = 0;
-        if (value_eviction_ && !from_slot) {
+        if (value_eviction_) {
             for (size_t i = 0; i < entries_.size(); ++i) {
-                if (entries_[i].from_slot) continue;
+                if (entries_[i].from_slot != from_slot) continue;
                 const double score = eviction_score(entries_[i]);
                 if (pick == entries_.size() || score < best) { pick = i; best = score; }
             }
