@@ -35,6 +35,32 @@ checkpoint again with the converter's current rule: the table keeps its place in
 other section is copied byte for byte. `--ple-q q8_0` the same way builds the pack with its table as Q8_0 rows (about 10 GB larger,
 20.3 GiB of RAM with `--ple-io ram`); the other tensors of `gguf` keep their bytes and move with the larger table.
 
+## From Unsloth's GGUF
+
+Unsloth's Q8_K_XL GGUF keeps llama.cpp's next-n block as its last block. The converter writes that block as the engine's
+MTP sections, so the resulting pack runs with the GGUF's own drafter:
+
+```sh
+# no vision: the pack is the trunk plus mtp/dense, mtp/dense.index and mtp/experts
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+    --compat-bf16 --no-vision --out Qwen4-35B-A3B-Q8_K_XL.basalt
+
+# with the vision projector, when the release ships one beside the shards
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+    --mmproj mmproj.gguf --compat-bf16 --out Qwen4-35B-A3B-Q8_K_XL.basalt
+```
+
+Name shard 1; the other shards are found beside it. The source declares 41 blocks with one next-n layer, so the pack
+records `qwen4exp.block_count = 40` (the trunk) and keeps `nextn_predict_layers = 1`; the per-layer lists
+(`attention.compress_ratios`, `attention.recurrent_layers`) are trimmed to 40. Every `blk.40.*` tensor leaves `dense`,
+`gguf` and `meta.tensors`; its attention, norms, hyper-connections and shared expert become the engine's `mtp/dense`
+rows (26 of them, including the six `input_mix_weight_*` matrices whose `hc8` copies the pack also carries), and its
+routed experts become the Q2_0 blobs of `mtp/experts`. `--compat-bf16` is required: the BF16 `mlp.gate` is rounded from
+the GGUF's F32 router. Without `--mmproj` there is no vision section, so pass `--no-vision` rather than relying on the
+default. The shipped draft vocabulary is added automatically for the 248320-token vocabulary; `--draft-vocab FILE`
+selects another one.
+
+
 ## Sections
 
 - `experts`, `experts.layout`: 256 routed experts per layer, NVFP4 blobs ending in an FP32 tail `{s_gate, s_up, s_down, 0}`. The

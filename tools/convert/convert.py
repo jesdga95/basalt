@@ -832,8 +832,6 @@ def convert(a) -> None:
     for p in side:
         if not p.is_file():
             die(f"missing input: {p}")
-    if a.draft_vocab and not a.mtp_source:
-        die("--draft-vocab needs --mtp-source")
     if a.mtp_dense and not a.mtp_source:
         die("--mtp-dense needs --mtp-source")
 
@@ -852,8 +850,18 @@ def convert(a) -> None:
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
         mtp_ids = arch.mtp_layers(kv)
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
+        gguf_mtp = arch.gguf_mtp(model, kv, a.compat_bf16) if mtp_ids else None
+        if gguf_mtp is not None and a.mtp_source:
+            raise S.ConvertError("the GGUF's last block is the drafter; drop --mtp-source")
         mtp_gguf = None
-        if mtp_ids:
+        if gguf_mtp is not None:
+            # the next-n block is the drafter: its tensors leave the trunk and the `gguf` section, and the writer
+            # above lays them out in the engine's mtp sections
+            tensors = [x for x in tensors if not in_mtp(x[0])]
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
+            trunk_layers = [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where]
+            experts = S.Experts(model, trunk_layers) if trunk_layers else None
+        elif mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
             # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
             # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
@@ -865,9 +873,13 @@ def convert(a) -> None:
             dense = S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
-        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
+        kv = arch.pack_kv(kv)
+        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else gguf_mtp
+        if a.draft_vocab and not a.mtp_source and gguf_mtp is None:
+            raise S.ConvertError("--draft-vocab needs --mtp-source")
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
-        draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
+        draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else (
+            qwen4_draft_vocab(n_vocab) if gguf_mtp is not None and n_vocab else None)
         if base is not None:
             if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv.get("tokenizer.ggml.tokens"):
                 die(f"{a.sections_from}s vocabulary differs from the GGUFs; its drafter and vision sections would not fit")
@@ -942,7 +954,7 @@ def convert(a) -> None:
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
             if base is not None:
-                prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
+                prefixes = ("vision/", "dspark/") if mtp is not None or mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
                 for name in base.names():
                     if name != "vision/text_vocab" and (name == "dfly" or name.startswith(prefixes)):
                         off, size = base.section(name)
@@ -1018,7 +1030,12 @@ def convert(a) -> None:
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
             }
-            if mtp_gguf is not None:
+            if gguf_mtp is not None and mtp is gguf_mtp:
+                meta["mtp"] = {"source_sha256": gguf_mtp.source_sha256(), "expert_format": "q2_0",
+                               "draft_vocab": draft_vocab is not None, "dense": {"tuning": None},
+                               "from": f"gguf blk.{mtp_ids[0]}", "layers": mtp_ids,
+                               "from_gguf": gguf_mtp.from_gguf()}
+            elif mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
                                "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
                                "dense_shapes": {n: [int(d) for d in model.where[n][1].shape] for n in model.where if in_mtp(n)

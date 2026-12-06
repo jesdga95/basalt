@@ -176,7 +176,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
-    missing = [n for n in src.where if n not in where]
+    mtp_source = arch.verify_gguf_mtp(src, m, meta, bad)
+    missing = [n for n in src.where if n not in where and n not in mtp_source]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
 

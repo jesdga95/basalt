@@ -43,6 +43,39 @@ class Qwen4Exp(Arch):
     not_in_dense = frozenset({"per_layer_token_embd.weight"})
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
 
+    def mtp_layers(self, kv):
+        n = int(kv.get("qwen4exp.block_count", 0))
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0))
+        return list(range(n - k, n)) if k else []
+
+    def gguf_mtp(self, model, kv, compat_bf16):
+        """The engine's mtp sections from the GGUF's next-n block, when it is the last block and it is alone."""
+        ids = self.mtp_layers(kv)
+        if len(ids) != 1 or ids[0] != int(kv.get("qwen4exp.block_count", 0)) - 1:
+            return None
+        from qwen4_gguf_mtp import Qwen4GgufMtp
+        return Qwen4GgufMtp(model, compat_bf16)
+
+    def pack_kv(self, kv):
+        """The trunk's metadata: the next-n block leaves block_count, and every per-layer list loses its row."""
+        n = int(kv.get("qwen4exp.block_count", 0))
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0))
+        if not k or k >= n:
+            return kv
+        trunk = n - k
+        out = dict(kv)
+        out["qwen4exp.block_count"] = trunk
+        for key, value in kv.items():
+            if key.startswith("qwen4exp.") and isinstance(value, list) and len(value) == n:
+                out[key] = value[:trunk]
+        return out
+
+    def verify_gguf_mtp(self, src, pack, meta, bad):
+        if not str((meta.get("mtp") or {}).get("from", "")).startswith("gguf"):
+            return set()
+        from qwen4_gguf_mtp import verify_gguf_mtp
+        return verify_gguf_mtp(src, pack, meta, bad)
+
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)
 

@@ -56,6 +56,20 @@ class Arch:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
         return []
 
+    def gguf_mtp(self, model, kv: dict, compat_bf16: bool):
+        """A writer for the engine's mtp/* sections built from the GGUF's next-n block, or None. It exposes the
+        `Mtp` interface: dense_chunks, dense_index, expert_bytes, expert_chunks, source_sha256, tuned and
+        tuned_sha256."""
+        return None
+
+    def pack_kv(self, kv: dict) -> dict:
+        """The metadata the pack records, after a writer above has taken part of the source out of the main model."""
+        return kv
+
+    def verify_gguf_mtp(self, src, pack, meta: dict, bad) -> set:
+        """Check a pack's mtp/* sections against the source; return the source tensor names they were built from."""
+        return set()
+
     def hf_meta(self, hf_dir) -> dict:
         """Meta keys read from the Hugging Face directory (--hf-dir): the license text and the config."""
         return {}
