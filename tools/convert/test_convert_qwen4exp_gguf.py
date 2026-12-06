@@ -429,15 +429,15 @@ class GgufMtpTest(unittest.TestCase):
     def test_float_projections_are_stored_as_q8_0(self):
         m = self.convert()
         meta = json.loads(m.read("meta"))
-        trunk = {row[0] for row in (line.split() for line in m.read("dense.index").decode().splitlines()
-                                    if line and not line.startswith("#"))}
+        trunk = {row[0]: row for row in (line.split() for line in m.read("dense.index").decode().splitlines()
+                                         if line and not line.startswith("#"))}
         gguf = m.read("gguf")
         nbytes = T_EMBED * T_EMBED // 32 * 34
         for short in NATIVE_DENSE:
             name = f"blk.0.{short}.weight"
             e = meta["tensors"][name]
             self.assertEqual((e["type"], e["type_id"], e["bytes"]), ("Q8_0", 8, nbytes))
-            self.assertNotIn(name, trunk)
+            self.assertEqual(trunk[name][2], "0")   # served from gguf, no dense copy
             want = S.q8_0(S._dequantize(np.frombuffer(self.raw[name], np.uint8), "BF16"))
             got = gguf[e["offset"]:e["offset"] + e["bytes"]]
             self.assertEqual(got, want)

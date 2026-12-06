@@ -865,7 +865,8 @@ def convert(a) -> None:
             # the next-n block is the drafter: its tensors leave the trunk and the `gguf` section, and the writer
             # above lays them out in the engine's mtp sections
             tensors = [x for x in tensors if not in_mtp(x[0])]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n) and n not in requant)
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n),
+                            served=lambda n: n in requant)
             trunk_layers = [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where]
             experts = S.Experts(model, trunk_layers) if trunk_layers else None
         elif mtp_ids:
@@ -873,11 +874,12 @@ def convert(a) -> None:
             # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
             # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
             tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n) and n not in requant)
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n),
+                            served=lambda n: n in requant)
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: n not in requant)
+            dense = S.Dense(model, a.compat_bf16, arch, served=lambda n: n in requant)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
         kv = arch.pack_kv(kv)
