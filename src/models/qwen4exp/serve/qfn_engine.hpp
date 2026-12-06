@@ -372,6 +372,7 @@ private:
     int64_t kv_moves{};
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
+    /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
     // a solo request's fits before its prompt read leave their handoffs to the peer to that read: (peer slot, its
@@ -469,7 +470,16 @@ private:
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();
     void warm_solo_graphs();
-    bool graph_room(uint64_t bytes, std::string& e);
+    /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
+    /// instead of shrinking the cache
+    bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs",
+                    const basalt::core::SessionState* self = nullptr);
+    /// Slots running together keep every expert resident (several slots on the zero-doorbell windows, every expert in
+    /// VRAM): then the slots other than `self` that hold cells, else 0
+    int resident_peers(const basalt::core::SessionState& self);
+    /// Slot b's drafter ring set, on its first use (its admission, else a read or a window): room for it out of the expert
+    /// cache's budget first, at the bytes the allocation takes on the device.
+    bool df_rings(int b, std::string& e);
     /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
     /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
     /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.
@@ -519,6 +529,8 @@ private:
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
+    bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
+    std::string solo_early_err_;
     bool solo_own_ = false;
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
@@ -531,6 +543,9 @@ private:
     int64_t solo_dpos_ = -1;   // where the last timed draft started (the window after it starts there)
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
+    basalt::core::SessionState& stage_state(size_t k, int b);   ///< slot b's state on stage k of a layer split (0: the main card)
+    bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
+    bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);

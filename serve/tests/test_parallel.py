@@ -346,6 +346,33 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([6700, 0, 0], 6750), 0)
         self.assertEqual(e.pick_slot([1000, 0, 0], 1050), 1)        # below the minimum: the empty slot keeps slot 0's chat
         self.assertEqual(e.pick_slot([7000, 0, 6700], 7050), 0)     # a continuation still outranks a shared head
+        # A live session-owned slot holding another conversation is not clobbered by a shared head when an unowned slot is free.
+        e.claim_slot(0, "s1")
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 1)
+
+    def test_a_cancelled_slot_reuses_its_checkpoint(self):
+        e = self.engine(3)
+        e.slot_held = [400, 0, 400]                 # below SHARED_HEAD_MIN: slot 0 ended cancelled, slot 2 ended normally
+        e.slot_cancelled = [True, False, False]
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([350, 0, 0], 380), 0)          # cancelled slot reuses its checkpoint even below 1024
+        self.assertEqual(e.pick_slot([0, 0, 350], 380), 1)          # live non-cancelled slot below 1024 is still protected
+        # On a tie at >= SHARED_HEAD_MIN, a cancelled slot is reused ahead of a live idle slot.
+        e.slot_held = [7000, 0, 7000]
+        e.slot_cancelled = [True, False, False]
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([6700, 0, 6700], 6750), 0)
+        # Session-owned cancelled slot is reused ahead of an unowned empty slot (both below and above SHARED_HEAD_MIN).
+        e.claim_slot(0, "s1")
+        e.slot_held = [400, 0, 0]
+        e.slot_cancelled = [True, False, False]
+        self.assertEqual(e.pick_slot([350, 0, 0], 380, "s1"), 0)
+        e.slot_held = [7000, 0, 0]
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 0)
+        # Non-cancelled early BSTOP (e.g. stop string or budget wrap-up) must not flag the slot as cancelled.
+        e.slot_cancelled = [False, False, False]
+        e._hold(0, 400, cancelled=False)
+        self.assertFalse(e.slot_cancelled[0])
 
 
 class ParallelService(unittest.TestCase):

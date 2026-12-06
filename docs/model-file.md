@@ -46,7 +46,7 @@ Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.6
 
 ## Qwen4-35B-A3B pack
 
-Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md).
+Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md). The published pack: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt); how to run it: [guide](models/qwen4-35b-a3b.md).
 
 ## Hy4-flash NVFP4 pack
 

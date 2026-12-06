@@ -34,5 +34,19 @@ class Rounding(unittest.TestCase):
         self.assertEqual(blob, S.q8_0(S._bf16_to_f32(raw)))
 
 
+
+class Rope(unittest.TestCase):
+    def test_top_level(self):
+        self.assertEqual(D.rope_theta({"rope_theta": 10000.0}), 10000.0)
+
+    def test_rope_parameters(self):   # transformers 5
+        self.assertEqual(D.rope_theta({"rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}}), 10000.0)
+
+    def test_refused(self):
+        for cfg in ({}, {"rope_parameters": {"rope_theta": 1e6, "rope_type": "yarn"}},
+                    {"rope_theta": 1e4, "partial_rotary_factor": 0.5}):
+            with self.assertRaises(SystemExit):
+                D.rope_theta(cfg)
+
 if __name__ == "__main__":
     unittest.main()

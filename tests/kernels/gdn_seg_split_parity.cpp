@@ -1,8 +1,8 @@
 // tests/kernels/gdn_seg_split_parity.cpp - dec_gdn_gates, then dec_gdn_rec_seg_split (split kernel per segment, then
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
-// segment mixes up to the batch window's 16 rows, with and without SegDst, three widths and both output gates, and the
-// norm in place (a.o == a.y).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
-// --bench: a microbench line of both paths per width, for a 1-row and an 8-row window.
+// segment mixes up to the batch window's 16 rows, with and without SegDst, three widths and both output gates, the
+// norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment
+// (dec_gdn_parity).  --bench: a microbench line of both paths per width, for a 1-row and an 8-row window.
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
 
@@ -65,16 +65,23 @@ struct Geo {
     int n_embd, h_k, h_v;
 };
 
-void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place, bool bench = false) {
+void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place, bool tree = false, bool bench = false) {
     const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
     int rows = 0, max_n = 0;
     for (int n : seg) { rows += n; max_n = std::max(max_n, n); }
     const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3;
     std::vector<float*> states;
+    std::vector<int32_t*> parents;
     std::vector<SegRow> first;
     for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
         states.push_back(up(randn(sf, 0.05f)));
-        first.push_back(SegRow{states.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, nullptr});
+        int32_t* par = nullptr;
+        if (tree) {   // node i's parent: one of the nodes before it
+            std::vector<int32_t> p(seg[k]);
+            for (int i = 0; i < seg[k]; ++i) p[i] = i == 0 ? -1 : (int32_t) (rng() % i);
+            parents.push_back(par = up(p));
+        }
+        first.push_back(SegRow{states.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, par});
     }
     SegRow* d_rows = up(first);
     DecRecArgs a;
@@ -140,8 +147,8 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
     std::printf("n_embd %d segments", E);
     for (int n : seg) std::printf(" %d", n);
-    std::printf("%s%s%s: %s\n", use_dst ? ", dst" : "", gate == GdnGate::Silu ? ", silu" : "", in_place ? ", in place" : "",
-                ok ? "bitwise" : "FAIL");
+    std::printf("%s%s%s%s: %s\n", use_dst ? ", dst" : "", gate == GdnGate::Silu ? ", silu" : "", in_place ? ", in place" : "",
+                tree ? ", tree" : "", ok ? "bitwise" : "FAIL");
     if (!ok) ++fails;
     if (bench) {   // the median of 50 launches after 5, each path as above; the state is read and written once a segment
         float med[2];
@@ -176,6 +183,7 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
                     state / (med[1] * 1e-3) * 1e-9);
     }
     for (float* p : states) cudaFree(p);
+    for (int32_t* p : parents) cudaFree(p);
     for (const void* p : {(const void*) d_rows, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x, (const void*) a.w_alpha,
                           (const void*) a.w_beta, (const void*) a.dt, (const void*) a.ssm_a, (const void*) a.z, (const void*) a.gamma,
                           (const void*) dd[0], (const void*) dd[1], (const void*) gates})
@@ -200,9 +208,12 @@ int main(int argc, char** argv) {
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     run(wide, {6, 3}, true, GdnGate::Sigmoid, true);
+    for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
+    run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
+    run(wide, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
     if (bench)
         for (const Geo& g : {big, small, wide})
-            for (int n : {1, 8}) run(g, {n}, false, GdnGate::Sigmoid, false, true);
+            for (int n : {1, 8}) run(g, {n}, false, GdnGate::Sigmoid, false, false, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
