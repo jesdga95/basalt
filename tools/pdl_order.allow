@@ -18,6 +18,7 @@ basalt::kernels::q80p_rows_kernel p+0,p+24,p+28,p+32,p+40                       
 basalt::kernels::q80p_wide_kernel p+0,p+24                                         # w and its row count (the decoded rows); x is read after the wait
 basalt::kernels::q80p_screen_kernel p+32                                           # k, as q80p_rows_kernel's
 basalt::kernels::moe_plan_kernel p+16                                              # blobs: the constant blob table
+basalt::kernels::head_topk::topk_sliced_kernel p+16,p+32,p+40                  # the head's row scales and draft-vocab row ids (map.per in the index): set at load
 
 # the grid and value tables
 basalt::kernels::dense_tc_one_kernel sym
