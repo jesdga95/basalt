@@ -1470,7 +1470,10 @@ class OutputParser(CodeTracker):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
-        self.think_open = False      # a call ended the thinking before its `</think>`: text up to that tag is still thinking
+        # A call written inside the thinking ends it (Qwen's own parsers take one). Text the model goes on to write
+        # before its `</think>` is still its thinking, and that tag is not the answer's; the reply is past the thinking
+        # all the same (the state is "content"), so a turn that ends on its call is not closed and written again.
+        self.think_open = False      # a call ended the thinking before its `</think>`
         self.rtail = ""              # the last reasoning characters sent (the mention check's context)
         self.schemas = {t.get("name"): t for t in tools or []}
         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
@@ -1479,10 +1482,6 @@ class OutputParser(CodeTracker):
         self._reset_scan()
 
     trim_newlines = True        # newlines after </think> and before a call are not the answer's text (those after a call never are)
-    # A call written inside the thinking ends it (Qwen's own parsers take one). Text the model goes on to write before
-    # its `</think>` is still its thinking, and that tag is not the answer's; the reply is past the thinking all the same
-    # (the state is "content"), so a turn that ends on its call is not closed and written again.
-    call_in_reasoning = True
     think_close, call_open, call_close = THINK_END, CALL_START, CALL_END   # the tags as the fed text spells them
     # by_id: the tags are the Detokenizer's marks of control tokens, so each one is the model's token and text that
     # spells a tag is text: no tag is a mention (quoted or in code), a call opens on its tag and ends on the next close
@@ -1833,7 +1832,7 @@ class OutputParser(CodeTracker):
                         return out
                     self.buf, self.lead = stripped, False
                 i = self.buf.find(self.think_close)
-                c = self.buf.find(self.call_open) if self.call_in_reasoning else -1
+                c = self.buf.find(self.call_open)
                 if 0 <= c and (i < 0 or c < i):
                     # A call the model wrote inside its thinking ends the thinking, as Qwen's own parsers take one:
                     # at the start of a line, outside code, with the `\n<function=` behind it. A tag the thinking
@@ -1856,8 +1855,7 @@ class OutputParser(CodeTracker):
                     self._open_call(c)
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (self.think_close, self.call_open) if self.call_in_reasoning
-                                      else (self.think_close,))
+                    keep = self._hold(self.buf, (self.think_close, self.call_open))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
