@@ -137,6 +137,7 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 
 QfnEngine::~QfnEngine() {
     ba_join();
+    if (rows_host_ != nullptr) cudaFreeHost(rows_host_);
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
@@ -224,6 +225,7 @@ std::string QfnEngine::info_words() {
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int QfnEngine::init() {
+    (void) home_dev();   // capture CUDA0 here, on the engine's own thread, before a stage's OnDevice can make the first call
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;

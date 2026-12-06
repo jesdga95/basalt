@@ -77,6 +77,8 @@ int QfnEngine::init_verify() {
             }
             std::memset(hh, 0, hb);
         }
+        // With the split's elastic KV, an expert miss runs on the CPU pool, not over PCIe. --diag-fixed-experts keeps the bus.
+        const bool cpu_miss = kv_floor > 0 && !o.diag_fixed_experts;
         split_drive.base = &drive;
         split_drive.n = n_stages;
         for (int st = 0; st < n_stages; ++st) {
@@ -87,7 +89,7 @@ int QfnEngine::init_verify() {
             split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
             split_drive.cache_base[st] = drive.d.cache_base;
             split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
-            split_drive.pcie_num[st] = pcie_num_of(o.pcie_frac);
+            split_drive.pcie_num[st] = cpu_miss ? 0 : pcie_num_of(o.pcie_frac);
         }
         for (int st = 1; st < n_stages; ++st) {
             bool ok_s = false;
@@ -107,7 +109,7 @@ int QfnEngine::init_verify() {
                 ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), err);
                 split_drive.cache_base[st] = gs.cache.device_slot(0);
                 split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
-                split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
+                split_drive.pcie_num[st] = cpu_miss ? 0 : pcie_num_of(gs.pcie_frac);
             }
             if (!ok_s) {
                 basalt::log::error("basalt serve", "layer split, stage %d: %s", st + 1, err.c_str());
@@ -155,6 +157,7 @@ int QfnEngine::init_verify() {
             plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                       " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
         basalt::log::info("basalt serve", "layer split: layers %s, one hand-off per window", plan_s.c_str());
+        if (cpu_miss) basalt::log::info("basalt serve", "split elastic KV: expert misses run on the CPU, not over PCIe");
     }
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
@@ -194,6 +197,12 @@ int QfnEngine::init_verify() {
     for (int st = 0; st < n_stages && n_stages > 1; ++st) {
         split_drive.plan[st] = stage_ver(st).plan_sink();
         if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
+    }
+    // each stage's verifier takes its own side's graph room (side st = stage st, its card's cache)
+    for (int st = 1; st < n_stages; ++st) {
+        const int side = st;
+        stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
+        stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
