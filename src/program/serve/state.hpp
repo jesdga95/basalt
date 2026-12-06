@@ -452,6 +452,13 @@ public:
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);
+    /// Idle slot `b` keeps no conversation: its bookkeeping goes and its cells go back to the KV pool.
+    void drop_slot(int b);
+    /// At a request's end (no request works in a slot): an idle slot that keeps no conversation backs no KV. Every slot that
+    /// is not running, not cached and (slot 0, the solo session) holds neither a live conversation nor checkpoints is
+    /// dropped. Only conversations leave VRAM when the pool is short (pool_back), so cells that nothing keeps would hold
+    /// the pool for good, whichever way the request ended (finished, cancelled, refused, its restore failed).
+    void release_unheld_slots();
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
