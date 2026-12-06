@@ -170,6 +170,14 @@ struct PooledAlloc {
         }
         return n;
     }
+    /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
+    static size_t reserved_bytes() {
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        size_t n = 0;
+        for (const auto& r : p.reserved) n += r.second;
+        return n;
+    }
     /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
     static size_t locked_bytes() {
         Pool& p = pool();
@@ -505,8 +513,9 @@ public:
     }
 
     /// The caller's own PHYSICAL-RAM admission of a snapshot `need` it knows
-    /// and the cache does not: shed the oldest parked conversations (never the
-    /// idle slots' -- those answer to their own keep rule) until the caller's
+    /// and the cache does not: shed the oldest parked conversations, the
+    /// budgeted ones first and then the idle slots' (a shared KV pool parks
+    /// only those, and its keep rule counts slots, not RAM), until the caller's
     /// recheck passes or the park tier is gone; returns how many were shed.
     /// make_room evicts this way for the CONTAINER budget; without this loop
     /// the RAM gate refuses every new session while every old park stays.
@@ -521,7 +530,7 @@ public:
     size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
-            if (!evict_oldest(false)) break;
+            if (!evict_oldest(false) && !evict_oldest(true)) break;
             ++n;
             if (spill_) drain();
         }

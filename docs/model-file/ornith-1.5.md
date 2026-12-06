@@ -16,6 +16,7 @@ instead of fused. `convert.py` sees `model_type == "qwen3_5_moe"` with per-exper
 - the layers' FP8 projections, the shared expert's and the output head's NVFP4 stay as the checkpoint stores them; the
   next-token block's BF16 projections are rounded to Q8_0; the tokenizer, the chat template and the vision tower go in as
   for the Qwen3.6-35B-A3B pack;
-- the pack is named by the model card's title, `Ornith-1.5-35B-A3B`, which is the name the engine reports (`--name` overrides it).
+- the pack's `general.name` is the model card's title, `Ornith-1.5-35B-A3B` (`--name` overrides it); the model registry
+  identifies a pack by its shape, so a community row records it as Qwen3.6-35B-A3B.
 
 It runs as any `qwen35moe` pack: `basalt serve Ornith-1.5-35B-A3B-NVFP4.basalt` ([guide](../models/ornith-1.5-35b-a3b.md)).

@@ -156,6 +156,10 @@ class QfnEngine final : private Context {
 public:
     explicit QfnEngine(Context& context) : Context(context) {}
     ~QfnEngine();
+    /// The draft-length rule's bins: those of the drafter the pack carries (the block drafter in place of the MTP).
+    basalt::core::DraftCumTable draft_table() const {
+        return df_on ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;
+    }
     int init_before_input();
     int init_after_input();
     /// The experts every card's cache and tier hold now: the engine's expert slots.
@@ -516,7 +520,7 @@ private:
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
     bool solo_own_ = false;
-    basalt::core::DraftCumAdapt solo_cum_{};
+    basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay

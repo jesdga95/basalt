@@ -572,7 +572,7 @@ int main(int argc, char** argv) {
     // `cudaMemcpy` per cell here; the layer keeps this buffer and updates it per token.
     Dev<int32_t> dpos(1);
     {
-        basalt::kernels::QsaIndexerBuffers bufs{dtail.p, ddead.p, dpooled.p, dblockpos.p};
+        basalt::kernels::QsaIndexerBuffers bufs{dtail.p, ddead.p, dpooled.p, basalt::kernels::qsa_real_shapes().idx_dim, dblockpos.p};
         Dev<float> draw((size_t) IDXD);
         for (int64_t t = 0; t < NT; ++t) {      // one cell at a time: the tail is a ring and the spare row MOVES
             check(cudaMemcpy(draw.p, &raw_flat[(size_t) t * IDXD], (size_t) IDXD * 4, cudaMemcpyHostToDevice),
@@ -1028,7 +1028,7 @@ int main(int argc, char** argv) {
         Dev<int32_t> dblockpos2(1);
         Dev<int32_t> dpos2(1);
         Dev<float> draw((size_t) IDXD);
-        basalt::kernels::QsaIndexerBuffers bufs{dptail.p, dpdead.p, dpp.p, dblockpos2.p};
+        basalt::kernels::QsaIndexerBuffers bufs{dptail.p, dpdead.p, dpp.p, basalt::kernels::qsa_real_shapes().idx_dim, dblockpos2.p};
         for (int64_t t = 0; t < T; ++t) {
             check(cudaMemcpy(draw.p, &praw[(size_t) t * IDXD], (size_t) IDXD * 4, cudaMemcpyHostToDevice), "raw");
             const int32_t tpos = (int32_t) t;
@@ -1311,7 +1311,7 @@ int main(int argc, char** argv) {
         Dev<float> pooled2((size_t) (nb2 + 2) * IDXD2), dead2(IDXD2), tail2((size_t) (R2 - 1) * IDXD2);
         Dev<int32_t> bpos2(1), pos2(1);
         Dev<float> raw2d(IDXD2);
-        basalt::kernels::QsaIndexerBuffers bufs2{tail2.p, dead2.p, pooled2.p, bpos2.p};
+        basalt::kernels::QsaIndexerBuffers bufs2{tail2.p, dead2.p, pooled2.p, basalt::kernels::qsa_real_shapes().idx_dim, bpos2.p};
 
         // capture ONE call, on its own stream
         cudaStream_t cs = nullptr;
@@ -1420,8 +1420,8 @@ int main(int argc, char** argv) {
             check(cudaMemset(bposA.p, 0, 4), "zero"); check(cudaMemset(bposB.p, 0, 4), "zero");
             Dev<float> draw((size_t) IDXD), drawAll;
             drawAll.put(raws);
-            basalt::kernels::QsaIndexerBuffers bufsA{tailA.p, deadA.p, pooledA.p, bposA.p};
-            basalt::kernels::QsaIndexerBuffers bufsB{tailB.p, deadB.p, pooledB.p, bposB.p};
+            basalt::kernels::QsaIndexerBuffers bufsA{tailA.p, deadA.p, pooledA.p, basalt::kernels::qsa_real_shapes().idx_dim, bposA.p};
+            basalt::kernels::QsaIndexerBuffers bufsB{tailB.p, deadB.p, pooledB.p, basalt::kernels::qsa_real_shapes().idx_dim, bposB.p};
             for (int64_t t = 0; t < NB; ++t) {         // the sequential side: one cell, its device position
                 check(cudaMemcpy(draw.p, &raws[(size_t) t * IDXD], (size_t) IDXD * 4, cudaMemcpyHostToDevice), "raw");
                 const int32_t tp = (int32_t) t;
@@ -1491,7 +1491,7 @@ int main(int argc, char** argv) {
             check(cudaMemset(dd.p, 0, (size_t) IDXD * 4), "zero");
             check(cudaMemset(tail.p, 0, trows * 4), "zero");
             check(cudaMemset(bpos.p, 0, 4), "zero");
-            basalt::kernels::QsaIndexerBuffers bufs{tail.p, dd.p, pooled.p, bpos.p};
+            basalt::kernels::QsaIndexerBuffers bufs{tail.p, dd.p, pooled.p, basalt::kernels::qsa_real_shapes().idx_dim, bpos.p};
             if (native) {
                 basalt::kernels::native_qsa_indexer_append(draw0.p, dpos0.p, 0, dw_kn.p, EPS, bufs, S, MC, sc, cs);
             } else {
@@ -1569,7 +1569,7 @@ int main(int argc, char** argv) {
         check(cudaMemset(tail.p, 0, trows * 4), "zero");
         check(cudaMemset(bpos.p, 0, 4), "zero");
         raw.put(std::vector<float>((size_t) NB2 * IDXD, 0.25f));
-        const basalt::kernels::QsaIndexerBuffers bufs{tail.p, dead.p, pooled.p, bpos.p};
+        const basalt::kernels::QsaIndexerBuffers bufs{tail.p, dead.p, pooled.p, basalt::kernels::qsa_real_shapes().idx_dim, bpos.p};
         const basalt::kernels::RopeScaling sc;
         auto call = [&](const basalt::kernels::QsaShapes& sh, int64_t n, int64_t p0, int32_t pos_base,
                         int64_t max_cells, cudaStream_t st) {

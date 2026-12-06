@@ -44,12 +44,13 @@ Sections, both checkpoints and the `NVFP4_PLANES` tensor type: [Qwen3.8-27B pack
 
 Built from the BF16 checkpoint with GPU-quantized NVFP4 routed experts: [Qwen3.6-35B-A3B pack](model-file/qwen36-35b-a3b.md).
 
+## Qwen4-35B-A3B pack
+
+Sections, the calibrated experts and the int8 dense copy: [Qwen4-35B-A3B pack](model-file/qwen4-35b-a3b.md).
+
 ## Ornith-1.5 pack
 
 Built from Ornith's NVFP4 checkpoint, its routed experts as stored: [Ornith-1.5 pack](model-file/ornith-1.5.md).
-am's 599.9s hypothesis is disproved, and the answer is clean. Both runs of 74cecc1bf9 ended TURN-CAP with exactly 40 assistant turns — the cap. The 599.9s vs 1138.8s difference is per-turn contention (15.0s vs 28.5s per turn), not a timeout. The task budget was 1200s in both.
-
-Let me record the telemetry lesson and check the bc7f run.
 
 ## Hy4-flash NVFP4 pack
 

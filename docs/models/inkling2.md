@@ -216,6 +216,8 @@ threshold stays 3.
 ## Parallel slots
 
 A served pack runs up to 64 slots on one card or two (`--max-running N` caps them), each with its own caches, rings and drafter context;
+outside `gpu-mode split`, the slots whose own buffers and the batch's shared ones do not fit beside one conversation of the whole `--max-context`
+(with every expert that must leave in RAM) are not made, and the start log says how many were;
 the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool
 while it holds a conversation, so idle slots leave the card to the expert copies. A slot alone drafts as the solo loop does
 (prompt lookup beside the drafter, a long match taking the window, confident drafts continued from the conversation). The busy slots decode together, one pass through the weights of up to 8 rows

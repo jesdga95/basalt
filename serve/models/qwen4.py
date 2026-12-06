@@ -7,11 +7,17 @@ writes (`is_qwen4_template`).
 """
 from __future__ import annotations
 
+import json
+
 from serve import frontend
 from serve.models.qwen import Qwen
 from serve.models.qwen4_encoding import Qwen4ChatEncoder
 
 QWEN4_PROTOCOL = "qwen4"        # the value of the pack's CHAT_PROTOCOL_KEY
+# the control tokens the model's reference parser splits a reply on, by id; the parser reads them as their marks
+MARKED = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+MARK = {tag: frontend.LITERAL_TAGS[tag] for tag in MARKED}
+TAG_OF = {mark: tag for tag, mark in MARK.items()}
 
 
 class Qwen4Template:
@@ -23,21 +29,81 @@ class Qwen4Template:
     def __init__(self):
         self.encoder = Qwen4ChatEncoder()
 
-    def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, reasoning_effort=None,
-               preserve_thinking=True, **_):
+    def render(self, messages, tools=None, **kwargs):
+        return self.render_spans(messages, tools, **kwargs)[0]
+
+    def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None,
+                     reasoning_effort=None, preserve_thinking=True, **_) -> tuple[str, list, list]:
+        """(prompt, plain, cuts): the encoder's segments joined, the character spans of its data segments (control-token
+        text there is text) and the offsets between segments. The model's tokenizer reads each segment on its own, so
+        tokenizing starts afresh at every cut."""
+        # text the client sent in parts is read part by part, as the encoder takes a list of text parts
+        messages = [dict(m, content=[{"type": "text", "text": p} for p in m["content"].parts])
+                    if isinstance(m.get("content"), frontend.TextParts) else m for m in messages]
         try:
-            return self.encoder.render_string(messages, tools, add_generation_prompt=add_generation_prompt,
-                                              enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
-                                              preserve_thinking=preserve_thinking)
+            segments = self.encoder.encode(messages, tools, add_generation_prompt=add_generation_prompt,
+                                           enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
+                                           preserve_thinking=preserve_thinking)
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             raise frontend.TemplateRequestError(str(e)) from None
+        texts, plain, cuts, at = [], [], [], 0
+        for seg in segments:
+            if not seg.text:
+                continue
+            if not seg.allow_special:
+                plain.append((at, at + len(seg.text)))
+            texts.append(seg.text)
+            at += len(seg.text)
+            cuts.append(at)
+        return "".join(texts), plain, cuts[:-1]
+
+
+def _as_text(v):
+    """`v` (a string, or the JSON of one, or a call's arguments) with each mark back as its tag's text."""
+    if isinstance(v, str):
+        for mark, tag in TAG_OF.items():
+            if mark in v:
+                v = v.replace(mark, tag)
+            escaped = json.dumps(mark)[1:-1]
+            if escaped in v:
+                v = v.replace(escaped, tag)
+        return v
+    if isinstance(v, dict):
+        return {_as_text(k): _as_text(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_as_text(x) for x in v]
+    return v
+
+
+def _event_text(e: frontend.Event) -> frontend.Event:
+    """The event as the client reads it: a control token the reply holds as text (a `<tool_call>` inside the thinking, a
+    call that does not parse) is its tag's text."""
+    if e.call is not None:
+        e.call.name, e.call.arguments = _as_text(e.call.name), _as_text(e.call.arguments)
+    if e.text:
+        e.text = _as_text(e.text)
+    return e
 
 
 class Qwen4Parser(frontend.OutputParser):
-    """The reply as the model's reference parser reads it: reasoning ends at `</think>` only, the answer and the text
-    before a call are taken as written, and a call opens at `<tool_call>` (a bare `<function=` is text)."""
+    """The reply as the model's reference parser reads it, by control token: reasoning ends at the `</think>` token, the
+    answer and the text before a call are taken as written, and a call opens at the `<tool_call>` token and ends at the
+    next `</tool_call>` token. The same characters written as ordinary text are text (a bare `<function=` too). Fed the
+    Detokenizer's marks for those tokens (Qwen4.marked_controls).
+
+    A call token the model writes inside its thinking, at the start of a line and outside code, is a call too (the
+    reference parser keeps it as thinking text, and the client got no call): the thinking it goes on with up to its
+    `</think>` token is reasoning, and the answer after that token is the answer. In history the encoder writes the call
+    after the answer, where the model's template puts it."""
     trim_newlines = False
-    call_in_reasoning = False
+    by_id = True
+    think_close, call_open, call_close = MARK["</think>"], MARK["<tool_call>"], MARK["</tool_call>"]
+
+    def feed(self, delta: str, *, final: bool = False) -> list[frontend.Event]:
+        return [_event_text(e) for e in super().feed(delta, final=final)]
+
+    def finish(self) -> list[frontend.Event]:
+        return [_event_text(e) for e in super().finish()]
 
 
 class Qwen4(Qwen):
@@ -47,7 +113,7 @@ class Qwen4(Qwen):
     reasoning_close = "</think>"
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
     effort_turn = ""
-    strict_literals = True      # the encoder reads all message text as data: it never becomes a control token
+    marked_controls = MARKED
     video_max_tokens = 12288    # the video processor's own budget (video_preprocessor_config.json's longest_edge)
 
     def template(self, source):

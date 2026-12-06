@@ -19,6 +19,23 @@ const Checkpoint* stopped_prompt_checkpoint(const std::vector<Checkpoint>& check
     return best;
 }
 
+/// Where a prompt read from `resume` stops for its turn checkpoint (-1: none), the checkpoint the chat's next turn resumes
+/// from: before the last `turn_token` in (resume, end) that opens the reply's own header (`reply_role`), which the next
+/// turn's rendering may write differently. A template whose turn token opens no reply (`reply_role` -1: the user's turn
+/// only, with no reply header in the prompt) writes the next turn's history through the prompt's last token, so
+/// with `at_last_token` (a session model, which reads that token apart) the checkpoint is before it; without, before the
+/// last turn token.
+inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64_t resume, int64_t turn_token,
+                             int64_t reply_role, bool at_last_token) {
+    int64_t at = -1;
+    if (turn_token >= 0)
+        for (int64_t i = end - 1; i > resume; --i)
+            if (ids[(size_t) i] == turn_token) { at = i; break; }
+    const bool opens_reply = at >= 0 && reply_role >= 0 && at + 1 < (int64_t) ids.size() && ids[(size_t) at + 1] == reply_role;
+    if (at_last_token && !opens_reply && end - 1 > resume) at = end - 1;
+    return at;
+}
+
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
 /// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so

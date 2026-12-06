@@ -647,7 +647,6 @@ private:
             ds_->use_tap(lane_[0].b.tap, chunk_);
         }
         const int per = model::prefill_chunk_rows(n, chunk_, r.chunk_rows);
-        if (per > chunk_) return {model::Status::Error, "inkling2: the resumed prompt chunk no longer fits"};
         int paused = 0;
         for (int t0 = 0; go && t0 < n; t0 += per, ++k) {
             if (k > 0 && r.stop && r.stop()) break;
@@ -978,7 +977,7 @@ private:
                         const std::vector<uint8_t> mask = want_slots(raw, main_table, g_.n_expert);
                         routed_.assign(mask.begin(), mask.end());
                         want = routed_.data();
-                    } else if (!(want = routed(pairs, m_.spill().slot[(size_t) l]))) return false;
+                    } else if (!(want = routed(pairs))) return false;
                 }
                 if (!m_.stage(l, want, strm(), stage_verdict(arena, peer), !beside_) ||
                     !ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
@@ -1119,13 +1118,16 @@ private:
     }
 
     // The slots a short chunk's pairs route to, for the staging: the host waits for the router, as a short chunk reads only a
-    // part of a layer's RAM experts. Indexed by slot value, which is what the staging's want mask is indexed by: an expert id
-    // is a slot value only under an identity layout. Null when the readback failed.
-    const uint8_t* routed(int pairs, const std::vector<int32_t>& slot) {
+    // part of a layer's RAM experts. The pairs' ids are slot values by now (remap_ids ran on them), which is what the
+    // staging's want mask is indexed by, so they mark the mask as they are; a pair the remap left out (-1) marks nothing.
+    // Null when the readback failed.
+    const uint8_t* routed(int pairs) {
         if (cudaMemcpyAsync(routed_ids_, b().ids, (size_t) pairs * 4, cudaMemcpyDeviceToHost, strm()) != cudaSuccess ||
             cudaStreamSynchronize(strm()) != cudaSuccess)
             return nullptr;
-        routed_ = want_slots(std::vector<int32_t>(routed_ids_, routed_ids_ + pairs), slot, g_.n_expert);
+        routed_.assign((size_t) g_.n_expert, 0);
+        for (int i = 0; i < pairs; ++i)
+            if (routed_ids_[i] >= 0 && routed_ids_[i] < g_.n_expert) routed_[(size_t) routed_ids_[i]] = 1;
         return routed_.data();
     }
 
