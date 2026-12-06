@@ -96,8 +96,8 @@ head and is slower, as does a pack whose head is int8 rows (`head_i8`, the publi
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
-the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which runs
-without a layer split):
+the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which
+runs under a layer split too):
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
@@ -107,7 +107,12 @@ It reads five target layers, each as the next layer's block input (the hyper-con
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
 that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row. It is
-much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
+much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
+It runs on one card, and under a layer split: the drafter is placed on the split's last stage, whose verifier and
+prefill record its taps, so every tap is read on the card that runs the layer after the tapped one.  A cut that leaves
+any tap's reader layer before the last stage is refused at startup, and the refusal names the diagnostic that moves the
+cut.  This pack reads targets 19, 23, 27, 31 and 35 at layers 20, 24, 28, 32 and 36, so with a cut of 18 the last stage
+runs layers 18-39 and holds every reader; a two-card split whose cut leaves a reader on CUDA0 is refused.
 
 ## Speed
 
@@ -134,3 +139,22 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 | Requests | 1 | 4 | 8 | 32 |
 | --- | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B | 1,059 | 2,398 | 3,386 | 5,581 |
+
+Two RTX 5060 Ti 16 GB at 180 W on an AMD Ryzen 7 5800XT with 64 GB DDR4-3200, layer split
+(`--gpu 0,1 --gpu-mode split --diag-gpu-cut 18`), `--kv int8`, `basalt-bench -r 2` (mean of two runs,
+`--max-context 8192`):
+
+| Test | MTP | Drafter off | DFlash 2 (`--drafter dflash2`) |
+| --- | ---: | ---: | ---: |
+| Decode, conversation | 183 ± 2 (64% kept, 1.8) | 117 ± 1 | 152 ± 34 (73% kept, 1.9) |
+| Decode, structured output | 233 ± 2 (80% kept, 2.5) | 123 ± 0 | 370 ± 21 (96% kept, 6.5) |
+| Decode, prose | 177 ± 2 (53% kept, 1.6) | 122 ± 1 | 153 ± 2 (67% kept, 1.6) |
+| Prompt read, 16K tokens | 3,507 ± 351 | 3,844 ± 370 | 4,418 ± 481 |
+
+On the split, DFlash 2 keeps almost every draft on structured output and wins big there; on conversation and prose it is
+behind the MTP (152 against 183 tok/s and 153 against 177).  The three legs ran on the same two cards at 180 W with
+`-r 2` and auto-sized expert tiers, so they are not comparable with a pinned-tier run.  The
+152 ± 34 conversation figure is a standard deviation (about 22% of the mean, and ~48 tok/s between the two runs),
+unexplained here.  Greedy output is identical to
+`--spec 0` with the split drafter
+(`tests/models/qwen4exp/serve/dflash2_split_test.cpp`).

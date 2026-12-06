@@ -20,7 +20,9 @@
 // rows hold the tokens the list lacks that the conversations used (each draft's anchor, a prompt's latest ones), the
 // oldest replaced first.  The candidates are the best of those rows, each the value the whole head gives it, so a draft
 // changes only where a token outside the scored rows would have been among them.  One ring set per session (a batch slot
-// or the main sequence).  Every call runs on the stream it is given.
+// or the main sequence).  Every call runs on the stream it is given; the stream must belong to the device the object
+// loaded on: each call sets that device, and a stream from another one would launch kernels that read these buffers
+// over UVA, silently.
 #pragma once
 
 #include "basalt/kernels/q8_mma.hpp"
@@ -36,6 +38,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -60,9 +63,12 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// The bytes `load` and `bind` place on the device for `sessions` sessions (weights, session 0's ring set, the scratch
-    /// of `sessions` batch slots, the head's 2-bit copy for a Q8_0 head of `head_bytes`); the other sessions' ring sets
-    /// come on their first use (`rings_for`).
+    /// The bytes `load` and `bind` place on the device for `sessions` sessions (weights, session 0's ring set, the two tap
+    /// lanes' six buffers each, the f32 norms, the per-row block scratch, the small row buffers, the solo mask rows and
+    /// `candidate_path`'s pair scores, the attention scratch, the scratch of `sessions` batch slots, the head's top-k scratch
+    /// for a head of `head_bytes`, the window workspace and a margin); the other sessions' ring sets come on their first use
+    /// (`rings_for`).  What `bind` places beyond the top-k (a GGUF head's logits and log-prob scratch, the draft vocabulary's
+    /// id map) is not priced here; the margin covers it.
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                uint64_t head_bytes);
     /// Reads the section's weights to the current device and holds `sessions` sessions, session 0's ring set allocated
@@ -81,6 +87,8 @@ public:
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return w_ != nullptr; }
+    /// The device the section's weights live on (set by load).
+    int device() const { return device_; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
@@ -110,6 +118,10 @@ public:
     /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
     /// never waits between passes.
     static constexpr int kBatchSlots = 64;
+
+    /// The residency the window gemm's workspace is priced at: past the blocks any card holds, so the slice count has
+    /// saturated there; the 64 MiB margin plan_bytes adds covers the spread below it.
+    static constexpr int64_t kPlanResidentBlocks = 512;
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
     int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
@@ -143,8 +155,9 @@ private:
                     std::string& err);
 
     Dflash2Config c_;
+    int device_ = 0;   ///< the device load ran on
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
-    std::vector<void*> allocs_;
+    std::vector<std::pair<void*, size_t>> allocs_;   ///< every device pointer dev() placed, with its bytes
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;

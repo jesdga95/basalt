@@ -282,10 +282,10 @@ int k_chunk(Format f) {
 
 namespace {
 
-// The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T and one group of
+// The slice count from the call's shapes and a residency alone (the T = 1..8 kernel's residency for every T and one group of
 // rows): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the
 // slices' sums.  A call of several groups takes the same slices, so a row's bits are those of a call of one group.
-Plan plan_for(const Call& c, int groups = 1) {
+Plan plan_at(const Call& c, int groups, int64_t R) {
     Plan p;
     p.k = &kernel_for(c, 1);
     const int nm = p.k->nm, rs = p.k->rs;
@@ -299,11 +299,10 @@ Plan plan_for(const Call& c, int groups = 1) {
         p.grid = p.tiles;
         return p;
     }
-    const int64_t R = resident(*p.k);
     const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums
     if (groups > 1) {   // one group's slices: a row's sums do not depend on the rows beside it
-        Plan one = plan_for(c);
+        Plan one = plan_at(c, 1, R);
         one.grid = (int) std::min<int64_t>((int64_t) one.tiles * one.ks * groups, R);
         return one;
     }
@@ -325,6 +324,11 @@ Plan plan_for(const Call& c, int groups = 1) {
     }
     p.grid = (int) std::min<int64_t>((int64_t) p.tiles * p.ks * groups, R);
     return p;
+}
+
+Plan plan_for(const Call& c, int groups = 1) {
+    if (c.fmt == Format::F8) return plan_at(c, groups, 1);   // an F8 call takes no slices: its plan never reads the device
+    return plan_at(c, groups, resident(kernel_for(c, 1)));
 }
 
 int64_t part_rows(const Call& c) {
@@ -396,6 +400,12 @@ void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed)
 
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
     const Plan p = plan_for(c);
+    partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;
+    tickets = p.ks > 1 ? (size_t) p.tiles : 0;
+}
+
+void workspace_need_at(const Call& c, int64_t resident_blocks, std::size_t& partial_floats, std::size_t& tickets) {
+    const Plan p = plan_at(c, 1, resident_blocks);
     partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;
     tickets = p.ks > 1 ? (size_t) p.tiles : 0;
 }
