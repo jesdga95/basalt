@@ -64,8 +64,7 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::T)& T = chunk.T;
     decltype(Chunk::p0)& p0 = chunk.p0;
     decltype(Chunk::ple_pending)& ple_pending = chunk.ple_pending;
-    decltype(Chunk::qsa_index)& qsa_index = chunk.qsa_index;
-    decltype(Chunk::gdn_index)& gdn_index = chunk.gdn_index;
+    decltype(Chunk::step_i)& step_i = chunk.step_i;
     decltype(Chunk::lay0)& lay0 = chunk.lay0;
     decltype(Chunk::stream_all)& stream_all = chunk.stream_all;
     decltype(Chunk::ppc)& ppc = chunk.ppc;
@@ -169,8 +168,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::T)& T = experts.T;
     decltype(Experts::p0)& p0 = experts.p0;
     decltype(Experts::ple_pending)& ple_pending = experts.ple_pending;
-    decltype(Experts::qsa_index)& qsa_index = experts.qsa_index;
-    decltype(Experts::gdn_index)& gdn_index = experts.gdn_index;
+    decltype(Experts::step_i)& step_i = experts.step_i;
     decltype(Experts::lay0)& lay0 = experts.lay0;
     decltype(Experts::stream_all)& stream_all = experts.stream_all;
     decltype(Experts::ppc)& ppc = experts.ppc;

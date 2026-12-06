@@ -8,6 +8,10 @@
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#ifdef BASALT_MODEL_QWEN4EXP
+#include "../../src/models/qwen4exp/cli/options.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
+#endif
 
 #include <cstdio>
 #include <memory>
@@ -109,6 +113,18 @@ int main() {
         return o->lossy;
     };
     if (const model::ModelAdapter* q = model::find_adapter("qwen4exp")) {
+#ifdef BASALT_MODEL_QWEN4EXP
+        models::qwen4exp::Options loop;
+        loop.serve = true;
+        loop.loop_adapter = "adapter.safetensors";
+        loop.loop_passes = 3;
+        check(!q->finish_flags(loop) && loop.batch == 1 &&
+                  !models::qwen4exp::cli::validate_generation_options(loop, false),
+              "looped serving accepts the implicit single slot");
+        loop.batch = 2;
+        check(models::qwen4exp::cli::validate_generation_options(loop, false).value_or(0) == 2,
+              "looped serving refuses parallel slots");
+#endif
         check(lossy_of(*q, {}).empty(), "qwen4exp with no flag is not lossy");
         const auto one = lossy_of(*q, {"--route-tail-skip", "7"});
         check(one.size() == 1 && one[0].flag == "--route-tail-skip" &&

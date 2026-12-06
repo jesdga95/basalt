@@ -4,6 +4,7 @@
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/loop.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -182,7 +183,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    // the looped adapter's extra passes run on state slots after the base ones
+    loop_ = loop_runs(g, lb_, le_);
+    step_layer_.clear();
+    for (const LoopStep& st : loop_schedule(g, lb_, le_)) step_layer_.push_back(st.layer);
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + loop_extra_gdn(g, lb_, le_));
+    const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + loop_extra_qsa(g, lb_, le_));
+    const uint64_t LT = loop_ ? T : 0;
     const uint64_t HS = (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim();
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD),
@@ -285,6 +292,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_win_ = b.take<float>(2 * T * HC * N);
         ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
         ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
+        R_anchor_ = b.take<float>(LT * HC * N); R_mprev_ = b.take<float>(LT * HC * N);
+        loop_ns_ = b.take<float>(LT * HC * N); loop_na_ = b.take<float>(LT * HC * N); loop_rms_ = b.take<float>(LT * HC);
+        loop_tmp_ = b.take<float>(LT * basalt::kernels::kLoopMixMaxRank); ab_ = b.take<float>(LT * 2 * HV);
+        lora_tmp_ = b.take<float>(LT * kLoopTargets * basalt::kernels::kLoopLoraMaxRank);
     };
     Bump count;
     carve(count);

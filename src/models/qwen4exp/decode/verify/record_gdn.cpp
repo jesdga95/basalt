@@ -2,6 +2,8 @@
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -29,7 +31,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
         !native_of(wout, v.name("ssm_out.weight"), err))
         return false;
-    const int64_t gi = gdn_idx[(size_t) l];
+    const int64_t gi = cur->gdn_slot;
+    const bool lr = has_lora();
     float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
     float* qkv = v_.qkv_L_ + (size_t) gi * MT * C;
@@ -84,7 +87,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // a batch window may take the fused recurrence where the qkv and z projections are one pair launch
     const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
-    const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT) ? dec_gdnf_mode() : 0;
+    const int gdnf = (!lr && (!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT) ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
         if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, n, cs);
         else dec_gdn_rec(ra, n, cs);
@@ -154,6 +157,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     }
     if (gdnf_fork && gdnf == 3) gdnf_z_side();
     dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+    lora(kLoopQkv, xm, N, qkv, C);
     stamp(l, 2);
     if (gdnf) {
         DecRecArgs ra;
@@ -189,11 +193,19 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     } else
     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
     stamp(l, 3);
+    if (loop_lora(*cur, kLoopA) || loop_lora(*cur, kLoopB)) {   // the a/b LoRAs on the raw rows, before the gates
+        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, v_.ab_, 2 * HV, N, HV, n, cs);
+        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, v_.ab_ + HV, 2 * HV, N, HV, n, cs);
+        lora(kLoopA, xm, N, v_.ab_, 2 * HV);
+        lora(kLoopB, xm, N, v_.ab_ + HV, 2 * HV);
+        gdn_gates(v_.ab_, (const float*) wdt->data, (const float*) wsa->data, gate, beta, n, cs, (int) HV);
+    } else
     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                  (const float*) wsa->data, gate, beta, (int) N, (int) HV,
                  n, cs);
     stamp(l, 4);
     dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+    lora(kLoopZ, xm, N, v_.z_, ZV);
     stamp(l, 5);
     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state
@@ -205,6 +217,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     stamp(l, 6);
     native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
     out_proj();
+    lora(kLoopOut, v_.y_, ZV, v_.bo_, N);
     gdn_done:;
     return true;
 }

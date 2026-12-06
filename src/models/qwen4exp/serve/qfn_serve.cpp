@@ -4,6 +4,7 @@
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/loop.hpp"
 #include "../../../program/serve/session_engine.hpp"
 #include "qfn_session.hpp"
 
@@ -20,6 +21,7 @@ public:
         desc_.n_vocab = n_vocab;
         desc_.n_embd = n_embd;
         desc_.n_layers = n_layers;
+        if (basalt::core::loop_config().on()) desc_.state_identity = basalt::core::loop_config().fingerprint;
     }
     const basalt::model::ModelDesc& desc() const override { return desc_; }
     basalt::model::Result plan(const basalt::model::LoadRequest&, basalt::core::LoadPlan&,
