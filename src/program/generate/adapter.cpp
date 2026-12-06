@@ -461,6 +461,11 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
         lreq.ple_io = o.ple_io;
+        lreq.cvec_files = o.cvec_files;
+        lreq.cvec_mode = o.cvec_mode;
+        lreq.cvec_first = o.cvec_first;
+        lreq.cvec_last = o.cvec_last;
+        lreq.cvec_single = o.cvec_single;
         lreq.rope = o.rope;
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;

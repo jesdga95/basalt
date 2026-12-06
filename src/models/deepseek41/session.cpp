@@ -9,6 +9,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/session.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/ggml/ggml.h"
 
 #include "basalt/kernels/native_mmvq.hpp"
@@ -1781,6 +1782,7 @@ private:
             add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
         }
         hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
+        if (basalt::kernels::cvec().covers(il)) basalt::kernels::cvec_apply(x_, il, T, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
         dump("l_out", il, pos, x_, 4 * n * sizeof(float));
         return true;
     }
@@ -1936,6 +1938,7 @@ private:
             const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
             if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
                 hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
+                if (basalt::kernels::cvec().covers(xcut_ - 1)) basalt::kernels::cvec_apply(x_, xcut_ - 1, R, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
                 if (!hand_off_rows(R)) return false;
                 if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
                 set_card(head_);
@@ -1947,6 +1950,7 @@ private:
             }
             const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
             if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            if (expand && basalt::kernels::cvec().covers(il - 1)) basalt::kernels::cvec_apply(x_, il - 1, R, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
             for (size_t k = 0; k < en.layers.size(); ++k) {
                 if (en.layers[k] != il) continue;
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
@@ -2062,6 +2066,7 @@ private:
         if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
         void* st = stream_;
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        if (basalt::kernels::cvec().covers(g_.n_layers - 1)) basalt::kernels::cvec_apply(x_, g_.n_layers - 1, R, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
         dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);

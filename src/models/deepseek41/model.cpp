@@ -18,6 +18,8 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
+#include "models/deepseek41/control_vectors.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>
 
@@ -656,6 +658,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!load_control_vectors(req, pack_.geo, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (basalt::kernels::cvec().loaded() && split_placement().first.size() > 1)
+        return {model::Status::Error, "deepseek41: control vectors with gpu-mode split need the tables on every card (cvec_replicate is not wired here)"};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are

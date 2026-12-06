@@ -160,6 +160,10 @@ struct CommonOptions {
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)
+    std::vector<std::pair<std::string, float>> cvec_files;   ///< --control-vector-scaled: direction files and scales
+    int cvec_mode = 0;                     ///< --cvec-mode: 0 = project, 1 = add
+    int cvec_first = 1, cvec_last = 0;     ///< --control-vector-layer-range (0: every layer the model has)
+    int cvec_single = -1;                  ///< --cvec-dir single:L (project: one direction on every layer; -1 = per-layer)
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation
     /// that leaves the session or the RAM cache, and every one the process holds when it ends, is written there and
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
