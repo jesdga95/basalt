@@ -403,9 +403,11 @@ table.mini td { padding: 4px 8px 4px 0; font-size: 12px; line-height: 16px; bord
 #log u { text-decoration: none; color: var(--fg-3); }
 #log span { white-space: pre-wrap; word-break: break-word; }
 #log .warn span, #log .warn u { color: var(--warn); }
-#log .err span, #log .err u { color: var(--err); }
+#log .err span, #log .err u { color: var(--err); }     /* was `.error` -- the level classes read
+                                                           "warn"/"err", so error lines never turned red */
+#log .err span { font-weight: 600; }
 #log.warnonly > div:not(.warn):not(.err):not(.empty) { display: none; }
-#log > div:last-child:not(.warn):not(.err):not(.empty) span { color: var(--fg); }
+#log > div:last-child:not(.empty):not(.err):not(.warn) span { color: var(--fg); }
 #log .empty { display: block; color: var(--fg-3); }
 
 /* ---------- the footer: the newest log line, totals ---------- */
@@ -414,7 +416,7 @@ table.mini td { padding: 4px 8px 4px 0; font-size: 12px; line-height: 16px; bord
 .ticker { display: flex; align-items: center; gap: 10px; padding: 0; min-width: 0; flex: 1; text-align: left; color: var(--fg-2); }
 .ticker span { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .ticker[data-lvl="warn"] span { color: var(--warn); }
-.ticker[data-lvl="err"] span { color: var(--err); }
+.ticker[data-lvl="err"] span { color: var(--err); }    /* was [data-lvl="error"], never matched */
 .ticker:hover span { color: var(--fg); }
 .tot { flex: none; white-space: nowrap; }
 a.tot { color: inherit; text-decoration: none; }
@@ -650,3 +652,25 @@ a.tot { color: inherit; text-decoration: none; }
 .sidle { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
 .sidle b { font: 500 16px/1.2 var(--font-sans); color: var(--fg-2); }
 .sidle span { font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); }
+/* ---------- modal: error detail + rate distributions ---------- */
+.ereason { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.ereason:hover { text-decoration-color: var(--fg-2); }
+.hero .col.dec, .hero .col.pc { cursor: pointer; }
+.hero .col.dec:hover .k, .hero .col.pc:hover .k { color: var(--accent); }
+.modal { position: fixed; inset: 0; z-index: 90; background: rgba(6, 9, 12, .72); display: flex; align-items: center; justify-content: center; padding: 24px; }
+.mbox { max-width: min(720px, 94vw); max-height: min(80vh, 720px); overflow: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 18px 60px rgba(0, 0, 0, .5); }
+.mhd { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--line); font: 600 14px/1.3 var(--font-sans); position: sticky; top: 0; background: var(--surface); }
+.mhd.error { color: var(--err); }
+.mhd button { border: 0; background: none; color: var(--fg-3); font-size: 20px; line-height: 1; cursor: pointer; padding: 0 2px; }
+.mhd button:hover { color: var(--fg); }
+.mbd { padding: 18px 20px 20px; }
+.emsg { font: 12.5px/1.7 var(--font-mono); color: var(--err); white-space: pre-wrap; overflow-wrap: anywhere; }
+.mstat { display: flex; flex-wrap: wrap; gap: 16px; font: 12.5px/1 var(--font-mono); color: var(--fg-3); margin-bottom: 16px; white-space: nowrap; }
+.mstat b { color: var(--fg); font-weight: 600; }
+.mchart { position: relative; height: 200px; margin: 0 0 26px; }
+.mchart svg { position: absolute; inset: 0 0 16px 0; width: 100%; height: calc(100% - 16px); }
+.mchart .mtk { position: absolute; bottom: -2px; transform: translateX(-50%); font: 10.5px/1 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
+.mchart .mtk.end { transform: none; }
+.mchart .mtk.yl { left: 0; bottom: auto; transform: translateY(-50%); }
+.mnote { font: 11.5px/1.5 var(--font-mono); color: var(--fg-3); border-top: 1px solid var(--line-soft); padding-top: 12px; }
+.mbd .empty { color: var(--fg-3); font: 13px/1.6 var(--font-mono); }
