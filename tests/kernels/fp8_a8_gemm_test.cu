@@ -216,15 +216,20 @@ static int stress_count(const char* s) {
 }
 
 int main(int argc, char** argv) {
-    bool bench = false, tiers = false;
+    bool bench = false, tiers = false, stress_given = false, bad_args = false;
     int stress = 100;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench")) bench = true;
         else if (!std::strcmp(argv[i], "--tiers")) tiers = true;
-        else if (!std::strcmp(argv[i], "--stress") && i + 1 < argc) stress = stress_count(argv[++i]);
-        else stress = -1;
+        else if (!std::strcmp(argv[i], "--stress") && i + 1 < argc && !stress_given) {
+            stress = stress_count(argv[++i]);
+            stress_given = true;
+            bad_args |= stress < 0;
+        } else {
+            bad_args = true;
+        }
     }
-    if (stress < 0 || (stress == 0 && !bench)) {
+    if (bad_args || (stress == 0 && !bench)) {
         std::printf("usage: %s [--stress N] [--bench [--tiers]]  (N a whole count of at least 1; 0 with --bench)\n",
                     argv[0]);
         return 2;
