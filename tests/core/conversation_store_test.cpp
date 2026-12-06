@@ -391,6 +391,7 @@ int main() {
         for (size_t i = 0; i < next.kv.size(); ++i) {   // the old cells' bytes, then new ones
             ConversationKv k = longer.kv[i];
             const ConversationKv& old = src.kv[i];
+            k.held_from = old.held_from;   // a turn on, its draft pages hold its own cells from the same cell
             ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
             const ConversationBuffer* from[5] = {&old.k, &old.v, &old.k_scale, &old.v_scale, &old.pooled};
             for (int b = 0; b < 5; ++b) {
