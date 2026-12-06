@@ -33,9 +33,6 @@
 namespace basalt::models::qwen35 {
 namespace {
 
-// the card's room for the kernel modules and graphs that load after the start
-constexpr uint64_t kModuleRoom = 512ull << 20;
-
 // the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)
 bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
     const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
@@ -243,13 +240,16 @@ private:
             return false;
         }
         if (moe_) {   // the experts in one allocation when they fit beside the rest, else in an expert tier (open_tier)
+            // beside them: the dense weights, the sessions' cells (the KV pool's one conversation), the experts' scratch, a
+            // full chunk's prompt workspaces, the reserve and the spare the KV pool leaves (what dense::size_kv_pool keeps free)
             uint64_t dense_b = 0;
             for (const auto& [name, t] : tensors_)
                 if (name != "token_embd.weight" && name.rfind("mtp.", 0) != 0) dense_b += tensor_payload_bytes(t);
             const uint64_t sess_b = dense::session_bytes(g, o.max_context, want_mtp, o.kv_format(), o.kv_resident, 0, 0);
             const uint64_t beside = dense_b + dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
                                     (o.kv_pool ? sess_b : (uint64_t) o.sessions * sess_b) +
-                                    dense::moe_bytes(g) + ((uint64_t) std::max(req.vram_reserve_mib, 0) << 20) + kModuleRoom;
+                                    dense::moe_bytes(g) + dense::prompt_bytes(g) + ((uint64_t) std::max(req.vram_reserve_mib, 0) << 20) +
+                                    dense::pool_spare(o);
             // (--diag-tier-vram sizes a tier's homes, so it puts a pack whose experts fit in a tier too)
             if (!plan_experts(path, g, want_mtp, beside, req.diag_tier_vram >= 0, err)) return false;
         }
