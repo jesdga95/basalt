@@ -101,20 +101,20 @@ runs:
         $ProgressPreference = "SilentlyContinue"
         $version = "${{ inputs.cuda-version }}"
         $base = "https://developer.download.nvidia.com/compute/cuda/redist"
-        $pkgs = (Invoke-RestMethod "$base/redistrib_$version.json").pkgs
+        $pkgs = Invoke-RestMethod "$base/redistrib_$version.json"
         $cuda = "C:\CUDA\$version"
         New-Item -ItemType Directory -Force "$cuda" | Out-Null
         foreach ($pkg in "cuda_crt", "cuda_cudart", "cuda_nvcc", "cuda_nvrtc", "libnvvm", "cccl", "libcublas") {
-          $p = $pkgs.$pkg.windows_arm64
+          $p = $pkgs.$pkg.'windows-arm64'
           if (-not $p) { throw "CUDA $version has no windows-arm64 $pkg" }
-          $zip = Join-Path $env:RUNNER_TEMP $p.filename
+          $zip = Join-Path $env:RUNNER_TEMP (Split-Path $p.relative_path -Leaf)
           Invoke-WebRequest "$base/$($p.relative_path)" -OutFile $zip
           # every archive holds one top-level directory; its contents merge into the toolkit root
           $x = Join-Path $env:RUNNER_TEMP "extract-$pkg"
           New-Item -ItemType Directory -Force "$x" | Out-Null
           tar -xf $zip -C $x
-          if ($LASTEXITCODE -ne 0) { throw "extracting $($p.filename) failed" }
-          Get-ChildItem "$x\*" | Copy-Item -Destination $cuda -Recurse -Force
+          if ($LASTEXITCODE -ne 0) { throw "extracting $($p.relative_path) failed" }
+          Get-ChildItem "$x\*\*" | Copy-Item -Destination $cuda -Recurse -Force
           Remove-Item -Recurse -Force $x, $zip
         }
         "CUDA_PATH=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
