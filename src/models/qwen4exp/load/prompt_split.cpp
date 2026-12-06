@@ -27,13 +27,13 @@ int split_plan(Context& context) {
     if (split_want) {
         const char* off = o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
                         : !o.resident_cpu_experts ? "no RAM copy of the experts" : nullptr;
-        if (off == nullptr && main_link_gbps <= 0) main_link_gbps = basalt::core::probe_h2d_gbps();   // (a set --pcie-frac skips it)
+        if (off == nullptr && main_link_gbps <= 0) main_link_gbps = link_gbps(o.reproducible);   // (a set --pcie-frac skips it)
         for (size_t j = o.peer_devices.size(); off == nullptr && j-- > 0;) {
             auto st = std::make_unique<PromptStage>();
             st->dev = o.peer_devices[j];
             st->tier_at = j;
             const basalt::core::OnDevice on(st->dev);
-            st->link_gbps = basalt::core::probe_h2d_gbps();
+            st->link_gbps = link_gbps(o.reproducible);
             if (!basalt::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
                 basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
                 err.clear();
@@ -55,8 +55,11 @@ int split_plan(Context& context) {
         uint64_t pool_sh = 0, nat_sh = 0;
         bool ok = basalt::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip_base) &&
                   basalt::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
+        std::vector<uint64_t> i8_l;
+        uint64_t i8_sh = 0;   // (CUDA0's alone)
+        context.dense_i8->bytes_by_layer(g.n_layers, i8_l, i8_sh);
         uint64_t widest = pool_sh + nat_sh;
-        for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l];
+        for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l] + i8_l[(size_t) l];
         const int64_t chunk = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
         const int64_t rows = basalt::prefill::split_hand_rows(chunk, o.prompt_split_finite_draft_rows());
         for (size_t j = 0; ok && j < pstages.size(); ++j) {
@@ -250,12 +253,13 @@ int prompt_split(Context& context) {
                 ok = false;
             } else {
                 split_tuner = basalt::model::StageTuner((int) g.n_layers, split_cuts[0],
-                                                        o.gpus.given.empty() && pstages.size() == 1);
+                                                        basalt::model::stage_tuning_on(!o.gpus.given.empty(),
+                                                                                       (int) pstages.size(), o.reproducible));
             }
             uint64_t images = 0;
             for (size_t j = 0; ok && j < pstages.size(); ++j) {
                 PromptStage& st = *pstages[j];
-                // its layers' weights: the arena and the native projections
+                // its layers' weights: the arena, the int8 projections and the native projections
                 uint64_t native = 0;
                 st.skip = skip_base;
                 add_foreign(st.lo, st.hi, st.skip);
@@ -264,7 +268,9 @@ int prompt_split(Context& context) {
                      basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, native, err);
                 basalt::core::NativeDense::set_layer_range(-1, -1);
                 st.arena_bytes = (st.pool + 255) / 256 * 256;
-                st.image_bytes = st.arena_bytes + basalt::core::NativeDense::slab_bytes(native);
+                st.i8_bytes = context.dense_i8->bytes(st.lo, st.hi, false);
+                st.image_bytes = st.arena_bytes + st.i8_bytes + basalt::core::NativeDense::slab_bytes(native) +
+                                 (basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0);
                 images += st.image_bytes;
             }
             if (!ok) {
@@ -307,11 +313,20 @@ int prompt_split(Context& context) {
         bool ok = k > 0 && k < pc.slots() / 2 &&
                   basalt::core::host_alloc((void**) &st.image, st.image_bytes, cudaHostAllocPortable) == cudaSuccess &&
                   st.wt.load(pack_files, w_at, st.pool, err, &st.skip, true, &images[j]);
+        // its int8 projections after the arena (the prompt reads them; no decode, so no native int8-row form)
+        if (ok) ok = context.dense_i8->place(*context.model_file, st.wt, w_at + st.arena_bytes, st.lo, st.hi, false, st.dev,
+                                             nullptr, images[j], err);
         if (ok) {
+            const uint64_t at = st.arena_bytes + st.i8_bytes;
             basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
-            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + st.arena_bytes, st.image_bytes - st.arena_bytes,
-                               &images[j]);
+            // its layers' FP8 hyper-connection matrices last, at the first 256-byte boundary after the native slab
+            const uint64_t fp8 = basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0;
+            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at - fp8, &images[j]);
             basalt::core::NativeDense::set_layer_range(-1, -1);
+            if (ok && fp8 > 0) {
+                uint8_t* const fp8_at = (uint8_t*) (((uintptr_t) (w_at + st.image_bytes - fp8) + 255) & ~(uintptr_t) 255);
+                ok = basalt::core::hc_fp8_place(st.wt, st.lo, st.hi, fp8_at, images[j], err);
+            }
         }
         if (ok) {
             images[j].to_host(w_at, st.image_bytes, st.image);

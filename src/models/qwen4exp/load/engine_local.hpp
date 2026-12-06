@@ -160,6 +160,8 @@ struct GpuStage {
     double pcie_frac = 0.0;
     basalt::core::WeightTable wt;
     basalt::core::NativeDense dense;
+    void* i8 = nullptr;                                  ///< its layers' int8 projections (DenseI8)
+    void* i8_q8_1 = nullptr;                             ///< their decode activation scratch
     basalt::core::NativeHead head;
     basalt::core::SessionState ss;
     cudaStream_t stream = nullptr;
@@ -190,8 +192,8 @@ struct PromptStage {
     uint64_t pool = 0;                    ///< its arena's bytes
     basalt::core::WeightTable wt;         ///< its rows point into the lent slots, where the image is copied
     basalt::core::NativeDense dense;      ///< its native projections' rows (in the image) and their scratch
-    uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena then the native blocks
-    uint64_t arena_bytes = 0, image_bytes = 0;
+    uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena, the int8 then the native blocks
+    uint64_t arena_bytes = 0, i8_bytes = 0, image_bytes = 0;
     basalt::core::SessionState ss;        ///< carved per prompt in the lent slots
     basalt::prefill::Prefill sp;
     cudaStream_t stream = nullptr;

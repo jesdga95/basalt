@@ -406,11 +406,13 @@ def e2m1_round(x: np.ndarray) -> np.ndarray:
 FP4Q_STEPS = range(-8, 17)    # UE4M3 codes tried around amax / 6 per group: half to four times that scale
 
 
-def fp4q_rows(x: np.ndarray, gs: np.float32):
+def fp4q_rows(x: np.ndarray, gs: np.float32, col_weight: np.ndarray | None = None):
     """Rows [rows, K] (float32) -> (E2M1 codes [rows, K / 2], UE4M3 scales [rows, K / 16]): each 16-value group takes the
-    scale of least squared error among the UE4M3 codes near amax / (6 gs) (the first such when tied, amax / 6 first)."""
+    scale of least squared error among the UE4M3 codes near amax / (6 gs) (the first such when tied, amax / 6 first).
+    `col_weight` [K] (float32), when given, weighs each column's squared error (the mean square of its input)."""
     rows, K = x.shape
     g = x.reshape(rows, K // 16, 16)
+    cw = None if col_weight is None else np.asarray(col_weight, np.float32).reshape(1, K // 16, 16)
     c0 = ue4m3_round(np.abs(g).max(-1) / (np.float32(6) * gs)).astype(np.int32)
     best_err = best_code = None
     for d in sorted(FP4Q_STEPS, key=abs):
@@ -418,7 +420,8 @@ def fp4q_rows(x: np.ndarray, gs: np.float32):
         sd = UE4M3[c] * gs
         inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
         q = e2m1_round(g * inv[..., None])
-        err = ((E2M1[q].astype(np.float32) * sd[..., None] - g) ** 2).sum(-1)
+        e2 = (E2M1[q].astype(np.float32) * sd[..., None] - g) ** 2
+        err = (e2 if cw is None else e2 * cw).sum(-1)
         if best_err is None:
             best_err, best_code = err, c
         else:
@@ -428,6 +431,39 @@ def fp4q_rows(x: np.ndarray, gs: np.float32):
     inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
     q = e2m1_round(g * inv[..., None]).reshape(rows, K)
     return (q[:, 0::2] | (q[:, 1::2] << 4)).astype(np.uint8), best_code.astype(np.uint8)
+
+
+def fp4q_gptq(x: np.ndarray, gs: np.float32, hessian: np.ndarray, damp: float = 0.01, block: int = 128):
+    """fp4q_rows with error feedback (GPTQ): columns are rounded in order and each one's error, through the inverse
+    Cholesky factor of `hessian` [K, K] (the second moment of the inputs, damped by `damp` x its mean diagonal), moves
+    the columns not yet rounded. A 16-value group's scale is fp4q_rows' (its error weighed by the diagonal) on the
+    group's values as they stand when the group is reached."""
+    rows, K = x.shape
+    w = np.array(x, np.float32)
+    h = np.array(hessian, np.float64)
+    dead = np.diag(h) <= 0
+    h[dead, dead] = 1
+    h += damp * np.mean(np.diag(h)) * np.eye(K)
+    hinv = np.linalg.cholesky(np.linalg.inv(h)).T.astype(np.float32)        # upper triangular
+    dg = np.diag(h).astype(np.float32)
+    codes, scales = np.empty((rows, K), np.uint8), np.empty((rows, K // 16), np.uint8)
+    for i1 in range(0, K, block):
+        i2 = min(i1 + block, K)
+        w1, e1, hi = w[:, i1:i2].copy(), np.zeros((rows, i2 - i1), np.float32), hinv[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            c = i1 + i
+            if c % 16 == 0:
+                sc = fp4q_rows(w1[:, i:i + 16], gs, dg[c:c + 16])[1][:, 0]
+                scales[:, c // 16] = sc
+                sd = UE4M3[sc] * gs
+                inv = np.where(sd > 0, np.float32(1) / np.where(sd > 0, sd, 1), 0).astype(np.float32)
+            q = e2m1_round(w1[:, i] * inv)
+            codes[:, c] = q
+            err = (w1[:, i] - E2M1[q].astype(np.float32) * sd) / hi[i, i]
+            w1[:, i:] -= np.outer(err, hi[i, i:])
+            e1[:, i] = err
+        w[:, i2:] -= e1 @ hinv[i1:i2, i2:]
+    return (codes[:, 0::2] | (codes[:, 1::2] << 4)).astype(np.uint8), scales
 
 
 def _job(args):

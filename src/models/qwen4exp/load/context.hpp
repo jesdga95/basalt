@@ -3,6 +3,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "dense_i8.hpp"
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
@@ -28,6 +29,7 @@ struct Context {
     std::vector<int64_t>* split_at = nullptr;
     std::vector<int>* split_devs = nullptr;
     bool* split_same = nullptr;
+    const DenseI8* dense_i8 = nullptr;   ///< the int8 projections by layer (meta.dense_i8)
     LayerSplit* split = nullptr;   ///< gpu-mode split: the stages' cut, behind the shared SplitHooks driver
     bool* multi_gpu = nullptr;
     const bool* pipe_want = nullptr;

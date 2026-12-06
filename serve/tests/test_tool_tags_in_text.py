@@ -69,6 +69,12 @@ class ToolTagsInText(unittest.TestCase):
         value = '"</parameter>\\n</function>"'
         self.check(call("run", cmd=value), [("run", {"cmd": value})], "")
 
+    def test_a_call_glued_to_prose_is_still_a_call(self):
+        lead = "I ended up writing a messy draft with unfinished helpers; I will rewrite it cleanly:"
+        body = "def answer():\n    return 42"
+        text = lead + call("write_file", content=body, path="answer.py")
+        self.check(text, [("write_file", {"content": body, "path": "answer.py"})], lead)
+
     def test_prose_that_quotes_the_call_tag_stays_prose(self):
         for what, text in PROSE.items():
             with self.subTest(what):
