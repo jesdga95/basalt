@@ -1431,6 +1431,11 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/community_row_fix_test.py
                           $<TARGET_FILE:community_row_test> ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(community_row_fix_test PROPERTIES TIMEOUT 60)
+  # the zero-doorbell check launches the server with the slot flag it parses
+  basalt_cpu_test(NAME zero_doorbell_command_test
+                  COMMAND ${Python3_EXECUTABLE} -m unittest tools.test_zero_doorbell_check
+                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  set_tests_properties(zero_doorbell_command_test PROPERTIES TIMEOUT 60)
   # protocol lines written from several threads each arrive whole on stdout
   add_executable(protocol_test tests/core/protocol_test.cpp)
   target_include_directories(protocol_test PRIVATE include)

@@ -38,14 +38,14 @@ class ServeLauncher(unittest.TestCase):
         return argv[4:]
 
     def test_option_values_pass_through(self):
-        self.assertEqual(self.served("--config", "c.json", "--parallel", "4"), ["--config", str(self.dir / "c.json"), "--parallel", "4"])
+        self.assertEqual(self.served("--config", "c.json", "--max-running", "4"), ["--config", str(self.dir / "c.json"), "--max-running", "4"])
 
     def test_first_bare_argument_is_the_model(self):
-        self.assertEqual(self.served("m.basalt", "--parallel", "4"), ["--model", str(self.dir / "m.basalt"), "--parallel", "4"])
+        self.assertEqual(self.served("m.basalt", "--max-running", "4"), ["--model", str(self.dir / "m.basalt"), "--max-running", "4"])
 
     def test_later_bare_word_is_not_a_model(self):
-        self.assertEqual(self.served("--max-context", "4096", "--parallel", "4", "--config", "c.json"),
-                         ["--max-context", "4096", "--parallel", "4", "--config", str(self.dir / "c.json")])
+        self.assertEqual(self.served("--max-context", "4096", "--max-running", "4", "--config", "c.json"),
+                         ["--max-context", "4096", "--max-running", "4", "--config", str(self.dir / "c.json")])
 
 
 if __name__ == "__main__":
