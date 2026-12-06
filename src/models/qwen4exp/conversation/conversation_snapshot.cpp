@@ -397,4 +397,64 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     return true;
 }
 
+namespace {
+// The copy a streamed block makes, shared by its two halves: for every K/V layer, each of the five buffers' cells
+// over [cell_start, cell_start + cell_count) move between the device pool and the slot at `off`, in the section
+// order the block file records.  `to_dev` picks the direction.  The rates and row_cells are the ones the
+// conversation was put with, so the slot's layout is the file's section table exactly.
+bool stream_kv_block(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers, const ModelGeometry& g,
+                     const std::vector<ConversationRate>& rates, int64_t row_cells, int64_t cell_start,
+                     int64_t cell_count, int64_t upto, bool to_dev, std::string& error) {
+    if (n_layers != rates.size()) { error = "conversation block: a rate per K/V layer is required"; return false; }
+    if (cell_start < 0 || cell_count <= 0) { error = "conversation block: invalid cell range"; return false; }
+    const int64_t ib = row_cells > 0 ? row_cells : 1;
+    if (cell_start % ib || cell_count % ib) {
+        error = "conversation block: the cell range does not align to pooled rows";
+        return false;
+    }
+    uint64_t off = 0;
+    for (size_t i = 0; i < n_layers; ++i) {
+        const QsaState& st = *layers[i].state;
+        Layout l{};
+        if (!layout(st, g, upto, layers[i].index, l, error)) return false;
+        if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
+        if (cell_start + cell_count > l.cells) {
+            error = "conversation block: the cell range runs past the K/V extent";
+            return false;
+        }
+        const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+        const auto pool = pools(st);
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+            const uint64_t count = k < 4 ? (uint64_t) cell_count : (uint64_t) (cell_count / ib);
+            const uint64_t n = unit * count;
+            if (n) {
+                // Where the range starts in the device's linear space: a cell's bytes sit `unit` apart, a pooled row's
+                // `unit` apart over the block's first row.  paged_transfer maps that position to the page it lives on.
+                const uint64_t at = unit * (uint64_t) (k < 4 ? cell_start : cell_start / ib);
+                size_t page = 0, stride = 0;
+                page_span(st, l, sizes[k], (size_t) k, page, stride);
+                if (!paged_transfer(to_dev, pool[k], page, stride, slot + off, n, at, error)) return false;
+            }
+            off += n;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool conversation_kv_block_save(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers,
+                                const ModelGeometry& g, const std::vector<ConversationRate>& rates,
+                                int64_t row_cells, int64_t cell_start, int64_t cell_count, int64_t upto,
+                                std::string& error) {
+    return stream_kv_block(slot, layers, n_layers, g, rates, row_cells, cell_start, cell_count, upto, false, error);
+}
+
+bool conversation_kv_block_restore(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers,
+                                   const ModelGeometry& g, const std::vector<ConversationRate>& rates,
+                                   int64_t row_cells, int64_t cell_start, int64_t cell_count, int64_t upto,
+                                   std::string& error) {
+    return stream_kv_block(slot, layers, n_layers, g, rates, row_cells, cell_start, cell_count, upto, true, error);
+}
+
 } // namespace basalt::core

@@ -28,6 +28,29 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& state
                               int64_t upto, bool include_index, std::string& error);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
+
+// One K/V layer of a parked conversation for a streamed block: its device state and whether its attention carries an
+// indexer - the QSA layers do, the draft layer's does not, so its image holds no pooled rows.
+struct ConversationKvLayer {
+    const QsaState* state = nullptr;
+    bool index = false;
+};
+
+// The D2H half of a streamed park: fills `slot` with the cells [cell_start, cell_start + cell_count) of every layer -
+// K, V, their scales and the pooled rows, per layer in the order the block file's section table records - drawn with
+// the same `rates` and `row_cells` the conversation is put with, so the slot lays out exactly as the file reads it.
+// `upto` is the conversation's whole cell count.  The caller has synchronized the device; the store reads the slot
+// after this returns.
+bool conversation_kv_block_save(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers,
+                                const ModelGeometry& g, const std::vector<ConversationRate>& rates,
+                                int64_t row_cells, int64_t cell_start, int64_t cell_count, int64_t upto,
+                                std::string& error);
+// The H2D half: writes those cells back from `slot`, the mirror of conversation_kv_block_save.  Residency is settled
+// by the caller once after the last block, not per block.
+bool conversation_kv_block_restore(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers,
+                                   const ModelGeometry& g, const std::vector<ConversationRate>& rates,
+                                   int64_t row_cells, int64_t cell_start, int64_t cell_count, int64_t upto,
+                                   std::string& error);
 // The K/V up to `upto` of `from` into `to` (the same layout) without a host copy: what a save of `from` and a
 // restore of it into `to` leave there.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto,
