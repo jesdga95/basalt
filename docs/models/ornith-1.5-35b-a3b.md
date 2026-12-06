@@ -7,8 +7,10 @@ A mixture-of-experts model by Ornith on the Qwen3.5/3.6 hybrid stack (`qwen35moe
 
 One `.basalt` file (20.7 GiB) converted from Ornith's NVFP4 checkpoint
 ([ornith-ai/Ornith-1.5-35B-A3B-NVFP4](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-NVFP4), MIT), with the routed
-experts as the checkpoint stores them and the MTP drafter included: [Ornith-1.5 pack](../model-file/ornith-1.5.md).
-No pack is published.
+experts as the checkpoint stores them and the MTP drafter included:
+
+- Download: [Hugging Face](https://huggingface.co/timmyGPT/Ornith-1.5-35B-A3B-Basalt) (`hf download timmyGPT/Ornith-1.5-35B-A3B-Basalt Ornith-1.5-35B-A3B-NVFP4.basalt --local-dir models`).
+- Build from the checkpoint: [Ornith-1.5 pack](../model-file/ornith-1.5.md).
 
 ## Architecture
 
