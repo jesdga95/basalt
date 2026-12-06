@@ -437,11 +437,11 @@ GEMM, following ninfer's row-scaled A8 projection and FP8 head (fp8_a8_tma_mma.c
 scales, per-row weight scales, the scales applied once to the accumulator. Licensed under the Apache License, Version 2.0,
 reproduced above.
 
-The shared FP8 W8A8 GEMM (include/basalt/kernels/fp8_gemm.hpp, include/basalt/kernels/nf/fp8_gemm.cuh,
-src/kernels/cuda/fp8_gemm.cu) and its device helpers (include/basalt/kernels/nf/common.cuh) are ported from ninfer's
+The shared FP8 W8A8 GEMM (include/basalt/kernels/fp8_gemm.hpp, include/basalt/kernels/fp8_tma/fp8_gemm.cuh,
+src/kernels/cuda/fp8_gemm.cu) and its device helpers (include/basalt/kernels/fp8_tma/common.cuh) are ported from ninfer's
 src/ops/linear/kernels/fp8/ (fp8_schedule.cuh, fp8_a8_mma_common.cuh, fp8_a8_tma_mma.cuh, fp8_a8_mma.cuh, fp8_a8.cu)
 and src/common/ (memory.cuh, mma.cuh, pipeline.cuh, reduce.cuh, math.cuh, convert.cuh, core/pdl.cuh). The Qwen4
-2048-wide hyper-connection read (src/models/qwen4exp/kernels/hc_nf.cu) is ported from ninfer's FP8 gated-residual mix
+2048-wide hyper-connection read (src/models/qwen4exp/kernels/hc_fp8_mix.cu) is ported from ninfer's FP8 gated-residual mix
 (src/ops/gated_residual/mix/fp8/rtx5090/: fused_prefill.cuh, small.cuh, small_mix.cuh, tma_up.cuh, folded_up.cuh,
 shapes/fused_h2048.cu; mix/fp8/kernel/output.cuh), and the converter's hc_fp8 rounding (fp8_row_quantize in
 tools/convert/checkpoint.py) from tools/convert/quantization/fp8_row.py (commit 85ccbb83). Licensed under the Apache

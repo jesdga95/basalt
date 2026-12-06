@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/hc_nf.cu - the hyper-connection read of a verify window at the 2048-wide shape (hc_lr 256)
+// src/models/qwen4exp/kernels/hc_fp8_mix.cu - the hyper-connection read of a verify window at the 2048-wide shape (hc_lr 256)
 // as NInfer's FP8 gated-residual mix chain (Apache-2.0, see THIRD_PARTY_LICENSES), ported verbatim from ninfer
 // src/ops/gated_residual/mix/fp8/rtx5090/{fused_prefill.cuh (combine_stream_encode), small.cuh (down_small,
 // finish_small_down, grouped_up_kernel), tma_up.cuh, folded_up.cuh, shapes/fused_h2048.cu} and
@@ -18,10 +18,10 @@
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
 #include "basalt/log.hpp"
-#include "basalt/kernels/nf/fp8_gemm.cuh"
+#include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_nf.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -30,7 +30,7 @@
 
 namespace basalt::kernels {
 namespace {
-using namespace nf;
+using namespace fp8_tma;
 using Bf = __nv_bfloat16;
 using Pair = __nv_bfloat162;
 
@@ -741,12 +741,13 @@ template <class S, bool FoldStreams>
 void launch_tma_up(Fp8A8Operands a, UpOutput output, cudaStream_t stream) {
     const Fp8TmaDescriptors maps{fp8_tma_map(a.x, a.tokens, a.k, S::kBlockTokens, S::kBlockK),
                                  fp8_tma_map(a.codes, a.rows, a.k, S::kBlockRows / G::kStreams, S::kBlockK)};
-    constexpr auto kernel = up_tma<S, FoldStreams>;
+    // static: MSVC does not let the lambda below reach a constexpr local
+    static constexpr auto kernel = up_tma<S, FoldStreams>;
     const int bytes = prepare_shared<S::kSharedBytes, kernel, true>();
     for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
         const int blocks = a.rows / S::kBlockRows * div_up(count, S::kBlockTokens);
         kernel<<<blocks, S::kThreads, bytes, stream>>>(maps, a, output, offset, count);
-        NF_CUDA_CHECK(cudaGetLastError());
+        FP8_TMA_CUDA_CHECK(cudaGetLastError());
     });
 }
 
@@ -976,7 +977,7 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
             launch_pdl(kernel, dim3(G::kRank / kDownRowsPerCta), dim3(1024), (std::size_t) bytes, stream, r.in,
                        (const std::uint8_t*) r.down.codes, reinterpret_cast<const Bf*>(r.down.scales), r.inject,
                        stage ? s.staged : nullptr, s.normalized, values, r.inject_out);
-            NF_CUDA_CHECK(cudaGetLastError());
+            FP8_TMA_CUDA_CHECK(cudaGetLastError());
         };
         const auto columns = [&]<bool Inject>() {
             switch (m) {
@@ -995,7 +996,7 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
     using S = GroupedUpSchedule<Sg, 16>;
     constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
     const int bytes = prepare_shared<S::kSharedBytes, kernel>();
-    NF_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows), dim3(S::kThreads), std::size_t(bytes), stream}, kernel,
+    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows), dim3(S::kThreads), std::size_t(bytes), stream}, kernel,
                                    (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
                                    reinterpret_cast<const Bf*>(r.up.scales), UpOutput{s.normalized, r.mixed, m},
                                    (const float*) values, (const float*) (stage ? s.staged : nullptr), r.in.R_out));
@@ -1011,10 +1012,10 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream) {
     const int bytes = prepare_shared<D::kSharedBytes, kernel, true>();
     const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
     kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials);
-    NF_CUDA_CHECK(cudaGetLastError());
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
-    NF_CUDA_CHECK(launch_dependent({dim3(G::kRank / Sg::kUpGroup, m), dim3(Sg::kUpGroup), 0, stream},
+    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kRank / Sg::kUpGroup, m), dim3(Sg::kUpGroup), 0, stream},
                                    finish_small_down<Sg, Inject, T>, (const float*) s.partials,
                                    reinterpret_cast<const Bf*>(r.down.scales), (const float*) s.controls, s.codes,
                                    s.controls + controls, r.inject_out, m));
@@ -1029,7 +1030,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
                 // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
                 launch_pdl(combine_stream_encode<Sg, M, Inject>, dim3(m * G::kStreams), dim3(256), 0, stream, r.in,
                            r.inject, s.codes, s.controls, s.normalized);
-                NF_CUDA_CHECK(cudaGetLastError());
+                FP8_TMA_CUDA_CHECK(cudaGetLastError());
                 launch_encoded_segments<Sg, T, Inject>(r, s, stream);
             });
         };
@@ -1049,7 +1050,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
             using S = GroupedUpSchedule<Sg, Tokens>;
             constexpr auto kernel = grouped_up_kernel<Sg, Tokens, false>;
             const int bytes = prepare_shared<S::kSharedBytes, kernel>();
-            NF_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows), dim3(S::kThreads), std::size_t(bytes), stream},
+            FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows), dim3(S::kThreads), std::size_t(bytes), stream},
                                            kernel, ucodes, uscales, r.up.codes,
                                            reinterpret_cast<const Bf*>(r.up.scales), output, (const float*) nullptr,
                                            (const float*) nullptr, (float*) nullptr));
@@ -1058,7 +1059,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
             submit.template operator()<16>();
         else
             submit.template operator()<32>();
-        NF_CUDA_CHECK(cudaGetLastError());
+        FP8_TMA_CUDA_CHECK(cudaGetLastError());
         return;
     }
     if (m <= 128) {
@@ -1075,18 +1076,18 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
 
 }  // namespace
 
-void hc_nf_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
     scratch_base(true);
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
 }
 
-bool hc_nf_has(const void* w) {
+bool hc_fp8_mix_has(const void* w) {
     std::lock_guard<std::mutex> lock(g_mu);
     return g_copies.count(w) != 0;
 }
 
-bool hc_nf_read(const HcFusedArgs& a, void* stream_) {
+bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     const cudaStream_t stream = (cudaStream_t) stream_;
     Read r{};
     {
@@ -1112,7 +1113,7 @@ bool hc_nf_read(const HcFusedArgs& a, void* stream_) {
     else
         launch_encoded(r, mode, s, stream);
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
-    NF_CUDA_CHECK(cudaGetLastError());
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }
 

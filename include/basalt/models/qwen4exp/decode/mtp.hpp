@@ -240,7 +240,7 @@ private:
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
     /// A hyper-connection matrix as its reads take it: the FP8 rows' codes (the 2048-wide shape's hc_fp8 copies, keyed
-    /// for hc_nf), else the bf16 tensor (whose 8-bit copy the reads look up)
+    /// for hc_fp8), else the bf16 tensor (whose 8-bit copy the reads look up)
     const uint16_t* hc(const char* name) const;
     const void* q8(const char* name) const;
 

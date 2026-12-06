@@ -19,13 +19,14 @@ namespace basalt::kernels::xt {
 
 constexpr int kTmaGroupF32 = 80;                    ///< bytes of a staged FP32 16-value group (64 + 16: no bank conflicts)
 
-/// The shape of a call: CW consumer warps of 16 weight rows each, tiles of up to TT entries, NS stages. F32: gate/up stages
+/// The shape of a call: CW consumer warps of 16 weight rows each, PW producer warps (the copies of a stage split over
+/// them), tiles of up to TT entries, NS stages. F32: gate/up stages
 /// the FP32 rows themselves (16-value groups at kTmaGroupF32 bytes) and rounds them to f16 as it reads them, the bits
 /// expert_rows gives. KS: the values of k a stage carries (the stage size shapes the copies, not the order a row's products
 /// are summed in).
-template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256>
+template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256, int PW_ = 1>
 struct TmaCfg {
-    static constexpr int CW = CW_, TT = TT_, NS = NS_, ROWS = 16 * CW_, NT = 32 * (CW_ + 1);
+    static constexpr int CW = CW_, TT = TT_, NS = NS_, ROWS = 16 * CW_, PW = PW_, NT = 32 * (CW_ + PW_);
     static constexpr bool F32 = F32_;
     static constexpr int KS = KS_, RS = KS_ / 64 * 36;      ///< bytes of a weight row's stage
     static constexpr int ROWB = K / 64 * 36;                ///< bytes of a weight row
@@ -59,21 +60,6 @@ __device__ __forceinline__ void cp_arrive(uint64_t* b) {
 }
 // a stage's generic-proxy reads ordered before its async-proxy refill
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
-
-/// The call's tiles (sum over its groups of ceil(entries / TT)), by one warp.
-template<int TT>
-__device__ __forceinline__ int count_tiles(const Plan& P) {
-    const int lane = threadIdx.x & 31, ng = *P.n_groups;
-    int total = 0;
-    for (int g0 = 0; g0 < ng; g0 += 32) {
-        const int gi = g0 + lane;
-        int nt = gi < ng ? (P.start[gi + 1] - P.start[gi] + TT - 1) / TT : 0;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) nt += __shfl_xor_sync(0xffffffffu, nt, o);
-        total += nt;
-    }
-    return total;
-}
 
 /// One consumer warp's products of one item: acc over the item's KC stages (from stage s), freeing each stage.
 /// GU: smem rows [0, ROWS / 2) are gate rows, the rest the same up rows; A rows g and g + 8 are gate and up row 8 w + g.
@@ -143,11 +129,20 @@ template<bool GU, class C, class F>
 __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
                                             const NativeExpertLayout& L, const void* __restrict__ X, int tile, int rblk,
                                             int& s, uint32_t& ph, int* t3, F&& before_act) {
-    const int lane = threadIdx.x & 31;
+    const int lane = threadIdx.x & 31, pw = (int) (threadIdx.x >> 5) - C::CW;
     find_tile<C::TT>(P, tile, t3);
     __syncwarp();
     const int gi = t3[0], e0 = t3[1], n = t3[2];
     __syncwarp();
+    if (gi < 0) {   // past the call's tiles: the end mark, a header of group -1 for the consumers
+        bar_wait(empty + s, ph ^ 1u);
+        if (pw == 0 && lane == 0) {
+            *reinterpret_cast<int*>(smem + s * C::SLOT + C::W_SLOT + C::A_SLOT) = -1;
+            bar_arrive(full + s);
+        }
+        cp_arrive(full + s);
+        return -1;
+    }
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
     const auto rowbase = [&](int r) -> const uint8_t* {
         if (GU) {
@@ -162,7 +157,7 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
         bar_wait(empty + s, ph ^ 1u);
         uint8_t* W = smem + s * C::SLOT;
         uint8_t* A = W + C::W_SLOT;
-        if (lane == 0) {   // the header, released by its own arrival
+        if (pw == 0 && lane == 0) {   // the header, released by its own arrival
             int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
             hd[0] = gi; hd[1] = e0; hd[2] = n;
             bar_arrive(full + s);
@@ -170,7 +165,7 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
         // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
         constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
 #pragma unroll 4
-        for (int id = lane; id < WN; id += 32) {
+        for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
             const int r = id / WP, pc = id - r * WP;
             cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
         }
@@ -179,14 +174,14 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
         if constexpr (GU && C::F32) {
             const float* XF = static_cast<const float*>(X);
             constexpr int FPC = C::KS / 4;
-            for (int id = lane; id < n * FPC; id += 32) {
+            for (int id = lane + 32 * pw; id < n * FPC; id += 32 * C::PW) {
                 const int t = id / FPC, pc = id % FPC;
                 cp_async16(A + t * C::AST + (pc >> 2) * kTmaGroupF32 + 16 * (pc & 3),
                            XF + (size_t) arow_of(t) * (C::KC * C::KS) + q * C::KS + 4 * pc);
             }
         } else {
             constexpr int APC = C::KS / 8;
-            for (int id = lane; id < n * APC; id += 32) {
+            for (int id = lane + 32 * pw; id < n * APC; id += 32 * C::PW) {
                 const int t = id / APC, pc = id % APC;
                 cp_async16(A + t * C::AST + 16 * pc, static_cast<const uint16_t*>(X) + (size_t) arow_of(t) * (C::KC * C::KS) +
                                                          q * C::KS + 8 * pc);
@@ -198,23 +193,24 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
     return gi;
 }
 
-/// The producer warp: every item of this block (item = tile * nblk + row block), stage after stage. `pre`: the first
+/// The producer warps: every item of this block (item = tile * nblk + row block), stage after stage, then the end mark. `pre`: the first
 /// item's first weights are issued before the wait for the previous kernel (constant data).
 template<bool GU, class C>
 __device__ __forceinline__ void produce(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
-                                        const NativeExpertLayout& L, const void* __restrict__ X, int items, int nblk,
-                                        bool pre) {
+                                        const NativeExpertLayout& L, const void* __restrict__ X, int nblk, bool pre) {
     int s = 0;
     uint32_t ph = 0;
-    __shared__ int t3[3];
+    __shared__ int t3[C::PW][3];
     bool waited = !pre;
-    for (int item = blockIdx.x; item < items; item += gridDim.x)
-        produce_item<GU, C>(smem, full, empty, P, L, X, item / nblk, item % nblk, s, ph, t3, [&](int) {
-            if (!waited) {   // the first activations come from the previous kernel
-                pdl_wait();
-                waited = true;
-            }
-        });
+    for (int item = blockIdx.x;; item += gridDim.x)
+        if (produce_item<GU, C>(smem, full, empty, P, L, X, item / nblk, item % nblk, s, ph, t3[(int) (threadIdx.x >> 5) - C::CW],
+                                [&](int) {
+                                    if (!waited) {   // the first activations come from the previous kernel
+                                        pdl_wait();
+                                        waited = true;
+                                    }
+                                }) < 0)
+            break;
     if (!waited) pdl_wait();
 }
 
@@ -228,6 +224,7 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
     bar_wait(full + s, ph);   // the header of the item's first stage
     const int* hd = reinterpret_cast<const int*>(smem + s * C::SLOT + C::W_SLOT + C::A_SLOT);
     const int gi = hd[0], e0 = hd[1], n = hd[2];
+    if (gi < 0) return -1;   // the end mark
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
     const float s0 = expert_scale<kNvfp4>(blob, L, GU ? 0 : 2), s1 = GU ? expert_scale<kNvfp4>(blob, L, 1) : 0.0f;
     const int pos = GU ? xh_pos(rblk * C::ROWS / 2 + 8 * w + g) : rblk * C::ROWS + 16 * w + 2 * g;
@@ -264,7 +261,7 @@ template<class C>
 __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
     if (threadIdx.x == 0) {
         for (int s = 0; s < C::NS; ++s) {
-            bar_init(full + s, 33);   // the producer lanes' copies and the header
+            bar_init(full + s, 32 * C::PW + 1);   // the producer lanes' copies and the header
             bar_init(empty + s, C::CW);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -281,27 +278,21 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
                                                         uint16_t* __restrict__ H) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
-    __shared__ int s_items;
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + C::NS * C::SLOT);
     uint64_t* empty = full + C::NS;
     const int nblk = 2 * (int) L.n_ff / C::ROWS;
     tma::init_bars<C>(full, empty);
     pdl_wait();   // the plan
     pdl_launch_dependents();
-    if (threadIdx.x < 32) {
-        const int t = tma::count_tiles<C::TT>(P);
-        if (threadIdx.x == 0) s_items = t * nblk;
-    }
     __syncthreads();
-    const int items = s_items;
-    if ((int) (threadIdx.x >> 5) == C::CW) {
-        tma::produce<true, C>(smem, full, empty, P, L, X, items, nblk, false);
+    if ((int) (threadIdx.x >> 5) >= C::CW) {
+        tma::produce<true, C>(smem, full, empty, P, L, X, nblk, false);
         return;
     }
     int s = 0;
     uint32_t ph = 0;
-    for (int item = blockIdx.x; item < items; item += gridDim.x)
-        tma::consume_item<true, C>(smem, full, empty, P, L, item % nblk, s, ph, H, nullptr);
+    for (int item = blockIdx.x;; item += gridDim.x)
+        if (tma::consume_item<true, C>(smem, full, empty, P, L, item % nblk, s, ph, H, nullptr) < 0) break;
 #else
     (void) P; (void) L; (void) X; (void) H;
     __trap();
@@ -315,19 +306,13 @@ __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout 
                                                      float* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
-    __shared__ int s_items;
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + C::NS * C::SLOT);
     uint64_t* empty = full + C::NS;
     const int nblk = (int) L.n_embd / C::ROWS;
-    tma::init_bars<C>(full, empty);
-    if (threadIdx.x < 32) {   // the plan came before gate/up
-        const int t = tma::count_tiles<C::TT>(P);
-        if (threadIdx.x == 0) s_items = t * nblk;
-    }
+    tma::init_bars<C>(full, empty);   // the plan came before gate/up
     __syncthreads();
-    const int items = s_items;
-    if ((int) (threadIdx.x >> 5) == C::CW) {
-        tma::produce<false, C>(smem, full, empty, P, L, H, items, nblk, true);
+    if ((int) (threadIdx.x >> 5) >= C::CW) {
+        tma::produce<false, C>(smem, full, empty, P, L, H, nblk, true);
         pdl_launch_dependents();
         return;
     }
@@ -335,8 +320,8 @@ __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout 
     pdl_launch_dependents();
     int s = 0;
     uint32_t ph = 0;
-    for (int item = blockIdx.x; item < items; item += gridDim.x)
-        tma::consume_item<false, C>(smem, full, empty, P, L, item % nblk, s, ph, nullptr, out);
+    for (int item = blockIdx.x;; item += gridDim.x)
+        if (tma::consume_item<false, C>(smem, full, empty, P, L, item % nblk, s, ph, nullptr, out) < 0) break;
 #else
     (void) P; (void) L; (void) H; (void) out;
     __trap();

@@ -2,7 +2,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/models/qwen4exp/kernels/hc_nf.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "smem_opt_in.cuh"
 
@@ -47,9 +47,9 @@ static_assert(kShapeCount == 3, "each shape has its own copy of this file's code
 #include "fused_gr_body.inc"
 #undef Q4_NS
 #undef Q4_SHAPE
-// the 2048-wide shape's matrices are the pack's FP8 rows (read by hc_nf, NInfer's FP8 mix chain, one token at a time)
+// the 2048-wide shape's matrices are the pack's FP8 rows (read by hc_fp8, NInfer's FP8 mix chain, one token at a time)
 // or its 8-bit copies (the copy of the body above)
-static void a3b_nf_read(const FusedGrArgs& a, void* stream) {
+static void a3b_fp8_read(const FusedGrArgs& a, void* stream) {
     HcFusedArgs h;
     h.T = 1;
     h.n_embd = 2048;
@@ -65,19 +65,19 @@ static void a3b_nf_read(const FusedGrArgs& a, void* stream) {
     h.eps = a.eps;
     h.inject_out = a.inject_out;
     h.mixed = a.mixed;
-    if (!hc_nf_read(h, stream)) {
+    if (!hc_fp8_mix_read(h, stream)) {
         basalt::log::error("basalt", "fused_gr_read: the FP8 read refused its arguments");
         std::exit(1);
     }
 }
 static void a3b_read(const FusedGrArgs& a, void* stream) {
-    if (hc_nf_has(a.w_down)) a3b_nf_read(a, stream);
+    if (hc_fp8_mix_has(a.w_down)) a3b_fp8_read(a, stream);
     else q4_a3b::fused_gr_read(a, stream);
 }
 static void a3b_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                            int stamp_i0) {
-    if (n_tok <= 0 || !hc_nf_has(a[0].w_down)) return q4_a3b::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
-    for (int t = 0; t < n_tok; ++t) a3b_nf_read(a[t], stream);
+    if (n_tok <= 0 || !hc_fp8_mix_has(a[0].w_down)) return q4_a3b::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+    for (int t = 0; t < n_tok; ++t) a3b_fp8_read(a[t], stream);
 }
 
 // the entry points, to the active shape's copy

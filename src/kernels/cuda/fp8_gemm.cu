@@ -2,12 +2,12 @@
 // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
 #include "basalt/log.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
-#include "basalt/kernels/nf/fp8_gemm.cuh"
+#include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
 #include <cuda.h>
 
 namespace basalt::kernels {
-namespace nf {
+namespace fp8_tma {
 
 namespace {
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -49,10 +49,10 @@ TmaMap fp8_tma_map(const std::uint8_t* pointer, int rows, int k, int block_rows,
     return m;
 }
 
-}  // namespace nf
+}  // namespace fp8_tma
 
 namespace {
-using namespace nf;
+using namespace fp8_tma;
 
 template <class In>
 __device__ __forceinline__ float2 load_pair(const In* x, std::int64_t pair) {
@@ -136,12 +136,12 @@ void check(const Fp8A8Gemm& g) {
 void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
     fp8_a8_quantize_kernel<__nv_bfloat16, 256><<<tokens, 256, 0, (cudaStream_t) stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x), k, codes, scales);
-    NF_CUDA_CHECK(cudaGetLastError());
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
 
 void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
     fp8_a8_quantize_kernel<float, 256><<<tokens, 256, 0, (cudaStream_t) stream>>>(x, k, codes, scales);
-    NF_CUDA_CHECK(cudaGetLastError());
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
 
 void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
