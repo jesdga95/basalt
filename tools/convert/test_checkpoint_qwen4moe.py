@@ -634,11 +634,14 @@ class DenseInt8Test(unittest.TestCase):
                 self.assertEqual(s.section(name), a.section(name), name)
                 self.assertEqual(s.read(name), a.read(name), name)
             self.assertTrue(s.verify("gguf") and s.verify("meta"))
-            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--splice", fresh,
-                                  "--ple-q", "q8_0", "--checkpoint", d, "--out", Path(tmp) / "q8.basalt"],
-                                 capture_output=True, text=True)
-            self.assertNotEqual(run.returncode, 0)
-            self.assertIn("the table is IQ4_NL", run.stderr)
+            # another row format: the table's record changes, every other tensor keeps its bytes
+            for q in ("q8_0",):
+                built, other = Path(tmp) / f"{q}.basalt", Path(tmp) / f"{q}-spliced.basalt"
+                self.convert(tmp, "--checkpoint", d, "--out", built, "--ple-q", q)
+                self.convert(tmp, "--splice", fresh, "--ple-q", q, "--checkpoint", d, "--out", other)
+                b_, o_ = ModelFile(str(built)), ModelFile(str(other))
+                for name in b_.names():
+                    self.assertEqual(o_.read(name), b_.read(name), (q, name))
 
     def test_rounding_against_the_stored_scale(self):
         x = np.zeros((2, 256), np.float32)

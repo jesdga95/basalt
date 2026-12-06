@@ -411,8 +411,9 @@ def splice_head_i8(a) -> None:
 
 def splice_ple(a) -> None:
     """--splice BASE --ple-q Q --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with its n-gram table
-    rounded again from DIR's stored values as Q rows. The table keeps its place and size in gguf, the other tensors their
-    bytes and offsets; meta's conversion record names the new rule; every other section is copied byte for byte."""
+    rounded again from DIR's stored values as Q rows. The other tensors of gguf keep their bytes (and, when the table keeps
+    its size, their offsets); meta.tensors and the conversion record follow the new table; every other section is copied
+    byte for byte."""
     import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
@@ -434,8 +435,6 @@ def splice_ple(a) -> None:
         ple = C.ple_table(ck, Q4.Spec.from_text_config(ck.text).ple_head_dim, quant=a.ple_q)
     except (S.ConvertError, Q4.SpecError) as e:
         die(str(e))
-    if (ple.type_name, ple.nbytes) != (t["type"], t["bytes"]):
-        die(f"{src}: the table is {t['type']}, {t['bytes']} bytes; {a.checkpoint} gives {ple.type_name}, {ple.nbytes}")
     rec = [c for c in (meta.get("conversions") or {}).get("tensors") or [] if c.get("name") == name]
     if len(rec) != 1:
         die(f"{src}: meta.conversions has {len(rec)} records of {name}")
@@ -460,9 +459,13 @@ def splice_ple(a) -> None:
                 parts = [Stream(ple.nbytes, ple.chunks(pool)) if n == name
                          else (str(src), g_off + tens[n]["offset"], tens[n]["bytes"]) for n in order]
                 offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
-                if w.entries[-1][2] != g_size or any(o != tens[n]["offset"] for n, o in zip(order, offs)):
+                if ple.nbytes == t["bytes"] and (w.entries[-1][2] != g_size
+                                                 or any(o != tens[n]["offset"] for n, o in zip(order, offs))):
                     die("the new gguf section does not keep every tensor's offset and the section's size")
-                job._report("gguf", g_size, time.time() - t0)
+                job._report("gguf", w.entries[-1][2], time.time() - t0)
+        for n, o in zip(order, offs):
+            tens[n]["offset"] = o
+        t.update(type=ple.type_name, type_id=ple.type_id, bytes=ple.nbytes)
         rec[0].update(ple.conversion)
         job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
