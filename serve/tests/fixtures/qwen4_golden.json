@@ -3958,6 +3958,532 @@
      true
     ]
    ]
+  },
+  {
+   "name": "tool result ending in a newline",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the weather in Paris?"
+     },
+     {
+      "role": "assistant",
+      "content": "Checking.",
+      "reasoning_content": "Need the weather tool.",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\", \"days\": 3, \"opts\": {\"units\": \"c\", \"n\": [1, 2]}}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "line 1\nline 2\n"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather in a city, 東京 included",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "reference_kwargs": {},
+   "generation_prompt": true,
+   "segments": [
+    [
+     "<|im_start|>system\n",
+     true
+    ],
+    [
+     "Reasoning effort is set to high.",
+     false
+    ],
+    [
+     "\n\n",
+     true
+    ],
+    [
+     "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     true
+    ],
+    [
+     "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city, 東京 included\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}",
+     false
+    ],
+    [
+     "\n",
+     true
+    ],
+    [
+     "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     true
+    ],
+    [
+     "<tool_call>\n",
+     true
+    ],
+    [
+     "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>user\n",
+     true
+    ],
+    [
+     "What is the weather in Paris?",
+     false
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>assistant\n",
+     true
+    ],
+    [
+     "<think>",
+     true
+    ],
+    [
+     "Need the weather tool.",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "Checking.",
+     false
+    ],
+    [
+     "<tool_call>\n",
+     true
+    ],
+    [
+     "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=opts>\n{\"units\": \"c\", \"n\": [1, 2]}\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<|im_end|>",
+     true
+    ],
+    [
+     "\n",
+     true
+    ],
+    [
+     "<|im_start|>tool\n",
+     true
+    ],
+    [
+     "line 1\nline 2\n",
+     false
+    ],
+    [
+     "\n<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>assistant\n",
+     true
+    ],
+    [
+     "<think>",
+     true
+    ]
+   ]
+  },
+  {
+   "name": "tool result ending in spaces",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the weather in Paris?"
+     },
+     {
+      "role": "assistant",
+      "content": "Checking.",
+      "reasoning_content": "Need the weather tool.",
+      "tool_calls": [
+       {
+        "id": "c1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Paris\", \"days\": 3, \"opts\": {\"units\": \"c\", \"n\": [1, 2]}}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "c1",
+      "content": "value   "
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather in a city, 東京 included",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "reference_kwargs": {},
+   "generation_prompt": true,
+   "segments": [
+    [
+     "<|im_start|>system\n",
+     true
+    ],
+    [
+     "Reasoning effort is set to high.",
+     false
+    ],
+    [
+     "\n\n",
+     true
+    ],
+    [
+     "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     true
+    ],
+    [
+     "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city, 東京 included\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}",
+     false
+    ],
+    [
+     "\n",
+     true
+    ],
+    [
+     "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     true
+    ],
+    [
+     "<tool_call>\n",
+     true
+    ],
+    [
+     "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>user\n",
+     true
+    ],
+    [
+     "What is the weather in Paris?",
+     false
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>assistant\n",
+     true
+    ],
+    [
+     "<think>",
+     true
+    ],
+    [
+     "Need the weather tool.",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "Checking.",
+     false
+    ],
+    [
+     "<tool_call>\n",
+     true
+    ],
+    [
+     "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=opts>\n{\"units\": \"c\", \"n\": [1, 2]}\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<|im_end|>",
+     true
+    ],
+    [
+     "\n",
+     true
+    ],
+    [
+     "<|im_start|>tool\n",
+     true
+    ],
+    [
+     "value   ",
+     false
+    ],
+    [
+     "\n<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>assistant\n",
+     true
+    ],
+    [
+     "<think>",
+     true
+    ]
+   ]
+  },
+  {
+   "name": "system ending in a newline before tools",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Be brief.\n"
+     },
+     {
+      "role": "user",
+      "content": "What is the weather in Paris?"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather in a city, 東京 included",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "reference_kwargs": {},
+   "generation_prompt": true,
+   "segments": [
+    [
+     "<|im_start|>system\n",
+     true
+    ],
+    [
+     "Reasoning effort is set to high.",
+     false
+    ],
+    [
+     "\n\n",
+     true
+    ],
+    [
+     "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+     true
+    ],
+    [
+     "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather in a city, 東京 included\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}",
+     false
+    ],
+    [
+     "\n",
+     true
+    ],
+    [
+     "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+     true
+    ],
+    [
+     "<tool_call>\n",
+     true
+    ],
+    [
+     "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>system\n",
+     true
+    ],
+    [
+     "Be brief.\n",
+     false
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>user\n",
+     true
+    ],
+    [
+     "What is the weather in Paris?",
+     false
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>assistant\n",
+     true
+    ],
+    [
+     "<think>",
+     true
+    ]
+   ]
+  },
+  {
+   "name": "text parts ending in a space",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Hello "
+       },
+       {
+        "type": "text",
+        "text": "world"
+       }
+      ]
+     }
+    ]
+   },
+   "reference_kwargs": {},
+   "generation_prompt": true,
+   "segments": [
+    [
+     "<|im_start|>system\n",
+     true
+    ],
+    [
+     "Reasoning effort is set to high.",
+     false
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>user\n",
+     true
+    ],
+    [
+     "Hello ",
+     false
+    ],
+    [
+     "world",
+     false
+    ],
+    [
+     "<|im_end|>\n",
+     true
+    ],
+    [
+     "<|im_start|>assistant\n",
+     true
+    ],
+    [
+     "<think>",
+     true
+    ]
+   ]
   }
  ],
  "parse": [

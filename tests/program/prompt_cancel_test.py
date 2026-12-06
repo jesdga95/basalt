@@ -14,7 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from batch_stop_test import Engine, slot_flag
+from batch_stop_test import Engine
 
 
 def generate(eng: Engine, slot: int, ids: list[int], cancel_after: int = -1) -> tuple[int, list[str]]:
@@ -49,7 +49,7 @@ def main() -> int:
     prompt = [5] * root + [9, 12] + [6] * 65536 + [9, 13, 5]
     sibling = [7] * 200 + [9, 13, 5]
     with tempfile.TemporaryDirectory(prefix="basalt_prompt_cancel_") as tmp:
-        eng = Engine([args.engine, "--model", args.model, "--serve", slot_flag(args.engine, args.model), "2", "--prompt-cache", "2",
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "2",
                       "--turn-token", "9", "--prompt-cache-root", "2048",
                       "--max-context", str(len(prompt) + 4096), *extra], Path(tmp) / "engine.log")
         try:

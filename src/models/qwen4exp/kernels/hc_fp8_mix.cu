@@ -746,7 +746,9 @@ void launch_tma_up(Fp8A8Operands a, UpOutput output, cudaStream_t stream) {
     const int bytes = prepare_shared<S::kSharedBytes, kernel, true>();
     for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
         const int blocks = a.rows / S::kBlockRows * div_up(count, S::kBlockTokens);
-        kernel<<<blocks, S::kThreads, bytes, stream>>>(maps, a, output, offset, count);
+        // launched through its template, not through `kernel`: MSVC does not capture a constexpr variable in a `[&]` lambda
+        // for constant-expression uses (C2326), while the other compilers capture it fine.
+        up_tma<S, FoldStreams><<<blocks, S::kThreads, bytes, stream>>>(maps, a, output, offset, count);
         FP8_TMA_CUDA_CHECK(cudaGetLastError());
     });
 }

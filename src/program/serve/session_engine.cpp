@@ -553,6 +553,12 @@ public:
         if (!basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
         return {};
     }
+    /// The bytes a running state saved at `pos` holds (0: the model keeps none there): a ring's cells up to the position,
+    /// so less than running_bytes(), the most any position holds, until the rings wrap.
+    size_t running_bytes_at(int64_t pos) {
+        basalt::core::RunningState rs;
+        return session().running_state(pos, false, rs).ok() ? rs.bytes() : 0;
+    }
     /// A checkpoint's or a parked conversation's running state back into the session.
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
         basalt::core::RunningState rs;
@@ -598,8 +604,10 @@ public:
                                (long long) o.checkpoint_pool_mib, (bytes + (1u << 20) - 1) >> 20);
             return false;
         }
-        // The pool is pinned before the models' tiers are sized: cap it by the host RAM that exists, less what a request
-        // and a deferred save still need after it.
+        // The blocks a model's load reserved before its RAM tiers read the free memory (the solo chain's, so a RAM copy
+        // plans beside them) are the pool's first; the rest take what the load left: the host RAM that exists, less what
+        // a request and a deferred save still need after it.
+        const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
         const uint64_t reserve_ram = basalt::platform::ram_reserve();
@@ -608,7 +616,7 @@ public:
         size_t pool = asked;
         if (known) {
             const uint64_t allowed = budget > headroom ? budget - headroom : 0;
-            const uint64_t fit = allowed / bytes;   // one block stays for the save in flight
+            const uint64_t fit = held + allowed / bytes;   // one block stays for the save in flight
             pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
         }
         size_t pinned = 0;
@@ -620,7 +628,8 @@ public:
                                (unsigned long long) (reserve_ram >> 20), (long long) o.checkpoint_pool_mib);
             check_pool = 0;
             check_bytes = 0;
-        } else if (!basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1, &basalt::core::kCheckpointPin)) {
+        } else if (pool + 1 > held &&
+                   !basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1 - held, &basalt::core::kCheckpointPin)) {
             basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
         } else {
             check_pool = pool;
@@ -1146,8 +1155,9 @@ private:
     Flow restore_image() override {
         const int64_t positions = (int64_t) incoming->live.ids.size();
         // a conversation stored by a build whose running state had another layout is read again, not mounted
-        bool sized = incoming->live.state_a.size() == rt_.session().running_bytes();
-        for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && c.state_a.size() == rt_.session().running_bytes();
+        bool sized = incoming->live.state_a.size() == rt_.running_bytes_at(positions);
+        for (const ConvCheckpoint& c : incoming->checkpoints)
+            sized = sized && c.state_a.size() == rt_.running_bytes_at((int64_t) c.ids.size());
         basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
                                         : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
         if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);

@@ -81,6 +81,29 @@ Plane& scratch_of(const void* key) {
     return pl;
 }
 
+// a split-K product's int32 sums (exact, so the bits are one CTA's over the whole K): one scratch a (device, stream), as
+// products on different streams may read one activation plane at once
+constexpr size_t kWsBytes = (size_t) 16 << 20;
+int* split_ws(void* stream) {
+    static std::mutex mu;
+    static std::map<std::pair<int, void*>, int*> all;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lk(mu);
+    int*& ws = all[{dev, stream}];
+    if (ws == nullptr) {
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;   // the first call may come inside a graph capture
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        const bool fail = cudaMalloc(&ws, kWsBytes) != cudaSuccess;
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        if (fail) {
+            basalt::log::error("basalt", "dense_w8a8: split scratch allocation failed (%s)", cudaGetErrorString(cudaGetLastError()));
+            std::exit(1);
+        }
+    }
+    return ws;
+}
+
 }  // namespace
 
 bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept {
@@ -102,7 +125,7 @@ void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1
     seg[0] = {w0, n_out0, y0, n_out0, nullptr};
     int nseg = 1;
     if (w1) seg[nseg++] = {w1, n_out1, y1, n_out1, nullptr};
-    i8::gemm_segmented(seg, nseg, n_in, plane, ncols, i8::Epilogue::Store, stream);
+    i8::gemm_segmented(seg, nseg, n_in, plane, ncols, i8::Epilogue::Store, stream, split_ws(stream), kWsBytes);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "dense_w8a8: %s", cudaGetErrorString(e));

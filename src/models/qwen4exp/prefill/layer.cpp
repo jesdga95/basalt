@@ -22,7 +22,7 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
     return false;
 }
 
-// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's i8_proj)
+// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj)
 static bool qsa_reads_fp16_only(const core::LayerView& v) {
     std::string e;
     for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight", "indexer.k_proj.weight"}) {
