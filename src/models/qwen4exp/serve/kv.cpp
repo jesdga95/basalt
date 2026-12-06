@@ -469,6 +469,7 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
         const int64_t cache_before = xc.mapped_bytes();
         if (keep >= cache_before) return fail_room();
         if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), "elastic KV", e)) return false;
+        if (!pending.empty()) apply_pending(true);   // a swap in flight must land before its slot can be unmapped
         if (!xc.shrink(keep, e)) return false;
         if (xc.mapped_bytes() >= cache_before) return fail_room();
         const int64_t live = xc.slots();
