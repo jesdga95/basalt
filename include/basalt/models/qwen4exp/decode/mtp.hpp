@@ -165,12 +165,16 @@ public:
     bool copy_store(int from, int to, int64_t cells, std::string& err, bool held = false);
     /// The pages copy_store takes from a sequence that holds its own cells from `low` on (held_from): from `first` up
     /// to the page of `cells`, `keep` pages at most, not below the page of `low`.  `ok` is false when the window of
-    /// `window` cells (and the 64 a draft reads past it) before `cells` starts below `low`.
+    /// `window` cells (and the 64 a draft reads past it) before `cells` starts below `low`; with no window (`window`
+    /// <= 0) when any cell is not held.
     struct StoreSpan { int64_t first = 0; bool ok = true; };
     static StoreSpan store_span(int64_t cells, int64_t low, int64_t ps, int64_t window, int64_t keep) {
         StoreSpan s;
         s.first = std::max<int64_t>(0, (cells + ps - 1) / ps - keep);
-        if (window <= 0) return s;   // no window: the store keeps every page
+        if (window <= 0) {   // no window: drafts read every cell, so every one below `cells` must be held
+            s.ok = low <= 0;
+            return s;
+        }
         s.ok = std::max<int64_t>(0, cells - window - 64) >= low;
         s.first = std::max(s.first, low / ps);
         return s;

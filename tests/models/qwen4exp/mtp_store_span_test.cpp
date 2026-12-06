@@ -82,6 +82,12 @@ int main() {
     check(!MtpDrafter::store_span(cells, round_trip(plain, false), ps, window, ring).ok,
           "an image that does not know its held cells: refused");
     check(MtpDrafter::image_held_from(plain, false, n_at, ring, ps) == plain, "an image of the working state: its own");
+    // no draft window: the drafts read from cell 0, so a source must hold every cell
+    check(!MtpDrafter::store_span(cells, MtpDrafter::restored_held_from(-1, at), ps, 0, pages).ok,
+          "no window, an image that does not know its held cells: refused");
+    s = MtpDrafter::store_span(cells, MtpDrafter::restored_held_from(0, at), ps, 0, pages);
+    check(s.ok && s.first == 0, "no window, an image that holds every cell: all of them");
+    check(!MtpDrafter::store_span(cells, 64, ps, 0, pages).ok, "no window, a source that lost its first cells: refused");
     // the store that holds every page never loses one
     check(MtpDrafter::held_from(0, 0, cells + 100000, pages, pages, ps) == 0, "a store of every page: held from cell 0");
     std::printf("mtp_store_span_test: %s\n", failures ? "FAIL" : "OK");
