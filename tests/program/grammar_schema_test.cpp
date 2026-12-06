@@ -1036,6 +1036,226 @@ static void test_unordered_nested_objects() {
     set_tool_form(saved);
 }
 
+static void test_mixed_union_and_param_close_exclusion() {
+    const ToolForm saved = tool_form();
+    std::string err;
+
+    // 1. DeepSeek-V4.1 DSML form: distinct string="true" / string="false" mids and multi-byte text_end
+    const std::string dsml = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+    ToolForm ds;
+    ds.call_open = "<" + dsml + " calls>\n";
+    ds.call_close = "\n</" + dsml + " calls>";
+    ds.fn_open = "<" + dsml + " invoke name=\"";
+    ds.fn_mid = "\">\n";
+    ds.fn_close = "</" + dsml + " invoke>";
+    ds.param_open = "<" + dsml + " parameter name=\"";
+    ds.param_mid_text = "\" string=\"true\">";
+    ds.param_mid_value = "\" string=\"false\">";
+    ds.param_close = "</" + dsml + " parameter>\n";
+    ds.text_end = "</" + dsml + " parameter>";
+    ds.calls_share_block = true;
+    ds.trigger = "<" + dsml + " calls>";
+    set_tool_form(ds);
+
+    auto ds_wrap = [&](const std::string& fn, const std::string& params_body) {
+        return ds.call_open + ds.fn_open + fn + ds.fn_mid + params_body + ds.fn_close + ds.call_close;
+    };
+    auto ds_param = [&](const std::string& name, bool is_str, const std::string& val) {
+        return ds.param_open + name + (is_str ? ds.param_mid_text : ds.param_mid_value) + val + ds.param_close;
+    };
+
+    // Exact #1194 shape (Claude Code SendMessage): anyOf [string, anyOf [objects]]
+    {
+        const char* send_msg = R"([{
+            "name": "SendMessage",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string"},
+                    "message": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"anyOf": [
+                                {"type": "object", "properties": {
+                                    "type": {"type": "string", "const": "shutdown_response"},
+                                    "request_id": {"type": "string", "minLength": 1},
+                                    "approve": {"type": "boolean"},
+                                    "reason": {"type": "string"}
+                                }, "required": ["type", "request_id", "approve"], "additionalProperties": false},
+                                {"type": "object", "properties": {
+                                    "type": {"type": "string", "const": "plan_approval_response"},
+                                    "approve": {"type": "boolean"},
+                                    "feedback": {"type": "string"}
+                                }, "required": ["type", "approve"], "additionalProperties": false}
+                            ]}
+                        ]
+                    }
+                },
+                "required": ["to", "message"],
+                "additionalProperties": false
+            }
+        }])";
+        auto g = Grammar::parse(tool_call_gbnf(send_msg, ToolGrammarOptions{}, err), err);
+        CHECK(g);
+        if (g) {
+            // Plain text message uses string="true" (cannot contain closing tag)
+            CHECK(call_ok(g, ds_wrap("SendMessage", ds_param("to", true, "alice") + ds_param("message", true, "hello\nworld"))));
+            CHECK(call_ok(g, ds_wrap("SendMessage", ds_param("message", true, "near </" + dsml + " paramete ok") + ds_param("to", true, "alice"))));
+            CHECK(!pre(g, ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid +
+                              ds.param_open + "message" + ds.param_mid_text + "bad " + ds.text_end + " extra"));
+            // Structured object uses string="false" with unordered keys preserved
+            CHECK(call_ok(g, ds_wrap("SendMessage",
+                ds_param("to", true, "alice") +
+                ds_param("message", false, R"({"approve":true,"reason":"all good","type":"shutdown_response","request_id":"r1"})"))));
+            CHECK(call_ok(g, ds_wrap("SendMessage",
+                ds_param("to", true, "alice") +
+                ds_param("message", false, R"({"feedback":"looks fine","approve":false,"type":"plan_approval_response"})"))));
+            // Quoted JSON string is refused under string="false" (must go through string="true")
+            CHECK(!call_ok(g, ds_wrap("SendMessage", ds_param("to", true, "alice") + ds_param("message", false, R"("plain text")"))));
+            // Closing tag is forbidden raw inside JSON strings (both unconstrained string and minLength:1 string)
+            CHECK(!pre(g, ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid +
+                              ds.param_open + "message" + ds.param_mid_value +
+                              R"({"type":"shutdown_response","approve":true,"request_id":"r1","reason":"hi )" + ds.text_end));
+            CHECK(!pre(g, ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid +
+                              ds.param_open + "message" + ds.param_mid_value +
+                              R"({"type":"shutdown_response","approve":true,"request_id":"id)" + ds.text_end));
+            // Escaping '<' with \u003c still allows representing the tag safely in JSON strings
+            CHECK(call_ok(g, ds_wrap("SendMessage",
+                ds_param("to", true, "alice") +
+                ds_param("message", false, "{\"type\":\"shutdown_response\",\"request_id\":\"r1\",\"approve\":true,\"reason\":\"literal \\u003c/" + dsml + " parameter>\"}"))));
+            // Near-matches inside JSON strings (missing '>', or '<' / '｜' alone) remain allowed
+            CHECK(call_ok(g, ds_wrap("SendMessage",
+                ds_param("to", true, "alice") +
+                ds_param("message", false, "{\"type\":\"plan_approval_response\",\"approve\":true,\"feedback\":\"a < b " + dsml + " </" + dsml + " parameter\"}"))));
+        }
+    }
+
+    // DeepSeek-V4.1 edge cases: type arrays, nullable string+object, $ref, 1-branch allOf, false branch, constrained enum, additionalProperties, answer_schema
+    {
+        const char* edge_tools = R"([{
+            "name": "edge",
+            "parameters": {
+                "type": "object",
+                "$defs": {
+                    "str_or_int": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                    "node": {"type": "object", "properties": {"v": {"type": "integer"}, "next": {"$ref": "#/$defs/node"}}, "required": ["v"]}
+                },
+                "properties": {
+                    "multi": {"type": ["string", "integer"]},
+                    "null_obj": {"anyOf": [{"type": ["string", "null"]}, {"type": "object", "properties": {"k": {"type": "integer"}}, "required": ["k"]}]},
+                    "ref_u": {"$ref": "#/$defs/str_or_int"},
+                    "rec_u": {"oneOf": [{"type": "string"}, {"$ref": "#/$defs/node"}]},
+                    "wrap_all": {"allOf": [{"anyOf": [{"type": "string"}, {"type": "boolean"}]}]},
+                    "with_false": {"anyOf": [{"type": "string"}, false]},
+                    "enum_u": {"anyOf": [{"type": "string", "enum": ["a", "b"]}, {"type": "integer"}]},
+                    "free_val": {"type": "object", "additionalProperties": true}
+                },
+                "additionalProperties": false
+            }
+        }, {
+            "name": "dyn_edge",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+            }
+        }])";
+        ToolGrammarOptions opt;
+        opt.answer_schema = R"({"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]})";
+        auto g = Grammar::parse(tool_call_gbnf(edge_tools, opt, err), err);
+        CHECK(g);
+        if (g) {
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("multi", true, "abc"))));
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("multi", false, "42"))));
+            CHECK(!call_ok(g, ds_wrap("edge", ds_param("multi", false, R"("abc")"))));
+            // null preserved from ["string", "null"] + object
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("null_obj", true, "txt"))));
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("null_obj", false, "null"))));
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("null_obj", false, R"({"k":7})"))));
+            // $ref to union, recursive $ref preserved, 1-branch allOf unwrapped
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("ref_u", true, "s") + ds_param("ref_u", false, "9"))));
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("rec_u", true, "leaf"))));
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("rec_u", false, R"({"v":1,"next":{"v":2}})"))));
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("wrap_all", true, "hi") + ds_param("wrap_all", false, "true"))));
+            // [string, false] collapses cleanly to raw text (string="true" only)
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("with_false", true, "ok"))));
+            CHECK(!call_ok(g, ds_wrap("edge", ds_param("with_false", false, R"("ok")"))));
+            // Constrained enum union stays in JSON (not split to unconstrained free-text)
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("enum_u", false, R"("a")"))));
+            CHECK(call_ok(g, ds_wrap("edge", ds_param("enum_u", false, "5"))));
+            CHECK(!call_ok(g, ds_wrap("edge", ds_param("enum_u", true, "c"))));
+            // Arbitrary nested value inside free_val still forbids raw text_end
+            CHECK(!pre(g, ds.call_open + ds.fn_open + "edge" + ds.fn_mid +
+                              ds.param_open + "free_val" + ds.param_mid_value +
+                              R"({"x":["ok",")" + ds.text_end));
+            // Schema-typed additionalProperties splits too
+            CHECK(call_ok(g, ds_wrap("dyn_edge", ds_param("dyn", true, "hello") + ds_param("dyn2", false, "123"))));
+            // answer_schema JSON is unaffected by tool text_end exclusion
+            CHECK(call_ok(g, "{\"reply\":\"tag " + ds.text_end + " allowed in answer\"}"));
+        }
+    }
+
+    // 2. Gemma 4 form: distinct mids + param_close_text, sorted_args, and text_end containing '"' (must not break JSON strings)
+    {
+        ToolForm gm;
+        gm.call_open = "<|tool_call>";
+        gm.call_close = "<tool_call|>";
+        gm.fn_open = "call:";
+        gm.fn_mid = "{";
+        gm.fn_close = "}";
+        gm.param_mid_text = ":<|\"|>";
+        gm.param_close_text = "<|\"|>";
+        gm.param_mid_value = ":";
+        gm.param_sep = ",";
+        gm.text_end = "<|\"|>";
+        gm.sorted_args = true;
+        gm.trigger = "<|tool_call>";
+        set_tool_form(gm);
+
+        const char* gm_tool = R"([{
+            "name": "send",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "msg": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"t": {"type": "string"}}, "required": ["t"]}]},
+                    "opt": {"type": ["string", "null"]}
+                },
+                "required": ["msg"]
+            }
+        }])";
+        auto g = Grammar::parse(tool_call_gbnf(gm_tool, ToolGrammarOptions{}, err), err);
+        CHECK(g);
+        if (g) {
+            CHECK(call_ok(g, R"(<|tool_call>call:send{msg:<|"|>hello<|"|>}<tool_call|>)"));
+            CHECK(call_ok(g, R"(<|tool_call>call:send{msg:{"t":"hi"},opt:null}<tool_call|>)"));
+            CHECK(call_ok(g, R"(<|tool_call>call:send{msg:{"t":"hi"},opt:<|"|>yes<|"|>}<tool_call|>)"));
+            CHECK(!call_ok(g, R"(<|tool_call>call:send{msg:"plain"}<tool_call|>)"));
+        }
+    }
+
+    // 3. Equal-mid XML form (Qwen / ERNIE): JSON string parameters still reject text_end ("</parameter>")
+    set_test_tool_form();
+    {
+        const char* xml_tool = R"([{
+            "name": "send",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "payload": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+                },
+                "required": ["payload"]
+            }
+        }])";
+        auto g = Grammar::parse(tool_call_gbnf(xml_tool, ToolGrammarOptions{}, err), err);
+        CHECK(g);
+        const std::string h = "<tool_call>\n<function=send>\n<parameter=payload>\n";
+        const std::string t = "\n</parameter>\n</function>\n</tool_call>";
+        CHECK(g && call_ok(g, h + R"({"text":"ok \u003c/parameter>"})" + t));
+        CHECK(g && !pre(g, h + R"({"text":"bad </parameter>)"));
+    }
+
+    set_tool_form(saved);
+}
+
 int run_grammar_schema_test() {
     set_test_tool_form();
     test_json_args();
@@ -1056,6 +1276,7 @@ int run_grammar_schema_test() {
     test_boolean_schemas();
     test_schema_regressions();
     test_unordered_nested_objects();
+    test_mixed_union_and_param_close_exclusion();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;

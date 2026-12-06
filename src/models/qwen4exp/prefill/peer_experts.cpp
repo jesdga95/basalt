@@ -68,7 +68,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         const float* sc = native && tail ? grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
         mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n);
     };
-    return P.share->run(L, m.mixed, (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);
+    return P.share->run(L, m.mixed32(T, m.cs), (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);
 }
 
 }  // namespace basalt::prefill

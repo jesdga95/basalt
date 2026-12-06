@@ -440,12 +440,15 @@ public:
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
-    SerialPolicy serial_policy{};   ///< whether a round runs every ready slot or one in turn, from the rounds' measured tokens a ms
-    int serial_b_ = -1;      ///< the slot the last round of one served
+    int64_t dc_rounds_ = 0;
+    DraftCost dcost{};       ///< full draft windows: a round's draft rows from the windows' calibrated cost
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
+    /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
+    /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
+    void slot_window_emit(int b, SlotWin& w);
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);

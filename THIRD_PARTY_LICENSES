@@ -423,6 +423,89 @@ window, the non-causal draft block, top-k candidates and the candidate-path sele
 proposed tokens), the gated attention and the GDN output gate. Licensed under the Apache License, Version 2.0,
 reproduced above.
 
+The batch rounds' draft cost model (DraftCost in src/program/serve/batch_plan.hpp) adapts ninfer's speculative cost
+model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's cost from its rows and the experts they
+route to, fitted non-negative on relative error, and draft rows kept while they raise the expected tokens a ms.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 decode windows' dense projections and verify head (src/models/qwen4exp/kernels/dense_w8a8.cu) run on that same
+GEMM, following ninfer's row-scaled A8 projection and FP8 head (fp8_a8_tma_mma.cuh, rowwise_routes.cuh): per-token activation
+scales, per-row weight scales, the scales applied once to the accumulator. Licensed under the Apache License, Version 2.0,
+reproduced above.
+
+The shared FP8 W8A8 GEMM (include/basalt/kernels/fp8_gemm.hpp, include/basalt/kernels/fp8_tma/fp8_gemm.cuh,
+src/kernels/cuda/fp8_gemm.cu) and its device helpers (include/basalt/kernels/fp8_tma/common.cuh) are ported from ninfer's
+src/ops/linear/kernels/fp8/ (fp8_schedule.cuh, fp8_a8_mma_common.cuh, fp8_a8_tma_mma.cuh, fp8_a8_mma.cuh, fp8_a8.cu)
+and src/common/ (memory.cuh, mma.cuh, pipeline.cuh, reduce.cuh, math.cuh, convert.cuh, core/pdl.cuh). The Qwen4
+2048-wide hyper-connection read (src/models/qwen4exp/kernels/hc_fp8_mix.cu) is ported from ninfer's FP8 gated-residual mix
+(src/ops/gated_residual/mix/fp8/rtx5090/: fused_prefill.cuh, small.cuh, small_mix.cuh, tma_up.cuh, folded_up.cuh,
+shapes/fused_h2048.cu; mix/fp8/kernel/output.cuh), and the converter's hc_fp8 rounding (fp8_row_quantize in
+tools/convert/checkpoint.py) from tools/convert/quantization/fp8_row.py (commit 85ccbb83). Licensed under the Apache
+License, Version 2.0, reproduced above.
+
+The Qwen4 MTP draft rule (DraftRule and DraftRuleAdapt in include/basalt/core/draft_cum.hpp) ports ninfer's
+speculative controller (src/models/common/speculative/controller.cpp, commit 85ccbb83): the survival estimate by
+draft depth under a Beta(2.4, 1) prior with its decays, the log-odds blend of that survival with a draft's own
+probability, and the window chosen by expected tokens per measured millisecond. The Q4 proposal head of the Qwen4
+draft layer (src/models/qwen4exp/decode/mtp/head.cpp) follows ninfer's optimized proposal head. Licensed under the
+Apache License, Version 2.0, reproduced above.
+
+The Qwen4 prompt path's block-union QSA attention (src/models/qwen4exp/kernels/qsa_prompt_union.cu) is adapted from
+ninfer's src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu with its split-D fallback (sparse_gqa/rtx5090/split_d.cuh) and
+its staging and softmax helpers (sparse_gqa/tile.cuh, cache.cuh, compact.cuh), and its BF16 indexer block scorer (block_scores_bf16_kernel in
+src/models/qwen4exp/kernels/qsa_select.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh, and its partitioned radix top-k
+(src/models/qwen4exp/kernels/qsa_topk_part.cu) from ninfer's src/ops/softmax_attention/qsa/indexer/select.cuh,
+indexer/rtx5090/radix.cuh and src/ops/softmax_attention/kernels/topk_512.cuh. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The TMA expert kernels in src/prefill/moe_fp4.cu (namespace tma) adapt ninfer's NVFP4 h2048_i512_e256_k8 expert
+kernel (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh, h2048_tma.cu): the producer warp and mbarrier
+full/empty stages with the weights by TMA, the persistent task walk, the gate/up and down tile shapes and the down
+product's staged per-warp stores. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 DFlash 2 drafter's head candidates (src/kernels/cuda/head_topk.cu) port ninfer's fused linear top-k
+(src/ops/linear/topk/fp8/kernel/mma.cuh, merge.cu): 64-row producer blocks scoring tiles of columns on BF16 tensor cores
+and keeping each column's best 16 as score/id keys, merged in rounds of 32, here over the int8 head rows. Its Q8
+projections (src/kernels/cuda/q8_mma.cu) port ninfer's Q8G32 x BF16 GEMM (src/ops/linear/kernels/q8/q8_a16_mma.cuh,
+q8_schedule.cuh) with its RTX 5090 tile tables, and the converter rounds the drafter as ninfer's Qwen4 recipe does
+(tools/convert/official_recipes.py). Licensed under the Apache License, Version 2.0, reproduced above.
+
+The GDN prompt recurrence in src/kernels/cuda/gdn_prompt.cu (gdn_chunk_kernel, pick_stripe) adapts ninfer's
+src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh (the producer warp and mbarrier
+ring, the warp-local state with movmatrix transposes) and recurrence/rtx5090/plan.cpp (the stripe-width cost model),
+and its per key head prepare follows recurrence/rtx5090/chunk_prepare.cuh. Licensed under the Apache License,
+Version 2.0, reproduced above.
+
+The pipelined decode-window expert kernels in src/kernels/cuda/expert_tma.cuh follow ninfer's NVFP4 TMA expert kernel
+(src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh): persistent blocks walking the call's tiles, a producer
+warp filling K-256 stages on mbarrier full/empty pairs and running ahead into the next tile while the consumer warps
+finish the last. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 prompt path's hyper-connection passes (hc_read_kernel and gr_up_mix_q_kernel in
+src/models/qwen4exp/prefill/kernels_body.inc) follow ninfer's fused prefill mix (src/ops/gated_residual/mix/fp8/rtx5090/
+fused_prefill.cuh, shapes/fused_h2048.cu): the BF16 four-stream residual, one block per token that combines, norms,
+takes the four injection dots and encodes the down product's 8-bit rows, and the up product with the stream mix in its
+epilogue. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The batch rounds' draft cost model (DraftCost in src/program/serve/batch_plan.hpp) adapts ninfer's speculative cost
+model (src/models/common/speculative/cost_model.cpp, controller.cpp): a round's cost from its rows and the experts they
+route to, fitted non-negative on relative error, and draft rows kept while they raise the expected tokens a ms.
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 verify and batch QSA attention over INT8 pools (verify_attn in
+src/models/qwen4exp/kernels/qsa_dec_attn_body.inc) is adapted from ninfer's sparse_gqa compact kernel
+(src/ops/softmax_attention/qsa/sparse_gqa/compact.cuh, cache.cuh, kernel.cuh): the query heads as the MMA's
+columns, K . Q^T and V^T . P in fp16, the probabilities' fragment exchange, the INT8-to-fp16 expansion, and a
+whole-prefix packet of one sequence's queries sharing the staged tile. Licensed under the Apache License, Version 2.0,
+reproduced above.
+
 ================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
