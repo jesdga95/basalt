@@ -34,47 +34,23 @@ Grouped normalization and RMS matching use epsilon 1e-6 independently for each o
 
 ## Validation
 
-CUDA parity checks cover 2048-wide, four-stream rows and the older 2560-wide geometry against FP64 CPU references.
-The largest observed loop error across these tests was 2.75e-5 absolute and 6.49e-5 relative.
-Decode row bits were invariant across row positions in windows of 1..8.
+The schedule, the checkpoint reader and the row kernels are shared (`src/model/loop`); a model supplies only its
+targets, core bounds and state slots. Their tests run in `ctest`:
 
-RTX 5090 at a 400 W power limit, adapter microbenchmark:
-entry/mixer 25.06/21.95 microseconds for one row and 55.36/42.27 microseconds for eight rows.
-These are kernel measurements, not cold engine throughput or time-to-answer.
+- `loop_schedule_test` and `loop_checkpoint_test` (CPU): visits, extra state slots and gate and LoRA folds per pass;
+  a synthetic checkpoint read in F32, BF16, F16 and as a directory bundle, and malformed ones refused.
+- `loop_kernels_parity` (GPU): every row kernel against an FP64 reference; the warp and tile gemm shapes are bit
+  identical, so a row's result does not depend on how many rows run with it, up to 70000 rows in one launch.
 
-Real-pack serving checks at 2048 context, INT8 KV and 64-token prompt chunks cover one/two/three passes.
-One pass matches the original binary's greedy tokens on arithmetic and code prompts. Parking another conversation
-and restoring the first preserves those tokens at every pass count. Three-pass speculation on/off also matches,
-including a rejected draft followed by rollback. These are smoke checks, not quality-suite results.
+`tools/greedy_identity.py` on the real pack (conv, struct and prose fixtures, 512 tokens each, default drafting):
 
-RTX 5090, 400 W, cold `basalt-bench -t conv --seed 123`, speculation off, 2048 context, 5500 GPU expert slots,
-resident RAM experts and adaptation off:
+- the build without an adapter, and the adapter at one pass, against the build before the adapter: all tokens identical;
+- three passes with `--spec 0` against `--spec 8`: all tokens identical;
+- three passes against no adapter: they differ, so the passes reach the output.
 
-| Path | ms/decode window | windows/s |
-| --- | ---: | ---: |
-| Original, ABBA arms A/A | 3.885 / 3.867 | 257.4 / 258.6 |
-| One pass, ABBA arms B/B | 3.873 / 3.884 | 258.2 / 257.5 |
-| Two passes | 5.663 | 176.6 |
-| Three passes | 7.611 | 131.4 |
-
-Each run generates 1200 tokens. The one-pass difference is within the observed run spread.
-Two/three-pass numbers are single runs, not paired performance claims. The structural fixture also completes
-7230 generated tokens at three passes and 9216 context. Fixture speeds exceed the short smoke prompts because
-routing and request length differ; they are not expected interactive throughput.
-
-`tools/greedy_identity.py` against the previous build, expert tier pinned (5500 slots, resident RAM experts):
-without an adapter and with the adapter at one pass, all 900 greedy tokens of the conv, struct and prose fixtures
-are identical.
-
-A 16261-token prompt reads through the batched prompt path at 14751/10494/8297 tokens/s for one/two/three passes
-(RTX 5090, 400 W, 5500 GPU expert slots, the second of two runs in each engine). The ratios 0.71 and 0.56 follow the
-40/56/72 layer visits.
-
-A 10415-token conversation written to the disk conversation cache at three passes is not offered to a two-pass
-engine on the same directory; a later three-pass engine restores it and answers with the same tokens.
-
-Author-reported quality gains are not independently established for this NVFP4 pack.
-Full-length 512K inference and parity against a BF16 looped reference require separate validation.
+These are identity and smoke checks. Speed, memory at long context and the author-reported quality gains are not
+established here for this NVFP4 pack; full-length inference and parity against a BF16 looped reference need
+separate validation.
 
 ## State and memory
 
