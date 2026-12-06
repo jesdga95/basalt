@@ -264,7 +264,7 @@ int64_t find_route(const char* name, int64_t lo, int64_t hi, int64_t step, int64
 // route: persistent CTAs of many tiles with one or two stages a tile (the copy at stage 0 behind a barrier) and with
 // three or four (the copy at the third stage), partial token and row tiles, the few-token tiles, 128 x 128 tiles, the
 // workspace's K split and stream-K (their token counts found for this card), and outputs the 16-byte stores do not fit
-// (a row stride or a first row off 16 bytes), which keep the pair stores.
+// (a row stride or a first row off 16 bytes), which keep the pair stores, and which a K split's finishing pass stores.
 int cpu_parity_all() {
     std::mt19937 rng(23);
     int bad = 0;
@@ -296,6 +296,9 @@ int cpu_parity_all() {
         {"a row stride of 16-byte FP32 runs", 1000, 512, {256, 128}, false, {nullptr, 2, 0}, 4},
         {"a first row 8 bytes off 16", 1000, 512, {256, 128}, false, {nullptr, 0, 0}, 0, 8},
         {"a first row 8 bytes off 16, many tiles", 40000, 512, {512, 128}, false, {"persistent", 0, 0}, 0, 8},
+        {"a row stride of 8-byte runs, K split", 1000, 512, {256, 128}, true, {"split"}, 2},
+        {"a row stride of 16-byte FP32 runs, K split", 1000, 512, {256, 128}, true, {"split"}, 4},
+        {"a first row 8 bytes off 16, K split", 1000, 512, {256, 128}, true, {"split"}, 0, 8},
     };
     const struct {
         const char* route;
