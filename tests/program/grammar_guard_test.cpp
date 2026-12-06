@@ -1138,6 +1138,114 @@ int run_grammar_guard_test() {
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }
+    {   // Streaming DeepSeek-V4.1 Guard test: mixed string-or-object union + close-tag masking inside JSON strings
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        const std::string dsml = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+        ToolForm ds;
+        ds.call_open = "<" + dsml + " calls>\n";
+        ds.call_close = "\n</" + dsml + " calls>";
+        ds.fn_open = "<" + dsml + " invoke name=\"";
+        ds.fn_mid = "\">\n";
+        ds.fn_close = "</" + dsml + " invoke>";
+        ds.param_open = "<" + dsml + " parameter name=\"";
+        ds.param_mid_text = "\" string=\"true\">";
+        ds.param_mid_value = "\" string=\"false\">";
+        ds.param_close = "</" + dsml + " parameter>\n";
+        ds.text_end = "</" + dsml + " parameter>";
+        ds.calls_share_block = true;
+        ds.trigger = "<" + dsml + " calls>";
+        set_tool_form(ds);
+        set_reply_form(ReplyForm());
+
+        // Vocab with single-char ASCII (0..94), "\n" (95), fullwidth bar "｜" (96),
+        // whole closing tag "</｜DSML｜ parameter>" (97), whole open-block tag "<｜DSML｜ calls>" (98), and EOS (99).
+        std::vector<std::string> toks;
+        for (int ch = 32; ch <= 126; ++ch) toks.push_back(std::string(1, (char) ch));
+        toks.push_back("\n");                    // 95
+        toks.push_back("\xef\xbd\x9c");          // 96: U+FF5C '｜'
+        toks.push_back(ds.text_end);             // 97: "</｜DSML｜ parameter>"
+        toks.push_back(ds.trigger);              // 98: "<｜DSML｜ calls>"
+        toks.push_back("");                      // 99: EOS
+        PackVocab dspv;
+        dspv.vocab = std::make_shared<const Vocab>(toks, std::vector<int32_t>{99});
+
+        auto encode_ds = [&](const std::string& s) {
+            std::vector<int32_t> ids;
+            for (size_t i = 0; i < s.size();) {
+                if (s.compare(i, 3, "\xef\xbd\x9c") == 0) {
+                    ids.push_back(96);
+                    i += 3;
+                } else if (s[i] == '\n') {
+                    ids.push_back(95);
+                    ++i;
+                } else {
+                    ids.push_back((int32_t) ((unsigned char) s[i] - 32));
+                    ++i;
+                }
+            }
+            return ids;
+        };
+        auto stream_scan = [&](Guard& g, const std::string& s) {
+            const std::vector<int32_t> ids = encode_ds(s);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (g.scan(&ids[i], 1, 0) != -1) return (int) i;
+            }
+            return -1;
+        };
+
+        const std::string req = R"({"kind":"tools","tools":[{"name":"SendMessage","parameters":{"type":"object",)"
+                                R"("properties":{"to":{"type":"string"},"message":{"anyOf":[{"type":"string"},)"
+                                R"({"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"],)"
+                                R"("additionalProperties":false}]}},"required":["to","message"],"additionalProperties":false}}]})";
+
+        // 1) Streaming plain-text message through string="true" succeeds end-to-end.
+        {
+            Guard g(dspv);
+            CHECK(g.begin(req, nullptr, 0, err));
+            const std::string call = ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid +
+                                     ds.param_open + "to" + ds.param_mid_text + "alice" + ds.param_close +
+                                     ds.param_open + "message" + ds.param_mid_text + "hello" + ds.param_close +
+                                     ds.fn_close + ds.call_close;
+            CHECK(stream_scan(g, call) == -1);
+            const int32_t eos = 99;
+            CHECK(g.scan(&eos, 1, 0) == -1);
+        }
+
+        // 2) Inside a string="false" JSON object string, both the whole close-tag token (97) and completing '>'
+        //    after "</｜DSML｜ parameter" are refused by scan() and masked to -inf by redraw().
+        {
+            Guard g(dspv);
+            CHECK(g.begin(req, nullptr, 0, err));
+            const std::string prefix = ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid +
+                                       ds.param_open + "to" + ds.param_mid_text + "alice" + ds.param_close +
+                                       ds.param_open + "message" + ds.param_mid_value + R"({"reason":"hi )";
+            CHECK(stream_scan(g, prefix) == -1);
+            // Whole closing-tag token 97 must be refused and masked out
+            const int32_t whole_tag = 97;
+            CHECK(g.scan(&whole_tag, 1, 0) == 0);
+            Draws d1{{'o' - 32}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d1.draw(), d1.read(), tok) == Redraw::drawn && tok == 'o' - 32);
+            CHECK(std::isinf(d1.masks[0][97]) && d1.masks[0]['"' - 32] == 0.0f && d1.masks[0]['o' - 32] == 0.0f);
+            // Streaming partial tag "</｜DSML｜ parameter" is still allowed, then completing '>' is refused and masked out
+            const std::string near_tag = "</" + dsml + " parameter";
+            CHECK(stream_scan(g, near_tag) == -1);
+            const int32_t gt = '>' - 32;
+            CHECK(g.scan(&gt, 1, 0) == 0);
+            Draws d2{{'"' - 32}, {}, {}};
+            CHECK(g.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == '"' - 32);
+            CHECK(std::isinf(d2.masks[0]['>' - 32]) && d2.masks[0]['"' - 32] == 0.0f && d2.masks[0]['a' - 32] == 0.0f);
+            // Finish valid JSON object and close the call cleanly
+            const std::string tail = "}" + ds.param_close + ds.fn_close + ds.call_close;
+            CHECK(stream_scan(g, tail) == -1);
+            const int32_t eos = 99;
+            CHECK(g.scan(&eos, 1, 0) == -1);
+        }
+
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }

@@ -4,6 +4,7 @@
 #include "staging.hpp"
 #include "peer.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -37,17 +38,36 @@ struct Prefill::Impl {
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
-    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *inj = nullptr;
     float* grs = nullptr;                    // the hyper-connection read's row scales (T x 4)
-    uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    // R's rows in BF16 inside a chunk (the first half of R's FP32 allocation; FP32 between chunks: r_widen/r_narrow)
+    uint16_t* Rb = nullptr;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
-    float* bo = nullptr;
+    // mixed holds the FFN half's rows: the int8 hc path writes only their 16-bit images there (the FP4 experts quantize
+    // mixed_h), and a reader of the FP32 rows widens mixed_h first (mixed32())
+    bool mixed32_ok = true;
+    // the MoE half's combine, left to the next hc read (hc_read's cb) instead of written to bo; comb.Dm null: none
+    HcCombine comb;
+    float* mixed32(int64_t T, void* stream);
+    // the BF16 hyper-connection matrices' rows (a pack without int8 or FP8 ones): the normed rows' BF16 image, the
+    // bottleneck's, the gated rows
+    uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    float* gated = nullptr;
+    float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
+    uint16_t* yn = nullptr;   // the GDN norm's BF16 rows for a native out projection
+    uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
     // GDN
-    float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
-    uint16_t* y_h = nullptr;
+    uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
+    float *ab = nullptr, *gate = nullptr, *beta = nullptr;
+    void* gdn_work = nullptr;   // the recurrence's packets (gdn_work_bytes)
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
+    /// The QSA layer's BF16 rows (the default int8/FP16 KV without rotation, qsa_bf16): K, V, q_full and q, in place of
+    /// the FP32 ones above, which stay null then.  `attn` is then only the union and selection scratch (attn_bytes).
+    uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
+    bool qsa_bf16 = false;
+    uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
@@ -59,13 +79,15 @@ struct Prefill::Impl {
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
     // MoE
-    float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr, *sgate = nullptr, *sup = nullptr,
-          *shared = nullptr, *sg = nullptr;
+    float *logits = nullptr, *w = nullptr, *GU = nullptr, *Dm = nullptr,
+          *sg = nullptr;
+    uint16_t *shared = nullptr, *sgate = nullptr, *sup = nullptr;   // BF16 rows
     int32_t *ids = nullptr, *slot_dev = nullptr, *src_dev = nullptr;
-    uint16_t *Xs = nullptr, *Hh = nullptr, *sh_h = nullptr;
+    uint16_t *Xs = nullptr, *Hh = nullptr;
     // MMQ: the activations quantized per layer, H in FP32 and its group's quantized rows, the identity
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;
+    void* act_i8 = nullptr;                  // the int8 image of a product's activations
     float* H = nullptr;
     int32_t *ids_identity = nullptr, *bounds_dev = nullptr;
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
@@ -123,6 +145,7 @@ struct Prefill::Impl {
     float* ple_emb = nullptr;
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
+    cudaEvent_t ple_go = nullptr;            // the compute stream's point the side upload of the rows starts after
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
     float* ple_norm = nullptr;

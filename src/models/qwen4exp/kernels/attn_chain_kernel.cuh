@@ -16,8 +16,8 @@ constexpr int NJ = MID_N / 256;   // uint4 of bf16 per lane in an alpha/beta row
 constexpr int CT = 512, XT = kMidChainMaxT, RXT = 4, SMEM_MAX = 101376;
 static_assert(XT <= 2 * RXT, "the recurrence stages at most two halves");
 // ---- pair
-// the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23 (sb_bytes: a
-// 256-value super-block's bytes; Q8_0 is eight 34-byte blocks)
+// the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23, the int8-row form
+// kNativeI8Row (sb_bytes: a 256-value super-block's bytes; Q8_0 is eight 34-byte blocks, the int8-row form 256 codes)
 constexpr int R_HV = MID_HV, R_HK = 16;
 constexpr int P_NIN = MID_N, P_NQ = 2 * R_HK * S + R_HV * S, P_NZ = R_HV * S, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
 constexpr int P_SLOTS = 4, OFF_PRED = 87040;   // the ring: up to 4 slots of the layer's larger tile below OFF_PRED
@@ -123,6 +123,9 @@ constexpr int OFF_REC = (OFF_PERM - (int) sizeof(RecS)) & ~127;
 static_assert(OFF_REC >= 16 * (O_NIN / 256) * 210, "rec above the largest out tile (Q6_K)");
 static_assert(OFF_REC >= 16 * one_row_stride(O_Q8_SMEM_CH * 2 * 272), "rec above the Q8_0 out tile");
 static_assert(make_geo(14, 14, 14, 8).ox <= OFF_PERM && make_geo(8, 8, 8, 8).ox <= OFF_PERM, "8-column red below the tail");
+// the int8-row form's out tile whole in smem below rec (the 2048-wide build; a wider one runs the unfused kernels)
+constexpr bool I8ROW_FITS = OFF_REC >= 16 * one_row_stride((O_NIN / 256) * 256) &&
+                            make_geo(kNativeI8Row, kNativeI8Row, kNativeI8Row, 8).ox <= OFF_PERM;
 
 extern __shared__ __align__(128) char sm_dyn[];
 // weight copies: L2 evict-first policy (read once per layer; keeps the kernel's code and the activations in L2)

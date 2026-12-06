@@ -2,7 +2,8 @@
 // for bit on every output, between the first hc read and the second one with the router (so the whole chain, under
 // programmatic dependent launch, is compared), with real geometry, random inputs and every projection-type triple of the
 // packs, the recurrence's q8_1 output aliasing the read's rows as the engine has it and apart; a token's outputs must not
-// depend on the window width (a T-row launch against its T'-row prefix); the projections against a double-precision CPU
+// depend on the window width (a T-row launch against its T'-row prefix); a one-row launch in place leaves the state and
+// conv history the commit of its row would (gdn_commit_layers); the projections against a double-precision CPU
 // reference (Q6_K and Q8_0); then the time per layer with the weights hot in L2 and cold (distinct weights over more layers than
 // L2 holds), next to the three kernels, in a graph with PDL.  The replaced kernels are checked against CPU references by
 // dense_tc_parity and dec_gdn_parity.
@@ -500,9 +501,12 @@ int main(int argc, char** argv) {
         return a;
     };
     int grid = 0;   // the mid chain's grid (0: the device's)
+    bool in_place = false;   // a one-row launch writes the state and conv history after its row
     auto mid_args = [&](const Layer& w, int T, bool alias) {
         K::MidChainArgs a;
         a.ctas = grid;
+        a.in_place = in_place;
+        a.rec_flags = std::getenv("MCP_RECFLAGS") != nullptr;
         a.T = T; a.xq = b.xq1; a.wq = w.wq; a.wz = w.wz; a.wo = w.wo; a.type_q = w.tq; a.type_z = w.tz; a.type_o = w.to;
         a.rec = w.rec; a.rec.yq = alias ? b.xq1 : b.yq; a.bo = b.bo2;
         a.out = K::mid_chain_out_exact(w.to, w.wo);
@@ -688,6 +692,48 @@ int main(int argc, char** argv) {
             if (tot) { std::printf("  differing bytes by output:"); for (size_t k = 0; k < ref_names_n(outs.size()); ++k) std::printf(" %s %zu", k < outs.size() ? outs[k].name : "yq", perk[k]); std::printf("\n"); }
             bad += (int) (tot + prefix);
         }
+    }
+
+    // a one-row launch in place: its outputs, and the state and conv history after its row against the commit of that
+    // row (gdn_commit_layers over the rows today's kernels stored), bitwise, on the device's grid and smaller ones
+    {
+        const size_t sn = (size_t) S * HV * S + (size_t) C * 3;
+        int32_t* d_one = upload(std::vector<int32_t>{1});
+        // the reference is today's kernels on the device's grid; a smaller grid, or a device with fewer SMs than the full-size
+        // grid's, takes the mid chain on the device's grid (a tile's bits do not depend on its CTA)
+        const bool big = sms >= 160;
+        for (const int gr : {0, 84, 36, 16}) for (const size_t l : {(size_t) 0, layers.size() - 2, layers.size() - 1}) {
+            const Layer& w = layers[l];
+            grid = gr;
+            if (!K::mid_chain_supported(mid_args(w, 1, true))) continue;
+            float* st = const_cast<float*>(w.rec.state);
+            std::vector<float> st0(sn);
+            CK(cudaMemcpy(st0.data(), st, sn * 4, cudaMemcpyDeviceToHost));
+            reset(); grid = 0; run(w, 1, true, gr != 0 || !big, s); grid = gr;
+            K::GdnCommitLayers ca;
+            ca.state = st; ca.h = b.hh; ca.qkv = b.qkv; ca.gate = b.gate; ca.beta = b.beta;
+            ca.state_stride = sn; ca.h_stride = (size_t) TM * C; ca.gb_stride = (size_t) TM * HV;
+            ca.C = C; ca.h_k = HK; ca.h_v = HV; ca.n_layers = 1; ca.n_keep = d_one;
+            K::gdn_commit_layers(ca, s);
+            CK(cudaStreamSynchronize(s));
+            const auto ref = snap(1, true);
+            std::vector<float> want(sn), got(sn);
+            CK(cudaMemcpy(want.data(), st, sn * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(st, st0.data(), sn * 4, cudaMemcpyHostToDevice));
+            in_place = true;
+            reset(); run(w, 1, true, true, s); CK(cudaStreamSynchronize(s));
+            in_place = false;
+            const auto g = snap(1, true);
+            CK(cudaMemcpy(got.data(), st, sn * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(st, st0.data(), sn * 4, cudaMemcpyHostToDevice));
+            size_t dst = 0, dout = 0;
+            for (size_t i = 0; i < sn; ++i) dst += std::memcmp(&want[i], &got[i], 4) != 0;
+            for (size_t k = 0; k < ref.size(); ++k) for (size_t j = 0; j < ref[k].size(); ++j) dout += ref[k][j] != g[k][j];
+            std::printf("grid %3d types %2d/%2d/%2d in place, one row: %zu differing state/history floats vs the commit, %zu differing output bytes\n",
+                        gr, w.tq, w.tz, w.to, dst, dout);
+            bad += (int) (dst + dout);
+        }
+        cudaFree(d_one);
     }
 
     grid = 0;

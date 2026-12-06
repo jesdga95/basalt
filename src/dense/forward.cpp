@@ -391,10 +391,9 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            kernels::moe::expert_rows(x, n, H, ms.xh, s);
             kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-            kernels::moe::gate_up_tile(ex, tp, ms.xh, ms.h16, s);
+            kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
@@ -627,14 +626,13 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
             prefill::fp4_dense::product_bf16(L.z.w, L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
         }
         kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
-        kernels::gdn_conv(hist, bf(b.qkv), L.conv, bf(b.hc), T, s, HV);
         if (f8) {
-            kernels::gdn_recurrence_bf16(state, bf(b.hc), b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
+            kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
                                          (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
             chunk_residual_f8(m, L.out, T, s);
             return;
         }
-        kernels::gdn_recurrence_bf16(state, bf(b.hc), b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
+        kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
                                      nullptr, nullptr, bf(b.yn), b.hmax, HV);
         chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
         return;
@@ -647,8 +645,7 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
         gemm(m, L.z, b.z, T, s);
     }
     kernels::gdn_gating_proj(b.xn, L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
-    kernels::gdn_conv(hist, b.qkv, L.conv, b.hc, T, s, HV);
-    kernels::gdn_recurrence(state, b.hc, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
+    kernels::gdn_recurrence(state, hist, b.qkv, L.conv, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
     chunk_residual(m, L.out, b.yn, VD, T, s);
 }
 

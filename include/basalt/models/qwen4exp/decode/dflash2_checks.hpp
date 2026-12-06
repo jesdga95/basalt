@@ -3,15 +3,14 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
-#include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cstdint>
 #include <initializer_list>
 
 namespace basalt::core {
 
-/// A tensor entry of meta.dflash2.tensors holding `bytes` of BF16: its offset when offset and bytes are non-negative
-/// integers, bytes matches, the offset is even and the span ends inside the section (no wrap).
+/// A tensor entry of meta.dflash2.tensors holding `bytes`: its offset when offset and bytes are non-negative integers,
+/// bytes matches, the offset is even and the span ends inside the section (no wrap).
 inline bool dflash2_span(const Json* t, uint64_t bytes, uint64_t section_bytes, uint64_t& off) {
     const Json* o = t ? t->get("offset") : nullptr;
     const Json* b = t ? t->get("bytes") : nullptr;
@@ -21,12 +20,6 @@ inline bool dflash2_span(const Json* t, uint64_t bytes, uint64_t section_bytes, 
         return false;
     off = o->u64();
     return true;
-}
-
-/// Whether a rows x K projection can be rounded for the window gemm: K a multiple of the format's chunk `chunk` (itself
-/// a multiple of Q8_0's 32), and for NVFP4 rows in whole 128-row tiles.
-inline bool dflash2_roundable(int64_t rows, int64_t K, int chunk, bool nvfp4) {
-    return rows > 0 && K > 0 && chunk > 0 && K % chunk == 0 && (!nvfp4 || kernels::nvfp4p::fits(rows, K));
 }
 
 /// Whether a target layer index from the pack is a non-negative integer whose next layer is in a model of `n_layers`,
@@ -55,9 +48,9 @@ inline bool dflash2_shapes_bounded(int64_t n_embd, int64_t n_head, int64_t n_kv,
            window <= m && n_embd <= m && n_targets <= kDflash2MaxK / n_embd;
 }
 
-/// Whether the drafter's projections, in BF16 as the pack stores them, fit in its section of `section_bytes`: every
-/// dimension positive and the bytes of the layers' q, k, v, o, gate, up, down and both convolutions plus fc no more than
-/// the section holds.  That bounds each shape the planner and the window gemm size before any tensor is read.
+/// Whether the drafter's projections fit in its section of `section_bytes` at the narrowest type a pack stores them in
+/// (NVFP4 planes, 36 bytes per 64 values): every dimension positive and those bytes of the layers' q, k, v, o, gate, up,
+/// down and both convolutions plus fc no more than the section holds.  That bounds each shape the planner and the window gemm size before any tensor is read.
 inline bool dflash2_shapes_fit(int64_t n_embd, int64_t layers, int64_t n_head, int64_t n_kv, int64_t head_dim, int64_t ff,
                                int64_t conv_group, int64_t n_targets, uint64_t section_bytes) {
     for (int64_t v : {n_embd, layers, n_head, n_kv, head_dim, ff, conv_group, n_targets})
@@ -69,8 +62,8 @@ inline bool dflash2_shapes_fit(int64_t n_embd, int64_t layers, int64_t n_head, i
                    kv = mul((uint64_t) n_kv, (uint64_t) head_dim), conv = 4 * (N / (uint64_t) conv_group);
     // rows of one layer's projections, each of K = n_embd but o's (K = aq) and down's (K = ff): as rows x n_embd, the same
     uint64_t rows = add(add(mul(aq, 2), mul(kv, 2)), add(mul((uint64_t) ff, 3), mul(conv, 2)));
-    const uint64_t bytes = add(mul(mul(mul(rows, N), 2), (uint64_t) layers), mul(mul(mul(N, N), (uint64_t) n_targets), 2));
-    return bytes <= section_bytes;
+    const uint64_t values = add(mul(mul(rows, N), (uint64_t) layers), mul(mul(N, N), (uint64_t) n_targets));
+    return values <= UINT64_MAX / 9 && values * 9 / 16 <= section_bytes;
 }
 
 }  // namespace basalt::core

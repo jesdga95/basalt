@@ -1,6 +1,5 @@
-// tests/models/qwen4exp/dflash2_vocab_test.cpp - the DFlash 2 head's draft vocabulary: the head mode the planner and
-// bind take for missing, malformed and valid lists (bind never screens where the planner reserved no screen), the lists
-// bind refuses, and the context rows' uploads (a prompt noted while a copy is pending, the ring wrapping, a failed
+// tests/models/qwen4exp/dflash2_vocab_test.cpp - the DFlash 2 head's draft vocabulary: the head mode for missing,
+// malformed and valid lists, the lists bind refuses, and the context rows' uploads (a prompt noted while a copy is pending, the ring wrapping, a failed
 // submission) - host only, the device copies played back in order.
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 
@@ -34,18 +33,16 @@ static std::string fixture(const std::string& name, const std::vector<int32_t>& 
     return fixture(name, ids.data(), ids.size() * 4);
 }
 
-// The planner's mode (the head's type unknown: q80 true) and bind's outcome for a list: Listed with the base read,
-// Listed refused (load fails), or the mode bind takes without reading.
+// bind's outcome for a list: Listed with the base read, Listed refused (load fails), or Whole.
 struct Outcome {
-    Dflash2Head plan, bind;
+    Dflash2Head bind;
     bool refused = false;
     int64_t n_base = 0;
 };
-static Outcome resolve(const FileRange& list, bool q80, bool rows, bool screen, int64_t n_vocab, int top_k) {
+static Outcome resolve(const FileRange& list, int64_t n_vocab, int top_k) {
     const uint64_t bytes = list.empty() ? 0 : list.size();
     Outcome o;
-    o.plan = dflash2_head_mode(bytes, true, rows, screen);
-    o.bind = dflash2_head_mode(bytes, q80, rows, screen);
+    o.bind = dflash2_head_mode(bytes);
     if (o.bind == Dflash2Head::Listed) {
         std::vector<int32_t> base;
         std::string err;
@@ -55,9 +52,6 @@ static Outcome resolve(const FileRange& list, bool q80, bool rows, bool screen, 
     return o;
 }
 
-// Bind takes the screen only where the planner reserved it.
-static bool budgeted(const Outcome& o) { return o.bind != Dflash2Head::Screen || o.plan == Dflash2Head::Screen; }
-
 static void lists() {
     const int64_t nv = 5000;
     const int top = 16;
@@ -65,23 +59,15 @@ static void lists() {
     for (int32_t i = 0; i < 3000; ++i) valid.push_back(i + i / 3);
     for (int32_t i = 1; i < 500; i += 2) valid.push_back(i * 3 + 2);
     const FileRange ok_list(fixture("valid", valid));
-    Outcome o = resolve(ok_list, true, true, true, nv, top);
-    check(o.plan == Dflash2Head::Listed && o.bind == Dflash2Head::Listed && !o.refused && o.n_base == 3000,
-          "a valid list: listed in the plan and at bind, its base tier read up to the first descent");
+    Outcome o = resolve(ok_list, nv, top);
+    check(o.bind == Dflash2Head::Listed && !o.refused && o.n_base == 3000,
+          "a valid list: listed, its base tier read up to the first descent");
+    o = resolve(FileRange(), nv, top);
+    check(o.bind == Dflash2Head::Whole, "no list: every row");
+    o = resolve(FileRange(fixture("empty", nullptr, 0)), nv, top);
+    check(o.bind == Dflash2Head::Whole, "an empty list: every row");
 
-    o = resolve(FileRange(), true, true, true, nv, top);
-    check(o.plan == Dflash2Head::Screen && o.bind == Dflash2Head::Screen, "no list: the screen, planned and bound");
-    o = resolve(FileRange("dflash2_vocab_test_absent.bin"), true, true, true, nv, top);
-    check(o.plan == Dflash2Head::Screen && o.bind == Dflash2Head::Screen, "a list file that cannot be read: the screen in both");
-    o = resolve(FileRange(fixture("empty", nullptr, 0)), true, true, true, nv, top);
-    check(o.plan == Dflash2Head::Screen && o.bind == Dflash2Head::Screen, "an empty list: the screen in both");
-    o = resolve(ok_list, true, false, true, nv, top);
-    check(o.plan == Dflash2Head::Screen && o.bind == Dflash2Head::Screen,
-          "no tensor cores (or a width the rows kernel does not take): the screen in both");
-    o = resolve(ok_list, false, true, true, nv, top);
-    check(o.bind == Dflash2Head::Whole && budgeted(o), "a head other than Q8_0: every row, inside the plan");
-
-    // malformed lists: planned as listed, refused at bind (the load fails), never a screen the plan did not hold
+    // malformed lists: listed, refused at bind (the load fails), never every row
     const uint8_t five[5] = {1, 0, 0, 0, 2}, six[6] = {1, 0, 0, 0, 2, 0};
     struct Bad { const char* what; FileRange list; };
     std::vector<int32_t> dup = valid, neg = valid, past = valid, longer(nv + 1), few = {3, 7, 9}, edge = valid;
@@ -101,23 +87,10 @@ static void lists() {
         {"a repeat across the tiers' boundary", FileRange(fixture("edge", edge))},
     };
     for (const Bad& b : bad) {
-        o = resolve(b.list, true, true, true, nv, top);
-        const std::string what = std::string(b.what) + ": planned listed, refused at bind";
-        check(o.plan == Dflash2Head::Listed && o.bind == Dflash2Head::Listed && o.refused && budgeted(o), what.c_str());
+        o = resolve(b.list, nv, top);
+        const std::string what = std::string(b.what) + ": listed, refused at bind";
+        check(o.bind == Dflash2Head::Listed && o.refused, what.c_str());
     }
-
-    // every combination: bind's screen is always the plan's
-    bool all = true;
-    const uint64_t sizes[] = {0, 5, 12000};
-    for (uint64_t b : sizes)
-        for (int m = 0; m < 8; ++m) {
-            Outcome x;
-            const bool rows = (m & 1) != 0, screen = (m & 2) != 0, q80 = (m & 4) != 0;
-            x.plan = dflash2_head_mode(b, true, rows, screen);
-            x.bind = dflash2_head_mode(b, q80, rows, screen);
-            all = all && budgeted(x);
-        }
-    check(all, "over every list size, head type and capability: bind screens only where the plan reserved the screen");
 }
 
 // The device's map of the context rows, written by played-back copies out of the staging.
