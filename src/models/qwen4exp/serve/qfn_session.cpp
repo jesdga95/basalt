@@ -178,7 +178,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
         const cudaStream_t st = rt.ver.stream();
-        // every drafting slot's block in one pass of the drafter
+        // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
         int32_t an[MR];
         int64_t ps[MR];
@@ -198,25 +198,21 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                 ++s.since_draft_;
             }
         }
-        const int pass = rt.dflash2.pass_slots();
-        for (int d0 = 0; d0 < nd; d0 += pass) {
-            const int dn = std::min(nd - d0, pass);
-            if (!rt.dflash2.draft_batch(sb + d0, an + d0, ps + d0, dn, st, err)) return {Status::Error, err};
+        if (nd > 0) {
+            if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err)) return {Status::Error, err};
             // --exp dflash2_batch_check: each slot drafted again alone; the drafts that differ from the batch's, logged
             static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
-            // the pass's last group leaves its drafts in the pinned buffer for draft_end to read (the first read waits for
-            // the GPU), so the host's per-slot work between the windows runs while the drafter does; an earlier group's
-            // buffer is overwritten by the next, so its drafts are read here
-            const bool lazy = d0 + dn >= nd && !check;
-            for (int ci = d0; ci < d0 + dn; ++ci) {
+            // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
+            // host's per-slot work between the windows runs while the drafter does
+            for (int ci = 0; ci < nd; ++ci) {
                 QfnSession& s = *ss[ord[ci]];
-                if (lazy) s.take_i_ = ci - d0;
-                else s.n_dr_ = rt.dflash2.take_batch(ci - d0, st, s.dr_, s.dp_, MR);
-                if (lazy) deferred = true;
+                if (check) s.n_dr_ = rt.dflash2.take_batch(ci, st, s.dr_, s.dp_, MR);
+                else s.take_i_ = ci;
             }
-            if (check && dn > 1) {
+            deferred = !check;
+            if (check && nd > 1) {
                 static int64_t seen = 0, differ = 0, slots = 0, slots_differ = 0;
-                for (int ci = d0; ci < d0 + dn; ++ci) {
+                for (int ci = 0; ci < nd; ++ci) {
                     QfnSession& s = *ss[ord[ci]];
                     int32_t ids[MR];
                     float conf[MR];
@@ -229,7 +225,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                     ++slots;
                     slots_differ += d > 0;
                 }
-                if (slots % 256 < (int64_t) dn)
+                if (slots % 256 < (int64_t) nd)
                     basalt::log::info("basalt batch", "dflash2 batch check: %lld of %lld drafts differ from the slot's own "
                                       "draft (%lld of %lld slots)", (long long) differ, (long long) seen,
                                       (long long) slots_differ, (long long) slots);

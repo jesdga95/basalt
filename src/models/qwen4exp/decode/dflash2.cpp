@@ -713,19 +713,38 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
 
 bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s,
                                  std::string& err) {
-    const int B = c_.block, D1 = B - 1, RB = B * count;
-    if (count < 1 || RB > rows_max_ || count > kernels::kWindowSegsMax || head_ == nullptr) {
-        err = "dflash2: a batch draft past the drafter's rows";
+    if (count < 1 || count > kBatchSlots || head_ == nullptr) {
+        err = "dflash2: a batch draft past the drafter's slots";
         return false;
     }
     for (int i = 0; i < count; ++i)
         if (sess[i] < 0 || (size_t) sess[i] >= rings_.size()) { err = "dflash2: a draft for a session the drafter does not hold"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
+    if (map_ != nullptr && !ctx_send(anchor, count, s, err)) return false;   // every pass's anchors in one upload
+    const int pass = pass_slots();
+    for (int i0 = 0; i0 < count; i0 += pass)
+        if (!draft_pass(sess + i0, anchor + i0, pos + i0, std::min(pass, count - i0), i0, s, err)) return false;
+    batch_synced_ = false;
+    ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    rounds += count;
+    return true;
+}
+
+// One pass of draft_batch: the blocks of slots out0 .. out0 + count - 1 of the call.  Each pass stages its tokens and
+// positions in its own part of the pinned metadata and lands its drafts in its own part of the pinned drafts, so no pass
+// waits for the one before it on the host.
+bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
+                                std::string& err) {
+    const int B = c_.block, D1 = B - 1, RB = B * count;
+    if (count < 1 || RB > rows_max_ || count > kernels::kWindowSegsMax || out0 + count > kBatchSlots) {
+        err = "dflash2: a batch draft past the drafter's rows";
+        return false;
+    }
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int groups = (int) (N / c_.conv_group);
     // the blocks' tokens (the anchor, then the mask token) and positions, one upload
-    int32_t* ht = h_meta_;
-    int32_t* hp = h_meta_ + RB;
+    int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
+    int32_t* hp = ht + RB;
     for (int i = 0; i < count; ++i)
         for (int t = 0; t < B; ++t) {
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
@@ -733,7 +752,6 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             p3[0] = p3[1] = p3[2] = (int32_t) (pos[i] + t);
         }
     cudaMemcpyAsync(tok_, ht, (size_t) RB * 4 * 4, cudaMemcpyHostToDevice, s);   // tokens, then positions (3 a row)
-    if (map_ != nullptr && !ctx_send(anchor, count, s, err)) return false;
     native_embed()->gather_dev(tok_, RB, x_, s);
     const int32_t* pos3 = tok_ + RB;
     kernels::WindowSegs segs;
@@ -840,12 +858,9 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
     kernels::candidate_path_slots(lp_ + (size_t) kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + (size_t) c_.rank,
                                   pred_, succ_, c_.rank, tok_, D1, ids_, conf_, count, (int64_t) B * kernels::kLogprobStride,
                                   (int64_t) B * c_.rank, B, D1, s);
-    cudaMemcpyAsync(h_ids_, ids_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(h_conf_, conf_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(h_ids_ + (size_t) out0 * D1, ids_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, conf_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: batch draft failed on the device"; return false; }
-    batch_synced_ = false;
-    ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    rounds += count;
     return true;
 }
 
