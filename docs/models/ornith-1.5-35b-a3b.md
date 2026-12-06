@@ -1,6 +1,6 @@
 # Ornith-1.5-35B-A3B
 
-A mixture-of-experts model by Ornith on the Qwen3.5/3.6 hybrid stack (`qwen35moe`). Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. Rounding and quality:
+A mixture-of-experts model by Ornith on the Qwen3.5/3.6 hybrid stack (`qwen35moe`). Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. The engine runs it as [Qwen3.6-35B-A3B](qwen36-35b-a3b.md), whose geometry it has; next to the other models: [models](index.md). Rounding and quality:
 [precision](../precision/qwen35moe.md).
 
 ## Pack
