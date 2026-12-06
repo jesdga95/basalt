@@ -350,6 +350,8 @@ void QfnSession::kv_room_take() { e_.room_take(); }
 
 int64_t QfnSession::kv_ceiling() { return e_.kv_ceiling(); }
 std::string QfnSession::take_vram_line() { return std::exchange(e_.vram_line_, std::string()); }
+bool QfnSession::regrow_pending() { return e_.regrow_pending(); }
+void QfnSession::regrow_idle() { e_.regrow_idle(); }
 
 size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 

@@ -83,6 +83,46 @@ bool QfnEngine::home_given_up(int64_t live, std::string& e, int64_t reach_from) 
     return true;
 }
 
+// the cache is backed less than it was opened with (the start's shortfall, an elastic KV's tail), no VRAM is lent out
+// and the engine is not asleep (SLEEP gave the VRAM away until WAKE): the idle loop keeps looking for room
+bool QfnEngine::regrow_pending() {
+    return !regrow_failed && !asleep_ && !peer.valid() && arbiter.lending() && arbiter.lent_mib() == 0 && xcache.segmented() &&
+           xcache.mapped_bytes() < xcache.full_bytes();
+}
+
+// between requests: the VRAM another program gave up on its own (a model it unloaded) is mapped into the cache again,
+// into the room the arbiter counts (the free VRAM above the reserve), each new slot filled from the RAM copy.  The room
+// must last kRegrowSettle first: a function that unloads and loads again within that time finds its VRAM free
+// and the cache does not have to give it back.
+void QfnEngine::regrow_idle() {
+    constexpr auto kRegrowSettle = std::chrono::seconds(45);
+    if (!regrow_pending()) return;
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    if (arbiter.room((int64_t) free_b, vram_usage()) - pool_headroom() < (64ll << 20)) {
+        regrow_room_since = {};
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (regrow_room_since == std::chrono::steady_clock::time_point{}) regrow_room_since = now;
+    if (now - regrow_room_since < kRegrowSettle) return;
+    regrow_room_since = {};
+    std::string e;
+    apply_pending(true);                     // the adaptive tier's swaps in flight land first
+    if (!xq_drain()) e = "an adaptive swap failed";
+    const int64_t before = xcache.slots();
+    if (e.empty() && cache_regrow(e) && xcache.slots() > before) {
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        basalt::log::info("basalt serve", "the expert cache grew by %lld slots into the VRAM that freed: %lld of %lld slots "
+                          "backed, %.2f GiB free", (long long) (xcache.slots() - before), (long long) xcache.slots(),
+                          (long long) xcache.full_slots(), (double) free_b / 1073741824.0);
+    }
+    if (!e.empty()) {
+        regrow_failed = true;
+        basalt::log::warn("basalt serve", "the expert cache could not grow into the free VRAM: %s", e.c_str());
+    }
+}
+
 // the owner of the cache's backed size, before anything shrinks or grows it: the layout, the start's reserve and
 // slots, and whether VRAM may lend
 void QfnEngine::init_arbiter() {

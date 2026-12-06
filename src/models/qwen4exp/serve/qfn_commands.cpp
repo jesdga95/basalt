@@ -125,6 +125,7 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
                           down ? "gave VRAM back" : "is back",
                           std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
+    if (verr.empty()) asleep_ = down;   // until WAKE the idle regrow leaves the VRAM SLEEP gave away
     vram_line_ = reply;
     slots_now = gpu_slots();
     return verr.empty();

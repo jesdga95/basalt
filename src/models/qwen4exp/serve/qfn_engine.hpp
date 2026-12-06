@@ -459,6 +459,8 @@ private:
     int64_t cache_floor_slots();
     int64_t kv_ceiling();
     void kv_ceiling_note();
+    bool regrow_pending();
+    void regrow_idle();
     int64_t kv_growth_bytes();
     int64_t vram_usage();
     void init_arbiter();
@@ -568,6 +570,9 @@ private:
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     std::set<int> reading_{};          ///< the slots whose prompt read is open
+    bool regrow_failed{};   // the idle regrow failed once: it does not try again
+    bool asleep_{};         // SLEEP gave the cache's VRAM away: no idle regrow until WAKE
+    std::chrono::steady_clock::time_point regrow_room_since{};   // when the room above the reserve was first seen; unset while there is none
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     basalt::program::serve::VramArbiter arbiter{};   // the reserve in force and the targets of every shrink and grow of the cache
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
