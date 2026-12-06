@@ -139,6 +139,59 @@ std::vector<double> cpu_q8_0(const Case& c, const std::vector<uint8_t>& w, const
     return y;
 }
 
+// float64 reference for W8A8 I8ROW: per-token int8 quantization matching w8a8_quantize, exact int32 dot, double scale
+std::vector<double> cpu_i8row_w8a8(const Case& c, const std::vector<uint8_t>& w, const std::vector<float>& x,
+                                   int cols) {
+    std::vector<int8_t> qx((std::size_t) cols * c.n_in);
+    std::vector<float> sx(cols);
+    for (int j = 0; j < cols; ++j) {
+        const float* xr = &x[(std::size_t) j * c.n_in];
+        float amax = 0.0f;
+        for (int k = 0; k < c.n_in; ++k) amax = std::max(amax, std::fabs(xr[k]));
+        const float s = amax / 127.0f, inv = s > 0.0f ? 1.0f / s : 0.0f;
+        sx[j] = s;
+        for (int k = 0; k < c.n_in; ++k) {
+            const int q = (int) std::nearbyintf(xr[k] * inv);
+            qx[(std::size_t) j * c.n_in + k] = (int8_t) std::max(-127, std::min(127, q));
+        }
+    }
+    const uint8_t* sw_bytes = w.data() + (std::size_t) c.n_out * c.n_in;
+    std::vector<double> y((std::size_t) cols * c.n_out);
+    for (int r = 0; r < c.n_out; ++r) {
+        const uint8_t* wr = w.data() + (std::size_t) r * c.n_in;
+        float swr = 0.0f;
+        std::memcpy(&swr, sw_bytes + (std::size_t) r * 4, 4);
+        const double sr = (double) swr;
+        for (int j = 0; j < cols; ++j) {
+            const int8_t* qj = &qx[(std::size_t) j * c.n_in];
+            int64_t dot = 0;
+            for (int k = 0; k < c.n_in; ++k) dot += (int64_t) (int8_t) wr[k] * (int64_t) qj[k];
+            y[(std::size_t) j * c.n_out + r] = sr * (double) sx[j] * (double) dot;
+        }
+    }
+    return y;
+}
+
+bool check_i8row_w8a8(const Case& c, const std::vector<uint8_t>& w, const std::vector<float>& x, int cols,
+                      const float* got, const char* tag) {
+    const std::vector<double> ex = cpu_i8row_w8a8(c, w, x, cols);
+    double dd = 0, rr = 0, mx = 0, wd = 0;
+    long long nf = 0;
+    for (std::size_t i = 0; i < ex.size(); ++i) {
+        if (!std::isfinite(got[i])) { ++nf; continue; }
+        const double d = std::fabs((double) got[i] - ex[i]);
+        dd += d * d;
+        rr += ex[i] * ex[i];
+        mx = std::max(mx, std::fabs(ex[i]));
+        wd = std::max(wd, d);
+    }
+    const double rd = std::sqrt(dd / std::max(rr, 1e-300));
+    const bool ok = nf == 0 && rd < 1e-5 && wd < 1e-4 * std::max(mx, 1e-30);
+    std::printf("   %s %s w8a8 float64: max|d| %.3e  max|d|/max|ref| %.3e  rms %.3e  (%lld nonfinite)  %s\n", tag, c.name, wd,
+                wd / std::max(mx, 1e-30), rd, nf, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool parity(const Case& c, cudaStream_t s) {
     constexpr int TM = 40;
     std::mt19937 rng(777u + (unsigned) c.type * 31u + (unsigned) c.n_out);
@@ -167,12 +220,18 @@ bool parity(const Case& c, cudaStream_t s) {
     for (int j = 0; j < TM; ++j)
         basalt::kernels::native_mmvq(c.type, dw, (const uint8_t*) xq + j * qcol, yref + (std::size_t) j * c.n_out,
                                      c.n_in, c.n_out, 1, s);
+    // I8ROW dispatches T <= 8 to dense_sk (q8_1) and T > 8 to dense_w8a8 (per-token int8 plane, not bit-stable
+    // against dense_sk); quantize the int8 plane per T > 8 and verify each path's own bitwise invariance and accuracy.
+    const bool w8a8 = c.type == 1001 && basalt::kernels::dense_w8a8_supported(c.n_in, TM, c.n_out, 0, dw, nullptr, xq);
     cudaMemsetAsync(yt, 0xff, ybytes * (TM + 1), s);
-    for (int T = 1; T <= TM; ++T)
+    for (int T = 1; T <= TM; ++T) {
+        if (w8a8 && T > 8) basalt::kernels::w8a8_quantize(dx, xq, c.n_in, T, s);
         basalt::kernels::dense_tc(c.type, dw, xq, yt + (std::size_t) T * TM * c.n_out, c.n_in, c.n_out, T, s);
+    }
     // each column alone (into the unused row 0 of yt, a column at a time)
-    std::vector<float> one((std::size_t) TM * c.n_out);
-    for (int j = 0; j < TM; ++j) {
+    const int n_alone = w8a8 ? 8 : TM;
+    std::vector<float> one((std::size_t) n_alone * c.n_out);
+    for (int j = 0; j < n_alone; ++j) {
         basalt::kernels::dense_tc(c.type, dw, (const uint8_t*) xq + j * qcol, yt, c.n_in, c.n_out, 1, s);
         cudaMemcpyAsync(one.data() + (std::size_t) j * c.n_out, yt, (std::size_t) c.n_out * 4, cudaMemcpyDeviceToHost, s);
     }
@@ -181,19 +240,23 @@ bool parity(const Case& c, cudaStream_t s) {
     cudaMemcpy(ref.data(), yref, ybytes, cudaMemcpyDeviceToHost);
     cudaMemcpy(got.data(), yt, got.size() * 4, cudaMemcpyDeviceToHost);
     long long bits = 0, nonfinite = 0, alone = 0;
+    const float* g_sk = got.data() + (std::size_t) (w8a8 ? 8 : TM) * TM * c.n_out;
     const float* g8 = got.data() + (std::size_t) TM * TM * c.n_out;
-    for (std::size_t i = 0; i < one.size(); ++i) alone += std::memcmp(&one[i], &g8[i], 4) != 0;
+    for (std::size_t i = 0; i < one.size(); ++i) alone += std::memcmp(&one[i], &g_sk[i], 4) != 0;
     bits += alone;
-    for (int T = 1; T <= TM; ++T)
+    for (int T = 1; T <= TM; ++T) {
+        const float* base = (w8a8 && T <= 8) ? g_sk : g8;
         for (int j = 0; j < T; ++j)
             for (int r = 0; r < c.n_out; ++r) {
-                const float a = got[((std::size_t) T * TM + j) * c.n_out + r], b = g8[(std::size_t) j * c.n_out + r];
+                const float a = got[((std::size_t) T * TM + j) * c.n_out + r], b = base[(std::size_t) j * c.n_out + r];
                 if (std::memcmp(&a, &b, 4) != 0) ++bits;
                 if (!std::isfinite(a)) ++nonfinite;
             }
+    }
+    const std::size_t ref_n = (std::size_t) (w8a8 ? 8 : TM) * c.n_out;
     double maxd = 0, maxr = 0, sd = 0, sr = 0;
-    for (std::size_t i = 0; i < ref.size(); ++i) {
-        const double d = std::fabs((double) g8[i] - (double) ref[i]);
+    for (std::size_t i = 0; i < ref_n; ++i) {
+        const double d = std::fabs((double) g_sk[i] - (double) ref[i]);
         maxd = std::max(maxd, d);
         maxr = std::max(maxr, std::fabs((double) ref[i]));
         sd += d * d;
@@ -201,6 +264,7 @@ bool parity(const Case& c, cudaStream_t s) {
     }
     const double rms = std::sqrt(sd / std::max(sr, 1e-300));
     bool ok = bits == 0 && nonfinite == 0 && rms < 1e-3;
+    if (w8a8) ok = check_i8row_w8a8(c, w, x, TM, g8, "single") && ok;
     if (c.type == 8) {   // against float64, for every T's columns; native_mmvq's own error alongside
         std::vector<uint8_t> xh(qcol * TM);
         cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost);
@@ -259,35 +323,47 @@ bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
         basalt::kernels::native_mmvq(b.type, dwb, (const uint8_t*) xq + j * qcol, rb + (std::size_t) j * b.n_out, b.n_in,
                                      b.n_out, 1, s);
     }
-    for (int T = 1; T <= TM; ++T)
+    const bool w8a8 = a.type == 1001 && b.type == 1001 &&
+                      basalt::kernels::dense_w8a8_supported(a.n_in, TM, a.n_out, b.n_out, dwa, dwb, xq);
+    for (int T = 1; T <= TM; ++T) {
+        if (w8a8 && T > 8) basalt::kernels::w8a8_quantize(dx, xq, a.n_in, T, s);
         basalt::kernels::dense_tc_pair(a.type, dwa, ya + (std::size_t) T * TM * a.n_out, a.n_out, b.type, dwb,
                                        yb + (std::size_t) T * TM * b.n_out, b.n_out, xq, a.n_in, T, s);
+    }
     if (!ck(cudaStreamSynchronize(s), "pair run")) return false;
     bool ok = true;
     for (int m = 0; m < 2; ++m) {
         const Case& c = m == 0 ? a : b;
+        const std::vector<uint8_t>& wc = m == 0 ? wa : wb;
         float* dy = m == 0 ? ya : yb;
         float* dr = m == 0 ? ra : rb;
         std::vector<float> ref((std::size_t) TM * c.n_out), got((std::size_t) (TM + 1) * TM * c.n_out);
         cudaMemcpy(ref.data(), dr, ref.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
-        long long bits = 0;
+        long long bits = 0, nonfinite = 0;
+        const float* g_sk = got.data() + (std::size_t) (w8a8 ? 8 : TM) * TM * c.n_out;
         const float* g8 = got.data() + (std::size_t) TM * TM * c.n_out;
-        for (int T = 1; T <= TM; ++T)
+        for (int T = 1; T <= TM; ++T) {
+            const float* base = (w8a8 && T <= 8) ? g_sk : g8;
             for (int j = 0; j < T; ++j)
-                for (int r = 0; r < c.n_out; ++r)
-                    if (std::memcmp(&got[((std::size_t) T * TM + j) * c.n_out + r], &g8[(std::size_t) j * c.n_out + r], 4))
-                        ++bits;
+                for (int r = 0; r < c.n_out; ++r) {
+                    const float av = got[((std::size_t) T * TM + j) * c.n_out + r];
+                    if (std::memcmp(&av, &base[(std::size_t) j * c.n_out + r], 4)) ++bits;
+                    if (!std::isfinite(av)) ++nonfinite;
+                }
+        }
+        const std::size_t ref_n = (std::size_t) (w8a8 ? 8 : TM) * c.n_out;
         double maxd = 0, maxr = 0, sd = 0, sr = 0;
-        for (std::size_t i = 0; i < ref.size(); ++i) {
-            const double d = std::fabs((double) g8[i] - (double) ref[i]);
+        for (std::size_t i = 0; i < ref_n; ++i) {
+            const double d = std::fabs((double) g_sk[i] - (double) ref[i]);
             maxd = std::max(maxd, d);
             maxr = std::max(maxr, std::fabs((double) ref[i]));
             sd += d * d;
             sr += (double) ref[i] * ref[i];
         }
         const double rms = std::sqrt(sd / std::max(sr, 1e-300));
-        const bool k = bits == 0 && rms < 1e-3;
+        bool k = bits == 0 && nonfinite == 0 && rms < 1e-3;
+        if (w8a8) k = check_i8row_w8a8(c, wc, x, TM, g8, "pair") && k;
         uint64_t h = 1469598103934665603ull;   // FNV-1a of the 8-column output
         const uint8_t* hb = reinterpret_cast<const uint8_t*>(g8);
         for (std::size_t i = 0; i < (std::size_t) TM * c.n_out * 4; ++i) h = (h ^ hb[i]) * 1099511628211ull;
@@ -382,6 +458,8 @@ void bench(cudaStream_t s, const char* pick, bool warm) {
             const double tn = time_graph([&](int l) {
                 basalt::kernels::native_mmvq(c->type, dw + wb * (warm ? 0 : l), xq, y, c->n_in, c->n_out, T, s);
             }, NL, s);
+            if (c->type == 1001 && T > 8 && basalt::kernels::dense_w8a8_supported(c->n_in, T, c->n_out, 0, dw, nullptr, xq))
+                basalt::kernels::w8a8_quantize(dx, xq, c->n_in, T, s);
             const double td = time_graph([&](int l) {
                 basalt::kernels::dense_tc(c->type, dw + wb * (warm ? 0 : l), xq, y, c->n_in, c->n_out, T, s);
             }, NL, s);
