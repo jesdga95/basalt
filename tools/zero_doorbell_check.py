@@ -4,9 +4,10 @@ on the graph a fully resident pack runs, whatever the residency) under concurren
 The output is not checked (the experts not in VRAM drop out); every request must end and the engine must not stop.
 
   zero_doorbell_check.py --engine-bin build/basalt --model PACK.basalt [--secs 120] [--streams 4] [server flags...]
+  zero_doorbell_check.py --engine-bin build/basalt --model PACK.basalt --print-command
 
 Exit 0 when every request ended and the engine never stopped, 1 otherwise."""
-import argparse, http.client, json, os, random, subprocess, sys, threading, time
+import argparse, http.client, json, os, random, shlex, subprocess, sys, threading, time
 
 PROMPTS = ["Write a short story about a lighthouse keeper.", "Explain how a hash map works, with a Python example.",
            "List ten facts about volcanoes, one per line.", "Describe the water cycle to a ten year old."]
@@ -76,7 +77,7 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     cmd = server_command(sys.executable, a, extra)
     if a.print_command:
-        print(" ".join(cmd))
+        print(shlex.join(cmd))
         return 0
     with open(a.log, "w") as log:
         srv = subprocess.Popen(cmd, cwd=root, stdout=log, stderr=subprocess.STDOUT)
