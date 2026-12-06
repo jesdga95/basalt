@@ -570,7 +570,7 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
         cudaFree(p);
         return false;
     }
-    allocs_.push_back(p);
+    allocs_.emplace_back(p, bytes);
     uint8_t* base = (uint8_t*) p;
     std::vector<Ring>& rs = rings_[(size_t) sess];
     for (size_t l = 0; l < rs.size(); ++l) {
