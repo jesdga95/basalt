@@ -1,5 +1,6 @@
 """Idle sleep: the engine sleeps between requests (its VRAM released, its process kept) and the next request wakes it."""
 import json
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -12,7 +13,7 @@ from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
-from serve.service import Service
+from serve.service import RamShort, Service
 from serve.util.text import ByteTokenizer
 
 
@@ -35,7 +36,7 @@ class SleepyEngine(ProcessEngine):
     def sleep(self, ram_check=None, timeout=120.0):
         why = ram_check() if ram_check is not None else None
         if why is not None:
-            raise ValueError(why)
+            raise why if isinstance(why, ValueError) else ValueError(why)     # as engine/process.py: a RamShort keeps its numbers
         self.asleep = True
         self.sleeps += 1
         return {}
@@ -164,6 +165,35 @@ class IdleSleep(unittest.TestCase):
     def test_unsupported_without_the_driver(self):
         with mock.patch.object(self.engine, "can_sleep", return_value=False):
             self.assertEqual(self.svc.sleep(), "unsupported")
+
+
+class ProcessSleepRefusal(unittest.TestCase):
+    """ProcessEngine.sleep itself, not the fake above: a RAM refusal keeps its numbers and the engine is woken again."""
+
+    def engine(self, calls):
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng.sleep_lock = threading.Lock()
+        eng.parked, eng.asleep = None, False
+        eng._vram_command = lambda cmd, timeout=120.0: calls.append(cmd) or {}
+        return eng
+
+    def test_a_ram_refusal_keeps_its_numbers_and_wakes_the_engine(self):
+        calls = []
+        eng = self.engine(calls)
+        with self.assertRaises(RamShort) as cm:
+            eng.sleep(ram_check=lambda: RamShort(1, 2, 3))
+        self.assertEqual(cm.exception.fields, {"ram_free_mib": 1, "state_mib": 2, "keep_mib": 3})
+        self.assertEqual(calls, ["SLEEP", "WAKE"])
+        self.assertFalse(eng.asleep)
+
+    def test_any_other_refusal_stays_a_plain_value_error(self):
+        calls = []
+        eng = self.engine(calls)
+        with self.assertRaises(ValueError) as cm:
+            eng.sleep(ram_check=lambda: "driver said no")
+        self.assertNotIsInstance(cm.exception, RamShort)
+        self.assertEqual(str(cm.exception), "driver said no")
+        self.assertEqual(calls, ["SLEEP", "WAKE"])
 
 
 if __name__ == "__main__":
