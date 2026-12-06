@@ -93,14 +93,15 @@ frames decode on the CPU.
   `vram-reserve-mib` for reproducible output.
 - Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
 - CI has no card, so it never runs a `gpu`-labelled test and sees none of the ones that fail everywhere. On the Windows-on-Arm machine
-  the archive is built for, the CPU suite passes 135 of 135 and the GPU suite 192 of 199. Of the seven, four weigh output against hashes
-  recorded on another machine from inputs drawn with `std::normal_distribution`, whose numbers belong to the standard library, and
-  `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is re-recorded or
-  retuned from one machine. The other two say something about the platform: `hc8_parity`'s row slices differ from the same product
-  computed whole by 1.5e-5 (against 1e-5), and `prefill_width_test` reports that a shape's pinned algorithm is refused at a 64-row chunk
-  and its `cublasGemmEx` fallback answers `cuBLAS status 14`, so on this Windows cuBLAS a product cut into row slices is not the product
-  computed in one launch. Both tests and the engine's pinned-gemm path are `main`'s own, unchanged here, and neither has run on this
-  platform before.
+  the archive is built for, the CPU suite passes 134 of 134 and the GPU suite 195 of 202. Five of the seven are the tests' own
+  instruments rather than the engine: four weigh output against hashes recorded on another machine from inputs drawn with
+  `std::normal_distribution`, whose numbers belong to the standard library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and
+  IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is re-recorded or retuned from one machine. Of the other two,
+  `ds41_vision_reserve_test` fills the card to a free-memory target, so on an integrated part its result depends on what the tests
+  before it left behind - it passes on its own and moved between two full runs - and `dense_tc_parity` ends on
+  `dense_w8a8: no int8 plane quantized for this activation buffer (n_in 2048, ncols 9)` before it prints a verdict, every case that ran
+  having passed: the plane is looked up by device and activation pointer, and a lookup of one that was never quantized for that shape
+  leaves `dense_w8a8`, `w8a8_head` and `w8a8_head_rows` ending the process.
 
 ## Building on Windows
 
