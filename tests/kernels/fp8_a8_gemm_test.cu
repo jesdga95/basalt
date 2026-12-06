@@ -6,7 +6,7 @@
 //     products is exact in double, so the bound is the GPU's FP32 accumulation, its two scale products and the tile
 //     epilogue's BF16 staging;
 //   - the zero token's outputs are +0;
-//   - a token's outputs are the same bits at every call length (the token tiers Thin, Mid and Bulk, a partial tile);
+//   - a token's outputs are the same bits at every call length (the token tiers Thin, Mid and Narrow, a partial tile);
 //   - nothing past the last token is written;
 //   - the longest call repeated beside copy traffic on another stream (host-to-device and device-to-device) keeps its
 //     quiet bits, through the public entry and through a 64 x 128 schedule that runs two CTAs a SM: a stage refilled
