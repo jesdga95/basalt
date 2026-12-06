@@ -408,6 +408,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
         const int stage = kt % Stages;
         cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
         fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
+        cta_fence_reads_before_refill();
         __syncwarp();
         if (lane == 0) cta_mbarrier_arrive(empty + stage);
     }
