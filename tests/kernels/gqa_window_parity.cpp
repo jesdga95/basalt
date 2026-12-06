@@ -17,7 +17,8 @@
 // the same alone and among 16 of mixed depths (shallow blocks of a few chunks beside full windows).
 // --bench: the full-attention layer's call (a window of 1..32 rows over every cell) at 4K..160K cells, fp16 and int8, us per
 // call and the K/V bytes read once per call over that time, the sliding layer's call, and DFlash 2's window call plain
-// and wide, with its ring in L2 and out of it.  Exit 77 without a GPU.
+// and wide, with its ring in L2 and out of it, at Inkling's geometry and at Qwen4's (16 / 2 heads, windows of
+// 128..2048 positions on the drafter's splits).  Exit 77 without a GPU.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 
@@ -576,6 +577,56 @@ int main(int argc, char** argv) {
             cudaEventElapsedTime(&ms, e0, e1);
             std::printf("bench: window attention %d rows x a %lld-position window in a %lld-cell ring: %.1f us\n", T, (long long) rw,
                         (long long) rcap, 1e3 * ms / 200);
+        }
+        // Qwen4's DFlash 2 window call (16 query heads, 2 KV heads, a block of 8 rows, the drafter's split budget of its
+        // window and 128 cells): windows of 128..2048 positions on the same splits (the chunks a block folds: about
+        // window / 32 / 17), so the per-call cost against the chunks a block reads; the ring in L2 and out of it
+        {
+            constexpr int QH = 16, QKV = 2, QT = 8;
+            const int64_t qwin = 2048, qcap = qwin + 64, qcells = qwin + 128, pos = 100003;
+            float* qs = dev<float>(basalt::kernels::gqa_decode_scratch_floats(qcells + QT, QT, QH, HD));
+            uint8_t* flush = dev<uint8_t>((size_t) 96 << 20);
+            for (const bool wide_call : {true, false})
+                for (int64_t w : {128LL, 512LL, 1024LL, 2048LL}) {
+                    if (!wide_call && w != qwin) continue;
+                    basalt::kernels::GqaWindowSeg g{bk, bv, pos, QT, pos + QT, w, qcap, false};
+                    for (const bool cold : {false, true}) {
+                        double us = 0;
+                        const int iters = 100;
+                        for (int i = 0; i < iters + 3; ++i) {
+                            if (cold) ck(cudaMemsetAsync(flush, i & 0xff, (size_t) 96 << 20, S), "flush");
+                            cudaEventRecord(e0, S);
+                            if (wide_call) basalt::kernels::gqa_window_attn_segs(dq, QH, QKV, HD, &g, 1, qs, qcells, dout, S, true);
+                            else basalt::kernels::gqa_window_attn(dq, bk, bv, QH, QKV, HD, pos, QT, pos + QT, w, qcap, qs, qcells,
+                                                                  dout, S);
+                            cudaEventRecord(e1, S);
+                            ck(cudaEventSynchronize(e1), "bench");
+                            float ms = 0;
+                            cudaEventElapsedTime(&ms, e0, e1);
+                            if (i >= 3) us += 1e3 * ms;
+                        }
+                        std::printf("bench: Qwen4 DFlash 2 window attention %s, %d rows x a %lld-position window (%d x 128 heads, %d KV), "
+                                    "ring %s: %.2f us\n",
+                                    wide_call ? "wide" : "plain", QT, (long long) w, QH, QKV, cold ? "out of L2" : "in L2", us / iters);
+                    }
+                    {   // calls back to back: the launches queued ahead of the GPU, so no host gap inside a call
+                        const int iters = 200;
+                        cudaEventRecord(e0, S);
+                        for (int i = 0; i < iters; ++i) {
+                            if (wide_call) basalt::kernels::gqa_window_attn_segs(dq, QH, QKV, HD, &g, 1, qs, qcells, dout, S, true);
+                            else basalt::kernels::gqa_window_attn(dq, bk, bv, QH, QKV, HD, pos, QT, pos + QT, w, qcap, qs, qcells,
+                                                                  dout, S);
+                        }
+                        cudaEventRecord(e1, S);
+                        ck(cudaEventSynchronize(e1), "bench");
+                        float ms = 0;
+                        cudaEventElapsedTime(&ms, e0, e1);
+                        std::printf("bench: Qwen4 DFlash 2 window attention %s, %d rows x a %lld-position window, back to back: %.2f us\n",
+                                    wide_call ? "wide" : "plain", QT, (long long) w, 1e3 * ms / iters);
+                    }
+                }
+            cudaFree(qs);
+            cudaFree(flush);
         }
         cudaFree(bk); cudaFree(bv); cudaFree(bs); cudaFree(b8.k); cudaFree(b8.v); cudaFree(b8.ks); cudaFree(b8.vs);
     }
