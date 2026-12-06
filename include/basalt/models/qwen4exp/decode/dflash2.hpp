@@ -164,11 +164,13 @@ private:
     };
     static constexpr int kStages = 4;
     Lane lane_[2];
+    int kv_layers(int T) const;
+    void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
-    float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *tmp_ = nullptr;
+    float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
     float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
@@ -188,7 +190,7 @@ private:
     int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
     cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
     bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
-    int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
+    int32_t *tok_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned

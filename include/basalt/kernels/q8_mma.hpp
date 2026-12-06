@@ -29,7 +29,7 @@ struct Seg {
     float* y;
     int64_t ld_y;
 };
-constexpr int kMaxSegs = 3;
+constexpr int kMaxSegs = 10;   // a drafter's K and V for each of its five layers
 
 /// Up to kMaxSegs matrices of the same K over the same x (BF16 [T][K]) in one launch, each its own row tiles.
 void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, void* stream);

@@ -301,13 +301,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const int RB = B * std::min(std::max(sessions, 1), kBatchSlots);
     rows_max_ = RB;
     xn_ = (float*) dev((size_t) RB * N * 4, ok);
-    pos3_ = (int32_t*) dev((size_t) RB * 3 * 4, ok);
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     x_ = (float*) dev((size_t) RB * N * 4, ok);
     dyn_ = (float*) dev((size_t) RB * 4 * groups * 4, ok);
     q_ = (float*) dev((size_t) RB * AQ * 4, ok);
     qo_ = (float*) dev((size_t) RB * AQ * 4, ok);
-    ao_ = (float*) dev((size_t) RB * AQ * 4, ok);
     tmp_ = (float*) dev((size_t) RB * N * 4, ok);
     g_ = (float*) dev((size_t) RB * c_.ff * 4, ok);
     u_ = (float*) dev((size_t) RB * c_.ff * 4, ok);
@@ -476,17 +474,42 @@ bool Dflash2Drafter::ctx_send(const int32_t* anchors, int n, cudaStream_t s, std
 void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
                           int T, const kernels::wgemm::Workspace& ws, cudaStream_t s, kernels::q8mma::Table table) const {
     if (w[0]->fmt == wg::Format::Q8 && kernels::q8mma::takes(table, K, T)) {
-        kernels::q8mma::Seg sg[kernels::q8mma::kMaxSegs];
-        for (int i = 0; i < n; ++i) sg[i] = {w[i]->w, w[i]->w + rows[i] * K, (int) rows[i], y[i], rows[i]};
-        kernels::q8mma::run(table, sg, n, K, static_cast<const uint16_t*>(act), T, s);
+        for (int i0 = 0; i0 < n; i0 += kernels::q8mma::kMaxSegs) {   // each matrix's rows are its own in any group
+            const int m = std::min(kernels::q8mma::kMaxSegs, n - i0);
+            kernels::q8mma::Seg sg[kernels::q8mma::kMaxSegs];
+            for (int i = 0; i < m; ++i)
+                sg[i] = {w[i0 + i]->w, w[i0 + i]->w + rows[i0 + i] * K, (int) rows[i0 + i], y[i0 + i], rows[i0 + i]};
+            kernels::q8mma::run(table, sg, m, K, static_cast<const uint16_t*>(act), T, s);
+        }
         return;
     }
-    wg::Call cl;
-    cl.fmt = w[0]->fmt;
-    cl.K = K;
-    cl.n = n;
-    for (int i = 0; i < n; ++i) cl.m[i] = {w[i]->w, rows[i], w[i]->scale, y[i], rows[i]};
-    wg::gemm(cl, act, T, ws, s);
+    for (int i0 = 0; i0 < n; i0 += wg::kMaxMatrices) {   // each matrix's rows are its own in any group
+        wg::Call cl;
+        cl.fmt = w[0]->fmt;
+        cl.K = K;
+        cl.n = std::min(wg::kMaxMatrices, n - i0);
+        for (int i = 0; i < cl.n; ++i) cl.m[i] = {w[i0 + i]->w, rows[i0 + i], w[i0 + i]->scale, y[i0 + i], rows[i0 + i]};
+        wg::gemm(cl, act, T, ws, s);
+    }
+}
+
+// layers l0 .. l1 - 1's K and V rows of the committed context (ln.act, T rows) in one launch: layer l's at kb / vb +
+// (l - l0) * T * KV.  kv_layers(T): the layers whose rows fit the buffers together.
+int Dflash2Drafter::kv_layers(int T) const { return std::max(1, std::min(c_.layers, kTapRows / std::max(T, 1))); }
+void Dflash2Drafter::kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const {
+    const int64_t KV = (int64_t) c_.n_kv * c_.head_dim;
+    const size_t m = 2 * (size_t) (l1 - l0);
+    std::vector<const Mat*> w(m);
+    std::vector<int64_t> r(m, KV);
+    std::vector<float*> y(m);
+    for (int l = l0; l < l1; ++l) {
+        const size_t i = 2 * (size_t) (l - l0);
+        w[i] = &L_[(size_t) l].k;
+        w[i + 1] = &L_[(size_t) l].v;
+        y[i] = ln.kb + (size_t) (l - l0) * T * KV;
+        y[i + 1] = ln.vb + (size_t) (l - l0) * T * KV;
+    }
+    gemm(w.data(), r.data(), y.data(), (int) m, n_embd_, ln.act, T, ln.ws, s);
 }
 
 uint64_t Dflash2Drafter::ring_set_bytes() const {
@@ -552,15 +575,17 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
-    for (int l = 0; l < c_.layers; ++l) {
-        const Layer& D = L_[(size_t) l];
-        const Mat* w[2] = {&D.k, &D.v};
-        const int64_t r[2] = {KV, KV};
-        float* y[2] = {ln.kb, ln.vb};
-        gemm(w, r, y, 2, N, ln.act, n, ln.ws, s);
-        const Ring& rg = rings_[(size_t) sess][(size_t) l];
-        kernels::attn_qk_prepare(nullptr, ln.kb, ln.vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k,
-                                 rg.v, pos, s, c_.head_dim, false, cap_);
+    const int per = kv_layers(n);
+    for (int l0 = 0; l0 < c_.layers; l0 += per) {
+        const int l1 = std::min(c_.layers, l0 + per);
+        kv_project(ln, n, l0, l1, s);
+        for (int l = l0; l < l1; ++l) {
+            const Layer& D = L_[(size_t) l];
+            const Ring& rg = rings_[(size_t) sess][(size_t) l];
+            kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) (l - l0) * n * KV, ln.vb + (size_t) (l - l0) * n * KV, nullptr,
+                                     D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k, rg.v, pos, s, c_.head_dim,
+                                     false, cap_);
+        }
     }
     pdl.reset();
     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
@@ -604,16 +629,17 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
+    const int per = kv_layers(T);
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
-        const Mat* w[2] = {&D.k, &D.v};
-        const int64_t r[2] = {KV, KV};
-        float* y[2] = {ln.kb, ln.vb};
-        gemm(w, r, y, 2, N, ln.act, T, ln.ws, s);
+        const int l0 = l - l % per;
+        if (l == l0) kv_project(ln, T, l0, std::min(c_.layers, l0 + per), s);
+        const float* kb = ln.kb + (size_t) (l - l0) * T * KV;
+        const float* vb = ln.vb + (size_t) (l - l0) * T * KV;
         for (int i = 0; i < count; ++i) {
             if (n[i] <= 0) continue;
             const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
-            kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) row0[i] * KV, ln.vb + (size_t) row0[i] * KV, nullptr, D.k_norm,
+            kernels::attn_qk_prepare(nullptr, kb + (size_t) row0[i] * KV, vb + (size_t) row0[i] * KV, nullptr, D.k_norm,
                                      c_.eps, rope, ln.pos3 + (size_t) row0[i] * 3, n[i], 0, c_.n_kv, nullptr, rg.k, rg.v,
                                      pos[i], s, c_.head_dim, false, cap_);
         }
@@ -640,8 +666,9 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         native_embed()->gather_dev(tok_ + 1, D1, mask_x_, s);
         mask_x_set_ = true;
     }
-    cudaMemcpyAsync(tok_, h_meta_, 4, cudaMemcpyHostToDevice, s);
-    cudaMemcpyAsync(pos3_, h_meta_ + 1, (size_t) B * 3 * 4, cudaMemcpyHostToDevice, s);
+    // the anchor, then 3 positions a row, in one copy (the mask rows' ids at tok_ + 1 are used once, above)
+    cudaMemcpyAsync(tok_, h_meta_, (size_t) (1 + 3 * B) * 4, cudaMemcpyHostToDevice, s);
+    const int32_t* pos3 = tok_ + 1;
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (map_ != nullptr && !ctx_send(&anchor, 1, s, err)) return false;
     cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
@@ -672,7 +699,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             float* y[3] = {q_, kb_, vb_};
             gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
         }
-        kernels::attn_qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3_, B, c_.n_head, c_.n_kv, qo_, rg.k, rg.v,
+        kernels::attn_qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, B, c_.n_head, c_.n_kv, qo_, rg.k, rg.v,
                                  pos, s, c_.head_dim, false, cap_);
         kernels::GqaWindowSeg gs;
         gs.k_cache = rg.k;
@@ -684,8 +711,9 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.cap = cap_;
         gs.causal = c_.causal;
         gs.min_pos = 0;
-        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
-        wg::pack(ao_, AQ, AQ, B, act_, s);
+        // one segment: every split of the context the plain layout gives (a batch draft's many segments take the wide one)
+        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, nullptr, s, false,
+                                      static_cast<uint16_t*>(act_));
         {
             const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
@@ -837,8 +865,8 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         }
         kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
                                       c_.head_dim, false, cap_);
-        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, gs, count, att_scr_, att_cells_, ao_, s, true);
-        wg::pack(ao_, AQ, AQ, RB, act_, s);
+        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, gs, count, att_scr_, att_cells_, nullptr, s, true,
+                                      static_cast<uint16_t*>(act_));
         {
             const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
