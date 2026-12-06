@@ -33,6 +33,18 @@ bool stage_preflight(int device, std::string& err) {
 }
 } // namespace
 
+// The elastic KV's base cells per session, 0 when it is off for this run (see ELASTIC KV in sessions()).  layer_plan's
+// cut counts the sessions at this floor.  Off under --diag-gpu-same (split_same).
+int64_t elastic_kv_floor(Context& context) {
+    auto& o = *context.o;
+    auto& g = *context.g;
+    const bool split_same = *context.split_same;
+    const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
+    // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
+    return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+           o.max_context > kv_base ? kv_base : 0;
+}
+
 int sessions(Context& context) {
     auto& o = *context.o;
     auto& srcs = *context.srcs;
@@ -206,10 +218,7 @@ int sessions(Context& context) {
     // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
-    const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
-    // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-    const int64_t kv_floor = o.serve && !multi_gpu && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
-                             o.max_context > kv_base ? kv_base : 0;
+    const int64_t kv_floor = elastic_kv_floor(context);
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;
