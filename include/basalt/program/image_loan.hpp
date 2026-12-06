@@ -16,6 +16,11 @@ namespace basalt::program {
 /// has a RAM copy; empty means every expert has one.
 int64_t image_lend_floor(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live);
 
+/// As `image_lend_floor`, but only the rows `[row0, row1)` of `slot_of` and `in_ram` are read: a layer split's encode
+/// borrows one card's cache, so the other stages' rows (their caches' slot numbers) must not raise its floor.
+int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live,
+                              size_t row0, size_t row1);
+
 /// One session's elastic KV: the cells it backs now, the cells it must keep (what it holds, and a decoding slot's
 /// next window), and whether a request is decoding in it.
 struct KvHold {

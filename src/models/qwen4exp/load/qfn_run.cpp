@@ -186,8 +186,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
     // Layer split (gpu-mode split): the later stages run layers [K_i, K_i+1) on the cards after the main one, cut by the shared
     // driver (LayerSplit, model::SplitHooks) once the weights are sized (layer_plan), which also gives their devices.  KV
-    // streaming and images (the server's GPU encoder) run across a split, also with parking and slots.  Across GPUs, not supported: lending cache slots to the prompt path (each stage's prompt
-    // path has its own buffers).  Parking saves every stage (SavedConversation::stage_images).
+    // streaming and images run across a split, also with parking and slots: the in-engine encoder (--vision) lends the
+    // main card's cache slots and gives them back before a window reads.  Parking saves every stage
+    // (SavedConversation::stage_images).
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
     LayerSplit split;
