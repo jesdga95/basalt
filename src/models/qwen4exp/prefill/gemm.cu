@@ -660,15 +660,22 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
                        int64_t ldy) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
-    const int64_t tb = nat_ != nullptr ? nat_elems_ / N : 0;
-    if (tb <= 0) {
-        basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld rows", (long long) N);
+    // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
+    // chunk against them, as many at a time as the FP32 buffer holds
+    const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
+    if (rows <= 0 || scratch_ == nullptr || nat_ == nullptr || nat_elems_ < rows) {
+        basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld x %lld", (long long) N, (long long) K);
         std::exit(1);
     }
-    for (int64_t t0 = 0; t0 < T; t0 += tb) {
-        const int64_t n = std::min<int64_t>(tb, T - t0);
-        native(X + t0 * K, ggml_type, W_blocks, nat_, n, N, K, N);
-        narrow_bf16_kernel<<<blocks_of(n * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy, n, N, ldy);
+    for (int64_t r0 = 0; r0 < N; r0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, N - r0);
+        basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        const int64_t tb = nat_elems_ / n;
+        for (int64_t t0 = 0; t0 < T; t0 += tb) {
+            const int64_t m = std::min<int64_t>(tb, T - t0);
+            f16(X + t0 * K, scratch_, nat_, m, n, K, n);
+            narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
+        }
     }
 }
 
