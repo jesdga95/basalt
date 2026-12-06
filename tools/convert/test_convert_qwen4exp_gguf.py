@@ -168,13 +168,14 @@ class TinyGgufTest(unittest.TestCase):
         self.assertEqual(meta["gguf_kv"]["qwen4exp.feed_forward_length"], 384)
 
 T_EMBED, T_FF, T_EXPERT = 64, 64, 2
-T_HC, T_LOW_RANK, T_Q, T_KV, T_HEAD = 4, 64, 128, 64, 16
+T_HC, T_LOW_RANK, T_KV, T_HEAD, T_NH, T_NKV = 4, 64, 64, 16, 8, 4
+T_Q, T_O = 2 * T_NH * T_HEAD, T_NH * T_HEAD   # q_proj's rows, o_proj's columns (the engine's dims)
 T_D = T_EMBED * T_HC
 T_TOKENS = ["a", "b", "c"]
 mtp_rows = {
     "fc_embedding.weight": ("q8_0", 64, 64),
     "fc_hidden.weight": ("q8_0", 64, 64),
-    "self_attn.q_proj.weight": ("q8_0", 128, 64),
+    "self_attn.q_proj.weight": ("q8_0", 256, 64),
     "self_attn.k_proj.weight": ("q8_0", 64, 64),
     "self_attn.v_proj.weight": ("q8_0", 64, 64),
     "self_attn.o_proj.weight": ("q8_0", 64, 128),
@@ -294,7 +295,7 @@ class GgufMtpTest(unittest.TestCase):
         raw("blk.1.attn_q.weight", [T_EMBED, T_Q])
         raw("blk.1.attn_k.weight", [T_EMBED, T_KV])
         raw("blk.1.attn_v.weight", [T_EMBED, T_KV])
-        raw("blk.1.attn_output.weight", [T_Q, T_EMBED])
+        raw("blk.1.attn_output.weight", [T_O, T_EMBED])
         f32("blk.1.attn_q_norm.weight", [T_HEAD])
         f32("blk.1.attn_k_norm.weight", [T_HEAD])
         f32("blk.1.nextn.enorm.weight", [T_EMBED])
@@ -365,12 +366,13 @@ class GgufMtpTest(unittest.TestCase):
         self.assertEqual([r[0] for r in rows], list(mtp_rows))
         for name, kind, nrows, cols, off, nbytes in rows:
             self.assertEqual((kind, int(nrows), int(cols)), mtp_rows[name])
-            self.assertEqual(len((name, kind, nrows, cols, off, nbytes)), 6)
+            self.assertLessEqual(int(off) + int(nbytes), m.section("mtp/dense")[1], name)
             self.assertEqual(int(off) % 256, 0)
             want = {"q8_0": int(nrows) * int(cols) // 32 * 34, "f32": int(nrows) * int(cols) * 4,
                     "bf16": int(nrows) * int(cols) * 2}[kind]
             self.assertEqual(int(nbytes), want, name)
-        self.assertEqual(m.section("mtp/dense.index")[1], len(m.read("mtp/dense.index")))
+        last = rows[-1]
+        self.assertEqual(int(last[4]) + int(last[5]), m.section("mtp/dense")[1])
 
     def test_eh_proj_halves_are_fc_embedding_then_fc_hidden(self):
         m = self.convert()
@@ -474,6 +476,18 @@ class GgufMtpTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             self.convert(mtp_source=str(self.t / "mtp-dir"))
         self.assertIn("drop --mtp-source", str(cm.exception))
+
+    def test_requant_hook_guards_and_pack_kv(self):
+        arch = A.for_architecture("qwen4exp")
+        def info(ne0):
+            return TensorInfo("blk.0.attn_q.weight", [ne0, 64], 30, "BF16", 0)
+        self.assertEqual(arch.requant_gguf("blk.0.attn_q.weight", info(64)), "Q8_0")
+        self.assertIsNone(arch.requant_gguf("blk.0.attn_q.weight", info(16)))
+        with self.assertRaises(Exception):
+            arch.requant_gguf("blk.0.attn_q.weight", info(48))
+        kv = {"qwen4exp.block_count": 4, "qwen4exp.nextn_predict_layers": 0}
+        self.assertIs(arch.pack_kv(kv), kv)
+        self.assertIsNone(arch.default_draft_vocab(8))
 
 if __name__ == "__main__":
     unittest.main()

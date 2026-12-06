@@ -38,6 +38,8 @@ EXPERT = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 def requant_nbytes(tensor, dst: str) -> int:
     """The size a float source tensor has once requantized to `dst` (whole blocks along ne0)."""
     block, size = ggufq.GGML_QUANT_SIZES[ggufq.GGMLQuantizationType[dst]]
+    if tensor.elements % block:
+        raise ValueError(f"{tensor.name}: {tensor.elements} values are not whole {dst} blocks of {block}")
     return tensor.elements // block * size
 
 

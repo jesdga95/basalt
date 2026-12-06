@@ -55,8 +55,12 @@ class Qwen4Exp(Arch):
     def gguf_mtp(self, model, kv, compat_bf16):
         """The engine's mtp sections from the GGUF's next-n block, when it is the last block and it is alone."""
         ids = self.mtp_layers(kv)
-        if len(ids) != 1 or ids[0] != int(kv.get("qwen4exp.block_count", 0)) - 1:
+        if not ids:
             return None
+        if len(ids) != 1 or ids[0] != int(kv.get("qwen4exp.block_count", 0)) - 1:
+            from model_sections import ConvertError
+            raise ConvertError(f"the GGUF has {len(ids)} next-n layers; the engine's MTP sections take exactly one, "
+                               "as the last block")
         from qwen4_gguf_mtp import Qwen4GgufMtp
         return Qwen4GgufMtp(model, compat_bf16)
 

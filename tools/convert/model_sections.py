@@ -246,8 +246,6 @@ def requant_bytes(raw: np.ndarray, type_name: str, dst: str) -> bytes:
     values = _dequantize(raw, type_name)
     if dst == "Q8_0":
         return q8_0(values)
-    if dst == "Q6_K":
-        return q6_k(values)
     raise ConvertError(f"no requantizer for {dst}")
 
 

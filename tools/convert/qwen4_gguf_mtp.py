@@ -14,9 +14,12 @@ from pathlib import Path
 
 import numpy as np
 
+import ggufq
 import model_sections as S
 
 P = "qwen4exp."
+# the source types `S._dequantize` (ggufq) can decode; the drafter's rows are read as floats
+_DEQUANTIZABLE = frozenset({"F32", "F16", "BF16"}) | frozenset(t.name for t in ggufq._type_traits)
 ALIGN = 256
 
 
@@ -53,9 +56,9 @@ _DENSE_SPECS = (
 _HALF = {"fc_embedding.weight": 0, "fc_hidden.weight": 1}
 # the shape each source tensor must have, from the GGUF's own geometry; None is whichever the engine takes
 _EXPECTED = {
-    "nextn.eh_proj.weight": ("n", "2n"), "attn_q.weight": (None, "n"), "attn_k.weight": (None, "n"),
-    "attn_v.weight": (None, "n"), "attn_output.weight": ("n", None), "attn_q_norm.weight": (1, None),
-    "attn_k_norm.weight": (1, None), "ffn_gate_inp.weight": ("ne", "n"), "ffn_gate_inp_shexp.weight": (1, "n"),
+    "nextn.eh_proj.weight": ("n", "2n"), "attn_q.weight": ("qh", "n"), "attn_k.weight": ("kh", "n"),
+    "attn_v.weight": ("kh", "n"), "attn_output.weight": ("n", "oh"), "attn_q_norm.weight": (1, "key_length"),
+    "attn_k_norm.weight": (1, "value_length"), "ffn_gate_inp.weight": ("ne", "n"), "ffn_gate_inp_shexp.weight": (1, "n"),
     "ffn_gate_shexp.weight": ("ff", "n"), "ffn_up_shexp.weight": ("ff", "n"),
     "ffn_down_shexp.weight": ("n", "ff"), "hc_attn_norm.weight": (1, "d"), "hc_ffn_norm.weight": (1, "d"),
     "hc_attn_inject.weight": ("hc", "d"), "hc_ffn_inject.weight": ("hc", "d"),
@@ -87,6 +90,8 @@ def _convert(target: str, raw: np.ndarray, type_name: str, kind: str, compat_bf1
     if kind == "q8_0":
         if type_name == "Q8_0":
             return np.ascontiguousarray(raw).tobytes()
+        if type_name in S.FLOAT and not compat_bf16:
+            raise S.ConvertError(f"{target} is {type_name} rounded to Q8_0; use --compat-bf16")
         if type_name not in S.FLOAT and not compat_bf16:
             raise S.ConvertError(f"{target} is {type_name}, but the engine reads Q8_0; use --compat-bf16 "
                                  "(rounds to nearest-even)")
@@ -161,6 +166,10 @@ class Qwen4GgufMtp:
         self.n_expert = int(kv.get(P + "expert_count", 0))
         self.hc = int(kv.get(P + "hyper_connection.count", 0))
         self.low_rank = int(kv.get(P + "hyper_connection.low_rank", 0))
+        self.head_count = int(kv.get(P + "attention.head_count", 0))
+        self.head_count_kv = int(kv.get(P + "attention.head_count_kv", 0))
+        self.key_length = int(kv.get(P + "attention.key_length", 0))
+        self.value_length = int(kv.get(P + "attention.value_length", 0))
         self.dense_lines: list[str] = []
         self.dense_bytes = 0
         self._built = False
@@ -182,12 +191,23 @@ class Qwen4GgufMtp:
         model's widths."""
         if self.n_embd <= 0 or self.n_ff <= 0 or self.n_expert <= 0:
             raise S.ConvertError("the GGUF lacks embedding_length, expert_feed_forward_length or expert_count")
+        attention = {"head_count": self.head_count, "head_count_kv": self.head_count_kv,
+                     "key_length": self.key_length, "value_length": self.value_length}
+        if any(v <= 0 for v in attention.values()):
+            raise S.ConvertError("the GGUF lacks the attention head counts or key/value lengths")
         geom = {"n": self.n_embd, "2n": 2 * self.n_embd, "ff": self.n_ff, "ne": self.n_expert,
-                "hc": self.hc, "lr": self.low_rank, "d": self.n_embd * self.hc}
+                "hc": self.hc, "lr": self.low_rank, "d": self.n_embd * self.hc,
+                "key_length": attention["key_length"], "value_length": attention["value_length"],
+                "qh": attention["head_count"] * attention["key_length"] * 2,
+                "kh": attention["head_count_kv"] * attention["value_length"],
+                "oh": attention["head_count"] * attention["key_length"]}
         self.dense_specs = []
         for target, source, kind in _DENSE_SPECS:
             half = _HALF.get(target)
             t = self._tensor(source)
+            if t.type_name not in _DEQUANTIZABLE:
+                raise S.ConvertError(f"{self._name(source)} is {t.type_name}; the drafter's rows need a type this "
+                                     "converter can dequantize")
             rows, cols = _rows_cols(t)
             if t.expected_bytes() is None:
                 raise S.ConvertError(f"{self._name(source)} is {t.type_name}; its blocks are not whole")
@@ -207,6 +227,9 @@ class Qwen4GgufMtp:
                   "down": (self.n_ff, self.n_embd, self.n_expert)}
         for role, want in shapes.items():
             t = self._tensor(f"ffn_{role}_exps.weight")
+            if t.type_name not in _DEQUANTIZABLE:
+                raise S.ConvertError(f"{t.name} is {t.type_name}; the drafter's experts need a type this converter "
+                                     "can dequantize")
             if tuple(int(d) for d in t.shape) != want or t.expected_bytes() is None \
                     or t.expected_bytes() % self.n_expert:
                 raise S.ConvertError(f"{self._name(f'ffn_{role}_exps.weight')} is {t.type_name} {list(t.shape)}; "
@@ -326,23 +349,26 @@ def verify_gguf_mtp(src, pack, meta: dict, bad, workers: int = 16) -> set:
             bad(f"mtp: the pack has no {name}")
             return w.source_names()
 
-    dense = hashlib.sha256()
-    for b in w.dense_chunks():
-        dense.update(b)
-    if pack.sections["mtp/dense"][2] != dense.digest():
-        bad("mtp/dense differs from the source block's rebuilt bytes")
-    index = w.dense_index()
-    if pack.read("mtp/dense.index") != index:
-        bad("mtp/dense.index differs from the source block's rebuild")
+    try:
+        dense = hashlib.sha256()
+        for b in w.dense_chunks():
+            dense.update(b)
+        if pack.sections["mtp/dense"][2] != dense.digest():
+            bad("mtp/dense differs from the source block's rebuilt bytes")
+        index = w.dense_index()
+        if pack.read("mtp/dense.index") != index:
+            bad("mtp/dense.index differs from the source block's rebuild")
 
-    experts = hashlib.sha256()
-    total = 0
-    with multiprocessing.Pool(max(1, int(workers))) as pool:
-        for b in w.expert_chunks(pool):
-            experts.update(b)
-            total += len(b)
-    if total != w.expert_bytes:
-        bad(f"mtp/experts rebuilt {total} bytes, expected {w.expert_bytes}")
-    if pack.sections["mtp/experts"][1] != total or pack.sections["mtp/experts"][2] != experts.digest():
-        bad("mtp/experts differs from the source experts' rebuilt bytes")
+        experts = hashlib.sha256()
+        total = 0
+        with multiprocessing.Pool(max(1, int(workers))) as pool:
+            for b in w.expert_chunks(pool):
+                experts.update(b)
+                total += len(b)
+        if total != w.expert_bytes:
+            bad(f"mtp/experts rebuilt {total} bytes, expected {w.expert_bytes}")
+        if pack.sections["mtp/experts"][1] != total or pack.sections["mtp/experts"][2] != experts.digest():
+            bad("mtp/experts differs from the source experts' rebuilt bytes")
+    except (S.ConvertError, ValueError) as e:
+        bad(f"mtp: {e}")
     return w.source_names()

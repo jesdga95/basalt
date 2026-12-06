@@ -721,6 +721,11 @@ class DryWriter:
         pass
 
 
+def requant_chunks(model, name, type_name, dst):
+    """One requantized tensor, converted when the section writer consumes it (never on a dry run)."""
+    yield S.requant_bytes(model.bytes(name), type_name, dst)
+
+
 class Job:
     def __init__(self, writer: ModelWriter):
         self.w = writer
@@ -925,18 +930,18 @@ def convert(a) -> None:
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
             parts, requant_sizes, requant_records = [], {}, []
-            for i, (name, src, off, size, info) in enumerate(tensors):
+            for name, src, off, size, info in tensors:
                 if name not in requant:
                     parts.append((src, off, size))
                     continue
                 dst = requant[name]
-                data = S.requant_bytes(model.bytes(name), info.type_name, dst)
-                path = Path(tmp) / f"requant-{i}.{dst}"
-                path.write_bytes(data)
-                requant_sizes[name] = len(data)
+                if dst != "Q8_0":
+                    raise S.ConvertError(f"{name}: no staging rule for {dst}")
+                n = math.prod(int(d) for d in info.shape) // 32 * 34
+                requant_sizes[name] = n
                 requant_records.append({"name": name, "src_type": info.type_name, "dst_type": dst,
                                         "method": f"dequantize -> {dst.lower()}, ggml reference rounding"})
-                parts.append((str(path), 0, len(data)))
+                parts.append(Stream(n, requant_chunks(model, name, info.type_name, dst)))
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))

@@ -55,8 +55,10 @@ records `qwen4exp.block_count = 40` (the trunk) and keeps `nextn_predict_layers 
 (`attention.compress_ratios`, `attention.recurrent_layers`) are trimmed to 40. Every `blk.40.*` tensor leaves `dense`,
 `gguf` and `meta.tensors` (the drafter's indexer tensors are dropped: the engine's MTP attention reads no indexer state);
 its attention, norms, hyper-connections and shared expert become the engine's `mtp/dense`
-rows (26 of them, including the six `input_mix_weight_*` matrices whose `hc8` copies the pack also carries), and its
-routed experts become the Q2_0 blobs of `mtp/experts`. `--compat-bf16` is required: the trunk's `hc_*_down_inject` and
+rows (26 of them, including the six `input_mix_weight_*` matrices whose `hc8` copies the pack also carries, and the two
+`block_inject_weight` ones), and its routed experts, already quantized in the UD release, are rounded a second time to Q2_0
+for `mtp/experts` (so the drafter is a little weaker than the checkpoint-built one). `--compat-bf16` is required: the trunk's
+`hc_*_down_inject` and
 `ssm_beta_alpha` are stored Q8_0 and the engine reads them as BF16 (the routers are exactly BF16 already, so they
 convert without rounding). Without `--mmproj` there is no vision section, so pass `--no-vision` rather than relying on the
 default. The shipped draft vocabulary is added automatically for the 248320-token vocabulary; `--draft-vocab FILE` selects another one.
