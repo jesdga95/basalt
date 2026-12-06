@@ -22,7 +22,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
 | DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
-| KV cache | fp16 (default) or int8 |
+| KV cache | fp16 (default) or int8; `nvfp4`, `q4_0`, `k8v4` and `k8v5` are accepted and not measured on this model |
 
 ## Quality against BF16
 
