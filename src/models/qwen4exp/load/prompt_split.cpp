@@ -1,11 +1,18 @@
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "ple_io.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/platform/memory.hpp"
+
+#include <algorithm>
+#include <chrono>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -365,6 +372,36 @@ int prompt_split(Context& context) {
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
+    // --ple-io auto: the table opened direct; with the experts placed and filled, it moves into RAM when the RAM left
+    // holds it (injected read delays test the direct reads, so they keep it direct)
+    if (o.ple_io == "auto" && o.ple_delay_us <= 0 && context.ple_table != nullptr && context.ple_table->is_open()) {
+        basalt::kernels::PleTable& table = *context.ple_table;
+        // one reading of the RAM this process may use (a container's limit counted); none known keeps the table direct
+        basalt::platform::HostMemory hm;
+        const bool known = basalt::platform::host_available_memory(hm);
+        const uint64_t avail = known ? hm.available : 0;
+        const uint64_t reserve = std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve()));
+        // the experts as placed: the arena holds them all, the RAM copy those it planned, the file mapping none
+        const basalt::core::ExpertSource* experts = *context.srcp;
+        const bool experts_whole = experts == nullptr || (experts == context.arena_src && context.arena_src->mapped()) ||
+                                   (experts == context.src && context.src->complement_whole());
+        const bool ram = ple_auto_ram(experts_whole, known, avail, reserve, table.table_bytes());
+        constexpr double kGiB = 1073741824.0;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string lerr;
+        const bool locked = ram && table.lock_in_ram(lerr);
+        if (!known)
+            basalt::log::info("basalt generate", "PLE table: direct (--ple-io auto: the available RAM is unknown)");
+        else
+            basalt::log::info("basalt generate", "PLE table: %s (--ple-io auto: %.1f GiB available, %.1f table + %.1f reserve%s)%s%s",
+                              locked ? (table.locked() ? "locked in RAM" : "in RAM (not locked)") : "direct",
+                              (double) avail / kGiB, (double) table.table_bytes() / kGiB, (double) reserve / kGiB,
+                              experts_whole ? "" : "; some experts are read from the file",
+                              ram && !locked ? "; staging failed: " : "", ram && !locked ? lerr.c_str() : "");
+        if (locked)
+            basalt::log::info("basalt generate", "PLE table into RAM in %.1f s",
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
     drive.d.peer = peer.valid() ? &peer : nullptr;
 
     context.read_cap = read_cap;

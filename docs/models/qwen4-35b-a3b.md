@@ -14,8 +14,8 @@ and RadixArk's DFlash 2 drafter:
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
 dense projections are int8 rows with one FP32 scale each, and the decode windows' output head an int8 copy of the same kind; the
-hyper-connections are read as FP8 rows (E4M3, one BF16 scale each); the n-gram table is IQ4_NL, which is most of the file and is read from the
-SSD (or from RAM with `--ple-io ram`); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
+hyper-connections are read as FP8 rows (E4M3, one BF16 scale each); the n-gram table is IQ4_NL, which is most of the file and is read from RAM
+when it fits after the experts, else from the SSD (`--ple-io`); the vision tower, the MTP drafter with its draft vocabulary and the DFlash 2 drafter are
 inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b.md).
 
 Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoint
@@ -52,8 +52,12 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
 
 ## Memory and cards
 
-- **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read from the SSD as they
-  are needed (`--ple-io ram` locks the table in RAM instead, which reads its rows faster and takes the RAM).
+- **One card:** on a 32 GB card every expert is resident.
+- **n-gram table:** 20.3 GiB. By default (`--ple-io auto`) the start places the experts first, then moves the table
+  into RAM (and asks the OS to lock it) when the experts the card does not hold are all in RAM and the RAM left holds
+  the table above the reserve. That spares each verify window its SSD reads, and leaves less RAM for parked
+  conversations. Otherwise, or when the RAM this process may use cannot be read, the rows are read from the SSD as they
+  are needed. The start logs the auto choice (`PLE table: ...`); `--ple-io direct` or `ram` sets the mode instead.
 - **16 GB cards:** the experts that do not fit stay in RAM in the shared expert tier, with the adaptive swaps placing the
   ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.

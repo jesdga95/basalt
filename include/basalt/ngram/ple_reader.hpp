@@ -74,6 +74,8 @@ public:
     void lock_ram();
     uint32_t row_bytes() const;
     void close();
+    /// Exchanges the two readers' whole state (files, worker, staged table). No read may be in flight in either.
+    void swap(PleReader& other) noexcept;
     bool is_open() const;
     /// Whether `lock_ram` locked every page of the table in RAM. False in direct mode or when locking was incomplete.
     bool locked() const;

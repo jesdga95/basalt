@@ -193,6 +193,9 @@ struct PleTable::Impl {
         prefetch_tickets[n_tickets++] = reader.issue(keys, n * PLE_N_HEADS, prefetch_raw + n_prefetch * PLE_N_HEADS * rb);
         n_prefetch += n;
     }
+    // where the table lies in its file (lock_in_ram)
+    std::string path;
+    uint64_t table_offset = 0;
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     int hd = PLE_HEAD_DIM;            // values per row: the table's own (n_embd / 16)
     // EXL3 rows: bits per value and each head's bias
@@ -335,6 +338,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
+    impl_->path = gguf_path;
+    impl_->table_offset = impl_->file->data_start() + t->offset;
     if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
@@ -464,6 +469,20 @@ bool PleTable::host_view(PleHostView& v) const {
     return true;
 }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
+uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
+
+bool PleTable::lock_in_ram(std::string& err, const std::string& source) {
+    if (impl_->mode != PleIo::Direct) return true;
+    // staged beside the direct reader, which keeps serving until the table is in RAM and stays as it was on a failure
+    basalt::ngram::PleReader staged;
+    if (!staged.open_ram(source.empty() ? impl_->path : source, impl_->table_offset, impl_->n_rows, err, impl_->rb, /*lock=*/true)) return false;
+    wait_prefetches();
+    impl_->reader.swap(staged);   // `staged` now holds the direct reader and closes it on return
+    impl_->data = impl_->reader.ram_data();
+    impl_->locked = impl_->reader.locked();
+    impl_->mode = PleIo::Mmap;
+    return true;
+}
 int PleTable::head_dim() const { return impl_->hd; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 

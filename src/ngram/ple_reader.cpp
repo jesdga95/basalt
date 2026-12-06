@@ -669,7 +669,8 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->stop = false;
     {
         try {
-            impl_->worker = std::thread([this] { impl_->worker_loop(); });
+            Impl* m = impl_;   // the worker keeps its own state when the reader is swapped
+            impl_->worker = std::thread([m] { m->worker_loop(); });
         } catch (const std::exception& e) {
             err = std::string("PleReader: cannot create I/O worker: ") + e.what();
             close();
@@ -738,6 +739,8 @@ bool PleReader::open_ram(const std::string& path, uint64_t table_offset, uint64_
 void PleReader::lock_ram() {
     impl_->stage_or_lock_ram(/*lock_pages=*/true);
 }
+
+void PleReader::swap(PleReader& other) noexcept { std::swap(impl_, other.impl_); }
 
 void PleReader::close() {
     Impl& m = *impl_;
