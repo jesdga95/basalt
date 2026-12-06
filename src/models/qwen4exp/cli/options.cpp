@@ -4,6 +4,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/model/loop/flags.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
@@ -121,11 +122,11 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         return 2;
     }
 
-    if (o.loop_passes > 0 && o.loop_adapter.empty()) {
-        basalt::log::error("basalt generate", "--loop-passes needs --loop-adapter");
+    if (std::string le; !model::loop::check_loop_flags(o.loop, le)) {
+        basalt::log::error("basalt generate", "%s", le.c_str());
         return 2;
     }
-    if (!o.loop_adapter.empty() && o.loop_passes != 1) {
+    if (o.loop.given() && o.loop.passes != 1) {
         // the loop runs in the verify windows and the batched prompt path of one whole-model stage
         const char* why = nullptr;
         if (o.gpus.mode == program::GpuMode::Split || o.gpus.mode == program::GpuMode::Tensor)

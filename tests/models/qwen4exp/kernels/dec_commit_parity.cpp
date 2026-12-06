@@ -13,7 +13,7 @@
 // during and after it: what the finisher's stream sees when it returns - every GDN state, conv history, indexer buffer
 // and PLE history - must match bit for bit, for n_keep 1..8, over 200 epochs of both counter sets, and with nothing
 // pending it touches nothing.  With --bench: the finisher's cost with nothing pending and its drain of what is left.
-// --loop: the looped adapter's commit (basalt/models/qwen4exp/loop.hpp) for T = 2..4 passes: one gdn_commit_layers launch
+// --loop: the looped adapter's commit (basalt/models/qwen4exp/loop_hooks.hpp) for T = 2..4 passes: one gdn_commit_layers launch
 // over the 36 + 12 (T - 1) GDN slots and the 12 + 4 (T - 1) QSA slots in launches of kQsaCommitMaxLayers, against the
 // per-layer calls, bit for bit, for n_keep 0, 3 and 8.
 // --lazy: gdn_commit_lazy against the commit kernel (bit for bit) and a CPU reference (within rounding), for n_keep 1..8:

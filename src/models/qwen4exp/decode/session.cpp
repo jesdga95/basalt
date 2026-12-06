@@ -11,7 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
-#include "basalt/models/qwen4exp/loop.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/platform/compiler.hpp"
 
@@ -48,16 +48,17 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim() * sizeof(float);
 }
 
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
+                       const model::loop::Adapter* loop) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
     // the looped adapter's extra passes carry state slots of their own (loop.hpp)
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, layer_lo, layer_hi);
+    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, loop, layer_lo, layer_hi);
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) +
-                          loop_extra_gdn(g, layer_lo, layer_hi);
+                          loop_extra_gdn(g, loop, layer_lo, layer_hi);
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
@@ -72,7 +73,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+                      int64_t layer_lo, int64_t layer_hi, const model::loop::Adapter* loop) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -87,12 +88,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
+    s.loop = loop;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
     s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, layer_lo, layer_hi);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, loop, layer_lo, layer_hi);
     s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + loop_extra_gdn(g, layer_lo, layer_hi);
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + loop_extra_gdn(g, loop, layer_lo, layer_hi);
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
@@ -138,13 +140,14 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     return used;
 }
 
-uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi,
+                          const model::loop::Adapter* loop) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, layer_lo, layer_hi);
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) + loop_extra_gdn(g, layer_lo, layer_hi);
+    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, loop, layer_lo, layer_hi);
+    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) + loop_extra_gdn(g, loop, layer_lo, layer_hi);
     uint64_t n = 0;
     n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
     if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false), SESSION_STATE_ALIGN);
@@ -153,7 +156,8 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
 }
 
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi) {
+                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi,
+                         const model::loop::Adapter* loop) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -167,12 +171,13 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
+    s.loop = loop;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
     s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, layer_lo, layer_hi);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, loop, layer_lo, layer_hi);
     s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + loop_extra_gdn(g, layer_lo, layer_hi);
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + loop_extra_gdn(g, loop, layer_lo, layer_hi);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
     const uint64_t rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
@@ -310,7 +315,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 namespace {
 // the prompt session's layout over `base`; `s` gets the pointers
 uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_t k, uint8_t* base, SessionState& s,
-                               int64_t layer_lo, int64_t layer_hi) {
+                               int64_t layer_lo, int64_t layer_hi, const model::loop::Adapter* loop) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint64_t used = 0;
@@ -325,10 +330,11 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
+    s.loop = loop;
     s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, layer_lo, layer_hi);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + loop_extra_qsa(g, loop, layer_lo, layer_hi);
     s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + loop_extra_gdn(g, layer_lo, layer_hi);
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + loop_extra_gdn(g, loop, layer_lo, layer_hi);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
     if (s.qsa_states == nullptr && g.n_qsa_layers() > 0)
         s.qsa_states = new QsaState[(size_t) std::max<int64_t>(g.n_qsa_layers(), s.qsa_ord0 + s.qsa_alloc)]();
@@ -345,17 +351,18 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
 }
 }  // namespace
 
-uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi,
+                              const model::loop::Adapter* loop) {
     SessionState s;
     const uint64_t n = prompt_session_layout(g, max_cells, 10, reinterpret_cast<uint8_t*>(uint64_t{1} << 20), s,
-                                             layer_lo, layer_hi);
+                                             layer_lo, layer_hi, loop);
     delete[] s.qsa_states;
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
 void prompt_session_carve(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                          int64_t layer_lo, int64_t layer_hi) {
-    prompt_session_layout(g, max_cells, k, (uint8_t*) base, s, layer_lo, layer_hi);
+                          int64_t layer_lo, int64_t layer_hi, const model::loop::Adapter* loop) {
+    prompt_session_layout(g, max_cells, k, (uint8_t*) base, s, layer_lo, layer_hi, loop);
 }
 
 void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream) {
@@ -372,8 +379,9 @@ bool session_copy_state(SessionState& dst, const SessionState& src, const ModelG
                         int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
                         const DeviceCopy2D& copy_2d) {
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I + loop_extra_gdn(g, layer_lo, layer_hi);
-    const int64_t q0 = layer_lo / I, q1 = layer_hi / I + loop_extra_qsa(g, layer_lo, layer_hi);
+    const model::loop::Adapter* loop = src.loop != nullptr ? src.loop : dst.loop;
+    const int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I + loop_extra_gdn(g, loop, layer_lo, layer_hi);
+    const int64_t q0 = layer_lo / I, q1 = layer_hi / I + loop_extra_qsa(g, loop, layer_lo, layer_hi);
     if (g0 < dst.gdn_ord0 || g1 > dst.gdn_ord0 + dst.gdn_alloc || g0 < src.gdn_ord0 || g1 > src.gdn_ord0 + src.gdn_alloc ||
         q0 < dst.qsa_ord0 || q1 > dst.qsa_ord0 + dst.qsa_alloc || q0 < src.qsa_ord0 || q1 > src.qsa_ord0 + src.qsa_alloc) {
         err = "a session state copy of layers one of the sessions does not hold";
@@ -523,7 +531,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
-    if (loop_runs(g, s.layer_lo, s.layer_hi)) { err = "session_replay: the token path does not run the looped adapter"; return false; }
+    if (loop_runs(s.loop, s.layer_lo, s.layer_hi)) { err = "session_replay: the token path does not run the looped adapter"; return false; }
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
@@ -798,7 +806,7 @@ void SessionLoopScratch::free() {
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
                   float* dump_layers, SessionLoopScratch* scratch) {
-    if (loop_runs(g, s.layer_lo, s.layer_hi)) { err = "session_loop: the token path does not run the looped adapter"; return false; }
+    if (loop_runs(s.loop, s.layer_lo, s.layer_hi)) { err = "session_loop: the token path does not run the looped adapter"; return false; }
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
@@ -1004,7 +1012,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
-    if (loop_runs(g, s.layer_lo, s.layer_hi)) { err = "session_token: the token path does not run the looped adapter"; return false; }
+    if (loop_runs(s.loop, s.layer_lo, s.layer_hi)) { err = "session_token: the token path does not run the looped adapter"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;
@@ -1125,7 +1133,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
 
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
-    if (loop_runs(g, s.layer_lo, s.layer_hi)) { err = "session_run_token: the token path does not run the looped adapter"; return false; }
+    if (loop_runs(s.loop, s.layer_lo, s.layer_hi)) { err = "session_run_token: the token path does not run the looped adapter"; return false; }
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;

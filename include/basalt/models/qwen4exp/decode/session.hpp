@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+namespace basalt::model::loop { class Adapter; }
+
 namespace basalt::core {
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
@@ -63,6 +65,8 @@ struct SessionState {
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
     int64_t gdn_ord0 = 0;                 ///< global GDN ordinal of `gdn_state` row 0
     int64_t gdn_alloc = 0;                ///< allocated GDN rows
+    /// The looped adapter whose extra passes' state slots follow the base ones (loop_hooks.hpp); null: none.  Not owned.
+    const model::loop::Adapter* loop = nullptr;
     int qsa_primary() const { return (int) qsa_ord0; }
     /// The doorbell the host loop polls.  Null until a caller provides one - the engine runs without it, and
     /// neither `session_token` nor `session_replay` looks at it.
@@ -96,18 +100,21 @@ struct SessionState {
 ///
 /// [layer_lo, layer_hi) carves only that range's per-layer state (a split stage runs a slice of the model); the
 /// default full range is the whole-model carve.  Pure arithmetic - safe to call for a candidate range before anything
-/// is allocated, which is how the layer-split search prices a placement.
+/// is allocated, which is how the layer-split search prices a placement.  `loop` adds its extra passes' state slots
+/// where it runs in the range, and the carve keeps it in `SessionState::loop`.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, const model::loop::Adapter* loop = nullptr);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const model::loop::Adapter* loop = nullptr);
 /// A batch slot's session: only the state a sequence keeps (the GDN recurrences, the QSA layers' indexer tails and K/V
 /// pools, the PLE history), carved over `base` (`slot_state_bytes` long, device memory).  The scratch a window runs on is
 /// the verifier's, and the rope table is `rope_from`'s (the stage's own session).  A layer range as `session_init`.
-uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
+uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1,
+                          const model::loop::Adapter* loop = nullptr);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
+                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1,
+                         const model::loop::Adapter* loop = nullptr);
 /// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
 void slot_state_remap(SessionState& s);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
@@ -135,9 +142,10 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 /// buffers - at `max_cells`.  `prompt_session_carve` lays pointers out over `base` (DEVICE memory,
 /// `prompt_session_bytes` long) and writes nothing; it may be carved again (another size or place) between prompts.
 /// The PLE weights and table are the caller's to set.
-uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi);
+uint64_t prompt_session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi,
+                              const model::loop::Adapter* loop = nullptr);
 void prompt_session_carve(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                          int64_t layer_lo, int64_t layer_hi);
+                          int64_t layer_lo, int64_t layer_hi, const model::loop::Adapter* loop = nullptr);
 /// Zeroes a carved prompt session, as `session_zero` a whole one, on `stream`.
 void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream);
 /// Copies the state of layers [layer_lo, layer_hi) from `src` into `dst` through `copy`: the GDN rows, the QSA layers'

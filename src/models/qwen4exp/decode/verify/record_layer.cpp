@@ -120,16 +120,20 @@ bool Verifier::WindowRecorder::pre(size_t k) {
         pending = false;
     }
     // the looped adapter's workspace entry and cross-pass mixer, on the whole residual the previous step wrote
-    const bool loop_in = cur->entry || cur->mixer >= 0;
+    // (the anchor is R entering the core's first visit, whole: the visit before it materializes R)
+    if (cur->save_anchor &&
+        cudaMemcpyAsync(v_.R_anchor_, Rt(0), (size_t) T * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+        err = "verify loop: the anchor copy";
+        return false;
+    }
+    const LoopEntry* const le = v_.lp_ != nullptr && cur->entry ? v_.lp_->entry(*cur) : nullptr;
+    const LoopMixer* const lm = v_.lp_ != nullptr && cur->mixer >= 0 ? v_.lp_->mixer(*cur) : nullptr;
+    const bool loop_in = le != nullptr || lm != nullptr;
     if (loop_in) {
-        const LoopScratch ls{v_.loop_ns_, v_.loop_na_, v_.loop_rms_, v_.loop_tmp_};
-        try {
-            if (cur->entry)
-                loop_entry_rows(loop_weights().entry[(size_t) cur->pass - 1], v_.R_anchor_, v_.R_mprev_, Rt(0), n, HC, N, ls, cs);
-            if (cur->mixer >= 0)
-                loop_mixer_rows(loop_weights().mixer[(size_t) cur->mixer], v_.R_mprev_, Rt(0), n, HC, N, ls, cs);
-        } catch (const std::exception& e) {
-            err = std::string("verify loop: ") + e.what();
+        std::string ke;
+        if ((le != nullptr && !loop_entry_rows(*le, v_.R_anchor_, v_.R_mprev_, Rt(0), n, HC, N, v_.loop_sc_, cs, ke)) ||
+            (lm != nullptr && !loop_mixer_rows(*lm, v_.R_mprev_, Rt(0), n, HC, N, v_.loop_sc_, cs, ke))) {
+            err = "verify loop: layer " + std::to_string((long long) l) + ": " + ke;
             return false;
         }
     }
@@ -260,7 +264,7 @@ bool Verifier::WindowRecorder::pre(size_t k) {
     // trained on
     for (size_t j = 0; j < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++j)
         if (v_.df_layers_[j] + 1 == l && (!v_.loop_ || (k > 0 && steps[k - 1].layer == v_.df_layers_[j] &&
-            steps[k - 1].pass == loop_tap_pass(v_.df_layers_[j]))))
+            steps[k - 1].final)))
             cudaMemcpy2DAsync(v_.df_taps_ + j * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
                               (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
     if (gs_ring) {
@@ -335,7 +339,7 @@ bool Verifier::WindowRecorder::pre(size_t k) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
             if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
-            if (router_hc && loop_lora(*cur, kLoopGate) == nullptr) {
+            if (router_hc && loop_lora(v_.lp_, *cur, kLoopGate) == nullptr) {
                 h.w_router = (const uint16_t*) w_router->data;
                 h.logits = v_.logits_; h.ids = v_.ids_; h.weights = v_.w_;
                 if (glue_on) {   // the ring's block starts with the read and follows its counts
@@ -395,7 +399,7 @@ bool Verifier::WindowRecorder::pre(size_t k) {
                 bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                           NE, n, cs);
             }
-            lora(kLoopGate, v_.mixed_, N, v_.logits_, NE);
+            if (!lora(kLoopGate, v_.mixed_, N, v_.logits_, NE)) return false;
             if (route_planned) {
                 ResidentPlanArgs pa;
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
@@ -504,8 +508,8 @@ bool Verifier::WindowRecorder::pre(size_t k) {
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
             else {
-                const LoopSharedLora sl{loop_lora(*cur, kLoopShGate), loop_lora(*cur, kLoopShUp), loop_lora(*cur, kLoopShDown),
-                                        lora_tmp(kLoopShGate)};
+                const LoopSharedLora sl{loop_lora(v_.lp_, *cur, kLoopShGate), loop_lora(v_.lp_, *cur, kLoopShUp),
+                                        loop_lora(v_.lp_, *cur, kLoopShDown), lora_tmp(kLoopShGate)};
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
                                     sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr,

@@ -157,7 +157,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     }
     if (gdnf_fork && gdnf == 3) gdnf_z_side();
     dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
-    lora(kLoopQkv, xm, N, qkv, C);
+    if (!lora(kLoopQkv, xm, N, qkv, C)) return false;
     stamp(l, 2);
     if (gdnf) {
         DecRecArgs ra;
@@ -193,11 +193,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     } else
     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
     stamp(l, 3);
-    if (loop_lora(*cur, kLoopA) || loop_lora(*cur, kLoopB)) {   // the a/b LoRAs on the raw rows, before the gates
+    if (loop_lora(v_.lp_, *cur, kLoopA) || loop_lora(v_.lp_, *cur, kLoopB)) {   // the a/b LoRAs on the raw rows, before the gates
         bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, v_.ab_, 2 * HV, N, HV, n, cs);
         bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, v_.ab_ + HV, 2 * HV, N, HV, n, cs);
-        lora(kLoopA, xm, N, v_.ab_, 2 * HV);
-        lora(kLoopB, xm, N, v_.ab_ + HV, 2 * HV);
+        if (!lora(kLoopA, xm, N, v_.ab_, 2 * HV)) return false;
+        if (!lora(kLoopB, xm, N, v_.ab_ + HV, 2 * HV)) return false;
         gdn_gates(v_.ab_, (const float*) wdt->data, (const float*) wsa->data, gate, beta, n, cs, (int) HV);
     } else
     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
@@ -205,7 +205,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                  n, cs);
     stamp(l, 4);
     dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
-    lora(kLoopZ, xm, N, v_.z_, ZV);
+    if (!lora(kLoopZ, xm, N, v_.z_, ZV)) return false;
     stamp(l, 5);
     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state
@@ -217,7 +217,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     stamp(l, 6);
     native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
     out_proj();
-    lora(kLoopOut, v_.y_, ZV, v_.bo_, N);
+    if (!lora(kLoopOut, v_.y_, ZV, v_.bo_, N)) return false;
     gdn_done:;
     return true;
 }

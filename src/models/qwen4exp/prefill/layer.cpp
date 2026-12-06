@@ -38,7 +38,7 @@ bool Prefill::Run::Chunk::layer(size_t step) {
     const int64_t l = cur->layer;
     bool lr = false;
     for (int target = 0; target < core::kLoopTargets; ++target)
-        lr = lr || core::loop_lora(*cur, target) != nullptr;
+        lr = lr || core::loop_lora(ss.loop, *cur, target) != nullptr;
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
@@ -56,6 +56,7 @@ bool Prefill::Run::Chunk::layer(size_t step) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    if (cur->save_anchor && !loop_keep(m.R_anchor)) return false;
     if (!loop_in()) return false;
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
@@ -114,9 +115,8 @@ bool Prefill::Run::Chunk::layer(size_t step) {
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
-            if (owner.df_layers_[k] + 1 == l && (!core::loop_runs(g, LB, LE) ||
-                (step > 0 && steps[step - 1].layer == owner.df_layers_[k] &&
-                 steps[step - 1].pass == core::loop_tap_pass(owner.df_layers_[k])))) tap = (int) k;
+            if (owner.df_layers_[k] + 1 == l && (!core::loop_runs(ss.loop, LB, LE) ||
+                (step > 0 && steps[step - 1].layer == owner.df_layers_[k] && steps[step - 1].final))) tap = (int) k;
         // the FP32 rows: the taps and the looped adapter's LoRAs, and the BF16 path's FFN half; the int8 path's FFN half
         // reads mixed_h (m.mixed32())
         float* mixed32 = tap < 0 && !lr ? nullptr : m.mixed;
@@ -184,16 +184,7 @@ bool Prefill::Run::Chunk::layer(size_t step) {
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
             r_narrow(m.Rb, T * D, m.cs);
         }
-        if (half == 1 && (cur->save_anchor || cur->save_mprev)) {   // the looped adapter's kept residuals, in FP32
-            r_widen(m.Rb, T * D, m.cs);
-            const cudaError_t ce = cudaMemcpyAsync(cur->save_anchor ? m.R_anchor : m.R_mprev, m.R, (size_t) T * D * sizeof(float),
-                                                   cudaMemcpyDeviceToDevice, m.cs);
-            r_narrow(m.Rb, T * D, m.cs);
-            if (ce != cudaSuccess) {
-                err = "prefill: the looped adapter's residual copy";
-                return false;
-            }
-        }
+        if (half == 1 && cur->save_mprev && !loop_keep(m.R_mprev)) return false;
     }
     return true;
 }

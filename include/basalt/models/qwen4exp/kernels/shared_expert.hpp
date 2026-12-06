@@ -16,12 +16,12 @@
 
 #include <cstdint>
 
-#include "basalt/models/qwen4exp/kernels/loop.hpp"
+#include "basalt/model/loop/kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 
 namespace basalt::kernels {
 
-/// The looped adapter's shared-expert LoRAs; `tmp` holds n_tok * kLoopLoraMaxRank floats.
+/// The looped adapter's shared-expert LoRAs; `tmp` holds n_tok * the adapter's max_rank() floats.
 struct LoopSharedLora {
     const LoopLora* gate = nullptr;
     const LoopLora* up = nullptr;

@@ -4,7 +4,7 @@
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "basalt/models/qwen4exp/loop.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "../../../program/serve/session_engine.hpp"
 #include "qfn_session.hpp"
 
@@ -16,12 +16,12 @@ namespace {
 // before (the engine's own placement of every byte), so plan and attach have nothing left to do.
 class QfnModel final : public basalt::model::LoadedModel {
 public:
-    QfnModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
+    QfnModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers, const basalt::core::LoopAdapter* loop) {
         desc_.arch = "qwen4exp";
         desc_.n_vocab = n_vocab;
         desc_.n_embd = n_embd;
         desc_.n_layers = n_layers;
-        if (basalt::core::loop_config().on()) desc_.state_identity = basalt::core::loop_config().fingerprint;
+        if (loop != nullptr && loop->on()) desc_.state_identity = loop->config().identity;
     }
     const basalt::model::ModelDesc& desc() const override { return desc_; }
     basalt::model::Result plan(const basalt::model::LoadRequest&, basalt::core::LoadPlan&,
@@ -200,7 +200,7 @@ int QfnEngine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
     basalt::model::Started started;
-    started.model = std::make_unique<QfnModel>(n_vocab, g.n_embd, g.n_layers);
+    started.model = std::make_unique<QfnModel>(n_vocab, g.n_embd, g.n_layers, ss.loop);
     for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<QfnSession>(*this, b));
     const basalt::model::ModelAdapter* adapter = basalt::model::find_adapter("qwen4exp");
     if (adapter == nullptr) {

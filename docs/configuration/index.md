@@ -235,7 +235,7 @@ Every extra pass adds state and compute, not another copy of the model's weights
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `loop-adapter` | engine | file | off | The adapter's `.safetensors`. |
+| `loop-adapter` | engine | path | off | The adapter's `.safetensors` (its `.json` beside it), or a directory holding them. Models without loop hooks refuse it. |
 | `loop-passes` | engine | 1 .. the checkpoint's `max_trained_passes` (3 for this adapter) | checkpoint `num_passes` | 1 dispatches the original fast path without bridges or extra state. 2 and more use trained looping. |
 
 It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs one slot on one

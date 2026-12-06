@@ -157,13 +157,18 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     if (lora == nullptr) {
         swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     } else {
-        if (lora->gate) loop_lora_rows(*lora->gate, x, n_embd, gate, n_ff, n_tok, lora->tmp, stream);
-        if (lora->up) loop_lora_rows(*lora->up, x, n_embd, up, n_ff, n_tok, lora->tmp, stream);
+        auto add = [&](const LoopLora* w, const float* in, int64_t ldx, float* y, int64_t ldy) {
+            std::string le;
+            if (w != nullptr && !loop_lora_rows(*w, in, ldx, y, ldy, n_tok, lora->tmp, stream, le))
+                throw std::runtime_error("shared_expert_multi: the looped adapter's LoRA: " + le);
+        };
+        add(lora->gate, x, n_embd, gate, n_ff);
+        add(lora->up, x, n_embd, up, n_ff);
         const int64_t nh = (int64_t) n_tok * n_ff;
         swiglu_rows_kernel<<<(unsigned) ((nh + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, nh);
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
-        if (lora->down) loop_lora_rows(*lora->down, gate, n_ff, out, n_embd, n_tok, lora->tmp, stream);
+        add(lora->down, gate, n_ff, out, n_embd);
     }
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
