@@ -12,8 +12,9 @@
 //     quiet bits, through the public entry and through a 64 x 128 schedule that runs two CTAs a SM: a stage refilled
 //     before every consumer's shared reads completed shows up only under such timing.
 // `hash` lines give an FNV-1a hash of each call's output for comparing builds.
-// --stress N: that repeat count (default 100).  --bench: the long call timed, us a call.  --tiers (with --bench): tile
-// schedules timed through the same launcher, each checked bitwise against the first.  Exit 77 without a GPU.
+// --stress N: that repeat count (default 100; 0 only with --bench, which skips the repeat).  --bench: the long call
+// timed, us a call.  --tiers (with --bench): tile schedules timed through the same launcher, each checked bitwise
+// against the first.  Exit 77 without a GPU.
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
@@ -204,13 +205,29 @@ struct Bench {
 
 }  // namespace
 
+// a --stress count: decimal digits only, at most 1000000; -1 otherwise
+static int stress_count(const char* s) {
+    long v = 0;
+    if (*s == '\0') return -1;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9' || (v = v * 10 + (*s - '0')) > 1000000) return -1;
+    }
+    return (int) v;
+}
+
 int main(int argc, char** argv) {
     bool bench = false, tiers = false;
     int stress = 100;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--bench")) bench = true;
         else if (!std::strcmp(argv[i], "--tiers")) tiers = true;
-        else if (!std::strcmp(argv[i], "--stress") && i + 1 < argc) stress = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--stress") && i + 1 < argc) stress = stress_count(argv[++i]);
+        else stress = -1;
+    }
+    if (stress < 0 || (stress == 0 && !bench)) {
+        std::printf("usage: %s [--stress N] [--bench [--tiers]]  (N a whole count of at least 1; 0 with --bench)\n",
+                    argv[0]);
+        return 2;
     }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
@@ -281,7 +298,8 @@ int main(int argc, char** argv) {
     std::printf("ok: CPU product, worst error %.3f of the bound; zero token; same bits at every call length; nothing past "
                 "the last token\n", worst);
 
-    {
+    if (stress == 0) std::printf("skip: the copy-traffic repeat (--stress 0)\n");
+    if (stress > 0) {
         cudaStream_t s1 = nullptr, s2 = nullptr;
         ck(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking), "stream");
         ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "stream");
