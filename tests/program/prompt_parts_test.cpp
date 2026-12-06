@@ -128,6 +128,34 @@ int run_prompt_parts_test() {
         check(checks.empty(), "a lone kept checkpoint leaves the chain once");
     }
     {
+        // the root and the two latest turn ends: a turn after a side request (a guess at the next message, sent with
+        // the chat so far) resumes from the turn end before the side request's
+        const std::vector<int32_t> live = {1, 2, 3, 4, 5, 6};
+        std::vector<FakeCk> checks = {
+            {{1, 2}, {}},              // the root
+            {{1, 2, 3}, {}},           // an older turn end
+            {{1, 2, 3, 4}, {}},        // the turn end before the side request's
+            {{1, 2, 3, 4, 5}, {}},     // the side request's turn end
+            {{1, 9}, {}},              // another branch
+        };
+        std::vector<FakeCk> kept;
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept);
+        check(kept.size() == 3 && kept[0].ids.size() == 2 && kept[1].ids.size() == 4 && kept[2].ids.size() == 5,
+              "a slot keeps its root and its two latest turn ends, shortest first");
+        check(checks.size() == 2 && checks[0].ids.size() == 3 && checks[1].ids == std::vector<int32_t>({1, 9}),
+              "the older turn end and the other branch stay in the chain, in order");
+    }
+    {
+        // a chain whose root is not first: the slot still takes it first
+        const std::vector<int32_t> live = {1, 2, 3, 4, 5};
+        std::vector<FakeCk> checks = {{{1, 2, 3}, {}}, {{1, 2}, {}}, {{1, 2, 3, 4}, {}}};
+        std::vector<FakeCk> kept;
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept);
+        check(kept.size() == 3 && kept[0].ids.size() == 2 && kept[1].ids.size() == 3 && kept[2].ids.size() == 4 &&
+                  checks.empty(),
+              "the kept checkpoints leave the chain shortest first, whatever their order in it");
+    }
+    {
         std::vector<FakeCk> dst = {{{1, 2}, {}}, {{1, 2, 3, 4}, {}}};
         std::vector<FakeCk> src = {{{1, 2}, {}}, {{1, 2, 3, 4}, {7}}, {{1, 2, 3, 4, 5}, {}}};
         basalt::program::serve::merge_slot_checkpoints(src, dst, eq);
