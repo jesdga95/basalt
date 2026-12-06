@@ -21,6 +21,8 @@ def _load():
     global _LIB, _PID
     pid = os.getpid()
     if _PID is not None:
+        # A CUDA context cannot cross fork(): a child forked after the parent loaded returns None (CPU fallback),
+        # while workers forked before _load() runs in the parent each initialize in their own PID.
         return _LIB if _PID == pid else None
     _PID = pid
     path = library_path()
@@ -45,6 +47,8 @@ def rows_bf16(u16: np.ndarray, rows: int, cols: int, gs) -> tuple[np.ndarray, np
     if lib is None:
         return None
     u16 = np.ascontiguousarray(u16, dtype="<u2")
+    if rows <= 0 or cols <= 0 or u16.size != rows * cols:   # the C side reads rows * cols uint16 from this buffer
+        return None
     codes = np.empty((rows, cols // 2), np.uint8)
     scales = np.empty((rows, cols // 16), np.uint8)
     if lib.fp4q_rows(u16.ctypes.data, rows, cols, float(gs), codes.ctypes.data, scales.ctypes.data) != 0:

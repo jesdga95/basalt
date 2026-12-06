@@ -30,6 +30,7 @@ import model_sections as S
 u0 = np.zeros((2, 16), dtype="<u2")
 if fp4q_cuda.rows_bf16(u0, 2, 16, np.float32(1)) is None:
     raise SystemExit(77)
+assert fp4q_cuda.rows_bf16(u0[:1], 2, 16, np.float32(1)) is None
 
 rng = np.random.default_rng(19)
 cases = [
@@ -72,6 +73,23 @@ class Fp4qCudaTest(unittest.TestCase):
 
         with mock.patch.object(fp4q_cuda, "_LIB", object()), mock.patch.object(fp4q_cuda, "_PID", -1):
             self.assertIsNone(fp4q_cuda.rows_bf16(u, 4, 64, gs))
+
+    def test_mismatched_buffer_size_falls_back_without_calling_c(self):
+        class GuardedLib:
+            def fp4q_rows(self, *_args):
+                raise AssertionError("C entry point must not be called on a short buffer")
+
+        rng = np.random.default_rng(7)
+        u = (rng.standard_normal((4, 64)).astype(np.float32).view(np.uint32) >> 16).astype("<u2")
+        x = S._bf16_to_f32(u).reshape(4, 64)
+        gs = Q.fp4q_global(float(np.abs(x).max()))
+        want_c, want_s = Q.fp4q_rows(x, gs)
+        with mock.patch.object(fp4q_cuda, "_load", return_value=GuardedLib()):
+            self.assertIsNone(fp4q_cuda.rows_bf16(u[:2], 4, 64, gs))
+            self.assertIsNone(fp4q_cuda.rows_bf16(u, 0, 64, gs))
+            got_c, got_s = Q.fp4q_bf16(u[:2], x, gs)
+            np.testing.assert_array_equal(got_c, want_c)
+            np.testing.assert_array_equal(got_s, want_s)
 
     def test_gpu_matches_cpu_reference_bit_for_bit_when_available(self):
         # Run in a child process so the test runner never opens a CUDA context before later multiprocessing.Pool tests.

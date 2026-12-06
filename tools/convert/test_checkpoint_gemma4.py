@@ -168,7 +168,7 @@ class TextNvfp4AndMxfp8(unittest.TestCase):
             exp = G.Experts(ck, frozenset({1}))
             with multiprocessing.Pool(1) as pool:
                 got = b"".join(exp.chunks(pool))
-            with mock.patch.object(fp4q_cuda, "rows_bf16", return_value=None):
+            with mock.patch.object(fp4q_cuda, "rows_bf16", new=lambda *_: None):
                 cpu_fallback = b"".join(G._job(j) for j in exp.jobs())
             self.assertEqual(got, cpu_fallback)
             self.assertEqual(len(got), exp.total)
@@ -233,7 +233,7 @@ class TextNvfp4AndMxfp8(unittest.TestCase):
             plan = G.Plan(ck, None, mlp_nvfp4=True)
             with multiprocessing.Pool(1) as pool:
                 got = b"".join(plan.chunks("blk.0.ffn_gate.weight", pool))
-            with mock.patch.object(fp4q_cuda, "rows_bf16", return_value=None), \
+            with mock.patch.object(fp4q_cuda, "rows_bf16", new=lambda *_: None), \
                  mock.patch.object(S, "bounded_imap", side_effect=lambda _pool, fn, jobs, _depth: (fn(j) for j in jobs)):
                 cpu_fallback = b"".join(plan.chunks("blk.0.ffn_gate.weight", None))
             self.assertEqual(got, cpu_fallback)

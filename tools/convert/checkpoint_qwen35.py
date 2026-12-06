@@ -471,7 +471,7 @@ def _job(args):
         return e4m3_round(x.astype(np.float64) / sc.astype(np.float64)[:, None]).tobytes()
     if args[0] == "fp4q":   # BF16 rows rounded to NVFP4: (codes, scales)
         _, path, off, ne0, row0, rows, gs = args
-        u = np.ascontiguousarray(np.memmap(path, dtype="<u2", mode="r", offset=off + row0 * ne0 * 2, shape=(rows, ne0)))
+        u = np.fromfile(path, dtype="<u2", count=rows * ne0, offset=off + row0 * ne0 * 2).reshape(rows, ne0)
         x = S._bf16_to_f32(u).reshape(rows, ne0)
         if not np.isfinite(x).all():
             return "a non-finite value"
