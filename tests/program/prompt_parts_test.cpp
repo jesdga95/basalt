@@ -317,6 +317,12 @@ int run_prompt_parts_test() {
         slots[2].checks = {{{1, 2, 3, 4, 5, 6}, {}}};
         s = basalt::program::serve::slot_start(slots, 1, true, 0, false, starts);
         check(s.slot == 0 && s.at == &slots[0].checks[1], "two slots with the same start: the first one");
+        // a request in slot 1 whose only match is in the solo chain (slot 0's conversation): the longest past the floor
+        const std::vector<FakeCk> solo = {{{1, 2}, {}}, {{1, 2, 3, 4, 5}, {}}, {{1, 2, 3, 9, 9, 9}, {}}, {{1, 2, 3, 4, 5}, {}}};
+        check(basalt::program::serve::chain_start(solo, 0, starts) == &solo[1],
+              "the solo chain: its longest checkpoint on the prompt's path, the first of equals");
+        check(basalt::program::serve::chain_start(solo, 5, starts) == nullptr, "the solo chain: nothing past a longer start");
+        check(basalt::program::serve::chain_start(solo, 2, starts) == &solo[1], "the solo chain past a slot's shorter start");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

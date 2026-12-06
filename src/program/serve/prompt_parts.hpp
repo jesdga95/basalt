@@ -117,6 +117,19 @@ auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floo
     return best;
 }
 
+/// The longest checkpoint of a chain past `floor` tokens that begins the prompt (`starts(ids, imgs)`), the first of
+/// equals; null when none.
+template <class Checkpoint, class Starts>
+const Checkpoint* chain_start(const std::vector<Checkpoint>& checks, int64_t floor, Starts starts) {
+    const Checkpoint* best = nullptr;
+    for (const Checkpoint& c : checks)
+        if ((int64_t) c.ids.size() > floor && starts(c.ids, c.imgs)) {
+            best = &c;
+            floor = (int64_t) c.ids.size();
+        }
+    return best;
+}
+
 /// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there, and
 /// keeps the chain shortest first, as conv_cache.hpp has it: the evictors pin a chain's first checkpoint as its root.
 /// Appended, the slot's root would sit behind the turn ends its admission left in the chain, unpinned and with the
