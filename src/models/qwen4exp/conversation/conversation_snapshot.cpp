@@ -260,6 +260,48 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     return true;
 }
 
+// The tail of a streamed park: captures only the cells [tail_from, upto) - the K/V past the last whole block - into
+// the image's buffers.  The blocks themselves stream device-to-slot-to-disk; this is the small remainder that rides
+// in the conversation file.  The metadata describes the whole extent, as a whole-image save writes it, so the
+// conversation file's K/V header reads the same whether the image arrived whole or was streamed.
+bool conversation_kv_save_tail(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                               int64_t tail_from, int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
+    if (tail_from < 0 || tail_from > l.cells) {
+        error = "conversation snapshot: tail start past the K/V extent";
+        return false;
+    }
+    image.format = l.format;
+    image.cells = l.cells;
+    image.heads = g.n_head_kv;
+    image.head_dim = g.head_dim;
+    image.page_size = l.page_size;
+    image.pooled_rows = l.pooled_rows;
+    image.idx_dim = g.idx_key_dim;
+    const auto src = pools(st);
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    for (size_t i = 0; i < dst.size(); ++i) {
+        // Where the tail begins in the device's linear space and how much of it there is: K, V and their scales are
+        // `unit` bytes a cell past tail_from; the indexer is `unit` bytes a pooled row past tail_from's row.
+        const uint64_t unit = i == 4 ? (l.pooled_rows > 0 ? sizes[i] / (uint64_t) l.pooled_rows : 0)
+                                     : (l.cells > 0 ? sizes[i] / (uint64_t) l.cells : 0);
+        const uint64_t base = unit * (uint64_t) (i == 4 ? tail_from / ib : tail_from);
+        const uint64_t n = base < sizes[i] ? sizes[i] - base : 0;
+        dst[i]->resize_for_overwrite(n);
+        if (!n) continue;
+        size_t page = 0, stride = 0;
+        page_span(st, l, sizes[i], i, page, stride);
+        if (!dst[i]->visit(0, n, [&](uint8_t* p, size_t got, size_t at) {
+                return paged_transfer(false, src[i], page, stride, p, got, base + at, error);
+            })) return false;
+    }
+    return true;
+}
+
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error) {
     Layout l{};

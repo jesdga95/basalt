@@ -289,6 +289,47 @@ void block_seam_test() {
                 if ((*pools[i]).data[k][base(i, k) + m] != ramp(k, i, base(i, k) + m)) clean = false;
     check(clean, "restore returns the poisoned range to its ramp");
 }
+
+// The streamed park's tail: conversation_kv_save_tail copies only the cells past the last whole block into the
+// image's buffers, and those bytes are exactly the tail slice of a whole-image save.  Checked against a position
+// ramp, so the range is pinned - a capture of the wrong cells would carry the wrong bytes, not merely the wrong size.
+void tail_capture_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    const int64_t upto = 12, tail_from = 8;   // page_size 4, idx_block 4 (qsa_real_shapes)
+    const auto ramp = [](int k, uint64_t pos) { return (uint8_t) (pos + 1 + k * 101); };
+    Pools qsa(g, 0);
+    for (int k : {0, 1, 4}) for (size_t j = 0; j < qsa.data[k].size(); ++j) qsa.data[k][j] = ramp(k, j);
+    auto bytes = [](const ConversationBuffer& b) {
+        std::vector<uint8_t> out(b.size());
+        b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t at) { std::memcpy(out.data() + at, p, n); return true; });
+        return out;
+    };
+    std::string error;
+    ConversationKv full, tail;
+    check(conversation_kv_save(full, qsa.st, g, upto, true, error), "whole-image save through the host backend");
+    check(conversation_kv_save_tail(tail, qsa.st, g, tail_from, upto, true, error), "tail capture through the host backend");
+    check(tail.cells == full.cells && tail.pooled_rows == full.pooled_rows && tail.format == full.format &&
+              tail.page_size == full.page_size,
+          "the tail image carries the whole extent's metadata");
+    const auto full_k = bytes(full.k), tail_k = bytes(tail.k);
+    const auto full_v = bytes(full.v), tail_v = bytes(tail.v);
+    const auto full_p = bytes(full.pooled), tail_p = bytes(tail.pooled);
+    const uint64_t k_base = 128 * (uint64_t) tail_from;   // K and V are 128 B per cell
+    check(tail_k.size() == full_k.size() - k_base && std::equal(full_k.begin() + k_base, full_k.end(), tail_k.begin()),
+          "the tail K is the whole image's K past tail_from");
+    check(tail_v.size() == full_v.size() - k_base && std::equal(full_v.begin() + k_base, full_v.end(), tail_v.begin()),
+          "the tail V is the whole image's V past tail_from");
+    const uint64_t p_base = 32 * (uint64_t) (tail_from / 4);   // pooled rows are 32 B; tail_from's row is 8/4 = 2
+    check(tail_p.size() + p_base == full_p.size() && std::equal(full_p.begin() + p_base, full_p.end(), tail_p.begin()),
+          "the tail pooled rows are the whole image's past tail_from's row");
+    check(tail_k[0] == ramp(0, k_base) && tail_p[0] == ramp(4, p_base),
+          "the tail bytes are the device's at the tail's offsets, not at zero");
+    ConversationKv draft;
+    check(conversation_kv_save_tail(draft, qsa.st, g, tail_from, upto, false, error), "tail capture without an indexer");
+    check(draft.pooled.empty() && draft.pooled_rows == 0 && draft.k.size() == tail.k.size(),
+          "the draft tail carries no pooled rows and the same K/V range");
+}
 #endif
 }
 
@@ -297,6 +338,7 @@ int main() {
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
 #if defined(CONVERSATION_TEST_TRANSFERS)
     block_seam_test();
+    tail_capture_test();
 #endif
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);
 }
