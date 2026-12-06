@@ -993,7 +993,7 @@ endif()
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp src/core/transfer_window.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -1067,6 +1067,12 @@ if(BUILD_TESTING)
   target_link_libraries(region_copy_test PRIVATE core)
   basalt_gpu_test(NAME region_copy_test COMMAND region_copy_test)
   set_tests_properties(region_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # The transfer-window pool: a fixed pool of page-locked host slots, its semaphore and its refusals (CPU only)
+  add_executable(transfer_window_test tests/core/transfer_window_test.cpp src/core/transfer_window.cpp)
+  target_include_directories(transfer_window_test PRIVATE include)
+  target_link_libraries(transfer_window_test PRIVATE platform)
+  basalt_cpu_test(NAME transfer_window_test COMMAND transfer_window_test)
+  set_tests_properties(transfer_window_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(conversation_validation_test tests/core/conversation_validation_test.cpp)
   target_link_libraries(conversation_validation_test PRIVATE model_qwen4exp_engine)
