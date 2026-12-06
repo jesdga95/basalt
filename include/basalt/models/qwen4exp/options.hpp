@@ -52,6 +52,8 @@ struct Options : CommonOptions {
     int peer_adapt_swaps = -1;
     /// The peer's experts are held only on the peer, not also in the RAM complement (needs --resident-experts).
     bool peer_exclusive = false;
+    /// The peer takes no prompt layers: long prompts are read entirely on the main card (--no-prompt-split).
+    bool no_prompt_split = false;
     /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
     /// then the routing counted since the start; the format of data/profiles); on QUIT and every
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.

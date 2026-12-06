@@ -294,6 +294,13 @@ int QfnEngine::init_prompt() {
     // its buffers' and the hand-off buffers' size; a larger chunk reads on CUDA0
     split_chunk_max = read_cap();
     split_ready = split_stages >= 2 && !pstages.empty();
+    // --no-prompt-split: a rig whose stage card costs more than the layers it takes reads every long prompt
+    // entirely on the main card.  The peer still holds and computes its experts, rows of each chunk included;
+    // only the prompt layers stay on CUDA0.
+    if (split_ready && o.no_prompt_split) {
+        basalt::log::info("basalt serve", "prompt split: off (--no-prompt-split); long prompts read on CUDA0");
+        split_ready = false;
+    }
     // the longest chunk every stage's lent slots hold beside its weights and session: the prompt buffers of a chunk grow
     // with the expert format, so a card may take only a shorter chunk than the main card reads
     if (split_ready && split_chunk_max >= 4096) {
