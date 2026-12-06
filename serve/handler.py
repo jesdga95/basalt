@@ -1493,7 +1493,7 @@ def make_handler(target: Service | Router):
             `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
             messages, tools, kw = openai_to_messages(req)
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
-            prompt, _ = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))
+            prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
             self._json(200, {"prompt": prompt})
 
         def _count_tokens(self, req):

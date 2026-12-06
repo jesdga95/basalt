@@ -59,7 +59,10 @@ void QfnEngine::warm_solo_graphs() {
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void QfnEngine::solo_leave(std::string& e) {
-    if (solo_bound_ == nullptr) return;
+    if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
+        if (solo()) (void) ver.wait_commit(e);
+        return;
+    }
     (void) ver.wait_commit(e);
     if (solo_bound_ != &ss) {
         basalt::core::SessionState& t = slot_state(solo_b_);

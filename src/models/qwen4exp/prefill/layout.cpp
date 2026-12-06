@@ -26,9 +26,11 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <memory>
+#include <utility>
 
 namespace basalt::prefill {
 using namespace detail;
@@ -98,16 +100,19 @@ uint64_t gdn_set_bytes(size_t T, bool native_dense) {
     if (native_dense) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for a native out projection
     return a.used;
 }
-// the hyper-connection's rows kept between halves: the mix weights, the bottleneck, the normed residual and its scales
-uint64_t hc_set_bytes(size_t T, bool hc_bf16) {
+// the hyper-connection's rows kept between halves: the bottleneck, and with BF16 matrices the gated rows, the
+// bottleneck's BF16 image and the normed rows' BF16 image.  The hc read that ends a MoE half also sums the MoE
+// combine's inputs (Dm, the slots, the router weights, the shared expert's rows, all in the MoE set), so the rows
+// that read writes (the normed rows' image) sit past the MoE set; the rest is written only after it.
+uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * LR, ok); a.take<float>(T * HC, ok);
-    if (hc_bf16) {   // BF16 matrices: the normed rows' BF16 image, the bottleneck's, the gated rows
-        a.take<float>(T * D, ok); a.take<uint16_t>(T * LR, ok); a.take<uint16_t>(T * D, ok);
-    }
+    a.take<float>(T * LR, ok);
+    if (hc_bf16) { a.take<float>(T * D, ok); a.take<uint16_t>(T * LR, ok); }
+    Alloc x; x.count_only = true;
+    if (hc_bf16) x.take<uint16_t>(T * D, ok);
     Alloc e; e.count_only = true;
     e.take<float>(T * N, ok);   // the embedding rows (before the first layer), over the same bytes
-    return std::max(a.used, e.used);
+    return std::max({a.used, e.used, hc_bf16 ? moe_bytes + x.used : 0});
 }
 // The QSA layer's rows in BF16 and the attention without an FP32 output: the default int8 / FP16 KV (no rotation, no
 // hybrid, no Q4 or K8V5 pools) on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
@@ -325,6 +330,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.R = o.take<float>(T * D, ok);
     m.Rb = (uint16_t*) m.R;
     m.inj = o.take<float>(T * HC, ok);
+    m.grs = o.take<float>(T * HC, ok);   // the row scales: written by the hc read, read by the next mix
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
@@ -349,7 +355,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
-        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T, m.g->hc_bf16)});
+        const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
+        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
@@ -360,11 +367,17 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.region_bytes = region;
         {
             // the hyper-connection's rows are only live between one half's end and the next half's mix, when the
-            // region holds no scratch, and the embedding rows before the first layer's: they sit at its start
+            // region holds no scratch, and the embedding rows before the first layer's: they sit at its start, except
+            // the normed rows' image, written by the hc read that still sums the MoE set's rows (hc_set_bytes)
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
-            m.lo = h.take<float>(T * LR, ok); m.grs = h.take<float>(T * HC, ok);
-            if (m.g->hc_bf16) { m.gated = h.take<float>(T * D, ok); m.lo16 = h.take<uint16_t>(T * LR, ok); m.xn16 = h.take<uint16_t>(T * D, ok); }
+            m.lo = h.take<float>(T * LR, ok);
+            if (m.g->hc_bf16) {
+                m.gated = h.take<float>(T * D, ok); m.lo16 = h.take<uint16_t>(T * LR, ok);
+                Alloc x;
+                x.base = base + moe_bytes; x.cap = region - moe_bytes; x.owned = &m.owned;
+                m.xn16 = x.take<uint16_t>(T * D, ok);
+            }
             Alloc e;
             e.base = base; e.cap = region; e.owned = &m.owned;
             m.emb = e.take<float>(T * N, ok);
@@ -491,10 +504,10 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
-    // `carve`'s order, buffer for buffer: R, inj, mixed, mixed_bf, mixed_h, bo, steps, the int8 activations (the
-    // hyper-connection rows live in the region).
+    // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
+    // activations (the other hyper-connection rows live in the region).
     f(T * D);
-    f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
+    f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
     if (g.native_dense) f(native_floats());
@@ -506,7 +519,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
-                                       hc_set_bytes(T, g.hc_bf16)}), ok);
+                                       hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
@@ -540,6 +553,20 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     ok = p.carve((size_t) chunk, &o) && ok;
+    // the hc read that ends a MoE half sums the combine's inputs while it writes the row scales and the normed rows'
+    // image: those must not alias them
+    const size_t T = (size_t) chunk;
+    const bool fp4_fz = fp4_fused_layout(T, m.src != nullptr);
+    const auto span = [](const void* p, size_t bytes) {
+        return std::pair<uintptr_t, uintptr_t>{(uintptr_t) p, (uintptr_t) p + (p != nullptr ? bytes : 0)};
+    };
+    const std::pair<uintptr_t, uintptr_t> written[] = {span(m.grs, T * HC * 4), span(m.xn16, T * D * 2)};
+    const std::pair<uintptr_t, uintptr_t> read[] = {span(m.w, T * K * 4), span(m.slot_dev, T * K * 4),
+                                                    span(m.Dm, dm_floats(T, fp4_fz) * 4), span(m.shared, T * N * 2),
+                                                    span(m.sg, T * 4)};
+    for (const auto& a : written)
+        for (const auto& b : read)
+            if (a.first < b.second && b.first < a.second) ok = false;
     if (used) *used = o.used;
     if (capacity) *capacity = cap;
     return ok && o.used <= cap;

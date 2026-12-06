@@ -33,7 +33,7 @@ env:
   CUDA_VERSION: "13.0.2"
 
 jobs:
-  # native=true when the builds must run: for a pull request or a push to main, when a changed file is not one of the Python-only paths below; schedule and workflow_dispatch always build
+  # native=true when the builds must run: always outside pull requests, else when a changed file is not one of the Python-only paths below
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -48,8 +48,8 @@ jobs:
       - id: files
         env:
           EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           # The models come from cmake/models.cmake, so a new model needs no edit here.
@@ -57,7 +57,7 @@ jobs:
           [ -n "$builtin" ] || { echo "no BASALT_BUILTIN_MODELS in cmake/models.cmake" >&2; exit 1; }
           to_json() { python3 -c 'import json,sys; print(json.dumps(sorted(set(sys.argv[1:]))))' "$@"; }
           all_models=$(to_json $builtin)
-          if [ "$EVENT" != pull_request ] && [ "$EVENT" != push ]; then
+          if [ "$EVENT" != pull_request ]; then
             echo "native=true" >> "$GITHUB_OUTPUT"
             echo "models=$all_models" >> "$GITHUB_OUTPUT"
             exit 0

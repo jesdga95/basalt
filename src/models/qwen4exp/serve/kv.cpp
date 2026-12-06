@@ -293,12 +293,24 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     // the free room waits instead (the pool preempts the newest slots, as for any refused fit); a lone slot's cells still
     // take the cache's tail, so the longest context holds.
     if (add > room && o.batch > 1 && ver.zero_doorbell() && xcache.segmented() && xcache.slots() >= (int64_t) host_res.size()) {
+        // a pool slot's grow asks for as many cells again as it holds: where the room is short, the most cells on the 256-cell
+        // grid that fit it, down to the `min_cells` the slot needs now
+        if (min_cells > 0 && min_cells < cells && (int64_t) basalt::core::session_kv_grow_bytes(s, min_cells) <= room) {
+            int64_t best = min_cells;
+            for (int64_t lo = min_cells / 256 + 1, hi = (cells - 1) / 256; lo <= hi;) {
+                const int64_t mid = lo + (hi - lo) / 2;
+                if ((int64_t) basalt::core::session_kv_grow_bytes(s, mid * 256) <= room) { best = mid * 256; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            cells = best;
+            add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+        }
         int others = 0;
         for (int b = 0; b < o.batch; ++b) {
             const basalt::core::SessionState& u = slot_state(b);
             if (&u != &s && basalt::core::session_kv_cells(u) > 0) ++others;
         }
-        if (others > 0) {
+        if (add > room && others > 0) {
             kv_short = true;
             e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV would take experts out of VRAM beside " +
                 std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";

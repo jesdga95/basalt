@@ -602,8 +602,34 @@ int run_conversation_cache_test() {
         const size_t shed = cache.evict_until_fits([&] { ++calls; return calls >= 3; });
         check(shed == 2, "RAM-shed: two oldest parks shed before the caller passes");
         check(cache.evictions() == 2, "RAM-shed: the sheds count as evictions");
-        check(cache.slot_size() == slot_pinned, "RAM-shed: idle-slot parks are never shed here");
+        check(cache.slot_size() == slot_pinned, "RAM-shed: an idle slot's park stays while a budgeted one can go");
         check(cache.size() == 2, "RAM-shed: newest park and the slot survive");
+    }
+    {
+        // A tier that holds only idle slots' parks (every park of a shared KV pool is one): the caller's RAM check
+        // passes once the longest-parked one is gone, so it goes and the newer one stays.  Budgeted parks go first.
+        const size_t one = 1u << 20;
+        auto padded = [](std::initializer_list<int32_t> ids) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.state_a.resize(one, 3);
+            s.cvec = true;
+            return s;
+        };
+        ConversationCache cache(one * 8, 4);
+        cache.put_slot(padded({1, 2, 3}), 64);          // a finished conversation whose client never comes back
+        cache.put_slot(padded({4, 5, 6}), 64);
+        size_t calls = 0;
+        size_t shed = cache.evict_until_fits([&] { return ++calls >= 2; });
+        check(shed == 1, "slot-shed: the longest-parked slot conversation leaves for a park RAM is short for");
+        check(cache.slot_size() == 1 && cache.best(std::vector<int32_t>{4, 5, 6, 7}, {}, true).tokens == 3,
+              "slot-shed: the newer slot park stays");
+        check(cache.evictions() == 1, "slot-shed: the shed counts as an eviction");
+
+        check(cache.put(padded({7, 8, 9})), "slot-shed: a budgeted park beside it");
+        calls = 0;
+        shed = cache.evict_until_fits([&] { return ++calls >= 2; });
+        check(shed == 1 && cache.slot_size() == 1 && cache.size() == 1, "slot-shed: a budgeted park goes before a slot's");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;
