@@ -2,7 +2,7 @@
 //
 //     build/route_plan_parity
 //
-// Random logits for windows of 1..kVerifyMaxT tokens at 256 experts top 8 and 512 top 10, every expert resident in a
+// Random logits for windows of 1..kVerifyMaxT tokens (at most kRoutePlanMax entries) at 256 experts top 8 and 512 top 10, every expert resident in a
 // random slot (and one window in five with an expert missing): the ids, the weights, the plan and the error word must
 // equal the two-launch path's bit for bit.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
@@ -51,7 +51,9 @@ int main() {
     for (int it = 0; it < 2000; ++it) {
         const bool big = it % 2 == 1;
         const int NE = big ? 512 : 256, K = big ? 10 : 8;
-        const int nt = 1 + (int) (rng() % MAXT);
+        // the router's plan is one block's: a window of n_tok rows carries n_tok * K entries, at most kRoutePlanMax, so the
+        // widest window at K = 10 is shorter than at K = 8
+        const int nt = 1 + (int) (rng() % std::min(MAXT, kRoutePlanMax / K));
         std::vector<float> lg((size_t) nt * NE);
         std::normal_distribution<float> nrm(0.0f, 2.0f);
         for (auto& x : lg) x = nrm(rng);

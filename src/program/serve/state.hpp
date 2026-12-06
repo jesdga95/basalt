@@ -209,6 +209,7 @@ public:
     Clock::time_point gap_start = Clock::now();
     double gap_idle_ms = 0, gap_between_ms = 0, decode_busy_s = 0;
     double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
+    double gap_offload_ms = 0;   ///< decode gaps: batch rounds' cpu_offload from the window parts, a running total, the offload inside gap_work_ms
     double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
     int64_t decode_tokens = 0;
     Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
@@ -401,7 +402,7 @@ public:
         bool gap_armed = false;
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;
-        double work0 = 0, emit0 = 0;   // gap_work_ms / gap_emit_ms at the slot's previous emit
+        double work0 = 0, off0 = 0, emit0 = 0;   // gap_work_ms / gap_offload_ms / gap_emit_ms at the slot's previous emit
         // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
         // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
         // backs it again.
@@ -416,7 +417,8 @@ public:
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
-    /// the slot keeps it and its shortest one, as an admission leaves it (select_slot_checkpoints).
+    /// the slot keeps it, its shortest one and its turn end before it, as an admission leaves them
+    /// (select_slot_checkpoints).
     bool slot_turn_checkpoint(int b);
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }
@@ -439,15 +441,25 @@ public:
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
-    SerialPolicy serial_policy{};   ///< whether a round runs every ready slot or one in turn, from the rounds' measured tokens a ms
-    int serial_b_ = -1;      ///< the slot the last round of one served
+    int64_t dc_rounds_ = 0;
+    DraftCost dcost{};       ///< full draft windows: a round's draft rows from the windows' calibrated cost
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
+    /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
+    /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
+    void slot_window_emit(int b, SlotWin& w);
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);
+    /// Idle slot `b` keeps no conversation: its bookkeeping goes and its cells go back to the KV pool.
+    void drop_slot(int b);
+    /// At a request's end (no request works in a slot): an idle slot that keeps no conversation backs no KV. Every slot that
+    /// is not running, not cached and (slot 0, the solo session) holds neither a live conversation nor checkpoints is
+    /// dropped. Only conversations leave VRAM when the pool is short (pool_back), so cells that nothing keeps would hold
+    /// the pool for good, whichever way the request ended (finished, cancelled, refused, its restore failed).
+    void release_unheld_slots();
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while

@@ -47,7 +47,8 @@ struct QsaSegSlot {
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
-    int32_t max_cells = 0, pad = 0;
+    int32_t max_cells = 0;
+    int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4/Q4_0 pools; the host 4-bit copies travel in `host`
     bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16), not Q4_0
 
@@ -78,7 +79,7 @@ struct QsaSegTable {
 };
 
 /// Rows and segments of one batch window the segment tables hold (the verifier's kVerifyMaxT).
-constexpr int kQsaSegMaxRows = 64;
+constexpr int kQsaSegMaxRows = 256;
 
 /// qsa_dec_kv_post's contract with the per-sequence fields (k_q .. block_pos, tail_snap, max_cells) taken from the
 /// row's slot; `a.tail_snap` non-null: each segment's indexer block first copies its slot's tail to the slot's

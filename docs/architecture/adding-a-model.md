@@ -66,11 +66,13 @@ Check a real pack with `model_registry_test PACK`, which prints the model and qu
   its bytes arrive; a tier sized before that pin leaves the VRAM the pin maps on its card free (`pin_mapping_bytes`);
   a peer's prompt stages take the shared `core::PromptStage` and its start lines (`basalt/core/prompt_stage.hpp`).
 - Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.
-- Several GPUs: `ModelAdapter::gpu_modes()` states the most cards each `gpu-mode` takes (0: not run; the shared code refuses it before
-  the load, listing the modes the model runs). A mode is a hook class the loaded model derives from, like batching:
-  `model::PeerHooks` (what a peer holds, its room, what the model does with the shared deal) and `model::SplitHooks` (what each layer
-  needs and what each card has; the shared driver cuts by the shares). The model receives `GpuCards` in its `LoadRequest` and writes
-  each card's part of the start line; it never prices a mode or picks a cut. Check it with `--diag-gpu-check` and
+- Several GPUs: `ModelAdapter::gpu_modes()` states the most cards each `gpu-mode` takes (0: not run; the shared code refuses it
+  before the load, listing the modes the model runs). A mode is a hook class the loaded model derives from, like batching:
+  `model::PeerHooks` (what a peer holds, its room, what the model does with the shared deal) and `model::SplitHooks` (what each
+  layer needs and what each card has; the shared driver cuts by the shares). The model receives `GpuCards` in its `LoadRequest` and
+  writes each card's part of the start line; it never prices a mode or picks a cut. A model may price the prompt share of the second
+  card inside the mode it was given - the shared `peer_take` price, not a flag; a layout gate decides which layers are eligible at
+  all. A model whose experts are scattered across every layer has no contiguous peer block. Check it with `--diag-gpu-check` and
   `tools/gpu_identity.py` against one card ([several GPUs](multi-gpu.md)).
 - Slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run the batch
   check, see [batched decoding](batching.md#adding-batching-to-a-model); then back the caches from a KV pool and return the

@@ -70,9 +70,9 @@ int run_conv_cache_test() {
         const uint64_t mib = 1ull << 20;
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 64) == 31, "a 4 GiB pool of 128 MiB checkpoints: 32 fit, one for the save");
         check(pool_checkpoints(4096 * mib, 128 * mib, 6, 0) == 6, "one chain: never past --prompt-cache");
-        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 16, "two slots: two chains of --prompt-cache, two per slot");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 6, 2) == 18, "two slots: two chains of --prompt-cache, three per slot");
         check(pool_checkpoints(200 * mib, 128 * mib, 6, 8) == 0, "a pool of fewer than two checkpoints: 0");
-        check(pool_checkpoints(0, 0, 6, 4) == 20, "checkpoints of no bytes: the chains' own limit");
+        check(pool_checkpoints(0, 0, 6, 4) == 24, "checkpoints of no bytes: the chains' own limit");
         check(pool_checkpoints(4096 * mib, 128 * mib, 0, 4) == 0, "--prompt-cache 0: none");
     }
     {

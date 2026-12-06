@@ -16,6 +16,7 @@ Flow Request::execute() {
                 std::fflush(stdout);
                 return Flow::error;
             }
+            runtime_.release_unheld_slots();   // what the request's slot no longer keeps goes back to the KV pool
             std::fflush(stdout);
         } else if (flow == Flow::error) {
             std::fflush(stdout);

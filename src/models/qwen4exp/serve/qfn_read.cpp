@@ -84,6 +84,28 @@ bool QfnRead::refill(std::string& e) {
     return true;
 }
 
+// What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
+// full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
+uint64_t QfnEngine::read_room_wanted(int64_t tokens) {
+    if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
+    static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
+    if (keep_loan) return 0;
+    PfPart& p = pf_parts[0];
+    const basalt::core::OnDevice on(p.dev);
+    const int64_t want = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
+    const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
+    if (need == 0 || p.own_bytes >= need) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    // the held region goes back before a bigger one is taken (lend), so its bytes count as free
+    const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
+    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+    return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
+}
+
 // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
 // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
 // participant's own cache, and marking only that participant's own layers
@@ -156,12 +178,12 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     for (PfPart& p : rt_.pf_parts) {
         if (p.first < 0) continue;
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
-        // A read beside the decoding slots lends nothing when the card has room for its buffers of its own: its
-        // layout then sits outside the cache, so no expert leaves its slot and every window computes it where it
-        // lies.  (The loan's guard, `move_routed_below`, needs the adaptive tier's usage table, which does not exist
+        // A read lends nothing when the card has room for its buffers of its own: its layout then sits outside the
+        // cache, so no expert leaves its slot, nothing is refilled after the prompt and every window computes it
+        // where it lies.  (The loan's guard, `move_routed_below`, needs the adaptive tier's usage table, which does not exist
         // when every expert is resident - the same case in which the card has room.)  One prompt path only: with
         // stages the read is exclusive and lends as idle.
-        if (!keep_loan && beside_ && rt_.pf_parts.size() == 1) {
+        if (!keep_loan && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
             const basalt::core::OnDevice on_own(p.dev);
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
             const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
@@ -186,7 +208,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 if (kept) {
                     p.own = ptr;
                     p.own_bytes = need;
-                    basalt::log::info("basalt batch", "a read beside the decoding slots keeps its buffers in %.2f "
+                    basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
                                          "GiB of memory of its own and lends no cache slot",
                                       (double) need / 1073741824.0);
                 }
@@ -203,7 +225,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
                     if (!p.sp->relayout(want, p.own, need, e)) {
                         // the layout did not bind on the region: the read lends cache slots below
-                        basalt::log::warn("basalt batch", "a read beside the decoding slots cannot lay its buffers "
+                        basalt::log::warn("basalt batch", "a read cannot lay its buffers "
                                              "out in memory of its own (%s): lending cache slots", e.c_str());
                         free_own(p);
                         e.clear();
@@ -220,7 +242,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
             if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-            basalt::log::info("basalt batch", "a read beside the decoding slots lends cache slots for a part of "
+            basalt::log::info("basalt batch", "a read lends cache slots for a part of "
                                  "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB "
                                  "of it stays free",
                               (long long) tokens, (long long) want, (double) need / 1073741824.0,
@@ -319,10 +341,16 @@ bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     return ok;
 }
 
+void QfnEngine::release_kept_own() {
+    QfnRead rd(*this, nullptr, nullptr, 0);
+    for (PfPart& p : pf_parts) rd.free_own(p);
+}
+
 bool QfnRead::finish(std::string& e) {
     if (!refill(e)) return false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
-    for (PfPart& p : rt_.pf_parts) free_own(p);
+    if (!rt_.keep_own_)
+        for (PfPart& p : rt_.pf_parts) free_own(p);
     return true;
 }
 

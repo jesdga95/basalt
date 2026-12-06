@@ -18,7 +18,8 @@ class ByteTokenizer:
     def control_tokens(self):
         return [s for s in self.SPECIALS if s not in self.ALWAYS]
 
-    def encode(self, text, parse_special=False, plain=()):
+    def encode(self, text, parse_special=False, plain=(), cuts=()):
+        # one id per byte: a cut changes nothing
         out, i = [], 0
         while i < len(text):
             for k, s in enumerate(self.SPECIALS):
@@ -50,10 +51,12 @@ def control_literals(tok) -> list[str]:
 
 class Detokenizer:
     """Constant-time incremental decode: token bytes go through an incremental UTF-8 decoder that holds a split
-    multi-byte character. A tokenizer without `token_bytes` re-decodes instead."""
+    multi-byte character. A tokenizer without `token_bytes` re-decodes instead. `marks` ({id: text}): control tokens
+    written as a mark of their own, so a parser tells the token from ordinary text that spells it."""
 
-    def __init__(self, tok):
+    def __init__(self, tok, marks=None):
         self.tok, self.ids, self.sent = tok, [], 0
+        self.marks = marks or {}
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
 
     def pending(self) -> bool:
@@ -63,6 +66,13 @@ class Detokenizer:
         return self.tok.decode(self.ids).endswith("\ufffd")
 
     def push(self, t: int) -> str:
+        mark = self.marks.get(t)
+        if mark is not None:                # a split character before it is cut there
+            if self.inc is not None:
+                return self.inc.decode(b"", final=True) + mark
+            held = self.tok.decode(self.ids)[self.sent:]
+            self.ids, self.sent = [], 0
+            return held + mark
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)

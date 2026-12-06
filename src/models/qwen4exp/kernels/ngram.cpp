@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <stdexcept>
 #include "basalt/log.hpp"
@@ -446,6 +448,21 @@ const char* PleTable::format() const {
            : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
 }
 PleIo PleTable::mode() const { return impl_->mode; }
+
+bool PleTable::host_view(PleHostView& v) const {
+    if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
+    if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
+    static const Mul1BySum cb;
+    v.data = impl_->data;
+    v.n_rows = impl_->n_rows;
+    v.row_bytes = impl_->rb;
+    v.hd = impl_->hd;
+    v.fmt = impl_->fmt == PleFormat::IQ4_NL ? 0 : impl_->fmt == PleFormat::EXL3 ? 1 : 2;
+    v.exl3_k = impl_->exl3_k;
+    v.head_bias = impl_->fmt == PleFormat::EXL3 ? impl_->head_bias.data() : nullptr;
+    v.mul1_by_sum = cb.v;
+    return true;
+}
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->hd; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
@@ -509,6 +526,52 @@ bool PleTable::collect(float* out2560, std::string& err) {
     return true;
 }
 
+namespace {
+// A few persistent helper threads that split a batch gather's rows (the rows are independent pure reads and decodes,
+// so any split gives the same bytes).  The caller works too and waits on a counter; the threads sleep between calls.
+struct GatherPool {
+    static constexpr int kHelpers = 3;
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t gen = 0;
+    const void* fn_ctx = nullptr;
+    void (*fn)(const void*, size_t) = nullptr;
+    size_t n_chunks = 0;
+    std::atomic<size_t> next{0}, done{0};
+    std::mutex call_mu;
+    GatherPool() {
+        for (int i = 0; i < kHelpers; ++i)
+            std::thread([this] {
+                uint64_t seen = 0;
+                for (;;) {
+                    void (*f)(const void*, size_t);
+                    const void* ctx;
+                    size_t n;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&] { return gen != seen; });
+                        seen = gen;
+                        f = fn; ctx = fn_ctx; n = n_chunks;
+                    }
+                    for (size_t c; (c = next.fetch_add(1)) < n;) { f(ctx, c); done.fetch_add(1); }
+                }
+            }).detach();
+    }
+    void run(void (*f)(const void*, size_t), const void* ctx, size_t n) {
+        std::lock_guard<std::mutex> call(call_mu);
+        next = 0; done = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = f; fn_ctx = ctx; n_chunks = n; ++gen;
+        }
+        cv.notify_all();
+        for (size_t c; (c = next.fetch_add(1)) < n;) { f(ctx, c); done.fetch_add(1); }
+        while (done.load() < n) std::this_thread::yield();
+    }
+};
+GatherPool& gather_pool() { static GatherPool* p = new GatherPool; return *p; }
+}  // namespace
+
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
@@ -517,6 +580,20 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        return true;
+    }
+    if ((impl_->locked || impl_->reader.ram_staged()) && impl_->data != nullptr && n >= 1024) {
+        struct Ctx { const Impl* im; const uint32_t* rows; float* out; size_t n; } ctx{impl_, rows, out, n};
+        constexpr size_t kChunk = 128;
+        gather_pool().run([](const void* p, size_t c) {
+            const Ctx& x = *static_cast<const Ctx*>(p);
+            const size_t i1 = std::min(x.n, (c + 1) * kChunk);
+            for (size_t i = c * kChunk; i < i1; ++i) {
+                if (x.rows[i] >= x.im->n_rows) std::memset(x.out + i * x.im->hd, 0, (size_t) x.im->hd * sizeof(float));
+                else x.im->decode(x.rows[i], x.im->data + (size_t) x.rows[i] * x.im->rb, x.out + i * x.im->hd);
+            }
+        }, &ctx, (n + kChunk - 1) / kChunk);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

@@ -125,5 +125,18 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
 /// Three such copies in one launch (sizes n0, n1, n2; a size may be 0).
 void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t* d1, const int32_t* s1, int64_t n1,
                             int32_t* d2, const int32_t* s2, int64_t n2, void* stream);
+/// Up to kMappedSegs such copies in one launch, every word read by its own thread at once (a read of mapped memory
+/// crosses the link: the launch costs one round trip, not one per segment).
+inline constexpr int kMappedSegs = 6;
+struct MappedSegs {
+    int32_t* dst[kMappedSegs];
+    const int32_t* src[kMappedSegs];
+    int n[kMappedSegs];
+    int count = 0;
+    void add(int32_t* d, const int32_t* s, int64_t k) {
+        dst[count] = d; src[count] = s; n[count] = (int) k; ++count;
+    }
+};
+void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream);
 
 }  // namespace basalt::kernels

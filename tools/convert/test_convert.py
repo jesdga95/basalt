@@ -450,6 +450,27 @@ class ConvertTest(unittest.TestCase):
         w.close()
         self.assertFalse(verify_pack.verify(str(bad_v7), [str(s1), str(s2)], workers=1))
 
+    def test_verify_pack_checks_a_merged_weight_as_the_halves_the_pack_holds(self):
+        import verify_pack
+        from gguf_reader import GGUFFile
+        # llama.cpp writes ssm_beta and ssm_alpha as one ssm_beta_alpha weight; the converter splits it with the arch's
+        # split_source, so the pack holds the halves and verify must compare them, not the merged name.
+        v_heads = 2
+        g0, raw = GGUFFile(self.gguf), self.gguf.read_bytes()
+        gw = GGUFWriter()
+        for k, v in g0.metadata.items():
+            gw.add(k, v, "u32" if isinstance(v, int) and not isinstance(v, bool) else "f32" if isinstance(v, float) else None)
+        gw.add("qwen4exp.ssm.time_step_rank", v_heads, "u32")
+        gw.add("tokenizer.chat_template", "{{ x }}")   # the fixture's template and vocabulary, so only the tensors are in question
+        self.tok["vocab.json"] = json.dumps({t: i for i, t in enumerate(TOKENS)}).encode()
+        for t in g0.tensors:
+            gw.add_raw(t.name, t.shape, t.type_name, raw[g0.data_start + t.offset:g0.data_start + t.offset + t.expected_bytes()])
+        gw.add_f32("blk.0.ssm_beta_alpha.weight", small_ints(np.random.default_rng(1), (8, 2 * v_heads)))
+        merged = gw.write(self.t / "merged.gguf")
+        out = self.t / "merged.basalt"
+        convert.convert(self.args(gguf=[str(merged)], out=str(out)))
+        self.assertTrue(verify_pack.verify(str(out), str(merged), workers=1))
+
     def test_help(self):
         r = subprocess.run([sys.executable, str(Path(convert.__file__)), "--help"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)

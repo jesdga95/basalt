@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/window_clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -287,12 +288,14 @@ void PeerExperts::copies_after(cudaEvent_t ev) {
 
 bool PeerExperts::read_wait(std::string& err) {
     On on(device_);
+    window_clock::Timer t(window_clock::Part::gpu_wait);
     return ck(cudaStreamSynchronize(refill_), "reading experts", err);
 }
 
 bool PeerExperts::read_until(int64_t m, std::string& err) {
     if (m < 0 || m + (int64_t) marks_.size() <= marks_made_) return read_wait(err);   // no mark, or its event was taken again
     On on(device_);
+    window_clock::Timer t(window_clock::Part::gpu_wait);
     return ck(cudaEventSynchronize(marks_[(size_t) (m % (int64_t) marks_.size())]), "reading experts", err);
 }
 

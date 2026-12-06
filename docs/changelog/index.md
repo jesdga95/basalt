@@ -4,6 +4,7 @@ Releases, newest first. Versions are 0.x: a minor release adds a model or anothe
 
 | Release | Date | Summary |
 | --- | --- | --- |
+| [0.7.0](0.7.0.md) | 2026-12-05 | Qwen4-35B-A3B joins (one pack form per tensor, the DFlash 2 and MTP drafters with greedy output identical to plain decoding, images and video, 1M context, 16 GB cards with experts in RAM); continuous batching up to 64 requests on Flash-Next, Inkling 2 Mini, DeepSeek-V4.1-Flash and Hy4-flash too; `basalt serve` answers in about 0.15 s; ERNIE and GLM run one request at a time; breaking: a model with pool slots refuses `--batch` and `parallel`. |
 | [0.6.2](0.6.2.md) | 2026-12-02 | 0.6.1 with one fix: DeepSeek-V4.1-Flash no longer answers text that was never sent (Engram rows overwritten before their layer read them). |
 | [0.6.1](0.6.1.md) | 2026-12-01 | Qwen3.6-35B-A3B and GLM-5.3-Flash join; `--gpu-mode split` on DeepSeek-V4.1-Flash, ERNIE-5.5-Flash and Hy4-flash, three or more cards on Qwen3.8-27B; Inkling 2 Mini decodes faster and loads a small card's context again; raw text completions. |
 | [0.6.0](0.6.0.md) | 2026-11-28 | Gemma 4 (26B A4B, 31B, 12B) and ERNIE-5.5-Flash join; Inkling 2 Mini serves 64 requests at once on one card; Arm64 and the DGX Spark; the quality suite; breaking: `-DBASALT_MODELS` is required and `--slot-full-context` is gone. |

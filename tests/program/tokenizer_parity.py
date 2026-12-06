@@ -33,8 +33,8 @@ def load_reference(tdir: pathlib.Path):
 def corpus(tk, big):
     cases = []
 
-    def add(name, text, special=False, plain=()):
-        cases.append((name, text, special, list(plain)))
+    def add(name, text, special=False, plain=(), cuts=()):
+        cases.append((name, text, special, list(plain), list(cuts)))
 
     base = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb", "def f(x):\n\treturn x  # comment\n",
             "你好，世界", "مرحبا", "\U0001f600\U0001f680\U0001f1fa\U0001f1f8",
@@ -61,6 +61,8 @@ def corpus(tk, big):
     add("chat_plain1", chat, True, [(0, 14)])
     add("chat_plain2", chat, True, [(0, 14), (24, 31), (40, 60)])
     add("chat_plain_all", chat, True, [(0, len(chat))])
+    segmented = "<|im_start|>tool\nline one\n\n  \n<|im_end|>\n<|im_start|>user\nHello world  again<|im_end|>\n"
+    add("chat_cuts", segmented, True, [(17, 29), (58, 76)], [26, 29, 58, 64, 71, 76])
     rng = random.Random(1)
     pools = [
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789٣²Ⅰ", " \t\n\r  　\u0085\u001c",
@@ -95,13 +97,14 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         g = pathlib.Path(d) / "golden.bin"
         with open(g, "wb") as f:
-            for name, text, special, plain in cases:
-                ids = tk.encode(text, parse_special=special, plain=plain)
+            for name, text, special, plain, cuts in cases:
+                ids = tk.encode(text, parse_special=special, plain=plain, cuts=cuts)
                 raw = text.encode("utf-8")
                 spans = ",".join("%d:%d" % (len(text[:a].encode()), len(text[:b].encode())) for a, b in plain)
                 f.write(("CASE %s %d %d %d %d\n" % (name.replace(" ", "_"), int(special), len(raw), len(ids), len(plain))).encode())
                 f.write(raw + b"\n")
                 f.write((spans + "\n").encode())
+                f.write((",".join(str(len(text[:c].encode())) for c in cuts) + "\n").encode())
                 f.write((",".join(map(str, ids)) + "\n").encode())
         r = subprocess.run([exe, str(tdir), str(g)])
     print("%d cases" % len(cases))

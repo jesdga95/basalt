@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -27,7 +28,18 @@ void Verifier::refresh_ar() {
                      : "are 100% VRAM resident again: the zero-doorbell graph");
 }
 
+// --exp ple_dev, decided before the first graph that reads PLE rows: they gather on the device or copy the host's
+void Verifier::pick_ple_dev() {
+    if (ple_dev_tried_ || ss_ == nullptr || !ss_->ple.ready() || !ple_stage()) return;
+    ple_dev_tried_ = true;
+    if (basalt::core::exp_flag("ple_dev", 0) == 0) return;
+    std::string why;
+    ple_dev_ = basalt::kernels::ple_dev_get(*ss_->ple.table, ss_->ple.consts, why);
+    if (ple_dev_ == nullptr) basalt::log::warn("basalt ple", "device gather off: %s", why.c_str());
+}
+
 bool Verifier::capture(int T, std::string& err) {
+    pick_ple_dev();
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
     if (exec_t != nullptr && !stale_t) return true;

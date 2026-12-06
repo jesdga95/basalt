@@ -61,6 +61,7 @@ int layer_plan(Context& context) {
         in.native_shards = &o.native_shards;
         in.skip = &skip;
         in.g = &g;
+        in.dense_i8 = context.dense_i8;
         in.k = K;
         in.max_context = o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
@@ -98,7 +99,7 @@ int layer_plan(Context& context) {
     // out and they are staged, copied and dropped right after the load.  A split keeps their bf16 form on every card, and
     // so does its reference with both stages on CUDA0 (--diag-gpu-same), so that the two read a prompt alike.
     std::set<std::string> hc8_names;
-    if (basalt::kernels::hc8_only() && !multi_gpu && !*context.split_same) {
+    if (basalt::kernels::hc8_only() && !basalt::core::hc_fp8_loaded() && !multi_gpu && !*context.split_same) {
         for_each_index_name(pack_files.index, [&](const std::string& n) {
             const bool blk = n.rfind("blk.", 0) == 0 &&
                              (n.ends_with(".hc_attn_down.weight") || n.ends_with(".hc_attn_up.weight") ||
