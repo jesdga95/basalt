@@ -310,14 +310,17 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             for (int h = 0; h < 2; ++h) {
                 const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
                 if (wide) {
-                    const float sa = sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8];
+                    // a token or row past the end takes a defined scale: its copy was skipped
+                    const float sa = tk < p.ntok ? sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8] : 0.0f;
+                    const int rw = pc.row0 + wrw * C::WROW;
                     float2 v[C::MR];
 #pragma unroll
                     for (int mr = 0; mr < C::MR; ++mr) {
-                        const float2 swv = *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2);
+                        const float2 swv = rw + mr * 8 < sg.rows
+                                               ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
+                                               : make_float2(0.0f, 0.0f);
                         v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
                     }
-                    const int rw = pc.row0 + wrw * C::WROW;
                     if (bf) {
 #pragma unroll
                         for (int j = 0; j < C::MR; j += 4) {
