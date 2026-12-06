@@ -322,8 +322,10 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
     return cards_idle("restoring cells", e);
 }
 
-// slot `from`'s cells below `positions` into slot `to`, device to device: a slot's cells below a position it has passed
-// never change, so the source may be decoding on
+// slot `from`'s cells below `positions` into slot `to`, device to device: the target K/V below a position the slot has
+// passed never changes, so the source may be decoding on.  The pages past `positions` and the indexer's spare row come
+// along with later contents; the checkpoint's running state, mounted after, rewrites the spare row.  The draft layer's
+// store keeps only its last pages: its copy is refused once the source has run past the window (copy_store `held`).
 bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string& e) {
     solo_leave(e);
     if (from == to) { e = "a slot copies no cells into itself"; return false; }
@@ -342,7 +344,7 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
             if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
                 return false;
     }
-    if (draft_cells() && !mtp.copy_store(from, to, positions, e)) return false;
+    if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return false;
     return cards_idle("copying cells", e);
 }
 

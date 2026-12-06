@@ -28,6 +28,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -158,8 +159,25 @@ public:
         rope_off_[(size_t) id] = offset;
     }
     bool use_main(std::string& err) { return use_store(n_stores_, err); }
-    /// Cells [0, cells) of sequence `from` into sequence `to`.
-    bool copy_store(int from, int to, int64_t cells, std::string& err);
+    /// Cells [0, cells) of sequence `from` into sequence `to`.  `held`: `from` may have run past `cells` (another slot
+    /// decoding on): only the pages it still keeps are copied, and the copy is refused when they miss the draft window
+    /// at `cells` (store_span).
+    bool copy_store(int from, int to, int64_t cells, std::string& err, bool held = false);
+    /// The pages copy_store takes from a sequence whose end is `hi` cells: from `first` up to the page of `cells`, `keep`
+    /// pages at most.  A buffer of `ring` pages that cannot hold the sequence's `pages` wraps: it keeps only the pages
+    /// of its last `ring`, so `first` is not below the oldest of them, and `ok` is false when the window of `window`
+    /// cells (and the 64 a draft reads past it) before `cells` starts below that page.
+    struct StoreSpan { int64_t first = 0; bool ok = true; };
+    static StoreSpan store_span(int64_t cells, int64_t hi, int64_t ring, int64_t pages, int64_t ps, int64_t window,
+                                int64_t keep) {
+        StoreSpan s;
+        s.first = std::max<int64_t>(0, (cells + ps - 1) / ps - keep);
+        if (ring <= 0 || ring >= pages || window <= 0) return s;
+        const int64_t oldest = std::max<int64_t>(0, (hi + ps - 1) / ps - ring);
+        s.ok = std::max<int64_t>(0, cells - window - 64) / ps >= oldest;
+        s.first = std::max(s.first, oldest);
+        return s;
+    }
     /// Cells [0, cells) of sequence `id` as a conversation image of the working state's layout (the pages its store
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.

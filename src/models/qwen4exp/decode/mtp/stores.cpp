@@ -92,7 +92,7 @@ bool MtpDrafter::use_store(int id, std::string& err) {
     return true;
 }
 
-bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err) {
+bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err, bool held) {
     if (n_stores_ == 0 || from == to) return true;
     if (from < 0 || from > n_stores_ || to < 0 || to > n_stores_) { err = "mtp: no such K/V store"; return false; }
     if (!flush(from, err)) return false;
@@ -106,7 +106,14 @@ bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err) {
                                           to == cur_ || store_mapped(to) >= store_ring_[(size_t) to] ? INT64_MAX : store_mapped(to)});
     // the last pages both sides keep (a store its ring, the working state all)
     const int64_t keep = std::min(from == cur_ ? n1 : store_ring_[(size_t) from], to == cur_ ? n1 : store_ring_[(size_t) to]);
-    copy_pages(to, to == cur_, from, from == cur_, std::max<int64_t>(0, n1 - keep), n1, lay, na);
+    int64_t first = std::max<int64_t>(0, n1 - keep);
+    if (held) {   // a sequence past `cells` keeps only its last ring of pages (the working state a store's ring back)
+        const StoreSpan s = store_span(std::min(cells, n1 * ps), store_hi_[(size_t) from], store_ring_[(size_t) from],
+                                       store_pages_[(size_t) from], ps, window_, keep);
+        if (!s.ok) { err = "mtp: the source sequence's draft window has left its store"; return false; }
+        first = std::max(first, s.first);   // the pages below are never read: the window starts above them
+    }
+    copy_pages(to, to == cur_, from, from == cur_, first, n1, lay, na);
     if (to == cur_) note_cells(0, cells);
     store_hi_[(size_t) to] = std::min<int64_t>({cells, st_.max_cells, store_pages_[(size_t) to] * ps});
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: copying the K/V failed"; return false; }
