@@ -82,7 +82,9 @@ class UntimedReads(unittest.TestCase):
         v.spawn = (["basalt-vision"], None, None)
         v.dir = Path(tempfile.mkdtemp(prefix="basalt-vision-test-"))
         try:
+            # the fake process stays out of the lifeline's list, which a later server stop in this process reaps
             with mock.patch.object(vision.subprocess, "Popen", lambda *a, **k: proc), \
+                    mock.patch.object(vision.lifeline, "_children", []), \
                     mock.patch.object(vision, "VISION_READY_S", 0.3):
                 with self.assertRaises(RuntimeError) as cm:
                     v._start()

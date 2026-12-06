@@ -75,6 +75,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |
 | `debug` | server | switch | off | One log line per request, and the raw model text. |
 | `request-lines` | server | switch | off | Echo the per-request summary on stdout. |
+| `private` | server | switch | off | Keep request and reply text out of the request monitor, the status pages and the log. Not with `debug`. [private mode](private.md) |
 | `gbnf-grammar` | server | `on`, `off` | off | `on`: a request on any generation API may hold its text to its own `grammar` (GBNF) or `grammar_schema` (a JSON schema); off: such a request gets a 400. The grammar of tools and response formats is `grammar`'s either way. [sampling](sampling.md#the-optional-samplers-and-raw-grammars) |
 | `more-samplers` | server | `on`, `off` | off | `on`: a request may set `tfs`, `typical`, `top_a`, `xtc_*`, `dynatemp_*` and `smoothing_*` (they need `top_k` 1 to 64); off: such a request gets a 400. [sampling](sampling.md#the-optional-samplers-and-raw-grammars) |
 | `session-headers` | server | comma-separated header names | none | HTTP headers read first for a request's session id, before the built-in list (`x-opencode-session-id`, `x-session-id`, `x-claude-code-session-id` and others); the request body's `session_id` comes last. The id picks the slot that keeps the conversation. |

@@ -71,21 +71,21 @@ def expand_documents(content: list) -> list:
 
 
 @contextlib.contextmanager
-def sources(allowed: ImageSources):
+def sources(allowed: ImageSources, private: bool = False):
     """While a request is turned into messages: a document named by URL or path is read under `allowed`, the policy
-    its images get. Outside one, every such document is refused."""
-    _request.allowed = allowed
+    its images get. Outside one, every such document is refused. `private` (--private) keeps its name out of the log."""
+    _request.allowed, _request.private = allowed, private
     try:
         yield
     finally:
-        _request.allowed = None
+        _request.allowed, _request.private = None, False
 
 
 def _fetch(source: str, name: str) -> bytes:
     try:
         return load_image(source, getattr(_request, "allowed", None) or ImageSources())
     except ImageRefused as e:
-        print(f"[server] error: document {_quoted(name)}: {e.log_line}", flush=True)
+        print(f"[server] error: document{_logged(name)}: {e.log_line}", flush=True)
         raise ValueError(f"document {name!r}: {e}") from None
     except ValueError as e:
         raise ValueError(f"document {name!r}: {e}") from None
@@ -289,7 +289,7 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
         text = []
     if text:
         items.append(_text_item("\n".join(text)))
-    print(f"[server] document: {_quoted(name)} {n} pages" + (f", read {read}" if read else "") +
+    print(f"[server] document:{_logged(name)} {n} pages" + (f", read {read}" if read else "") +
           f", {scans} as images, {chars} chars of text, {time.monotonic() - t0:.2f}s", flush=True)
     return n, read, tuple(items)
 
@@ -520,6 +520,11 @@ def _clean(text: str) -> str:
 def _quoted(name: str) -> str:
     """A client-given name as one quoted line."""
     return '"' + re.sub(r"[\x00-\x1f\x7f]+", " ", name).replace('"', "'") + '"'
+
+
+def _logged(name: str) -> str:
+    """The name as a log line shows it, after a space; nothing under --private."""
+    return "" if getattr(_request, "private", False) else " " + _quoted(name)
 
 
 def _header(name: str, pages: int | None, context: str | None, read: str | None = None) -> str:

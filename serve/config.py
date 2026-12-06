@@ -681,6 +681,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)")
     ap.add_argument("--request-lines", action="store_true",
                     help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
+    ap.add_argument("--private", action="store_true",
+                    help="keep what requests and replies say out of everything the server shows or logs: the request "
+                         "monitor is off, the status pages carry figures only and log lines name no client text; "
+                         "not with --debug")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")
