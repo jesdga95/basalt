@@ -2,11 +2,15 @@
 //
 // The chunked scoring, softmax and weighted sum come from the shared basalt/kernels/mqa_chunk.cuh stage (the same one
 // DeepSeek-V4.1 and Hy3 use) - latent width 512, one block per (chunk of 64 cells, group of 16 heads, token), with the
-// Rope template set to 0 so the nope model skips every rotary term and the row type is fp32. The window half of that
-// stage is unused here: GLM has no sliding-window ring, all attended cells come from one latent cache gathered by ids.
-// The merge of the per-chunk (max, sum-of-weights, weighted-latent) partials is written here directly (it is short) with
-// no attention sink and no inverse RoPE, matching the chunk stage's partials so the double-precision reference agrees.
+// Rope template set to 0 so the nope model skips every rotary term. The row type is the only difference between the
+// fp32 and the `--kv int8` entry points: the stage reads a row through a traits struct, so both share the kernel.
+// The window half of that stage is unused here: GLM has no sliding-window ring, all attended cells come from one latent
+// cache gathered by ids. The merge of the per-chunk (max, sum-of-weights, weighted-latent) partials is written here
+// directly (it is short) with no attention sink and no inverse RoPE, matching the chunk stage's partials so the
+// double-precision reference agrees.
 #include "models/glm5next/kernels/mla_sparse.hpp"
+
+#include "models/glm5next/kernels/cache_rows.cuh"
 
 #include "basalt/kernels/mqa_chunk.cuh"
 
@@ -36,10 +40,29 @@ struct RowF32 {
     static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { k[0] = v.x; k[1] = v.y; }
 };
 
+// The `--kv int8` latent row: 512 int8 codes, then one UE8M0 scale byte per 32 values. A Raw4 is four codes (one
+// uint32) and a Raw2 two, so each load carries its group's scale byte alongside - the same trick the DeepSeek-V4.1
+// fp8 rows use, which is why the shared stage needs no new code path.
+struct RowQ8 {
+    using Raw4 = uint2;
+    using Raw2 = uint32_t;
+    using Scales = mqa::NoScales;
+    static constexpr int kRowBytes = rows::row_bytes(mqa::kLatent);
+    static __device__ __forceinline__ Scales scales(const uint8_t*) { return {}; }
+    static __device__ __forceinline__ Raw4 load4(const uint8_t* r, int i) {
+        return make_uint2(reinterpret_cast<const uint32_t*>(r)[i], r[mqa::kLatent + i / 8]);
+    }
+    static __device__ __forceinline__ Raw2 load2(const uint8_t* r, int i) {
+        return (uint32_t) reinterpret_cast<const uint16_t*>(r)[i] | ((uint32_t) r[mqa::kLatent + i / 16] << 16);
+    }
+    static __device__ __forceinline__ void cvt4(const Raw4& v, const Scales&, int, float k[4]) { rows::q8_values<4>(v.x, v.y, k); }
+    static __device__ __forceinline__ void cvt2(const Raw2& v, float k[2]) { rows::q8_values<2>(v & 0xffffu, v >> 16, k); }
+};
+
 // One block per (chunk of cells, group of HB heads, token). All chunks gather from the one latent cache by ids.
-template <int kHeadsPerBlock>
+template <class Row, int kHeadsPerBlock>
 __global__ void __launch_bounds__(mqa::kThreads) mla_partial_kernel(const float* __restrict__ q_abs,
-                                                                    const float* __restrict__ latent,
+                                                                    const uint8_t* __restrict__ latent,
                                                                     const int32_t* __restrict__ ids,
                                                                     const int32_t* __restrict__ cache_len, float scale,
                                                                     int n_head, int n_sel, int n_chunks, float* o_part,
@@ -79,8 +102,8 @@ __global__ void __launch_bounds__(mqa::kThreads) mla_partial_kernel(const float*
     __syncthreads();
 
     float* o0 = o_part + (((size_t) t * n_head + head0) * n_chunks + slot) * mqa::kLatent;
-    mqa::chunk<RowF32, RowF32, kHeadsPerBlock, 0>(false, reinterpret_cast<const uint8_t*>(latent), scale, qs, sc, rowid, mlp0,
-                                                  (size_t) n_chunks * 2, o0, (size_t) n_chunks * mqa::kLatent);
+    mqa::chunk<Row, Row, kHeadsPerBlock, 0>(false, latent, scale, qs, sc, rowid, mlp0,
+                                            (size_t) n_chunks * 2, o0, (size_t) n_chunks * mqa::kLatent);
 }
 
 // Merge one head's chunks into its weighted latent (no sink, no rope). Thread tid takes latent values 2*tid, 2*tid+1.
@@ -109,6 +132,22 @@ __global__ void __launch_bounds__(mqa::kLatent / 2) mla_merge_kernel(const float
     reinterpret_cast<float2*>(out + head * mqa::kLatent)[tid] = make_float2(acc0 * inv, acc1 * inv);
 }
 
+template <class Row>
+void mla_run(const float* q_abs, const uint8_t* latent, const int32_t* ids, const int32_t* cache_len, float scale,
+             int n_tokens, int n_head, int n_sel, float* workspace, float* out, cudaStream_t stream) {
+    if (n_tokens <= 0 || n_head <= 0 || n_sel <= 0 || n_head % 8 != 0) return;
+    const int n_chunks = (n_sel + mqa::kChunk - 1) / mqa::kChunk;
+    float* o_part = workspace;
+    float* ml = workspace + (size_t) n_tokens * n_head * n_chunks * mqa::kLatent;
+    if (n_head % 16 == 0)
+        mla_partial_kernel<Row, 16><<<dim3(n_chunks, n_head / 16, n_tokens), mqa::kThreads, 0, stream>>>(
+            q_abs, latent, ids, cache_len, scale, n_head, n_sel, n_chunks, o_part, ml);
+    else
+        mla_partial_kernel<Row, 8><<<dim3(n_chunks, n_head / 8, n_tokens), mqa::kThreads, 0, stream>>>(
+            q_abs, latent, ids, cache_len, scale, n_head, n_sel, n_chunks, o_part, ml);
+    mla_merge_kernel<<<dim3(n_head, n_tokens), mqa::kLatent / 2, 0, stream>>>(o_part, ml, n_chunks, n_head, out);
+}
+
 }  // namespace
 
 size_t mla_sparse_workspace_floats(int n_tokens, int n_head, int n_sel) {
@@ -118,17 +157,13 @@ size_t mla_sparse_workspace_floats(int n_tokens, int n_head, int n_sel) {
 
 void mla_sparse(const float* q_abs, const float* latent, const int32_t* ids, const int32_t* cache_len, float* out,
                 float scale, int n_tokens, int n_head, int n_sel, float* workspace, cudaStream_t stream) {
-    if (n_tokens <= 0 || n_head <= 0 || n_sel <= 0 || n_head % 8 != 0) return;
-    const int n_chunks = (n_sel + mqa::kChunk - 1) / mqa::kChunk;
-    float* o_part = workspace;
-    float* ml = workspace + (size_t) n_tokens * n_head * n_chunks * mqa::kLatent;
-    if (n_head % 16 == 0)
-        mla_partial_kernel<16><<<dim3(n_chunks, n_head / 16, n_tokens), mqa::kThreads, 0, stream>>>(
-            q_abs, latent, ids, cache_len, scale, n_head, n_sel, n_chunks, o_part, ml);
-    else
-        mla_partial_kernel<8><<<dim3(n_chunks, n_head / 8, n_tokens), mqa::kThreads, 0, stream>>>(
-            q_abs, latent, ids, cache_len, scale, n_head, n_sel, n_chunks, o_part, ml);
-    mla_merge_kernel<<<dim3(n_head, n_tokens), mqa::kLatent / 2, 0, stream>>>(o_part, ml, n_chunks, n_head, out);
+    mla_run<RowF32>(q_abs, reinterpret_cast<const uint8_t*>(latent), ids, cache_len, scale, n_tokens, n_head, n_sel,
+                    workspace, out, stream);
+}
+
+void mla_sparse_q8(const float* q_abs, const uint8_t* latent, const int32_t* ids, const int32_t* cache_len, float* out,
+                   float scale, int n_tokens, int n_head, int n_sel, float* workspace, cudaStream_t stream) {
+    mla_run<RowQ8>(q_abs, latent, ids, cache_len, scale, n_tokens, n_head, n_sel, workspace, out, stream);
 }
 
 }  // namespace basalt::models::glm5next

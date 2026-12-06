@@ -5,9 +5,14 @@
 // engine mul_mat - they are not this kernel's concern. All 64 heads read the same latent per cell (MQA); the cache holds
 // one row per cell that is simultaneously the key and the value (the architecture is nope, so there is no rope half).
 //
-// Buffer layouts (fp32, contiguous unless noted):
+// Two entry points, one per latent row format; everything else (ids, lengths, softmax, merge) is the same code:
+//   mla_sparse     fp32 rows (the default)
+//   mla_sparse_q8  `--kv int8`: one int8 code per value plus a power-of-two scale byte per 32 (cache_rows.cuh)
+//
+// Buffer layouts (contiguous unless noted):
 //   q_abs    [n_tokens][n_head][512]  absorbed queries (engine: rmsnorm, wq_a/wq_b, wk_b absorb), latent-major innermost
-//   latent   [n_cells][512]           the KV cache; row c is cell c's latent (key == value), 512 floats stride
+//   latent   [n_cells][512]           the KV cache; row c is cell c's latent (key == value). fp32: 512 floats stride.
+//                                     int8: 512 codes then 16 scale bytes (528 B stride)
 //   ids      [n_tokens][n_sel] int32  the cells each token attends (any order); -1 is a hole (masked)
 //   cache_len[n_tokens] int32          cells of `latent` valid for that token (causal); id >= cache_len[t] is masked
 //   out      [n_tokens][n_head][512]  the weighted latent, pre value-projection
@@ -25,6 +30,10 @@ namespace basalt::models::glm5next {
 
 void mla_sparse(const float* q_abs, const float* latent, const int32_t* ids, const int32_t* cache_len, float* out,
                 float scale, int n_tokens, int n_head, int n_sel, float* workspace, cudaStream_t stream);
+
+/// The same attention over `--kv int8` rows: `latent` holds 512 int8 codes and one scale byte per 32 per cell.
+void mla_sparse_q8(const float* q_abs, const uint8_t* latent, const int32_t* ids, const int32_t* cache_len, float* out,
+                   float scale, int n_tokens, int n_head, int n_sel, float* workspace, cudaStream_t stream);
 
 size_t mla_sparse_workspace_floats(int n_tokens, int n_head, int n_sel);
 

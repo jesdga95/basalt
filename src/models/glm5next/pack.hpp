@@ -37,6 +37,10 @@ struct Geometry {
     /// wants one of the block's own. Read at load so the load says which; nothing runs the block yet.
     bool index_share_mtp = true;
     int64_t context_length = 0;
+    /// `--kv int8`: the MLA latent rows (the model's and the drafter's) as int8 codes with a power-of-two scale per 32
+    /// values - 528 bytes a row against fp32's 2048. 0 keeps the fp32 rows. Set from the start's flag in plan(), before
+    /// the caches are sized; nothing in the pack states it, and the KDA state and indexer keys ignore it.
+    int kv_q8 = 0;
     std::vector<int> kinds;            ///< per block: 0 linear attention (KDA), 1 sparse MLA
 
     int n_model_layers() const { return n_layers - nextn; }

@@ -18,6 +18,7 @@
 #include "models/glm5next/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
@@ -55,8 +56,21 @@ public:
         else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
         else if (a == "--diag-teacher") o.diag_teacher = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+        else if (a == "--kv") o.kv = args.next("--kv");
         else return false;
         return true;
+    }
+
+    // --kv: the sparse layers' latent rows (the drafter's too), fp32 as the pack ships them or int8 with a
+    // power-of-two scale per 32 values. The KDA recurrent state and the indexer's keys have no narrow form: the
+    // first is a running sum a code error would carry forward, the second is 5% of the cache.
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (!o.kv.empty() && o.kv != "fp32" && o.kv != "fp16" && o.kv != "int8") {
+            basalt::log::error("basalt glm5next", "--kv %s: the latent caches are fp32 (the default) or int8",
+                               o.kv.c_str());
+            return 2;
+        }
+        return {};
     }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "glm5next"}; }

@@ -3,12 +3,20 @@
 // softmaxes over exactly the cells the kernel gathers (ids in [0, cache_len), -1 and out-of-range skipped), so it checks
 // the selection semantics and the attention math, not the chunked fp32 accumulation order; the chunk stage and full
 // softmax agree to a few 1e-6. The same tolerance style the DeepSeek-V4.1 sparse-MQA parity uses.
+//
+// The `--kv int8` rows get two separate verdicts, because they answer two different questions:
+//   contract  the kernel against the double reference over the DEQUANTIZED rows - what the codec stored is what the
+//             kernel must read back, so this is bit-contract only and holds at the fp32 tolerance (1e-5)
+//   quality   the kernel against the fp32 kernel on the same rows - the error the quantization actually costs the
+//             attention output, printed and bounded loosely (5e-2) so a real regression trips without the test being a
+//             lottery on the random draw
 #include "models/glm5next/kernels/mla_sparse.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -28,6 +36,50 @@ void* d_alloc(size_t bytes) {
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) { std::printf("FAIL: cudaMalloc\n"); std::exit(1); }
     return p;
+}
+
+// The host mirror of kernels/cache_rows.cuh: one int8 code per value, one power-of-two scale byte per 32. Written from
+// the same rules independently (a loop over groups, no shuffles), so it catches a wrong butterfly, not just a typo.
+constexpr int kGroup = 32;
+int row_bytes(int d) { return d + d / kGroup; }
+
+float as_f32(uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; }
+uint32_t as_u32(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
+
+float pow2_ceil(float x) {
+    const uint32_t b = as_u32(x);
+    const int e = (int) ((b >> 23) & 0xffu) - 127 + ((b & 0x7fffffu) != 0u ? 1 : 0);
+    return as_f32((uint32_t) (e + 127) << 23);
+}
+
+void quant_rows(const std::vector<float>& src, std::vector<uint8_t>& dst, int n_rows, int d) {
+    dst.assign((size_t) n_rows * row_bytes(d), 0);
+    for (int r = 0; r < n_rows; ++r) {
+        const float* s = src.data() + (size_t) r * d;
+        uint8_t* out = dst.data() + (size_t) r * row_bytes(d);
+        for (int g = 0; g < d; g += kGroup) {
+            float amax = 0.f;
+            for (int i = 0; i < kGroup; ++i) amax = std::max(amax, std::fabs(s[g + i]));
+            const float sc = pow2_ceil(std::fmax(amax, 1e-8f) * (1.0f / 127.0f));
+            for (int i = 0; i < kGroup; ++i) {
+                const float q = std::nearbyintf(std::fmin(std::fmax(s[g + i] / sc, -127.0f), 127.0f));
+                out[g + i] = (uint8_t) (int8_t) q;
+            }
+            out[d + g / kGroup] = (uint8_t) (as_u32(sc) >> 23);
+        }
+    }
+}
+
+void dequant_rows(const std::vector<uint8_t>& src, std::vector<float>& dst, int n_rows, int d) {
+    dst.assign((size_t) n_rows * d, 0.f);
+    for (int r = 0; r < n_rows; ++r) {
+        const uint8_t* in = src.data() + (size_t) r * row_bytes(d);
+        float* out = dst.data() + (size_t) r * d;
+        for (int g = 0; g < d; g += kGroup) {
+            const float sc = as_f32((uint32_t) in[d + g / kGroup] << 23);
+            for (int i = 0; i < kGroup; ++i) out[g + i] = (float) (int8_t) in[g + i] * sc;
+        }
+    }
 }
 
 // double reference for one token/head over the valid cells
@@ -57,7 +109,29 @@ void ref_head(const float* qh, const std::vector<float>& latent, const int32_t* 
     for (int e = 0; e < 512; ++e) out[e] = (float) num[e];
 }
 
-void run_case(const char* name, int n_tokens, int n_head, int n_sel, int n_cells_max, Lcg& rng) {
+double rms_rel(const std::vector<float>& got, const std::vector<float>& want) {
+    double se = 0.0, sr = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double d = (double) got[i] - (double) want[i];
+        se += d * d;
+        sr += (double) want[i] * want[i];
+    }
+    return std::sqrt(se / std::max(1e-30, sr));
+}
+
+void maxes(const std::vector<float>& got, const std::vector<float>& want, double& max_abs, double& max_rel) {
+    max_abs = 0.0;
+    max_rel = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double d = std::fabs((double) got[i] - (double) want[i]);
+        max_abs = std::max(max_abs, d);
+        const double m = std::fabs((double) want[i]);
+        if (m > 1e-3) max_rel = std::max(max_rel, d / m);
+    }
+}
+
+// q8 = false: fp32 rows, the shipped path. q8 = true: the same case over `--kv int8` rows, checked both ways.
+void run_case(const char* name, int n_tokens, int n_head, int n_sel, int n_cells_max, Lcg& rng, bool q8) {
     const float scale = 1.0f / std::sqrt(256.0f);
     std::vector<float> q_abs((size_t) n_tokens * n_head * 512), latent((size_t) n_cells_max * 512);
     std::vector<int32_t> ids((size_t) n_tokens * n_sel), cache_len(n_tokens);
@@ -77,49 +151,76 @@ void run_case(const char* name, int n_tokens, int n_head, int n_sel, int n_cells
     const size_t ws = basalt::models::glm5next::mla_sparse_workspace_floats(n_tokens, n_head, n_sel);
     std::vector<float> gpu((size_t) n_tokens * n_head * 512), cpu((size_t) n_tokens * n_head * 512);
 
+    // The rows the kernel reads: the pack's fp32, or the int8 codes. The reference always softmaxes over the float
+    // rows the kernel is expected to rebuild, which is what makes the contract check independent of the codec.
+    std::vector<uint8_t> q8_rows;
+    std::vector<float> as_read;
+    if (q8) {
+        quant_rows(latent, q8_rows, n_cells_max, 512);
+        dequant_rows(q8_rows, as_read, n_cells_max, 512);
+    }
+
     float* d_q = (float*) d_alloc(q_abs.size() * 4);
-    float* d_lat = (float*) d_alloc(latent.size() * 4);
+    void* d_lat = d_alloc(q8 ? q8_rows.size() : latent.size() * 4);
     int32_t* d_ids = (int32_t*) d_alloc(ids.size() * 4);
     int32_t* d_cl = (int32_t*) d_alloc(cache_len.size() * 4);
     float* d_out = (float*) d_alloc(gpu.size() * 4);
     float* d_ws = (float*) d_alloc(ws * 4);
     cudaMemcpy(d_q, q_abs.data(), q_abs.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_lat, latent.data(), latent.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lat, q8 ? (const void*) q8_rows.data() : (const void*) latent.data(),
+               q8 ? q8_rows.size() : latent.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(d_cl, cache_len.data(), cache_len.size() * 4, cudaMemcpyHostToDevice);
 
-    basalt::models::glm5next::mla_sparse(d_q, d_lat, d_ids, d_cl, d_out, scale, n_tokens, n_head, n_sel, d_ws, 0);
-    check(cudaGetLastError() == cudaSuccess, "mla_sparse launches");
+    const auto launch = [&](float* q, const int32_t* ids_, const int32_t* cl, float* out, int nt) {
+        if (q8)
+            basalt::models::glm5next::mla_sparse_q8(q, (const uint8_t*) d_lat, (const int32_t*) ids_,
+                                                    (const int32_t*) cl, out, scale, nt, n_head, n_sel, d_ws, 0);
+        else
+            basalt::models::glm5next::mla_sparse(q, (const float*) d_lat, (const int32_t*) ids_, (const int32_t*) cl,
+                                                 out, scale, nt, n_head, n_sel, d_ws, 0);
+    };
+    launch(d_q, d_ids, d_cl, d_out, n_tokens);
+    const cudaError_t le = cudaGetLastError();
+    if (le != cudaSuccess) std::printf("PROBE %s: launch error %s\n", name, cudaGetErrorString(le));
+    check(le == cudaSuccess, "mla_sparse launches");
     check(cudaDeviceSynchronize() == cudaSuccess, "mla_sparse runs");
     cudaMemcpy(gpu.data(), d_out, gpu.size() * 4, cudaMemcpyDeviceToHost);
 
+    const std::vector<float>& ref_rows = q8 ? as_read : latent;
     for (int t = 0; t < n_tokens; ++t)
         for (int h = 0; h < n_head; ++h)
-            ref_head(q_abs.data() + ((size_t) t * n_head + h) * 512, latent, ids.data() + (size_t) t * n_sel, n_sel,
+            ref_head(q_abs.data() + ((size_t) t * n_head + h) * 512, ref_rows, ids.data() + (size_t) t * n_sel, n_sel,
                      cache_len[t], scale, cpu.data() + ((size_t) t * n_head + h) * 512);
 
-    double se = 0.0, sr = 0.0;
     double max_abs = 0.0, max_rel = 0.0;
-    for (size_t i = 0; i < gpu.size(); ++i) {
-        const double d = std::fabs((double) gpu[i] - (double) cpu[i]);
-        se += d * d;
-        sr += (double) cpu[i] * cpu[i];
-        max_abs = std::max(max_abs, d);
-        const double m = std::fabs((double) cpu[i]);
-        if (m > 1e-3) max_rel = std::max(max_rel, d / m);
+    maxes(gpu, cpu, max_abs, max_rel);
+    const double contract = rms_rel(gpu, cpu);
+    std::printf("%-14s T=%d heads=%2d sel=%3d%s: max_abs %.2e  max_rel %.2e  rms_rel %.2e\n", name, n_tokens, n_head,
+                n_sel, q8 ? " [int8]" : "", max_abs, max_rel, contract);
+    check(contract < 1e-5, "attention matches the double reference over the rows it reads (rms_rel < 1e-5)");
+
+    if (q8) {
+        // The cost of the codec itself: same rows, same ids, against the fp32 rows' answer.
+        std::vector<float> fp32_out(gpu.size());
+        float* d_lat32 = (float*) d_alloc(latent.size() * 4);
+        cudaMemcpy(d_lat32, latent.data(), latent.size() * 4, cudaMemcpyHostToDevice);
+        basalt::models::glm5next::mla_sparse(d_q, d_lat32, d_ids, d_cl, d_out, scale, n_tokens, n_head, n_sel, d_ws,
+                                             0);
+        check(cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "the fp32 pair runs");
+        cudaMemcpy(fp32_out.data(), d_out, fp32_out.size() * 4, cudaMemcpyDeviceToHost);
+        const double cost = rms_rel(gpu, fp32_out);
+        std::printf("%-14s int8 rows against the same fp32 rows: rms_rel %.2e\n", name, cost);
+        check(cost < 5e-2, "the int8 rows leave the attention output within 5% rms of fp32");
+        cudaFree(d_lat32);
     }
-    const double rms_rel = std::sqrt(se / std::max(1e-30, sr));
-    std::printf("%-14s T=%d heads=%2d sel=%3d: max_abs %.2e  max_rel %.2e  rms_rel %.2e\n", name, n_tokens, n_head,
-                n_sel, max_abs, max_rel, rms_rel);
-    check(rms_rel < 1e-5, "attention matches the double reference (rms_rel < 1e-5)");
 
     // One token attended on its own must answer as it does inside the window: the answer belongs to the token and the
     // ids it was given, not to how many tokens the window happened to carry.
     float* d_one = (float*) d_alloc((size_t) n_head * 512 * 4);
     double alone = 0.0;
     for (int t = 0; t < n_tokens; ++t) {
-        basalt::models::glm5next::mla_sparse(d_q + (size_t) t * n_head * 512, d_lat, d_ids + (size_t) t * n_sel,
-                                             d_cl + t, d_one, scale, 1, n_head, n_sel, d_ws, 0);
+        launch(d_q + (size_t) t * n_head * 512, d_ids + (size_t) t * n_sel, d_cl + t, d_one, 1);
         if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
             check(false, "a lone token runs");
             break;
@@ -148,12 +249,20 @@ int main() {
         if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
     if (!have) { std::printf("SKIP: no sm_120 device\n"); return 77; }
+    // Picking the device builds the context, which on a card another process has already filled reports
+    // cudaErrorMemoryAllocation even though it worked. Clear it so the cases below report only what they cause.
+    const cudaError_t boot = cudaGetLastError();
+    if (boot != cudaSuccess) std::printf("NOTE: device selection left %s, cleared\n", cudaGetErrorString(boot));
 
     Lcg rng;
-    run_case("model64x64", 2, 64, 64, 300, rng);      // exact chunk, model heads
-    run_case("model64x212", 3, 64, 212, 900, rng);    // partial chunk + heavy masking
-    run_case("model64x512", 2, 64, 512, 1500, rng);   // eight full chunks (model top_k/pool cells)
-    run_case("canary16x100", 4, 16, 100, 400, rng);   // asymmetric heads, partial chunk
+    run_case("model64x64", 2, 64, 64, 300, rng, false);      // exact chunk, model heads
+    run_case("model64x212", 3, 64, 212, 900, rng, false);    // partial chunk + heavy masking
+    run_case("model64x512", 2, 64, 512, 1500, rng, false);   // eight full chunks (model top_k/pool cells)
+    run_case("canary16x100", 4, 16, 100, 400, rng, false);   // asymmetric heads, partial chunk
+    run_case("q8_64x64", 2, 64, 64, 300, rng, true);         // the same geometry over `--kv int8` rows
+    run_case("q8_64x212", 3, 64, 212, 900, rng, true);
+    run_case("q8_64x512", 2, 64, 512, 1500, rng, true);
+    run_case("q8_canary16", 4, 16, 100, 400, rng, true);
 
     if (g_failures != 0) { std::printf("MLA_SPARSE PARITY: %d FAILURES\n", g_failures); return 1; }
     std::printf("MLA_SPARSE PARITY: ok\n");
