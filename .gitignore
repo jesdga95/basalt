@@ -14,3 +14,7 @@ __pycache__/
 /mtp/
 /.ccache/
 .DS_Store
+tools/convert/libfp4q_cuda.so
+tools/convert/fp4q_cuda.dll
+tools/convert/fp4q_cuda.exp
+tools/convert/fp4q_cuda.lib
