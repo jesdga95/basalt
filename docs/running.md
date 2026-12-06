@@ -125,7 +125,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
   `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
   `skipped_refills` counts cover refusals during primary-to-peer reassignment and reset with the engine.
-- **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance, engine state, GPU and RAM); a dashboard made for another engine's names can use Prometheus relabeling.
+- **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance overall and per position, expert lookups by tier, conversation cache, engine state, GPU/VRAM parts and RAM parts); a dashboard made for another engine's names can use Prometheus relabeling.
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
@@ -237,7 +237,7 @@ images a request may name: [image sources](configuration/image-sources.md). An i
 
 ## Video
 
-With image input on, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash and Gemma 4 do not). A user message names a video as it names an image, from
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash and Gemma 4 do not). A user message names a video as it names an image, from
 the same [sources](configuration/image-sources.md):
 
 | API | Part |

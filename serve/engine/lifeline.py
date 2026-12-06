@@ -123,12 +123,48 @@ def _contain(child: subprocess.Popen) -> bool:
         return False
 
 
+_children: list = []
+_children_lock = threading.Lock()
+
+
+def _remember(child: subprocess.Popen) -> subprocess.Popen:
+    with _children_lock:
+        _children[:] = [c for c in _children if c.poll() is None]
+        _children.append(child)
+    return child
+
+
 def popen(args, **kw) -> subprocess.Popen:
     """``subprocess.Popen(args, **kw)`` for a process that must not outlive the server."""
     if WINDOWS:
         kw["creationflags"] = kw.get("creationflags", 0) | NEW_PROCESS_GROUP
         child = subprocess.Popen(args, **kw)
         _contain(child)
-        return child
+        return _remember(child)
     kw["preexec_fn"] = _child_setup(os.getpid(), kw.get("preexec_fn"))
-    return _the_anchor().call(lambda: subprocess.Popen(args, **kw))
+    return _remember(_the_anchor().call(lambda: subprocess.Popen(args, **kw)))
+
+
+def reap(grace: float = 5.0) -> int:
+    """End every process started through ``popen`` that still runs: terminate, then kill after ``grace`` seconds each.
+    The server's stop path calls it last, so no engine outlives a server that reports itself stopped, whichever
+    engine object held it. Returns how many were still running."""
+    with _children_lock:
+        running = [c for c in _children if c.poll() is None]
+    for c in running:
+        try:
+            c.terminate()
+        except OSError:
+            pass
+    for c in running:
+        try:
+            c.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            try:
+                c.kill()
+                c.wait(timeout=grace)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        except OSError:
+            pass
+    return len(running)

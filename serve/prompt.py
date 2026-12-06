@@ -30,12 +30,13 @@ def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
 
 
 class PromptText:
-    def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False):
+    def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=()):
         self.tok = tokenizer
         self.text = text            # what the engine tokenizes: the rendered prompt, then `tail`
         self.body = text[:len(text) - len(tail)] if tail else text
         self.tail = tail            # the forced opening of a call, encoded on its own like the engine does
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
+        self.cuts = list(cuts)      # character offsets of `body` where tokenizing starts afresh (an encoder's segments)
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.n: int | None = None   # prompt tokens, from the engine's PT line
         self.max_new: int | None = None   # the answer cap the engine settled on
@@ -43,8 +44,8 @@ class PromptText:
 
     def ids(self) -> list[int]:
         if self._ids is None:
-            ids = self.tok.encode(self.body, parse_special=True, plain=self.plain) if self.plain \
-                else self.tok.encode(self.body, parse_special=True)
+            ids = self.tok.encode(self.body, parse_special=True, plain=self.plain, cuts=self.cuts) \
+                if self.plain or self.cuts else self.tok.encode(self.body, parse_special=True)
             if self.tail:
                 ids = ids + self.tok.encode(self.tail, parse_special=True)
             self._ids = ids
@@ -59,25 +60,39 @@ class PromptText:
     def __add__(self, other):
         return self.ids() + list(other)
 
-    def byte_spans(self) -> list[tuple[int, int]]:
-        """The plain spans as byte offsets into the UTF-8 text."""
-        if not self.plain:
-            return []
+    def _byte_offsets(self, points) -> dict[int, int]:
+        """Character offsets of the body (normalized like slice bounds) -> their byte offsets in the UTF-8 text."""
         body = self.body
         n = len(body)
-        norm = [(a if 0 <= a <= n else (n if a > n else max(n + a, 0)),
-                 b if 0 <= b <= n else (n if b > n else max(n + b, 0))) for a, b in self.plain]
+        norm = {p: p if 0 <= p <= n else (n if p > n else max(n + p, 0)) for p in points}
         if body.isascii():
             return norm
-        pts = sorted({i for pair in norm for i in pair})
         offsets: dict[int, int] = {}
         pos = byte_off = 0
-        for p in pts:
+        for p in sorted(set(norm.values())):
             if p > pos:
                 byte_off += len(body[pos:p].encode("utf-8"))
                 pos = p
             offsets[p] = byte_off
-        return [(offsets[a], offsets[b]) for a, b in norm]
+        return {p: offsets[c] for p, c in norm.items()}
+
+    def byte_spans(self) -> list[tuple[int, int]]:
+        """The plain spans as byte offsets into the UTF-8 text."""
+        if not self.plain:
+            return []
+        at = self._byte_offsets(i for pair in self.plain for i in pair)
+        return [(at[a], at[b]) for a, b in self.plain]
+
+    def byte_cuts(self) -> list[int]:
+        """The cuts as ascending byte offsets into the UTF-8 text."""
+        at = self._byte_offsets(self.cuts)
+        return sorted(set(at.values()))
+
+    def header_words(self) -> str:
+        """The ` plain=a:b,...` and ` cut=c,...` words of the engine's PROMPT and GENT lines (empty when none)."""
+        spans, cuts = self.byte_spans(), self.byte_cuts()
+        return ((" plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else "") +
+                (" cut=" + ",".join(map(str, cuts)) if cuts else ""))
 
     def set_counted(self, n: int, max_new: int) -> None:
         self.n, self.max_new = n, max_new

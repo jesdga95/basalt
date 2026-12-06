@@ -116,7 +116,7 @@ jobs:
       - name: Web UI tests
         run: node serve/tests/test_web_logs.cjs
       - name: Tool tests
-        run: python -m pytest tools/test_bench_flags.py tools/test_bench_fixtures.py tools/test_serve_launcher.py tools/test_tokenizer.py tools/test_community_gate.py tools/test_community_sync.py tools/test_llm_review.py tools/test_tools_fixes.py tools/test_iq_fixture.py tools/test_model_metadata.py tools/quality_suite/test_score.py -n auto --dist worksteal -q
+        run: python -m pytest tools/test_bench_flags.py tools/test_bench_fixtures.py tools/test_serve_launcher.py tools/test_tokenizer.py tools/test_community_gate.py tools/test_community_sync.py tools/test_llm_review.py tools/test_tools_fixes.py tools/test_iq_fixture.py tools/test_model_metadata.py tools/test_model_registry.py tools/quality_suite/test_score.py -n auto --dist worksteal -q
       - name: Converter tests
         run: python -m unittest discover -s tools/convert -p "test_*.py"
       - name: Migration tests

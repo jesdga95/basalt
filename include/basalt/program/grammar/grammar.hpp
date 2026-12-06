@@ -97,6 +97,8 @@ public:
     const std::vector<int32_t>& end_ids() const { return end_ids_; }
     /// Distinguishes this vocabulary from every other one built in the process.
     uint64_t id() const { return id_; }
+    /// Longest token in the trie matching a prefix of `text`, writing its byte length to `len`; -1 if none.
+    int32_t longest_match(std::string_view text, size_t& len) const;
 
 private:
     friend class GrammarState;
@@ -139,6 +141,10 @@ public:
     bool accepting() const;
     /// No continuation exists.
     bool dead() const { return active_ && set_id_ == 0; }
+    /// Whether this state carries regex trigger patterns (whose inactive tail buffer can grow unboundedly).
+    bool has_patterns() const { return !triggers_.patterns.empty(); }
+    /// Bytes currently buffered in the inactive trigger tail.
+    size_t tail_size() const { return tail_.size(); }
 
     /// Advances over a token's bytes. False, with the state unchanged, if the bytes leave the language. `token_id`
     /// is checked against the trigger tokens while inactive, and against <[id]> references while active.
@@ -147,6 +153,12 @@ public:
     bool allows(std::string_view bytes, int32_t token_id = -1) const;
     /// Whether an end token is allowed now.
     bool allows_end() const { return accepting(); }
+
+    /// UTF-8 bytes uniquely forced by every live parse stack from this state (empty if inactive, dead, accepting,
+    /// mid-codepoint, or if multiple continuations exist). Stops at `max_bytes`.
+    std::string forced_prefix(size_t max_bytes = 64) const;
+    /// True when every live parse stack requires the same <[id]> token next (active, not accepting, not mid-codepoint).
+    bool forced_token(int32_t& token_id) const;
 
     /// out[id] = 1 for each vocabulary entry the grammar allows next, else 0; end tokens follow accepting(). Inactive:
     /// all ones. The mask of a recent stack set is kept (shared by the clones), so a repeated position is a copy;

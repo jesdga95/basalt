@@ -565,7 +565,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
 // blocks on an SM whatever its size, too few for two segments' heads in one wave), the gates from dec_gdn_gates (every
 // block of a head computing them would read each row's activations four times)
 template<int MAXT, int NJ>
-__global__ void __launch_bounds__(S) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
+__global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                           const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
                                                           int n_tok) {
     const SegRow r = rows[blockIdx.y];

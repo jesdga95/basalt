@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/draft_cum.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -92,6 +93,8 @@ public:
     /// The threshold the host waits by: draft() returns after the drafts this rule keeps while the device (a lower
     /// `set_cum_th`) goes on with the chain; `draft_more` collects those.  Negative: the same as set_cum_th's.
     void set_host_th(float th) { host_th_ = th; }
+    /// The cost-aware rule for the next chains in place of the cumulative threshold (nullptr: the threshold again).
+    void set_rule(const DraftRule* r) { rule_ = r != nullptr ? *r : DraftRule{}; }
     /// An event behind everything queued on the drafter's stream so far (a window on this card waits for it: the chain's
     /// kernels and a window's co-resident kernels must not share the card's SMs).
     cudaEvent_t done_event();
@@ -179,6 +182,14 @@ public:
     /// sequence, in one pass.  The copy runs on the drafter's stream: `idle` before the rows' buffer is reused.
     bool defer_rows(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     bool flush(int id, std::string& err);
+    /// Whether `defer_rows` has its buffers (the drafter keeps K/V stores).
+    bool can_defer() const { return !pend_R_.empty(); }
+    /// The cell after store `id`'s kept rows (-1: none kept); `drop_rows` forgets them.
+    int64_t kept_end(int id) const {
+        return id >= 0 && (size_t) id < pend_tok_.size() && !pend_tok_[(size_t) id].empty()
+                   ? pend_cell0_[(size_t) id] + (int64_t) pend_tok_[(size_t) id].size() : -1;
+    }
+    void drop_rows(int id) { if (id >= 0 && (size_t) id < pend_tok_.size()) pend_tok_[(size_t) id].clear(); }
     /// Diagnostic (gate spec_log): the top-k tokens and softmax probabilities of the last draft's step j, from the
     /// draft head's logits kept per step.  Returns the count written (0 when the diagnostic is off).
     int diag_top(int j, int k, int32_t* ids, float* probs) const;
@@ -228,6 +239,9 @@ private:
     int chain_j_ = 0;   ///< record_forward: the chain step being recorded (the diagnostic logits' slot)
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
+    /// A hyper-connection matrix as its reads take it: the FP8 rows' codes (the 2048-wide shape's hc_fp8 copies, keyed
+    /// for hc_fp8), else the bf16 tensor (whose 8-bit copy the reads look up)
+    const uint16_t* hc(const char* name) const;
     const void* q8(const char* name) const;
 
     const ModelGeometry* g_ = nullptr;
@@ -278,7 +292,7 @@ private:
         std::string name, kind;
         int64_t rows = 0, cols = 0;
         uint64_t off = 0, bytes = 0;
-        const void* dev = nullptr;   ///< set: the tensor lives here instead of in dense_ (an 8-bit copy)
+        const void* dev = nullptr;   ///< set: the tensor lives here instead of in dense_ (an 8-bit or FP8 copy)
     };
     std::vector<Tensor> tensors_;
     static bool parse_index(const FileRange& index, std::vector<Tensor>& out, std::string& err);
@@ -341,6 +355,7 @@ private:
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float cum_th_ = -1.0f;   // < 0: the rule's own threshold
     float host_th_ = -1.0f;  // < 0: cum_th_
+    DraftRule rule_{};       // on: the chain's rule (set_rule)
     int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     float* diag_ = nullptr;                         ///< spec_log: the draft head's logits per chain step (pinned)
@@ -349,6 +364,15 @@ private:
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head.  A Q6_K head
     // reads its rows from the main head through dvocab_ (rows_mapped_); other formats keep a copy in dhead_.
     uint8_t* dhead_ = nullptr;
+    // --exp mtp_q4head: the draft head scored from a Q4_0 copy (NInfer's optimized proposal head): 1 the subset's
+    // rows (dhead_ requantized, context rows as they fill), 2 the whole vocabulary (no subset)
+    int q4_mode_ = -1;   // read at the first bind_bytes or bind
+    uint8_t* q4_ = nullptr;
+    int q4_mode() const;
+    // mtp_q4head=3: the whole vocabulary's argmax and its probability through the head's 2-bit screen (q80_screen.hpp),
+    // the near-best rows rescored from the main head's Q8_0 rows
+    void* screen_ = nullptr;
+    void* screen_scr_ = nullptr;
     bool rows_mapped_ = false;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;

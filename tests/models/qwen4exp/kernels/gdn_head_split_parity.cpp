@@ -9,7 +9,8 @@
 // block per value-head run).  The two partial outputs add in a fixed order, rank 0 first.  Every per-head output
 // (qkv, z, h, gate, beta, the q8_1 of y) must equal the whole layer's bit for bit and the state stays untouched;
 // the combined output is compared with the whole layer's (max abs / rel, bit-equal share) and both with a CPU
-// reference in double over the same q8_1 activations (RMS).  The slicing round trip of the state is checked on the
+// reference in double over the same q8_1 activations (RMS, and the largest error relative to each output's sum of
+// |w * y|).  The slicing round trip of the state is checked on the
 // CPU.  Each rank's heads also run in place on card 0 through dec_gdn_rec's head map (the layer's state and weights,
 // packed qkv/z rows in, h, gates and raw qkv at the full layout, y packed; one-launch and split recurrence): every
 // output equals the whole layer's bit for bit.  Real geometry, random weights (random bytes, sane fp16 scales), random activations and state.  With one
@@ -418,10 +419,12 @@ std::vector<float> run_peer_item(const Card& k, int T, cudaStream_t s, bool& ok,
     return part;
 }
 
-// the whole layer's out projection in double from its own q8_1 activations
-std::vector<double> cpu_out(const HostLayer& L, const std::vector<uint8_t>& yq, int T) {
+// the whole layer's out projection in double from its own q8_1 activations, and each output's sum of |w * y|: the scale
+// of an fp32 dot product's rounding error
+std::vector<double> cpu_out(const HostLayer& L, const std::vector<uint8_t>& yq, int T, std::vector<double>& mag) {
     const Fmt& f = fmt(L.to);
     std::vector<double> y((size_t) T * ZV), r((size_t) T * N);
+    mag.assign((size_t) T * N, 0.0);
     for (int t = 0; t < T; ++t)
         for (int b = 0; b < ZV / 32; ++b) {
             const uint8_t* p = &yq[((size_t) t * (ZV / 32) + b) * Q81];
@@ -433,9 +436,14 @@ std::vector<double> cpu_out(const HostLayer& L, const std::vector<uint8_t>& yq, 
         const uint8_t* row = &L.wo[(size_t) i * row_bytes(L.to, ZV)];
         for (int b = 0; b < ZV / 256; ++b) f.deq(row + (size_t) b * f.block_bytes, &w[(size_t) b * 256]);
         for (int t = 0; t < T; ++t) {
-            double acc = 0;
-            for (int j = 0; j < ZV; ++j) acc += (double) w[j] * y[(size_t) t * ZV + j];
+            double acc = 0, ab = 0;
+            for (int j = 0; j < ZV; ++j) {
+                const double term = (double) w[j] * y[(size_t) t * ZV + j];
+                acc += term;
+                ab += std::fabs(term);
+            }
             r[(size_t) t * N + i] = acc;
+            mag[(size_t) t * N + i] = ab;
         }
     }
     return r;
@@ -496,7 +504,11 @@ bool parity() {
                 const auto wyq = down((const uint8_t*) whole.yq, (size_t) T * (ZV / 32) * Q81);
                 CK(cudaSetDevice(g_dev1));
                 const auto p1 = down(k1.out, (size_t) T * N);
-                const std::vector<double> ref = cpu_out(L, wyq, T);
+                std::vector<double> mag;
+                const std::vector<double> ref = cpu_out(L, wyq, T, mag);
+                // An output's error is measured against its terms' magnitude, not its own: the two ranks' partials can
+                // be large and of opposite sign, so one rounding step of a partial is large next to a small output.
+                const auto err = [&](double c, size_t i) { return std::fabs(c - ref[i]) / (mag[i] + 1e-30); };
                 bool item_ok = true;
                 std::vector<uint8_t> pyq;
                 const std::vector<float> pi = run_peer_item(k1, T, s1, item_ok, pyq);
@@ -531,7 +543,7 @@ bool parity() {
                     i_abs = std::max(i_abs, std::fabs((double) pi[i] - p1[i]));
                     const float c = p0[i] + pi[i];
                     se_item += (c - ref[i]) * (c - ref[i]);
-                    mc_i = std::max(mc_i, std::fabs(c - ref[i]) / (1.0 + std::fabs(ref[i])));
+                    mc_i = std::max(mc_i, err(c, i));
                 }
                 double max_abs = 0, max_rel = 0, se_split = 0, se_whole = 0, se_ref = 0, mc_s = 0, mc_w = 0;
                 long long eq = 0;
@@ -544,8 +556,8 @@ bool parity() {
                     se_split += (c - ref[i]) * (c - ref[i]);
                     se_whole += (wo[i] - ref[i]) * (wo[i] - ref[i]);
                     se_ref += ref[i] * ref[i];
-                    mc_s = std::max(mc_s, std::fabs(c - ref[i]) / (1.0 + std::fabs(ref[i])));
-                    mc_w = std::max(mc_w, std::fabs(wo[i] - ref[i]) / (1.0 + std::fabs(ref[i])));
+                    mc_s = std::max(mc_s, err(c, i));
+                    mc_w = std::max(mc_w, err(wo[i], i));
                 }
                 const double rms_s = std::sqrt(se_split / wo.size()), rms_w = std::sqrt(se_whole / wo.size()),
                              rms_r = std::sqrt(se_ref / wo.size());
@@ -556,12 +568,12 @@ bool parity() {
                                     (flips + scale_steps > 0 || (rms_i <= 1.5 * rms_w + 1e-9 && mc_i <= 2.0 * mc_w + 1e-9));
                 const bool pass = d == 0 && dm == 0 && rt && rms_s <= 1.5 * rms_w + 1e-9 && mc_s <= 2.0 * mc_w + 1e-9 && pass_i;
                 std::printf("%-6s %-6s %-6s share %d/8 T=%d: peer item q8_1 flips %lld of %lld (max step %d), scale steps %lld, partial vs slice "
-                            "kernels max abs %.3g; combined vs CPU RMS %.3g max rel %.3g%s\n",
+                            "kernels max abs %.3g; combined vs CPU RMS %.3g max err/sum|terms| %.3g%s\n",
                             fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, peer8, T, flips, vals, max_step, scale_steps, i_abs, rms_i,
                             mc_i, pass_i ? "" : "  FAIL");
                 std::printf("%-6s %-6s %-6s share %d/8 T=%d: slices %s, in place %s, state round trip %s; out (RMS %.3g) vs whole max "
-                            "abs %.3g max rel %.3g bit-equal %.0f%%; vs CPU RMS split %.3g whole %.3g, max rel split %.3g "
-                            "whole %.3g%s\n",
+                            "abs %.3g max rel %.3g bit-equal %.0f%%; vs CPU RMS split %.3g whole %.3g, max err/sum|terms| "
+                            "split %.3g whole %.3g%s\n",
                             fmt(cb[0]).name, fmt(cb[1]).name, fmt(cb[2]).name, peer8, T, d == 0 ? "bitwise" : "DIFF", dm == 0 ? "bitwise" : "DIFF",
                             rt ? "ok" : "FAIL", rms_r, max_abs, max_rel, 100.0 * eq / wo.size(), rms_s, rms_w, mc_s, mc_w,
                             pass ? "" : "  FAIL");

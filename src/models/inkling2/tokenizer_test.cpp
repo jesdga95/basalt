@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
         }
         std::vector<int32_t> got;
         ++cases;
-        if (!t.encode(text, false, {}, got, err) || got != want) {
+        if (!t.encode(text, false, {}, {}, got, err) || got != want) {
             ++bad;
             std::fprintf(stderr, "MISMATCH %s: %zu ids, want %zu\n", line.substr(0, tab).c_str(), got.size(), want.size());
         }

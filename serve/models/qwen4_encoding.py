@@ -1,6 +1,6 @@
 # Vendored from Qwen/Qwen4-35B-A3B encoding_qwen4.py (Apache-2.0, Copyright Qwen; the license text is in THIRD_PARTY_LICENSES).
-# Pruned: the tokenizer protocol, the token and label rendering and the token-id response parser are removed; the segment
-# encoder is unchanged.
+# Pruned: the tokenizer protocol, the token, label and joined-string rendering and the token-id response parser are
+# removed; the segment encoder is unchanged.
 """Qwen4 chat protocol encoder.
 
 Input  : OpenAI-compatible messages (+ optional ``tools``).
@@ -250,10 +250,6 @@ class Qwen4ChatEncoder:
             if reasoning_effort == "off":
                 self._sp(segs, THINK_C, "gen", trainable=False)
         return segs
-
-    def render_string(self, messages, tools=None, **kw) -> str:
-        """messages -> rendered string"""
-        return "".join(s.text for s in self.encode(messages, tools, **kw))
 
     def _sp(self, segs, text, tag, trainable=False):
         """scaffolding (special tokens recognized)."""

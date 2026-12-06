@@ -88,10 +88,19 @@ or its room is gone) is refused too, with `use gpu 0`.
   expert sits does not change them. Flash-Next and Inkling deal the experts one by one, hottest first; DeepSeek, Hy4-flash, ERNIE-5.5 and
   GLM-5.3-Flash give each peer a contiguous block of layers, sized to its room - for one GLM peer that is the whole model, holding as
   many experts of every layer as its VRAM pays for (`expert homes of 288 per layer: main card 0, second card 49, RAM 239`).
-- **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card, chunks
-  up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link). A model
-  whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that model, and
-  it asks for no prompt-staging buffers at all.
+- **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card,
+  chunks up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link).
+  A model whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that
+  model, and it asks for no prompt-staging buffers at all. Inkling prices each layer's take with the shared `peer_take` price. At
+  load, an estimated row distribution decides which layers the peer prefill arena holds host copies of (filled at load); at prompt
+  time, the take of a chunk is computed from that chunk's real routed rows, and the second card computes that share of the layer's
+  rows; the main card runs the rest (from the spill arena where the layer is held, from its own copies otherwise). The arena is
+  taken for a layer only when the second card's host link is the slower of the two and the arena's future is clearly faster; a layer
+  that declines crosses to the second card as it does without it. The second card's prompt lane and its page-locked row buffers are
+  opened once, on the first layer of a read that needs a non-zero share, and stay open for every read after them, until the prompt
+  path is torn down; a read whose shares are all zero never opens them. If the lane cannot be opened for a layer the arena does not
+  cover, the whole prompt read fails (a `basalt::log::warn` line with the reason is the operator's clue) - a large prompt can fail
+  on a card that is out of room rather than run slower.
 - **Prompt layers (Flash-Next, Qwen3.8-27B).** A long fresh part of a prompt is read as a pipeline over the cards while no other
   conversation decodes: the main card reads the first layers of a chunk and hands it on, a peer reads the next layers while the cards
   before it read the next chunks, and the main card reads the last chunk whole. Decode never uses the stage.

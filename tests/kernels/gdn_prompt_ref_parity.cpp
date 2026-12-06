@@ -1,6 +1,7 @@
-// tests/kernels/gdn_prompt_ref_parity.cpp - the prompt path's GDN recurrence (gdn_prompt.hpp: gdn_recurrence and
-// gdn_recurrence_bf16) at a model's value-head count (argv: HV, e.g. 64 for Ornith-1.5-122B, 32 for Qwen3.6-35B-A3B)
-// against the gated delta rule in its recurrent form, one token at a time in double precision.  The kernels compute the
+// tests/kernels/gdn_prompt_ref_parity.cpp - the prompt path's GDN recurrence with its fused conv (gdn_prompt.hpp:
+// gdn_recurrence and gdn_recurrence_bf16) at a model's value-head count (argv: HV, e.g. 64 for Ornith-1.5-122B, 32 for
+// Qwen3.6-35B-A3B) against the 4-tap causal conv + SiLU and the gated delta rule in its recurrent form, one token at a
+// time in double precision.  The kernels compute the
 // chunked form, an algebraic rearrangement of it, so the reference is the layer's definition and not a transcription
 // of the kernels.  Both the output y and the carried state are compared, for FP32 and for BF16 activations, at token
 // counts on both sides of the 16-token chunk.  --bench (last): a microbench line of the BF16 recurrence at 2048 and
@@ -61,6 +62,24 @@ float bf16_from_bits(uint16_t h) {
 }
 
 // ---------------------------------------------------------------- the reference
+
+/// The 4-tap causal conv + SiLU over every qkv channel, from the three inputs of `hist` ([C][3], oldest first) before
+/// the first token; `bf16_in`: the inputs are read as BF16, as the BF16 kernel reads them.
+std::vector<float> reference_conv(const std::vector<float>& qkv, const std::vector<float>& hist, const std::vector<float>& w,
+                                  int T, int C, bool bf16_in) {
+    std::vector<float> h((size_t) T * C);
+    for (int c = 0; c < C; ++c) {
+        double x[3] = {hist[(size_t) c * 3], hist[(size_t) c * 3 + 1], hist[(size_t) c * 3 + 2]};
+        for (int t = 0; t < T; ++t) {
+            const double xt = bf16_in ? bf16(qkv[(size_t) t * C + c]) : (double) qkv[(size_t) t * C + c];
+            const double v = x[0] * w[(size_t) c * 4] + x[1] * w[(size_t) c * 4 + 1] + x[2] * w[(size_t) c * 4 + 2] +
+                             xt * w[(size_t) c * 4 + 3];
+            h[(size_t) t * C + c] = (float) (v / (1.0 + std::exp(-v)));
+            x[0] = x[1]; x[1] = x[2]; x[2] = xt;
+        }
+    }
+    return h;
+}
 
 /// The gated delta rule, one token at a time, in double precision.
 ///
@@ -231,8 +250,7 @@ int main(int argc, char** argv) {
             float* d_hist = up(hist0);
             float* d_gate = up(std::vector<float>((size_t) T * hv, 0.f));
             float* d_beta = up(std::vector<float>((size_t) T * hv, 0.f));
-            float* d_h = up(std::vector<float>((size_t) T * C, 0.f));
-            float* d_y = up(std::vector<float>((size_t) T * VD, 0.f));
+            uint16_t* d_y = up(std::vector<uint16_t>((size_t) T * VD, 0));
             float* d_state = up(d.state0);
             float* d_gamma = up(d.gamma);
             size_t work_bytes = gdn_work_bytes(T, hv);
@@ -241,7 +259,6 @@ int main(int argc, char** argv) {
             cudaMemset(d_work, 0, work_bytes);
 
             gdn_gates(d_ab, d_dt, d_a, d_gate, d_beta, T, S0, hv);
-            uint16_t* d_h16 = nullptr;
             if (bf16_arm) {
                 // the activations as BF16
                 std::vector<uint16_t> qkv16(d.qkv.size()), z16(d.z.size());
@@ -249,16 +266,13 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < d.z.size(); ++i) z16[i] = bf16_bits(d.z[i]);
                 uint16_t* d_qkv16 = up(qkv16);
                 uint16_t* d_z16 = up(z16);
-                d_h16 = up(std::vector<uint16_t>((size_t) T * C, 0));
-                gdn_conv(d_hist, d_qkv16, d_conv, d_h16, T, S0, hv);
-                gdn_recurrence_bf16(d_state, d_h16, d_gate, d_beta, d_z16, d_gamma, eps, d_work, d_y, T, S0,
+                gdn_recurrence_bf16(d_state, d_hist, d_qkv16, d_conv, d_gate, d_beta, d_z16, d_gamma, eps, d_work, d_y, T, S0,
                                     GdnGate::Sigmoid, nullptr, nullptr, nullptr, nullptr, hv);
                 cudaFree(d_qkv16);
                 cudaFree(d_z16);
             } else {
-                gdn_conv(d_hist, d_qkv, d_conv, d_h, T, S0, hv);
-                gdn_recurrence(d_state, d_h, d_gate, d_beta, d_z, d_gamma, eps, d_work, d_y, nullptr, T, S0, GdnGate::Sigmoid,
-                               nullptr, nullptr, nullptr, hv);
+                gdn_recurrence(d_state, d_hist, d_qkv, d_conv, d_gate, d_beta, d_z, d_gamma, eps, d_work, d_y, nullptr, T, S0,
+                               GdnGate::Sigmoid, nullptr, nullptr, nullptr, hv);
             }
             cudaStreamSynchronize(S0);
             cudaError_t err = cudaGetLastError();
@@ -273,17 +287,13 @@ int main(int argc, char** argv) {
                 cudaMemcpy(v.data(), dp, n * sizeof(float), cudaMemcpyDeviceToHost);
                 return v;
             };
-            // the h the recurrence actually read: FP32 in the float arm, BF16-rounded in the BF16 arm
-            std::vector<float> h;
-            if (bf16_arm) {
-                std::vector<uint16_t> h16((size_t) T * C);
-                cudaMemcpy(h16.data(), d_h16, h16.size() * 2, cudaMemcpyDeviceToHost);
-                h.resize(h16.size());
-                for (size_t i = 0; i < h16.size(); ++i) h[i] = bf16_from_bits(h16[i]);
-            } else {
-                h = grab(d_h, (size_t) T * C);
-            }
-            const std::vector<float> y = grab(d_y, (size_t) T * VD);
+            // the conv's output in double precision (the reference recurrence reads it as the kernel reads its own)
+            const std::vector<float> h = reference_conv(d.qkv, hist0, d.conv_w, T, C, bf16_arm);
+            // y: the recurrence's output before the norm, in BF16
+            std::vector<uint16_t> y16((size_t) T * VD);
+            cudaMemcpy(y16.data(), d_y, y16.size() * 2, cudaMemcpyDeviceToHost);
+            std::vector<float> y(y16.size());
+            for (size_t i = 0; i < y16.size(); ++i) y[i] = bf16_from_bits(y16[i]);
             const std::vector<float> st = grab(d_state, (size_t) S * hv * S);
 
             // the reference on the same h (the conv's output) and the same initial state
@@ -335,7 +345,7 @@ int main(int argc, char** argv) {
             }
 
             cudaFree(d_ab); cudaFree(d_dt); cudaFree(d_a); cudaFree(d_qkv); cudaFree(d_z); cudaFree(d_conv);
-            cudaFree(d_hist); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_h); cudaFree(d_y); cudaFree(d_state);
+            cudaFree(d_hist); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_y); cudaFree(d_state);
         cudaFree(d_gamma); cudaFree(d_work);
         }
     }
@@ -344,8 +354,8 @@ int main(int argc, char** argv) {
         for (const int T : {2048, 4096}) {
             const Data d = make_data(T, hv);
             const int C = 2 * HK * S + hv * S, VD = hv * S;
-            std::vector<uint16_t> h16((size_t) T * C), z16(d.z.size());
-            for (size_t i = 0; i < h16.size(); ++i) h16[i] = bf16_bits(0.1f * nd(rng));
+            std::vector<uint16_t> qkv16((size_t) T * C), z16(d.z.size());
+            for (size_t i = 0; i < qkv16.size(); ++i) qkv16[i] = bf16_bits(d.qkv[i]);
             for (size_t i = 0; i < z16.size(); ++i) z16[i] = bf16_bits(d.z[i]);
             float* d_ab = up(d.ab);
             float* d_dt = up(d.dt);
@@ -353,9 +363,11 @@ int main(int argc, char** argv) {
             float* d_gate = up(std::vector<float>((size_t) T * hv, 0.f));
             float* d_beta = up(std::vector<float>((size_t) T * hv, 0.f));
             gdn_gates(d_ab, d_dt, d_a, d_gate, d_beta, T, S0, hv);
-            uint16_t* d_h16 = up(h16);
+            uint16_t* d_qkv16 = up(qkv16);
             uint16_t* d_z16 = up(z16);
-            float* d_y = up(std::vector<float>((size_t) T * VD, 0.f));
+            float* d_hist = up(std::vector<float>((size_t) C * 3, 0.f));
+            float* d_conv = up(d.conv_w);
+            uint16_t* d_y = up(std::vector<uint16_t>((size_t) T * VD, 0));
             float* d_state = up(d.state0);
             float* d_gamma = up(d.gamma);
             void* d_work = nullptr;
@@ -366,8 +378,8 @@ int main(int argc, char** argv) {
             std::vector<float> ms;
             for (int i = 0; i < 12; ++i) {
                 cudaEventRecord(e0, S0);
-                gdn_recurrence_bf16(d_state, d_h16, d_gate, d_beta, d_z16, d_gamma, eps, d_work, d_y, T, S0, GdnGate::Sigmoid,
-                                    nullptr, nullptr, nullptr, nullptr, hv);
+                gdn_recurrence_bf16(d_state, d_hist, d_qkv16, d_conv, d_gate, d_beta, d_z16, d_gamma, eps, d_work, d_y, T, S0,
+                                    GdnGate::Sigmoid, nullptr, nullptr, nullptr, nullptr, hv);
                 cudaEventRecord(e1, S0);
                 cudaEventSynchronize(e1);
                 float t = 0;
@@ -380,7 +392,7 @@ int main(int argc, char** argv) {
                         t * 1e6, flop / t * 1e-12);
             cudaEventDestroy(e0);
             cudaEventDestroy(e1);
-            cudaFree(d_ab); cudaFree(d_dt); cudaFree(d_a); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_h16); cudaFree(d_z16);
+            cudaFree(d_ab); cudaFree(d_dt); cudaFree(d_a); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_qkv16); cudaFree(d_z16); cudaFree(d_hist); cudaFree(d_conv);
             cudaFree(d_y); cudaFree(d_state); cudaFree(d_gamma); cudaFree(d_work);
         }
     }

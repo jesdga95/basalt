@@ -38,7 +38,8 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
-    if (solo_b_ == b && !ver.wait_commit(e)) return false;
+    // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
+    if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
     for (size_t k = 0; k < n_stage; ++k) {
@@ -208,7 +209,7 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     const size_t row = (size_t) pos / (size_t) basalt::kernels::qsa_real_shapes().idx_block;
     for (int64_t j = 0; z.dead > 0 && j < u.qsa_alloc; ++j) {
         const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
-        if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) g.idx_key_dim, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
+        if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
             e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -325,6 +326,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
             mtp.begin_request(ids, last + 1);
         }
     }
+    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
     df_read_sess = b;
     reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };

@@ -168,17 +168,23 @@ def make_handler(target: Service | Router):
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
         # its conversations with x-grok-conv-id / x-grok-session-id on every request, to any base URL.  Deliberately
         # not here: x-client-request-id, which identifies one request and would give every turn a session of its own.
-        SESSION_HEADERS = ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                           "x-grok-conv-id", "x-grok-session-id")
+        SESSION_HEADERS = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                           "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
 
         def _session_id(self, req) -> str | None:
             """The conversation this request belongs to, or None when it names no session (admission is prompt-only)."""
-            for h in self.SESSION_HEADERS:
+            extra = getattr(router.shared, "session_headers", ())
+            headers = (*extra, *(h for h in self.SESSION_HEADERS if h not in extra)) if extra else self.SESSION_HEADERS
+            for h in headers:
                 v = (self.headers.get(h) or "").strip()
                 if v:
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
             return v if isinstance(v, str) and v else None
+
+        def _pin_session(self) -> bool:
+            """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
+            return (self.headers.get("x-session-conversations") or "").strip() == "1"
 
         def log_message(self, fmt, *args):
             pass
@@ -518,7 +524,8 @@ def make_handler(target: Service | Router):
                                 return
                         else:
                             svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
-                        entries = [(router.metrics(s, model_queue=True), s.prom_snapshot()) for s in svcs]
+                        snap_of = router.prom_snapshot if hasattr(router, "prom_snapshot") else lambda s: s.prom_snapshot()
+                        entries = [(router.metrics(s, model_queue=True), snap_of(s)) for s in svcs]
                         body = render_prometheus(entries).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
@@ -1022,7 +1029,8 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             chunks = primed(self.svc.monitor.capture(
                 openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=self._session_id(req), live=self.live, include_usage=include_usage), "openai"), ids)
+                              session=self._session_id(req), live=self.live, include_usage=include_usage,
+                              pin_session=self._pin_session()), "openai"), ids)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
@@ -1060,7 +1068,8 @@ def make_handler(target: Service | Router):
                 yield from asm.start()
                 done = None
                 with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                          session=self._session_id(req), live=self.live)) as inference:
+                                          session=self._session_id(req), live=self.live,
+                                          pin_session=self._pin_session())) as inference:
                     for kind, x in inference:
                         if kind == "ping":
                             yield None
@@ -1484,7 +1493,7 @@ def make_handler(target: Service | Router):
             `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
             messages, tools, kw = openai_to_messages(req)
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
-            prompt, _ = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))
+            prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
             self._json(200, {"prompt": prompt})
 
         def _count_tokens(self, req):
@@ -1519,7 +1528,8 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             events = primed(self.svc.monitor.capture(
                 anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                                  session=self._session_id(req), live=self.live), "anthropic"), ids)
+                                  session=self._session_id(req), live=self.live,
+                                  pin_session=self._pin_session()), "anthropic"), ids)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()

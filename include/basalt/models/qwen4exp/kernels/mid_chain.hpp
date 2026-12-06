@@ -33,6 +33,11 @@ struct MidChainArgs {
     bool out = true;                 ///< the output projection in the chain; false: the chain ends with rec.yq, `bo` is
                                      ///< the caller's (dense_tc after the chain)
     unsigned long long* stamps = nullptr;   ///< bench: [ord][kMidStampCtas][kMidStampPts] phase times (null: no stamping)
+    /// A one-row window writes the state and conv history after its row in place, the commit of that row bitwise (the
+    /// commit then passes the layer: GdnCommitLayers::in_place).  Wider windows leave them to the commit.
+    bool in_place = false;
+    /// The rec heads start on per-tile readiness flags of their own qkv rows instead of the grid-wide pair count (bitwise).
+    bool rec_flags = false;
 };
 constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 
