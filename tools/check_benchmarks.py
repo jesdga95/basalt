@@ -20,7 +20,7 @@ TESTS = ("conv", "struct", "prose")   # the decode fixtures of the preset
 TEST_TPS = tuple(f"decode_{t}_tps" for t in TESTS)
 TEST_ACCEPT = tuple(f"accept_{t}_pct" for t in TESTS)
 TEST_DRAFT = tuple(f"draft_len_{t}" for t in TESTS)
-OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
+OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
 GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps"}
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
@@ -109,6 +109,8 @@ def check_row(r, err):
         err("commit must be 7-40 hex characters")
     if "preset" in r and not is_text(r["preset"]):
         err("preset must be a non-empty string")
+    if "engine_version" in r and not (is_text(r["engine_version"]) and len(r["engine_version"]) <= 64 and not CONTROL.search(r["engine_version"])):
+        err("engine_version must be a non-empty version string of at most 64 characters, without control characters")
     if "gpus" in r:
         g = r["gpus"]
         if not isinstance(g, list) or not g:
@@ -140,7 +142,7 @@ def check_row(r, err):
         err("notes must be a string of at most 200 characters")
 
 
-ROW_ORDER = ("submitter", "date", "commit", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
+ROW_ORDER = ("submitter", "date", "commit", "engine_version", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
              "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT,
              "engine_args", "notes")
 GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps")
