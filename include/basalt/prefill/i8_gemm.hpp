@@ -47,6 +47,13 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                     void* ws = nullptr, size_t ws_bytes = 0);
 /// gemm_segmented for at most kGemvMaxT tokens, a warp per weight row (gemm_segmented takes it there itself).
 constexpr int kGemvMaxT = 8;
+/// The path gemm_segmented takes for a product (`ws_bytes` 0: no workspace): bt 0 the GEMV, else a bt x br tile with
+/// its K splits, stream-K CTAs and persistent CTAs, and how many segments' tiles store 16-byte runs.
+struct Route {
+    int bt = 0, br = 0, splits = 1, sk_ctas = 0, wide = 0;
+    bool persistent = false;
+};
+Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes);
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream);
 void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_t tokens, float* dst, int64_t ld_dst,
           Epilogue epi, void* stream);
