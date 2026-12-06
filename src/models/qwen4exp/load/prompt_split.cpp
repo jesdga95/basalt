@@ -313,9 +313,11 @@ int prompt_split(Context& context) {
         bool ok = k > 0 && k < pc.slots() / 2 &&
                   basalt::core::host_alloc((void**) &st.image, st.image_bytes, cudaHostAllocPortable) == cudaSuccess &&
                   st.wt.load(pack_files, w_at, st.pool, err, &st.skip, true, &images[j]);
-        // its int8 projections after the arena (the prompt reads them; no decode, so no native int8-row form)
-        if (ok) ok = context.dense_i8->place(*context.model_file, st.wt, w_at + st.arena_bytes, st.lo, st.hi, false, st.dev,
-                                             nullptr, images[j], err);
+        // its int8 projections after the arena (the prompt reads them; no decode, so no native int8-row form); a pack
+        // without dense_i8 holds its projections as GGUF blocks, which the native slab below places
+        if (ok && !context.dense_i8->empty())
+            ok = context.dense_i8->place(*context.model_file, st.wt, w_at + st.arena_bytes, st.lo, st.hi, false, st.dev,
+                                         nullptr, images[j], err);
         if (ok) {
             const uint64_t at = st.arena_bytes + st.i8_bytes;
             basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
