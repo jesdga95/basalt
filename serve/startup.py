@@ -32,6 +32,7 @@ class Shared:
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.telemetry = None
+        self.private = False                    # --private: no request text in the API's views or the log
 
 
 @dataclass

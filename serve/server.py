@@ -445,6 +445,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.force_call_on_reopen = a.force_call_on_reopen
+    svc.private = a.private
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     if multi:
@@ -546,6 +547,8 @@ def main() -> int:
         if aliases.count(alias) > 1:
             fail(f"--config: {alias!r} names two models: give each its own alias")
     check_model_cache(a, len(settings))
+    if a.private and a.debug:
+        fail("--debug logs request and reply text, which --private keeps out of the log: give one of them")
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
     try:
@@ -554,6 +557,7 @@ def main() -> int:
         fail(str(e))
     shared = Shared(logs)
     shared.image_sources = image_sources
+    shared.private = a.private
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):
@@ -590,6 +594,8 @@ def main() -> int:
     if shared.allowed_hosts:
         print(tagged("warning", "Host check off, any name is accepted (--allowed-host *)") if "*" in shared.allowed_hosts
               else tagged("hosts", ",".join(shared.allowed_hosts)), flush=True)
+    if shared.private:
+        print(tagged("private", "no request monitor; status pages and the log carry no request text"), flush=True)
     if shared.cors_origins:
         print(tagged("cors", ",".join(shared.cors_origins)), flush=True)
         if "*" in shared.cors_origins and not shared.api_key:

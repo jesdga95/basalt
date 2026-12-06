@@ -1,8 +1,9 @@
 """API request monitor: the recent calls' input, output, reasoning and raw response.
 
-Always on, within RECORDS per model. Self-contained on purpose: the hooks in `serve/handler.py` and `serve/service.py`
-are one call each, so a server update touches at most those few lines. The page lives at /api-monitor, data at
-/api/monitor, assets at serve/web/monitor.{html,js}; the page uses the app's stylesheet.
+On within RECORDS per model, unless the server runs with --private: then nothing is kept and the page and its data
+are refused. Self-contained on purpose: the hooks in `serve/handler.py` and `serve/service.py` are one call each, so a
+server update touches at most those few lines. The page lives at /api-monitor, data at /api/monitor, assets at
+serve/web/monitor.{html,js}; the page uses the app's stylesheet.
 """
 from __future__ import annotations
 
@@ -90,6 +91,9 @@ class Monitor:
 
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
+        if self.svc.private:                            # nothing is kept: the hooks below find no record
+            self.trace.record = None
+            return None
         try:
             raw = json.dumps(req, ensure_ascii=False, indent=2)
         except (TypeError, ValueError):
