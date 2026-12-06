@@ -14,10 +14,12 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <utility>
 
 namespace basalt::kernels::nf {
@@ -360,9 +362,18 @@ template <int Bytes, auto Kernel, bool AlwaysDynamic = false>
 int prepare_shared() {
     static_assert(Bytes >= 0 && Bytes <= 99 * 1024);
     if constexpr (Bytes > 48 * 1024 || (AlwaysDynamic && Bytes > 0)) {
-        static const cudaError_t status =
-            cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-        NF_CUDA_CHECK(status);
+        // The attribute belongs to the device's module copy of the kernel: set it once per device.
+        constexpr int kMaxDevices = 16;
+        static std::atomic<bool> done[kMaxDevices];
+        static std::mutex lock;
+        int device = 0;
+        NF_CUDA_CHECK(cudaGetDevice(&device));
+        if (device < 0 || device >= kMaxDevices || !done[device].load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> guard(lock);
+            if (device >= 0 && device < kMaxDevices && done[device].load(std::memory_order_relaxed)) return Bytes;
+            NF_CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+            if (device >= 0 && device < kMaxDevices) done[device].store(true, std::memory_order_release);
+        }
         return Bytes;
     } else {
         return AlwaysDynamic ? Bytes : 0;
