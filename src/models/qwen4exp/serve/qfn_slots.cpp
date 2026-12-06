@@ -318,7 +318,7 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
         if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), g, positions, false, e) ||
             cudaDeviceSynchronize() != cudaSuccess)
             return false;
-        mtp.restored_main(positions);
+        mtp.restored_main(positions, kv.back().held_from);
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
     return cards_idle("restoring cells", e);

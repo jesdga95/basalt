@@ -62,6 +62,26 @@ int main() {
           "a turn rewritten from below the window: held again from its first cell");
     // a fresh conversation in the store: held from cell 0
     check(MtpDrafter::held_from(wrapped, 0, 8192, ring, pages, ps) == 0, "a sequence written from cell 0: held from there");
+    // a swap round trip: the source saved to an image from its store at `cells` + 16, restored into the main sequence
+    // and copied into a slot; then another slot asks for `cells`.  The window at `cells` starts on a page edge.
+    check((cells - window - 64) % ps == 0, "(the window at the checkpoint starts on a page edge)");
+    const int64_t at = cells + 16, n_at = (at + ps - 1) / ps;
+    auto round_trip = [&](int64_t src_low, bool known) {
+        const int64_t img = known ? MtpDrafter::image_held_from(src_low, true, n_at, ring, ps) : -1;
+        const int64_t main_low = MtpDrafter::restored_held_from(img, at);
+        return std::max(std::max<int64_t>(0, n_at - ring) * ps, main_low);   // copy_store's hand-on into the slot
+    };
+    check(!MtpDrafter::store_span(cells, wrapped, ps, window, ring).ok, "wrapped, before the round trip: refused");
+    check(!MtpDrafter::store_span(cells, round_trip(wrapped, true), ps, window, ring).ok,
+          "wrapped, after the round trip: still refused");
+    int64_t plain = MtpDrafter::held_from(0, 0, cells, ring, pages, ps);
+    plain = MtpDrafter::held_from(plain, cells, at, ring, pages, ps);
+    const MtpDrafter::StoreSpan direct = MtpDrafter::store_span(cells, plain, ps, window, ring);
+    const MtpDrafter::StoreSpan trip = MtpDrafter::store_span(cells, round_trip(plain, true), ps, window, ring);
+    check(direct.ok && trip.ok && trip.first == direct.first, "no wrap: held after the round trip, the same pages copied");
+    check(!MtpDrafter::store_span(cells, round_trip(plain, false), ps, window, ring).ok,
+          "an image that does not know its held cells: refused");
+    check(MtpDrafter::image_held_from(plain, false, n_at, ring, ps) == plain, "an image of the working state: its own");
     // the store that holds every page never loses one
     check(MtpDrafter::held_from(0, 0, cells + 100000, pages, pages, ps) == 0, "a store of every page: held from cell 0");
     std::printf("mtp_store_span_test: %s\n", failures ? "FAIL" : "OK");

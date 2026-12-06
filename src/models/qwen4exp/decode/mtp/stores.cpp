@@ -48,10 +48,8 @@ void MtpDrafter::note_cells(int64_t lo, int64_t hi, bool wrote) {
     if (wrote) store_lo_[c] = held_from(store_lo_[c], lo, hi, store_ring_[c], store_pages_[c], shapes_of(*g_).page_size);
 }
 
-void MtpDrafter::restored_main(int64_t cells) {
-    if (store_lo_.empty()) return;
-    const int64_t ps = shapes_of(*g_).page_size;
-    store_lo_[(size_t) n_stores_] = window_ > 0 ? std::max<int64_t>(0, cells - window_ - 64) / ps * ps : 0;
+void MtpDrafter::restored_main(int64_t cells, int64_t held) {
+    if (!store_lo_.empty()) store_lo_[(size_t) n_stores_] = restored_held_from(held, cells);
 }
 
 void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay,
@@ -141,6 +139,11 @@ bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::str
     // back first (another sequence's come from its store, below)
     if (cur_ == id && !ring_to_host(err)) return false;
     if (!conversation_kv_save(out, st_, *g_, cells, false, err)) return false;
+    {
+        const int64_t ps = shapes_of(*g_).page_size, ring = store_ring_[(size_t) id];
+        const int64_t n1 = std::min<int64_t>({store_pages_[(size_t) id], (cells + ps - 1) / ps, store_mapped(id) < ring ? store_mapped(id) : INT64_MAX});
+        out.held_from = image_held_from(store_lo_[(size_t) id], cur_ != id, n1, ring, ps);
+    }
     if (cur_ != id) {   // the pages the store keeps, over the working state's
         const OnDevice on_device(device_);
         KvArr lay[4];

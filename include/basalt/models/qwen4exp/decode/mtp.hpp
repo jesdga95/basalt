@@ -185,8 +185,17 @@ public:
         if (ring > 0 && ring < pages) low = std::max(low, ((hi + ps - 1) / ps - ring) * ps);
         return low;
     }
-    /// The main sequence's cells [0, cells) came in from a conversation image: it holds the draft window at `cells`.
-    void restored_main(int64_t cells);
+    /// The first cell an image of a sequence holds as written: the sequence's own, and from a store not in the working
+    /// state, not below the store's last `ring` pages up to `n1`
+    static int64_t image_held_from(int64_t low, bool from_store, int64_t n1, int64_t ring, int64_t ps) {
+        return from_store ? std::max(low, std::max<int64_t>(0, n1 - ring) * ps) : low;
+    }
+    /// The first cell a sequence restored from an image's cells [0, cells) holds: the image's, or none below `cells`
+    /// when the image does not know it
+    static int64_t restored_held_from(int64_t held, int64_t cells) { return held >= 0 ? held : cells; }
+    /// The main sequence's cells [0, cells) came in from a conversation image whose pages hold its own cells from
+    /// `held` on (ConversationKv::held_from).
+    void restored_main(int64_t cells, int64_t held);
     /// Cells [0, cells) of sequence `id` as a conversation image of the working state's layout (the pages its store
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.
