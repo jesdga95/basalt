@@ -276,7 +276,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
     else
         pool_ = std::make_shared<kernels::cpu::ExpertPool>(
-            kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
+            kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity,
+            s_.host_affinity);
 
     if (!load_ram(reads, err)) return false;
     if (homes_.file > 0 && cover_ > 0) {

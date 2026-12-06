@@ -49,8 +49,10 @@ struct ExpertJobMulti {
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
-/// hybrid-aware ones are opt-in (--pool-affinity auto|p-cores).
+/// hybrid-aware ones are opt-in (--pool-affinity auto|p-cores|e-cores).
 using PoolAffinity = platform::CpuAffinity;
+/// Which class of cores the host thread (the one constructing and driving the pool) is pinned to: --host-affinity.
+using HostAffinity = platform::HostAffinity;
 using CpuTopology = platform::CpuTopology;
 
 using platform::detect_cpu_topology;
@@ -63,22 +65,27 @@ using platform::detect_cpu_topology;
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAffinity::All);
 
 /// The pool's worker count when the operator gave none: every physical core the affinity allows, except that a hybrid CPU
-/// (`Auto` or `P-cores`) takes its P-cores less the host thread and then half its E-cores, and a cgroup CPU quota caps the
+/// (`Auto` or `P-cores`) takes its P-cores less the host thread and then half its E-cores, `ECores` takes the E-cores less
+/// one (the host keeping a P-core, the spare E-core left for the unpinned host loop), and a cgroup CPU quota caps the
 /// workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool without the
 /// program layer.
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
 /// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
-/// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  It holds whatever the quant and the
-/// cards, so no model decides it.
+/// and cgroup quota, with the auto affinity unless the operator gave p-cores, e-cores or all.  It holds whatever the quant
+/// and the cards, so no model decides it.
 int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
 
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not pinned
+    /// (the OS places them) except on a hybrid CPU under `PCores` or `ECores`, which confine them to that class; each
+    /// owns one `ExpertScratch`, so nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
-    /// every core.
-    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
+    /// every core.  It is the thread constructing the pool; `host_affinity` pins it to a core class on a hybrid CPU
+    /// (--host-affinity), leaving it to the OS otherwise.
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All,
+                        HostAffinity host_affinity = HostAffinity::None);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -300,6 +307,7 @@ private:
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
     PoolAffinity affinity_ = PoolAffinity::All;
+    HostAffinity host_affinity_ = HostAffinity::None;
     CpuTopology topo_;
 };
 

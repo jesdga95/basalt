@@ -449,6 +449,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.pool_workers = o.pool_workers;
         lreq.pool_affinity = o.pool_affinity;
         lreq.pool_affinity_given = o.pool_affinity_given;
+        lreq.host_affinity = o.host_affinity;
         lreq.peer_reserve_mib = o.peer_reserve_mib;
         lreq.prompt_skip = !o.no_prompt_skip;
         lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;

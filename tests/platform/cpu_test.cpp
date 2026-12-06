@@ -47,7 +47,7 @@ int main() {
         check(skip.host_core == all.worker_cores.front(), "skip_first reserves the first core for the host");
         check(skip.worker_cores.size() + 1 == all.worker_cores.size(), "and takes it out of the workers");
     }
-    for (CpuAffinity a : {CpuAffinity::Auto, CpuAffinity::PCores}) {
+    for (CpuAffinity a : {CpuAffinity::Auto, CpuAffinity::PCores, CpuAffinity::ECores}) {
         const CpuTopology t = detect_cpu_topology(false, a);
         check(!t.worker_cores.empty(), "a hybrid-aware ordering still finds cores");
     }
@@ -79,6 +79,17 @@ int main() {
     if (all.is_hybrid) {
         check(all.p_cores > 0 && all.e_cores > 0, "a hybrid processor has cores of both classes");
         check(all.p_cores + all.e_cores == (int) all.worker_cores.size(), "and the two classes add up to its cores");
+        // The class CPU lists name every allowed logical CPU of each class - --host-affinity pins the host to one.
+        check(all.p_cpus.size() == (size_t) all.p_threads,
+              "the performance-class list carries every allowed logical CPU of its class");
+        check(all.e_cpus.size() >= (size_t) all.e_cores, "the efficient-class list names their cores");
+        std::vector<int> sorted_e = all.e_cpus;
+        std::sort(sorted_e.begin(), sorted_e.end());
+        int shared = 0;
+        for (int c : all.p_cpus) shared += std::binary_search(sorted_e.begin(), sorted_e.end(), c) ? 1 : 0;
+        check(shared == 0, "and the two class CPU lists are disjoint");
+    } else {
+        check(all.p_cpus.empty() && all.e_cpus.empty(), "a non-hybrid processor leaves the class CPU lists empty");
     }
     // An x86 kernel names a hybrid processor's classes in its two hybrid PMUs' CPU lists (it has no cpu_capacity):
     // where this process may run on CPUs of both lists, the topology must say hybrid.
@@ -103,6 +114,11 @@ int main() {
             check(all.is_hybrid, "the kernel's hybrid CPU lists make the topology hybrid");
             check(all.p_cores == n_core, "the performance cores are the cpu_core list's");
             check(all.e_cores == n_atom, "the efficient cores are the cpu_atom list's");
+            const CpuTopology ec = detect_cpu_topology(true, CpuAffinity::ECores);
+            check(ec.worker_cores.size() == (size_t) n_atom - 1, "e-cores affinity: every efficient core but one");
+            const CpuTopology pc = detect_cpu_topology(true, CpuAffinity::PCores);
+            check(listed("/sys/devices/cpu_core/cpus", pc.worker_cores) == (int) pc.worker_cores.size(),
+                  "p-cores affinity gives the pool only performance cores");
         } else {
             std::printf("cpu the kernel lists no hybrid classes here: the hybrid cases are skipped\n");
         }

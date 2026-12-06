@@ -140,8 +140,10 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             if (c.efficiency == max_eff) {
                 topo.p_cores++;
                 topo.p_threads += (int) c.lps.size();
+                for (int lp : c.lps) topo.p_cpus.push_back(lp);
             } else {
                 topo.e_cores++;
+                for (int lp : c.lps) topo.e_cpus.push_back(lp);
             }
         }
     } else {
@@ -161,8 +163,8 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         }
         return topo;
     }
-    // Hybrid with Auto or PCores affinity: one logical processor per P-core first (an SMT sibling would contend for
-    // the same core's bandwidth), then the P-core siblings, then the E-cores as overflow.
+    // Hybrid with Auto, PCores or ECores affinity: one logical processor per P-core first (an SMT sibling would contend
+    // for the same core's bandwidth), then the P-core siblings, then the E-cores as overflow.
     std::vector<int> p_primaries, p_siblings, e_cores;
     for (const auto& c : descs) {
         if (c.efficiency == max_eff) {
@@ -175,6 +177,13 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     if (skip_first && !p_primaries.empty()) {
         topo.host_core = p_primaries.front();
         p_primaries.erase(p_primaries.begin());
+    }
+    if (affinity == CpuAffinity::ECores) {
+        // The host keeps its P-core; the workers take the Efficient cores less one when there is a
+        // spare, so a mask allowing a single E-core still gives the pool a core.
+        const size_t first = e_cores.size() > 1 ? 1 : 0;
+        for (size_t j = first; j < e_cores.size(); ++j) topo.worker_cores.push_back(e_cores[j]);
+        return topo;
     }
     for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
     for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
@@ -229,8 +238,11 @@ std::vector<std::vector<int>> cpu_l3_groups() {
     return groups;
 }
 
-bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
-    if (!th.joinable() || cpus.empty() || cpus.front() < 0) return false;
+namespace {
+// The GROUP_AFFINITY naming `cpus`: one processor group, every listed logical processor in it. False when the list is
+// empty, names a processor outside a group, or spans groups.
+bool group_affinity_for(const std::vector<int>& cpus, GROUP_AFFINITY* out) {
+    if (cpus.empty() || cpus.front() < 0) return false;
     const int group = cpus.front() / 64;
     if (group >= GetActiveProcessorGroupCount()) return false;
     GROUP_AFFINITY affinity{};
@@ -239,7 +251,22 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
         if (cpu < 0 || cpu / 64 != group) return false;
         affinity.Mask |= KAFFINITY(1) << (cpu % 64);
     }
+    *out = affinity;
+    return true;
+}
+}  // namespace
+
+bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
+    if (!th.joinable()) return false;
+    GROUP_AFFINITY affinity{};
+    if (!group_affinity_for(cpus, &affinity)) return false;
     return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
+}
+
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus) {
+    GROUP_AFFINITY affinity{};
+    if (!group_affinity_for(cpus, &affinity)) return false;
+    return SetThreadGroupAffinity(GetCurrentThread(), &affinity, nullptr) != 0;
 }
 
 int current_cpu() {
@@ -383,8 +410,10 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             if (cl.cap > mid_cap) {
                 if (!cl.is_sibling) topo.p_cores++;
                 topo.p_threads++;
+                topo.p_cpus.push_back(cl.cpu);
             } else {
                 if (!cl.is_sibling) topo.e_cores++;
+                topo.e_cpus.push_back(cl.cpu);
             }
         }
     } else {
@@ -423,6 +452,14 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     if (skip_first && !p_primaries.empty()) {
         topo.host_core = p_primaries.front();
         p_primaries.erase(p_primaries.begin());
+    }
+
+    if (affinity == CpuAffinity::ECores) {
+        // The host keeps its P-core; the workers take the Efficient cores less one when there is a
+        // spare, so a mask allowing a single E-core still gives the pool a core.
+        const size_t first = e_cores.size() > 1 ? 1 : 0;
+        for (size_t j = first; j < e_cores.size(); ++j) topo.worker_cores.push_back(e_cores[j]);
+        return topo;
     }
 
     for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
@@ -496,6 +533,14 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     CPU_ZERO(&set);
     for (int c : cpus) CPU_SET(c, &set);
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
+}
+
+bool pin_current_thread_to_cpus(const std::vector<int>& cpus) {
+    if (cpus.empty()) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus) CPU_SET(c, &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
 }
 
 int current_cpu() { return sched_getcpu(); }

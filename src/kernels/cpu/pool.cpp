@@ -32,10 +32,15 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity) {
     int n = worker_cores;
     if (hybrid && affinity != PoolAffinity::All) {
-        // The P-cores but the host's.  The auto affinity adds half the E-cores: they run the expert kernels slower, but a
-        // layer's CPU share is split into many small tasks, so each one still shortens it.
-        n = std::max(1, p_cores - 1);
-        if (affinity == PoolAffinity::Auto) n += e_cores / 2;
+        if (affinity == PoolAffinity::ECores) {
+            // The E-cores but one: the host loop floats, and the OS may place it on an E-core.
+            n = std::max(1, e_cores - 1);
+        } else {
+            // The P-cores but the host's.  The auto affinity adds half the E-cores: they run the expert kernels slower, but a
+            // layer's CPU share is split into many small tasks, so each one still shortens it.
+            n = std::max(1, p_cores - 1);
+            if (affinity == PoolAffinity::Auto) n += e_cores / 2;
+        }
     }
     // A CPU quota throttles the whole group once spent: the workers and the host thread together must fit it.
     if (cpu_quota > 0) {
@@ -50,6 +55,7 @@ int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
     const CpuTopology topo = detect_cpu_topology(true);
     const PoolAffinity pick = !affinity_given || affinity == PoolAffinity::Auto ? PoolAffinity::Auto
                               : affinity == PoolAffinity::PCores               ? PoolAffinity::PCores
+                              : affinity == PoolAffinity::ECores               ? PoolAffinity::ECores
                                                                                : PoolAffinity::All;
     return auto_pool_workers((int) topo.worker_cores.size(), topo.p_cores, topo.e_cores, topo.is_hybrid, cgroup_cpu_quota(), pick);
 }
@@ -110,8 +116,8 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
-    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, HostAffinity host_affinity)
+    : affinity_(affinity), host_affinity_(host_affinity), topo_(detect_cpu_topology(true, affinity)) {
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
@@ -125,6 +131,23 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
+    }
+    // The p-cores and e-cores affinities confine the pool to one class on a hybrid CPU: the workers stay on their
+    // class, and the host keeps a P-core.  A non-hybrid CPU has one class, so there the workers stay with the OS.
+    if (topo_.is_hybrid && (affinity_ == PoolAffinity::PCores || affinity_ == PoolAffinity::ECores)) {
+        const char* where = affinity_ == PoolAffinity::ECores ? "the efficient cores" : "the P-cores";
+        for (int i = 0; i < n_; ++i) {
+            if (!basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], topo_.worker_cores))
+                basalt::log::warn("basalt", "expert pool: cannot pin worker %d to %s", i, where);
+        }
+    }
+    // --host-affinity pins this thread - the host loop's - to its class on a hybrid CPU, leaving the other class to
+    // the workers.  A non-hybrid CPU has one class, so there the host stays with the OS, as the workers do.
+    if (topo_.is_hybrid && host_affinity_ != HostAffinity::None) {
+        const std::vector<int>& cpus = host_affinity_ == HostAffinity::PCores ? topo_.p_cpus : topo_.e_cpus;
+        const char* where = host_affinity_ == HostAffinity::PCores ? "the P-cores" : "the efficient cores";
+        if (!basalt::platform::pin_current_thread_to_cpus(cpus))
+            basalt::log::warn("basalt", "expert pool: cannot pin the host thread to %s", where);
     }
 }
 
