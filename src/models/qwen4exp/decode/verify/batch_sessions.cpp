@@ -101,9 +101,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         int mode0 = -1;   // slot 0's K/V format code for this QSA layer
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
-            if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) &&
-                !(st.kv_q4 && st.kv_fp4 && st.kv_rot && st.kv_mode == 0 && !st.kv_hybrid && !st.kv_k8v5)) {
-                err = "verify: batch windows need INT8, K8V5, resident FP16 or resident NVFP4 K/V";
+            const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode == 0 && !st.kv_hybrid && !st.kv_k8v5;
+            if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) && !packed4) {
+                err = "verify: batch windows need INT8, K8V5, resident FP16 or resident Q4_0/NVFP4 K/V";
                 return false;
             }
             const int mode = qsa_kv_mode_code(st);
