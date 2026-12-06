@@ -371,7 +371,10 @@ void read_route(const HcFusedArgs& a, int route, cudaStream_t st) {
     r.mixed = a.mixed;
     const Mode mode = !a.apply ? Mode::None : a.c_parts != nullptr ? Mode::Parts : Mode::Block;
     const Scratch s = scratch();
-    route == 1 ? launch_stream(r, mode, s, st) : launch_encoded(r, mode, s, st);
+    if (route == 1)
+        launch_stream(r, mode, s, st);
+    else
+        launch_encoded(r, mode, s, st, true);
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, st);
     CK(cudaGetLastError());
 }

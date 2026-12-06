@@ -357,12 +357,15 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     store_vec(codes + start, load_vec<uint2>(bits));
 }
 
+// a stage for every K step of a partition: the CTA's weight tiles are all requested before the wait
 template <class Sg, int Columns>
-struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16, 2, 1> {
+struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16,
+                                               Sg::kSegmentK / 128, 1> {
     static constexpr std::size_t kPartialBytes = std::size_t(Sg::kRank) * Sg::kSegmentPartitions * Columns * sizeof(float);
 };
 
-// Every CTA owns one fixed row/K partition and publishes raw FP32 partials.
+// Every CTA owns one fixed row/K partition and publishes raw FP32 partials.  The first stages' weight tiles are requested
+// before the wait (a programmatic launch loads them during the combine), the combine's codes after it.
 template <class Sg, int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void down_small(
     const __grid_constant__ Fp8TmaDescriptors maps, float* partials) {
@@ -388,15 +391,26 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
         cta_mbarrier_fence_init();
     }
     __syncthreads();
+    constexpr int Ahead = Stages < Steps ? Stages : Steps;
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int kt = 0; kt < Ahead; ++kt) {
+            cta_mbarrier_arrive_expect_tx(full + kt, (Columns + Rows) * K);
+            tma_load_2d(w + kt * Rows * K, maps.weight.get(), (first_k + kt) * K, row, full + kt);
+        }
+    }
+    wait_for_dependencies();
     if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
 #pragma unroll
             for (int kt = 0; kt < Steps; ++kt) {
                 const int stage = kt % Stages;
-                cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
-                cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
+                if (kt >= Ahead) {
+                    cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
+                    cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
+                    tma_load_2d(w + stage * Rows * K, maps.weight.get(), (first_k + kt) * K, row, full + stage);
+                }
                 tma_load_2d(x + stage * Columns * K, maps.activation.get(), (first_k + kt) * K, token0, full + stage);
-                tma_load_2d(w + stage * Rows * K, maps.weight.get(), (first_k + kt) * K, row, full + stage);
             }
         }
         return;
@@ -874,8 +888,10 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
                                    (const float*) values, (const float*) (stage ? s.staged : nullptr), r.in.R_out));
 }
 
+// `dependent`: down_small starts during the combine (its weight tiles load while the combine runs); otherwise it is a
+// plain launch after it
 template <class Sg, int T, bool Inject>
-void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream) {
+void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
     using D = SmallDownSchedule<Sg, T>;
     const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
@@ -883,7 +899,10 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream) {
     constexpr auto kernel = down_small<Sg, T>;
     const int bytes = prepare_shared<D::kSharedBytes, kernel, true>();
     const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
-    kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials);
+    if (dependent)
+        FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials));
+    else
+        kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
@@ -893,7 +912,7 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream) {
                                    s.controls + controls, r.inject_out, m));
 }
 
-void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
+void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bool dependent_down) {
     const int m = r.in.columns;
     const bool inject = r.inject != nullptr;
     with_mode(mode, [&]<Mode M>() {
@@ -903,7 +922,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
                 launch_pdl(combine_stream_encode<Sg, M, Inject>, dim3(m * G::kStreams), dim3(256), 0, stream, r.in,
                            r.inject, s.codes, s.controls, s.normalized);
                 FP8_TMA_CUDA_CHECK(cudaGetLastError());
-                launch_encoded_segments<Sg, T, Inject>(r, s, stream);
+                launch_encoded_segments<Sg, T, Inject>(r, s, stream, dependent_down);
             });
         };
         if (inject)
@@ -963,7 +982,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
-        launch_encoded(r, mode, s, stream);
+        launch_encoded(r, mode, s, stream, true);
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
