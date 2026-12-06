@@ -40,9 +40,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
     weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)).
   - `tensor` is refused.
-- **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident`, `--vram-elastic` or `gpu-mode split`), each session
+- **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident` or `--vram-elastic`), each session
   backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
-  not. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
+  not. On a layer split each card does this for its own layers' cells, and the experts its cache then gives up run on the CPU. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
   `elastic KV: about N cells fit in the S sessions ...` gives the ceiling: the cells all sessions can hold before the expert
   cache reaches the slots a prompt chunk needs, past which a request is refused. `/v1/status` gives its current value as
   `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
@@ -68,9 +68,8 @@ and prose least.
 ## Parallel slots
 
 Slots come from the elastic KV: it serves several requests at once with no setting, up to its most slots, and `--max-running N` caps them
-([running](../running.md#concurrent-requests)). A start whose KV is not elastic (a layer split,
-`--kv-resident`, `--vram-elastic`, a context the elastic base covers) runs one slot, and `--max-running N` gives it N, each holding
-the whole context. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
+([running](../running.md#concurrent-requests)). A start whose KV is not elastic (`--kv-resident`, `--vram-elastic`, a context the elastic base covers) runs one slot, and `--max-running N` gives it N, each holding
+the whole context. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
 formats (`q4_0`, `nvfp4`) and `k8v4`/`k8v5` have no shared-window attention kernel yet, so their slots take turns on the single-stream
 window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
 holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when
