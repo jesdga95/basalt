@@ -60,6 +60,23 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 | long | 4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% | 1.0404 |
 | all | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% | 1.0473 |
 
+### From the UD-Q8_K_XL GGUF
+
+A pack built straight from `unsloth/Qwen4-35B-A3B-GGUF`'s UD-Q8_K_XL (BF16 attention/GDN/shared-expert projections rounded once
+to Q8_0, Q8_0 experts, the n-gram table at Q8_0, the GGUF's own next-n block as the MTP drafter, and DFlash 2), scored through the
+decode path on an RTX 5060 Ti 16 GB at 180 W, one card, `--kv fp16`, `--max-running 1`, against the quality suite's BF16 reference
+(`jesdga/basalt-quality-v2`, `ref_qwen4_35b_assistant.safetensors`, sha256 `6ad492ae…`; 410 conversations, 201,448 assistant
+rows, the 7 long ones skipped at `--max-context 5120`):
+
+| Rows | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 201,448 | 0.0340 ± 0.0019 | 0.00016 | 0.578 | 95.69 ± 0.18% | 1.0063 |
+
+That reference set scored 0.0347 ± 0.0019 and 95.70% on the merged Q8_0 drop route (Unsloth's Q8_0 with `--sections-from`), and
+0.0919 ± 0.0046 and 92.69% on the checkpoint-built NVFP4 pack, both from the same suite run; this pack sits with the Q8_0 route
+within the error bar. The n-gram table is Q8_0 here (the official NVFP4 pack stores it IQ4_NL), so its rounding is part of the
+number. The table above uses `--kv int8` and all 417 conversations, so do not compare its rows with this one.
+
 ### Activations
 
 Decode windows feed the routed experts 16-bit activations. Quantizing them to FP4 as well (W4A4, calibrated per-layer scales)

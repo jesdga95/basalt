@@ -68,6 +68,10 @@ The trunk's BF16 attention, GDN and shared-expert projections (`.attn_qkv`, `.at
 are: the engine's native dense path uploads only quantized matrices, so the converter dequantizes each and rounds it
 once to Q8_0 in `gguf` (the GGUF's own Q8_0/Q6_K projections are kept as they are). `meta.conversions.gguf` names
 the ten, and `--verify` repeats the rounding and compares the bytes.
+
+With `--sections-from`, a base pack supplies the drafter and vision tower and the next-n block is left out of the trunk instead.
+Quality of this pack against BF16: [precision](../precision/qwen4-35b-a3b.md#from-the-ud-q8_k_xl-gguf).
+
 ## Sections
 
 - `experts`, `experts.layout`: 256 routed experts per layer, NVFP4 blobs ending in an FP32 tail `{s_gate, s_up, s_down, 0}`. The
