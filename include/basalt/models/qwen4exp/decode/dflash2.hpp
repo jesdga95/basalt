@@ -109,6 +109,16 @@ public:
     /// first call syncs `s`.
     int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
 
+    /// Whether a commit of `n` rows on `lane` runs beside the draft that follows it: lane 0 with the draft's views in its
+    /// buffers (`views`), at most one group of rows, and the rows plus a block after them inside a ring of `cap` cells.
+    static constexpr bool forks(int lane, bool views, int n, int block, int64_t cap) {
+        return lane == 0 && views && n <= kernels::wgemm::kRows && (int64_t) n + block <= cap;
+    }
+    /// Whether `b` rows at `bpos` and `n` rows at `cpos` of one session land in different cells of a ring of `cap`.
+    static constexpr bool cells_apart(int64_t cpos, int n, int64_t bpos, int b, int64_t cap) {
+        return bpos >= cpos + n ? bpos + b - cpos <= cap : cpos >= bpos + b && cpos + n - bpos <= cap;
+    }
+
     double ms_draft = 0;
     int64_t rounds = 0;
 
@@ -143,7 +153,7 @@ private:
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     const NativeHead* head_ = nullptr;
-    // scratch: a lane's taps and commit buffers, lane 0's also the draft's
+    // scratch: a lane's taps and commit buffers; lane 0's also hold the draft's, past the rows a forked commit uses
     struct Lane {
         float* taps = nullptr;
         void* act = nullptr;   // bf16 rows for the window gemm, up to kTapRows x (targets * n_embd)
@@ -156,6 +166,26 @@ private:
     static constexpr int kStages = 4;
     Lane lane_[2];
     cudaStream_t own_ = nullptr;   // lane 1's stream
+    // lane 0's commit past its pack runs on cs_, beside the draft that follows it; the draft waits for layer l's rows
+    // before its attention reads layer l's ring.  tail_mu_ guards tail_ and c_pending_: a prompt read (lane 1, beside
+    // lane 0's caller) launches the rest of a forked commit of its own session and waits for it on its stream.
+    cudaStream_t cs_ = nullptr;
+    cudaEvent_t c_in_ = nullptr;          // the commit's rows packed on the caller's stream
+    std::vector<cudaEvent_t> c_layer_;    // the commit's rows in layer l's rings
+    struct Tail { int lane = 0, sess = 0, n = 0; int64_t pos = 0; int next = 0; };
+    std::mutex tail_mu_;
+    Tail tail_;                           // the forked commit past its fc: norm, then layers next .. on cs_
+    bool c_pending_ = false;              // a forked commit no lane 0 stream has waited for
+    bool c_stale_ = false;                // one of its layer events was not recorded: no wait on them until cs_ drains
+    // false: cs_ had to drain and did not; the commit stays pending and every later call fails the same way
+    bool join(cudaStream_t s);            // `s` (lane 0's caller) waits for a forked commit, its layers launched first
+    bool join_locked(cudaStream_t s);     // join with tail_mu_ held
+    bool await_locked(cudaStream_t s);    // the commit's rest launched and `s` waiting for it, or cs_ drained
+    bool settle(int sess, cudaStream_t s);   // `s` (lane 1's) waits for a forked commit of `sess` and for cs_'s past work
+    /// Commit `t`'s norm (first) and layers below `upto` on `s`; `record` (a forked commit): each layer's event after it,
+    /// false (and c_stale_) when one was not recorded.
+    bool commit_tail(Tail& t, int upto, cudaStream_t s, bool record);
+    kernels::wgemm::Workspace dws_;       // the draft's window gemm workspace: past a forked commit's part of lane 0's
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;

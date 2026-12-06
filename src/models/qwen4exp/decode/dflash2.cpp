@@ -98,6 +98,7 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
+    if (cs_) cudaStreamSynchronize(cs_);   // a forked commit's launched layers, before the buffers they use are freed
     for (void* p : allocs_) cudaFree(p);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
@@ -107,6 +108,10 @@ Dflash2Drafter::~Dflash2Drafter() {
     for (Lane& ln : lane_)
         if (ln.h_pos) cudaFreeHost(ln.h_pos);
     if (own_) cudaStreamDestroy(own_);
+    if (cs_) cudaStreamDestroy(cs_);
+    if (c_in_) cudaEventDestroy(c_in_);
+    for (cudaEvent_t e : c_layer_)
+        if (e) cudaEventDestroy(e);
 }
 
 void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
@@ -296,9 +301,6 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         ln.pos3 = (int32_t*) dev((size_t) R * 3 * 4, ok);
         if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * R * 3 * 4, cudaHostAllocDefault) != cudaSuccess) ok = false;
     }
-    act_ = lane_[0].act;
-    kb_ = lane_[0].kb;
-    vb_ = lane_[0].vb;
     // the draft scratch: a block per batch slot (draft takes the first block's rows)
     const int RB = B * std::min(std::max(sessions, 1), kBatchSlots);
     rows_max_ = RB;
@@ -334,36 +336,72 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return false;
     }
     cudaMemset(picks_, 0, (size_t) (RB + 64) * 4);
-    // the window gemm's workspace: every call shape, for the most rows a call takes
-    size_t need_p = 0, need_t = 0;
-    auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
-        for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4}) {
-            wg::Call cl;
-            cl.fmt = f;
-            cl.K = K;
-            cl.n = 0;
-            for (int64_t r : rows) cl.m[cl.n++].rows = r;
-            size_t p = 0, t = 0;
-            wg::workspace_need(cl, p, t);
-            const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
-            need_p = std::max(need_p, p * gr);
-            need_t = std::max(need_t, t * gr);
+    // the window gemm's workspace: every call shape, for the most rows a call takes.  `part` 1: the commit's shapes for
+    // one group of rows; 2: the draft's shapes alone
+    auto workspace = [&](int part, size_t& need_p, size_t& need_t) {
+        auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
+            for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4}) {
+                wg::Call cl;
+                cl.fmt = f;
+                cl.K = K;
+                cl.n = 0;
+                for (int64_t r : rows) cl.m[cl.n++].rows = r;
+                size_t p = 0, t = 0;
+                wg::workspace_need(cl, p, t);
+                const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
+                need_p = std::max(need_p, p * gr);
+                need_t = std::max(need_t, t * gr);
+            }
+        };
+        if (part != 2) {
+            need(N * NT, {N}, part == 1 ? wg::kRows : R);
+            need(N, {KV, KV}, part == 1 ? wg::kRows : R);
         }
+        if (part == 1) return;
+        need(N, {4LL * groups}, RB);
+        need(N, {AQ, KV, KV}, RB);
+        need(AQ, {N}, RB);
+        need(N, {c_.ff, c_.ff}, RB);
+        need(c_.ff, {N}, RB);
+        need(N, {c_.rank}, RB);
     };
-    need(N * NT, {N}, R);
-    need(N, {KV, KV}, R);
-    need(N, {4LL * groups}, RB);
-    need(N, {AQ, KV, KV}, RB);
-    need(AQ, {N}, RB);
-    need(N, {c_.ff, c_.ff}, RB);
-    need(c_.ff, {N}, RB);
-    need(N, {c_.rank}, RB);
+    size_t need_p = 0, need_t = 0;
+    workspace(0, need_p, need_t);
     for (Lane& ln : lane_) {
         ln.ws.partial = (float*) dev(need_p * 4, ok);
         ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
         ln.ws.partial_floats = need_p;
         ln.ws.tickets_n = need_t;
         if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
+    }
+    // the draft's buffers in lane 0's, past the first group of rows: a forked commit (at most one group) uses only that
+    // group, and every other user of lane 0 runs in stream order with the draft
+    {
+        size_t cp = 0, ct = 0, dp = 0, dt = 0;
+        workspace(1, cp, ct);
+        workspace(2, dp, dt);
+        const int64_t K = tap_ld(), widest = std::max({N, AQ, (int64_t) c_.ff});
+        Lane& l0 = lane_[0];
+        const bool fits = cp + dp <= need_p && ct + dt <= need_t && R >= wg::kRows + RB && K >= widest;
+        const size_t a0 = fits ? wg::act_bytes(K) : 0;
+        const int64_t r0 = fits ? wg::kRows : 0;
+        act_ = (uint8_t*) l0.act + a0;
+        kb_ = l0.kb + r0 * KV;
+        vb_ = l0.vb + r0 * KV;
+        dws_ = l0.ws;
+        if (fits) {
+            dws_.partial += cp;
+            dws_.tickets += ct;
+            dws_.partial_floats = dp;
+            dws_.tickets_n = dt;
+            int least = 0, greatest = 0;
+            cudaDeviceGetStreamPriorityRange(&least, &greatest);
+            if (ok && cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, greatest) != cudaSuccess) ok = false;
+            if (ok && cudaEventCreateWithFlags(&c_in_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+            c_layer_.assign((size_t) c_.layers, nullptr);
+            for (cudaEvent_t& e : c_layer_)
+                if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        }
     }
     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
     // the block's input rows: the anchor (set per draft), then the mask token
@@ -501,7 +539,9 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     }
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
-    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
+    // a forked commit first: lane 0 reuses its buffers; a prompt read of its session writes cells it may still owe
+    if (!(lane == 1 ? settle(sess, s) : join(s))) { err = "dflash2: a commit could not wait for the forked one"; return false; }
+    const int64_t N = n_embd_, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
     if (ln.at + n > (int64_t) kStages * kTapRows) ln.at = 0;
@@ -510,25 +550,29 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
     wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
+    // lane 0 past the pack: the taps are read, the rest needs only lane 0's buffers and the rings' cells below the draft's
+    const bool fork = forks(lane, cs_ != nullptr, n, c_.block, cap_);
+    if (fork) {
+        if (cudaEventRecord(c_in_, s) != cudaSuccess || cudaStreamWaitEvent(cs_, c_in_, 0) != cudaSuccess) {
+            err = "dflash2: a commit could not fork";
+            return false;
+        }
+        s = cs_;
+    }
     {
         const Mat* w[1] = {&fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
         gemm(w, r, y, 1, K, ln.act, n, ln.ws, s, kernels::q8mma::Table::Fc);
     }
-    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
-    kernels::RopeSpec rope;
-    rope.rot = c_.head_dim;
-    rope.theta = c_.theta;
-    for (int l = 0; l < c_.layers; ++l) {
-        const Layer& D = L_[(size_t) l];
-        const Mat* w[2] = {&D.k, &D.v};
-        const int64_t r[2] = {KV, KV};
-        float* y[2] = {ln.kb, ln.vb};
-        gemm(w, r, y, 2, N, ln.act, n, ln.ws, s);
-        const Ring& rg = rings_[(size_t) sess][(size_t) l];
-        kernels::attn_qk_prepare(nullptr, ln.kb, ln.vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k,
-                                 rg.v, pos, s, c_.head_dim, false, cap_);
+    Tail t{lane, sess, n, pos, 0};
+    // forked, the rest is launched layer by layer from the draft, each just before the draft needs it (join flushes it)
+    if (fork) {
+        const std::lock_guard<std::mutex> lock(tail_mu_);
+        tail_ = t;
+        c_pending_ = true;
+    } else {
+        commit_tail(t, c_.layers, s, false);
     }
     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
@@ -546,6 +590,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         T = std::max(T, row0[i] + n[i]);
     }
     if (T == 0) return true;
+    if (!join(s)) { err = "dflash2: a commit could not wait for the forked one"; return false; }
     Lane& ln = lane_[0];
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     if (ln.at + T > (int64_t) kStages * kTapRows) ln.at = 0;
@@ -606,6 +651,16 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     }
     cudaMemcpyAsync(tok_, h_meta_, 4, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(pos3_, h_meta_ + 1, (size_t) B * 3 * 4, cudaMemcpyHostToDevice, s);
+    // a forked commit's rows: each layer's before the attention reads its ring; the commit first, whole, when the block
+    // writes cells of its session's rings that the commit writes too.  Forked, the draft holds tail_mu_ until its last
+    // layer's wait, so a read's settle finds the commit untouched or launched whole.
+    std::unique_lock<std::mutex> tail_lock(tail_mu_);
+    bool forked = c_pending_;
+    if (forked && (c_stale_ || (tail_.sess == sess && !cells_apart(tail_.pos, tail_.n, pos, B, cap_)))) {
+        if (!join_locked(s)) { err = "dflash2: a draft could not wait for its commit"; return false; }
+        forked = false;
+    }
+    if (!forked) tail_lock.unlock();
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (map_ != nullptr && !ctx_send(&anchor, 1, s, err)) return false;
     cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
@@ -625,7 +680,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             const Mat* w[1] = {&D.conv_a};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+            gemm(w, r, y, 1, N, act_, B, dws_, s);
         }
         kernels::dyn_conv2(xn_, dyn_, 4LL * groups, D.base_a, bh_, B, N, c_.conv_group, s, &segs);
         wg::pack(bh_, N, N, B, act_, s);
@@ -633,7 +688,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             const Mat* w[3] = {&D.q, &D.k, &D.v};
             const int64_t r[3] = {AQ, KV, KV};
             float* y[3] = {q_, kb_, vb_};
-            gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
+            gemm(w, r, y, 3, N, act_, B, dws_, s);
         }
         kernels::attn_qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3_, B, c_.n_head, c_.n_kv, qo_, rg.k, rg.v,
                                  pos, s, c_.head_dim, false, cap_);
@@ -647,13 +702,20 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.cap = cap_;
         gs.causal = c_.causal;
         gs.min_pos = 0;
+        if (forked) {   // the commit's rows in this layer's ring
+            // the commit stays pending: the next join waits for it or drains cs_ before lane 0 is reused
+            if (!commit_tail(tail_, l + 1, cs_, true) || cudaStreamWaitEvent(s, c_layer_[(size_t) l], 0) != cudaSuccess) {
+                err = "dflash2: a draft could not wait for its commit";
+                return false;
+            }
+        }
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
         wg::pack(ao_, AQ, AQ, B, act_, s);
         {
             const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+            gemm(w, r, y, 1, AQ, act_, B, dws_, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, bh_, B, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) B * N, s);
@@ -663,7 +725,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             const Mat* w[1] = {&D.conv_f};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+            gemm(w, r, y, 1, N, act_, B, dws_, s);
         }
         kernels::dyn_conv2(xn_, dyn_, 4LL * groups, D.base_f, bh_, B, N, c_.conv_group, s, &segs);
         wg::pack(bh_, N, N, B, act_, s);
@@ -671,7 +733,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
-            gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
+            gemm(w, r, y, 2, N, act_, B, dws_, s, kernels::q8mma::Table::SwiGLU);
         }
         kernels::swiglu_scaled(g_, u_, nullptr, nullptr, h_, B, c_.ff, c_.ff, s);
         wg::pack(h_, c_.ff, c_.ff, B, act_, s);
@@ -679,10 +741,14 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             const Mat* w[1] = {&D.down};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+            gemm(w, r, y, 1, c_.ff, act_, B, dws_, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, bh_, B, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) B * N, s);
+    }
+    if (forked) {   // waited for its last layer
+        c_pending_ = false;
+        tail_lock.unlock();
     }
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
@@ -698,7 +764,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         const Mat* w[1] = {&sel_h_};
         const int64_t r[1] = {c_.rank};
         float* y[1] = {selh_};
-        gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
+        gemm(w, r, y, 1, N, act_, D1, dws_, s);
     }
     kernels::CandidateDraw draw;
     kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s,
@@ -719,6 +785,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
     }
     for (int i = 0; i < count; ++i)
         if (sess[i] < 0 || (size_t) sess[i] >= rings_.size()) { err = "dflash2: a draft for a session the drafter does not hold"; return false; }
+    if (!join(s)) { err = "dflash2: a draft could not wait for its commit"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     if (map_ != nullptr && !ctx_send(anchor, count, s, err)) return false;   // every pass's anchors in one upload
     const int pass = pass_slots();
@@ -768,7 +835,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             const Mat* w[1] = {&D.conv_a};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 1, N, act_, RB, dws_, s);
         }
         kernels::dyn_conv2(xn_, dyn_, 4LL * groups, D.base_a, bh_, RB, N, c_.conv_group, s, &segs);
         wg::pack(bh_, N, N, RB, act_, s);
@@ -776,7 +843,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             const Mat* w[3] = {&D.q, &D.k, &D.v};
             const int64_t r[3] = {AQ, KV, KV};
             float* y[3] = {q_, kb_, vb_};
-            gemm(w, r, y, 3, N, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 3, N, act_, RB, dws_, s);
         }
         kernels::PrepSegs ps;   // the blocks' q/k preparation and ring writes in one launch
         ps.n = count;
@@ -806,7 +873,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             const Mat* w[1] = {&D.o};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, AQ, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+            gemm(w, r, y, 1, AQ, act_, RB, dws_, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, bh_, RB, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) RB * N, s);
@@ -815,7 +882,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             const Mat* w[1] = {&D.conv_f};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
+            gemm(w, r, y, 1, N, act_, RB, dws_, s);
         }
         kernels::dyn_conv2(xn_, dyn_, 4LL * groups, D.base_f, bh_, RB, N, c_.conv_group, s, &segs);
         wg::pack(bh_, N, N, RB, act_, s);
@@ -823,7 +890,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
-            gemm(w, r, y, 2, N, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
+            gemm(w, r, y, 2, N, act_, RB, dws_, s, kernels::q8mma::Table::SwiGLU);
         }
         kernels::swiglu_scaled(g_, u_, nullptr, nullptr, h_, RB, c_.ff, c_.ff, s);
         wg::pack(h_, c_.ff, c_.ff, RB, act_, s);
@@ -831,7 +898,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             const Mat* w[1] = {&D.down};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, c_.ff, act_, RB, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+            gemm(w, r, y, 1, c_.ff, act_, RB, dws_, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, bh_, RB, N, c_.conv_group, s, &segs);
         kernels::add_scaled(x_, bh_, nullptr, (int64_t) RB * N, s);
@@ -842,7 +909,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         const Mat* w[1] = {&sel_h_};
         const int64_t r[1] = {c_.rank};
         float* y[1] = {selh_};
-        gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
+        gemm(w, r, y, 1, N, act_, RB, dws_, s);
     }
     if (topk_scr_ != nullptr) {   // rows 1 .. B - 1 of each block
         kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_codes_, i8_scales_, map_,
@@ -862,6 +929,62 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, conf_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: batch draft failed on the device"; return false; }
     return true;
+}
+
+bool Dflash2Drafter::commit_tail(Tail& t, int upto, cudaStream_t s, bool record) {
+    Lane& ln = lane_[t.lane];
+    const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim;
+    const int n = t.n;
+    bool ok = true;
+    if (t.next == 0 && upto > 0) wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
+    kernels::RopeSpec rope;
+    rope.rot = c_.head_dim;
+    rope.theta = c_.theta;
+    for (; t.next < upto; ++t.next) {
+        const int l = t.next;
+        const Layer& D = L_[(size_t) l];
+        const Mat* w[2] = {&D.k, &D.v};
+        const int64_t r[2] = {KV, KV};
+        float* y[2] = {ln.kb, ln.vb};
+        gemm(w, r, y, 2, N, ln.act, n, ln.ws, s);
+        const Ring& rg = rings_[(size_t) t.sess][(size_t) l];
+        kernels::attn_qk_prepare(nullptr, ln.kb, ln.vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k,
+                                 rg.v, t.pos, s, c_.head_dim, false, cap_);
+        if (record && cudaEventRecord(c_layer_[(size_t) l], s) != cudaSuccess) {
+            ok = false;
+            c_stale_ = true;   // the event may still hold an older commit's layer
+        }
+    }
+    return ok;
+}
+
+bool Dflash2Drafter::join(cudaStream_t s) {
+    const std::lock_guard<std::mutex> lock(tail_mu_);
+    return join_locked(s);
+}
+
+bool Dflash2Drafter::join_locked(cudaStream_t s) {
+    if (!c_pending_) return true;
+    if (!await_locked(s)) return false;
+    c_pending_ = false;
+    return true;
+}
+
+bool Dflash2Drafter::await_locked(cudaStream_t s) {
+    commit_tail(tail_, c_.layers, cs_, true);
+    if (!c_stale_ && cudaStreamWaitEvent(s, c_layer_.back(), 0) == cudaSuccess) return true;
+    // an event left unrecorded (it may hold an older commit) or a wait not enqueued: only a drained cs_ clears the commit
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) return false;
+    c_pending_ = c_stale_ = false;
+    return true;
+}
+
+bool Dflash2Drafter::settle(int sess, cudaStream_t s) {
+    const std::lock_guard<std::mutex> lock(tail_mu_);
+    if (tail_.n == 0) return true;   // no commit has forked
+    if (c_pending_ && tail_.sess == sess) return await_locked(s);
+    // a commit lane 0 has waited for may still run on cs_: the last recorded layer event follows it
+    return cudaStreamWaitEvent(s, c_layer_.back(), 0) == cudaSuccess;
 }
 
 int Dflash2Drafter::take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n) {
