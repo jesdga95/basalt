@@ -61,13 +61,13 @@ const int NKV = (int) S_.n_head_kv, HD = (int) S_.head_dim, NH = (int) S_.n_head
           ID = (int) S_.idx_dim, P = (int) S_.page_size, TS = (int) (S_.idx_block - 1) * ID;
 const int PAGES = MAX_CELLS / P, MAXB = MAX_CELLS / 4 + 2;
 const size_t ROWS = (size_t) PAGES * NKV * P;
-const size_t Q4B = (size_t) k::kv_q4_bytes_per_head(HD);   // 144 B of NVFP4 per cell and head: 8 blocks of 18 B
+const size_t Q4B = (size_t) k::kv_q4_bytes_per_head(HD);   // 144 B of Q4_0/NVFP4 per cell and head: 8 blocks of 18 B
 
 // one slot's state of one layer
 struct Slot {
     int8_t *kq, *vq, *hkq, *hvq;
     uint16_t *ks, *vs, *hks, *hvs, *kp, *vp;
-    uint8_t *k4, *v4, *hk4, *hv4;   // NVFP4 pools and their host copies, 144 B per cell and head
+    uint8_t *k4, *v4, *hk4, *hv4;   // packed Q4_0/NVFP4 pools and their host copies, 144 B per cell and head
     int32_t* table;
     float *tail, *dead, *pooled, *snap;
     int32_t* bpos;
@@ -84,7 +84,8 @@ Slot make_slot(std::mt19937& rng) {
     x.k4 = dalloc<uint8_t>(ROWS * Q4B); x.v4 = dalloc<uint8_t>(ROWS * Q4B);
     x.hk4 = dalloc<uint8_t>(ROWS * Q4B); x.hv4 = dalloc<uint8_t>(ROWS * Q4B);
     // valid NVFP4 blocks everywhere: random normal values packed by the oracle (random bytes are NOT valid, an
-    // E4M3 scale of 0x7F is NaN), so no pool ever holds junk a later reader could trip on
+    // E4M3 scale of 0x7F is NaN), so no pool ever holds junk a later reader could trip on. The same bytes are read
+    // as Q4_0 in mode 5; their E4M3 scale bytes stay finite when read as an fp16 block scale.
     {
         std::vector<float> vals(ROWS * (HD / 32) * 32);
         for (auto& v : vals) v = nd(rng);
@@ -147,12 +148,12 @@ k::QsaSegSlot seg_slot(const Slot& x) {
     t.tail_snap = x.snap; t.block_pos = x.bpos; t.max_cells = MAX_CELLS;
     return t;
 }
-// mode is the kv_mode_of code: 0 FP16, 1 INT8, 6 NVFP4 (the slot's 4-bit pools, filled with valid blocks in make_slot)
+// mode is the kv_mode_of code: 0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4 (the slot's packed pools, valid blocks in make_slot)
 k::QsaAttnPools pools_of(const Slot& x, int mode) {
     k::QsaAttnPools a;
     a.page_table = x.table;
     if (mode == 1) { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
-    else if (mode == 6) { a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = true; }
+    else if (mode == 5 || mode == 6) { a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = mode == 6; }
     else { a.k_pool = x.kp; a.v_pool = x.vp; }
     return a;
 }
@@ -180,6 +181,7 @@ int main(int argc, char** argv) {
     std::vector<Slot> A[NL], B[NL];
     for (int l = 0; l < NL; ++l)
         for (int i = 0; i < NSLOT; ++i) { A[l].push_back(make_slot(rng)); B[l].push_back(clone(A[l].back())); }
+    const int kModes[4] = {1, 0, 5, 6};   // int8, fp16, q4_0, nvfp4: the regimes the chain is compared in
     std::vector<k::QsaSegSlot*> d_slots(NL);
     for (int l = 0; l < NL; ++l) {
         std::vector<k::QsaSegSlot> h;
@@ -266,12 +268,12 @@ int main(int argc, char** argv) {
         return b;
     };
     // the solo chain for segment j of layer l (the kernels the verify window runs on one sequence's rows)
-    // mode 6: the solo 4-bit store on that slot's own pools; the attention runs with no gate (nullptr q_full/attn_gated/xq)
+    // modes 5/6: the solo 4-bit store on that slot's own pools; the merge un-turns and gates when rotate_out is set
     auto solo_kv = [&](const Window& w, int j, int l, int mode) {
         Slot& x = A[l][w.slot[j]];
         if (mode == 0) return;
         k::QsaDecKvPost a = kv_args(O[0], true, w.first[j]);
-        if (mode == 6) { a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = true; }
+        if (mode == 5 || mode == 6) { a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = mode == 6; }
         else { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
         a.page_table = x.table; a.host = host_of(x);
         a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID; a.block_pos = x.bpos; a.tail_snap = x.snap;
@@ -287,17 +289,16 @@ int main(int argc, char** argv) {
                           O[0].ids + (size_t) f * cap, cs);
         k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(x, mode), O[0].ids + (size_t) f * cap,
                         steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f, O[0].attn + (size_t) f * NH * HD, n, cs,
-                        mode == 6 ? nullptr : qfull + (size_t) f * NH * 2 * HD,
-                        mode == 6 ? nullptr : O[0].gated + (size_t) f * NH * HD,
-                        mode == 6 ? nullptr : O[0].xq + f * q8row);
+                        qfull + (size_t) f * NH * 2 * HD, O[0].gated + (size_t) f * NH * HD, O[0].xq + f * q8row,
+                        nullptr, mode == 5 || mode == 6);
     };
     auto seg_table = [&](const Window& w, int l) {
         k::QsaSegTable t;
         t.slots = d_slots[l]; t.rows = d_rows; t.segs = d_segs; t.n_rows = w.R; t.n_seg = std::min(w.R, NSLOT);   // as many entries as rows, the unused ones skipped
         return t;
     };
-    // mode 6: int8 = false, and the layer's uploaded table entries carry each slot's k_q4/v_q4/kv_fp4 (the mode loop
-    // re-uploads d_slots with them before the mode-6 runs)
+    // modes 5/6: int8 = false, and the layer's uploaded table entries carry each slot's k_q4/v_q4/kv_fp4 (the mode loop
+    // re-uploads d_slots with them before the packed runs)
     auto seg_kv = [&](const Window& w, int l, int mode) {
         if (mode == 0) return;
         k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), w.R, S_, sc, /*int8=*/mode == 1, cs);
@@ -307,9 +308,8 @@ int main(int argc, char** argv) {
         k::qsa_dec_q_post(q_args(O[1], 0), w.R, S_, sc, cs);
         k::qsa_block_scores_seg(t, O[1].qidx, steps, w.R, MAXB, S_, O[1].scores, cs);
         k::qsa_block_topk(O[1].scores, steps, w.R, MAXB, cap, S_, O[1].ids, cs);
-        k::qsa_dec_attn_seg(O[1].qcur, t, mode, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs,
-                            mode == 6 ? nullptr : qfull, mode == 6 ? nullptr : O[1].gated,
-                            mode == 6 ? nullptr : O[1].xq);
+        k::qsa_dec_attn_seg(O[1].qcur, t, mode, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
+                            O[1].gated, O[1].xq, mode == 5 || mode == 6);
     };
     auto commit_solo = [&](const Window& w, int j) {
         for (int l = 0; l < NL; ++l) {
@@ -343,7 +343,7 @@ int main(int argc, char** argv) {
                 cmp("dead", bad(a.dead, b.dead, ID), tot);
                 cmp("block_pos", bad(a.bpos, b.bpos, 1), tot);
                 cmp("pooled", bad(a.pooled, b.pooled, (size_t) MAXB * ID), tot);
-                if (mode == 6) {
+                if (mode == 5 || mode == 6) {
                     cmp("k4", bad(a.k4, b.k4, ROWS * Q4B), tot);
                     cmp("v4", bad(a.v4, b.v4, ROWS * Q4B), tot);
                 }
@@ -397,14 +397,13 @@ int main(int argc, char** argv) {
                 cmp("scores", bad(O[0].scores, O[1].scores, (size_t) R * MAXB), d);
                 cmp("ids", bad(O[0].ids, O[1].ids, (size_t) R * cap), d);
                 cmp("attn", bad(O[0].attn, O[1].attn, (size_t) R * NH * HD), d);
-                if (mode != 6) {   // mode 6 runs no gate in the merge: gated and the q8_1 rows are not written
-                    cmp("gated", bad(O[0].gated, O[1].gated, (size_t) R * NH * HD), d);
-                    cmp("q8_1 rows", bad(O[0].xq, O[1].xq, (size_t) R * q8row), d);
-                }
+                // every mode gates in the merge (the rotated pools un-turn first), so gated and the q8_1 rows are written
+                cmp("gated", bad(O[0].gated, O[1].gated, (size_t) R * NH * HD), d);
+                cmp("q8_1 rows", bad(O[0].xq, O[1].xq, (size_t) R * q8row), d);
                 if (d) std::printf("  window %d layer %d (S %d, R %d)\n", wi, l, w.S, R);
                 tot += d;
             }
-            if (mode) {
+            if (mode) {   // the packed modes append into their pools too: compare the pools after the commit
                 // commit the window's kept rows on a restored tail, then advance
                 for (int j = 0; j < w.S; ++j) commit_solo(w, j);
                 commit_seg(w);
@@ -419,13 +418,13 @@ int main(int argc, char** argv) {
         cmp_state(tot, true, mode);
         if (tot) ++g_fail;
         std::printf("%-30s S %d %s, %d windows, %d rows: %s\n", label, nseg,
-                    mode == 1 ? "int8" : (mode == 6 ? "nvfp4" : "fp16"), windows, rows_total,
+                    mode == 1 ? "int8" : (mode == 5 ? "q4_0" : (mode == 6 ? "nvfp4" : "fp16")), windows, rows_total,
                     tot ? "FAIL" : "bitwise");
     };
-    for (int mode : {1, 0, 6}) {
-        if (mode == 6) {
-            // every page resident (streamed NVFP4 has no segment stream resolve), and the layer's uploaded tables carry each slot's
-            // 4-bit pools (solo_kv / seg_kv / the attention read them from there in this mode)
+    for (int mode : kModes) {
+        if (mode == 5 || mode == 6) {
+            // every page resident (streamed packed pools have no segment stream resolve), and the layer's uploaded
+            // tables carry each slot's k_q4/v_q4/kv_fp4 (solo_kv / seg_kv / the attention read them from there)
             std::vector<int32_t> tb(PAGES);
             std::iota(tb.begin(), tb.end(), 0);
             for (int l = 0; l < NL; ++l) {
@@ -433,7 +432,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < NSLOT; ++i) {
                     up(A[l][i].table, tb); up(B[l][i].table, tb);
                     k::QsaSegSlot s = seg_slot(B[l][i]);
-                    s.k_q4 = B[l][i].k4; s.v_q4 = B[l][i].v4; s.kv_fp4 = true;
+                    s.k_q4 = B[l][i].k4; s.v_q4 = B[l][i].v4; s.kv_fp4 = mode == 6;
                     h.push_back(s);
                 }
                 up(d_slots[l], h);
@@ -588,6 +587,37 @@ int main(int argc, char** argv) {
         std::printf("S %d (%d rows): kv_post %6.1f -> %6.1f us | scores %6.1f -> %6.1f | attn+merge %6.1f -> %6.1f | commit "
                     "(%d layers) %6.1f -> %6.1f   (per-segment launches -> one segment launch)\n",
                     nseg, R, kv_s, kv_g, sc_s, sc_g, at_s, at_g, NL, cm_s, cm_g);
+        // the rotated 4-bit paths: their KV post and commit are the appender's, so only attention + merge is timed
+        for (int m : {5, 6}) {
+            {   // the layer-0 table carries the packed pools, and every page is resident
+                std::vector<int32_t> tb(PAGES);
+                std::iota(tb.begin(), tb.end(), 0);
+                std::vector<k::QsaSegSlot> h;
+                for (int i = 0; i < NSLOT; ++i) {
+                    up(B[0][i].table, tb);
+                    k::QsaSegSlot s = seg_slot(B[0][i]);
+                    s.k_q4 = B[0][i].k4; s.v_q4 = B[0][i].v4; s.kv_fp4 = m == 6;
+                    h.push_back(s);
+                }
+                up(d_slots[0], h);
+            }
+            const k::QsaSegTable tm = seg_table(w, 0);
+            const double ps = time([&] {
+                for (int j = 0; j < nseg; ++j) {
+                    const int f = w.first[j];
+                    k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, pools_of(A[0][j], m), O[0].ids + (size_t) f * cap,
+                                    steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f,
+                                    O[0].attn + (size_t) f * NH * HD, w.len[j], cs, qfull + (size_t) f * NH * 2 * HD,
+                                    O[0].gated + (size_t) f * NH * HD, O[0].xq + f * q8row, nullptr, true);
+                }
+            });
+            const double pg = time([&] {
+                k::qsa_dec_attn_seg(O[1].qcur, tm, m, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs,
+                                    qfull, O[1].gated, O[1].xq, true);
+            });
+            std::printf("S %d (%d rows) %-5s attn+merge %6.1f -> %6.1f us   (per-segment launches -> one segment launch)\n",
+                        nseg, R, m == 5 ? "q4_0" : "nvfp4", ps, pg);
+        }
     }
     std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise)");
     return g_fail ? 1 : 0;
