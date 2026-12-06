@@ -76,8 +76,11 @@ struct Prefill::Run::Chunk {
     Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {}
     bool execute();
     bool inputs();
-    bool ple_land();
+    /// `side`: the upload goes on the copy stream, after this stream's work so far (the last chunk's reads of the buffer), and
+    /// the compute stream waits for it at the layer that first reads the rows (ple_wait): layer 0 runs beside it.
+    bool ple_land(bool side = false);
     bool ple_layer(int64_t l);
+    bool ple_rows();
     bool start_stream();
     bool publish_route(int64_t layer);
     bool layer(int64_t l);
@@ -85,7 +88,7 @@ struct Prefill::Run::Chunk {
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
-                       const core::WeightRef* wsu, const core::WeightRef* wsd);
+                       const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);
     int finish();
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     void copy_ahead(int64_t L);
@@ -128,6 +131,7 @@ struct Prefill::Run::Chunk {
     int64_t c0;
     const int64_t T, p0;
     bool ple_pending = ple_on;
+    cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for
     int64_t qsa_index = 0, gdn_index = 0;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's

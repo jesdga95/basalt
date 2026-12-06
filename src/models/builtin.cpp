@@ -13,6 +13,7 @@ namespace basalt::models {
 #undef BASALT_BUILT_MODEL
 
 void register_builtin_models() {
+    register_model_table();
 #define BASALT_BUILT_MODEL(arch) \
     if (model::find_adapter(#arch) == nullptr) model::register_adapter(arch::make_adapter());
 #include "builtin_models.inc"

@@ -125,6 +125,9 @@ struct GdnCommitLayers {
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
     int conv_only = 0;   // the conv history alone (the state was written in place by its window)
+    // gdn_commit_layers_dyn / gdn_commit_lazy: layer l's word at in_place[l], nonzero when its window wrote the state and
+    // conv history after its rows in place (mid_chain's one-row window), its items then passing; null: none did
+    const int32_t* in_place = nullptr;
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);

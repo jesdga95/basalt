@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace basalt::kernels {
 
@@ -46,6 +47,32 @@ void dense_tc_pair(int type0, const void* w0, float* y0, int n_out0, int type1, 
 /// 4 two warp-sum buffers where one block per SM, 16 the hc read before the GDN qkv+z pair lets the pair in at its
 /// start, so the pair's blocks stage their first tiles on the SMs the read leaves.
 int dense_tc_pair_mask();
+
+/// One pass over int8-row weights for a window of 1 to 8 tokens (dense_sk.cu): a warp a row, y[t * n_out + r] the row's dot with
+/// token t's q8_1 row times the row's scale.  w1 null: one matrix.  Not bit-stable against dense_tc.
+bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept;
+void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
+              void* stream);
+
+/// W8A8 projection of a wide window (dense_w8a8.cu): int8-row weights (codes, then fp32 row scales), per-token activation
+/// scales, one int32 sum over K.  w1 null: one matrix.  Not bit-stable against dense_tc.
+bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept;
+void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
+                int ncols, void* stream);
+
+/// The W8A8 head: y[t * n_out + r] = row r . column t of the window's int8 plane (w8a8_quantize on `x_q8_1`) against the
+/// pack's row-scaled int8 head (codes, then FP32 row scales).
+/// The window's activation rows (n_in floats each) quantized once to a per-token int8 plane kept for `key` (the q8_1
+/// buffer the projections name); dense_w8a8 and w8a8_head read that plane.
+float* w8a8_rows(const void* key);   // float rows (up to 1024 x 8192) kept beside `key`'s plane
+void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
+/// The bytes of a row-scaled int8 plane of n_out rows of n_in.
+std::size_t w8a8_plane_bytes(long long n_out, int n_in);
+void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);
+/// w8a8_head over the rows ids[0, n_rows) of the plane's n_out (y[t * n_rows + i] scores row ids[i]; a negative id scores
+/// row 0), read in place: the same kernel and bits as those rows of w8a8_head, at most 8 columns.
+void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
+                    float* y, void* stream);
 
 /// The 16-byte aligned `bytes` at w into L2 (bulk prefetches), as a kernel on the stream that lets the next kernel in
 /// at once and ends after the kernel before it.

@@ -12,9 +12,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include <stdexcept>
 #include "basalt/log.hpp"
@@ -175,11 +178,21 @@ struct PleTable::Impl {
     bool locked = false;
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
-    static constexpr size_t kMaxPrefetch = 16;
+    // The ring holds `n_prefetch` tokens in order: token t's rows at prefetch_keys[t * 16], their bytes at
+    // prefetch_raw + t * 16 * rb. Each reader request (`n_tickets` of them) covers a run of consecutive tokens.
+    static constexpr size_t kMaxPrefetch = 64;
     size_t n_prefetch = 0;
+    size_t n_tickets = 0;
     basalt::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
-    uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
-    uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    uint32_t prefetch_keys[kMaxPrefetch * PLE_N_HEADS] = {};
+    uint8_t prefetch_raw[kMaxPrefetch * PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    /// Appends `n` tokens' rows to the ring as one reader request (`ring_mu` held, room checked by the caller).
+    void ring_issue(const uint32_t* rows, size_t n) {
+        uint32_t* keys = prefetch_keys + n_prefetch * PLE_N_HEADS;
+        std::memcpy(keys, rows, n * PLE_N_HEADS * sizeof(uint32_t));
+        prefetch_tickets[n_tickets++] = reader.issue(keys, n * PLE_N_HEADS, prefetch_raw + n_prefetch * PLE_N_HEADS * rb);
+        n_prefetch += n;
+    }
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     int hd = PLE_HEAD_DIM;            // values per row: the table's own (n_embd / 16)
     // EXL3 rows: bits per value and each head's bias
@@ -363,9 +376,10 @@ void PleTable::wait_prefetches() {
     size_t n = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
-        n = impl_->n_prefetch;
+        n = impl_->n_tickets;
         std::memcpy(claimed, impl_->prefetch_tickets, n * sizeof(claimed[0]));
         impl_->n_prefetch = 0;
+        impl_->n_tickets = 0;
     }
     std::string dummy;
     for (size_t i = 0; i < n; ++i) (void) impl_->reader.collect(claimed[i], dummy);
@@ -382,16 +396,30 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         {
             std::lock_guard<std::mutex> lk(impl_->ring_mu);
             for (size_t i = 0; i < impl_->n_prefetch; ++i)
-                if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
+                if (std::memcmp(impl_->prefetch_keys + i * PLE_N_HEADS, rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
             if (impl_->n_prefetch < Impl::kMaxPrefetch) {
-                const size_t slot = impl_->n_prefetch++;
-                std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
-                impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot]);
+                impl_->ring_issue(rows16, 1);
                 return;
             }
         }
         wait_prefetches();    // the ring is full: drain it outside the lock, then take a slot
     }
+}
+
+void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
+    if (impl_->mode != PleIo::Direct) {
+        if (!impl_->locked && !impl_->reader.ram_staged())
+            basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
+        return;
+    }
+    if (!impl_->reader.is_open() || n_tokens == 0 || n_tokens > Impl::kMaxPrefetch) return;
+    std::lock_guard<std::mutex> lk(impl_->ring_mu);
+    const size_t have = std::min(impl_->n_prefetch, n_tokens);
+    // The ring holds other tokens: leave it. Draining it here would wait for its reads on the caller's thread;
+    // `gather_batch` drains it and reads the window itself.
+    if (std::memcmp(impl_->prefetch_keys, rows, have * PLE_N_HEADS * sizeof(uint32_t)) != 0) return;
+    // the ring starts with the window's first tokens (drafted ones prefetched one by one): read the rest
+    if (have < n_tokens) impl_->ring_issue(rows + have * PLE_N_HEADS, n_tokens - have);
 }
 
 void PleTable::close() {
@@ -420,6 +448,21 @@ const char* PleTable::format() const {
            : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
 }
 PleIo PleTable::mode() const { return impl_->mode; }
+
+bool PleTable::host_view(PleHostView& v) const {
+    if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
+    if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
+    static const Mul1BySum cb;
+    v.data = impl_->data;
+    v.n_rows = impl_->n_rows;
+    v.row_bytes = impl_->rb;
+    v.hd = impl_->hd;
+    v.fmt = impl_->fmt == PleFormat::IQ4_NL ? 0 : impl_->fmt == PleFormat::EXL3 ? 1 : 2;
+    v.exl3_k = impl_->exl3_k;
+    v.head_bias = impl_->fmt == PleFormat::EXL3 ? impl_->head_bias.data() : nullptr;
+    v.mul1_by_sum = cb.v;
+    return true;
+}
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->hd; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
@@ -483,6 +526,52 @@ bool PleTable::collect(float* out2560, std::string& err) {
     return true;
 }
 
+namespace {
+// A few persistent helper threads that split a batch gather's rows (the rows are independent pure reads and decodes,
+// so any split gives the same bytes).  The caller works too and waits on a counter; the threads sleep between calls.
+struct GatherPool {
+    static constexpr int kHelpers = 3;
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t gen = 0;
+    const void* fn_ctx = nullptr;
+    void (*fn)(const void*, size_t) = nullptr;
+    size_t n_chunks = 0;
+    std::atomic<size_t> next{0}, done{0};
+    std::mutex call_mu;
+    GatherPool() {
+        for (int i = 0; i < kHelpers; ++i)
+            std::thread([this] {
+                uint64_t seen = 0;
+                for (;;) {
+                    void (*f)(const void*, size_t);
+                    const void* ctx;
+                    size_t n;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&] { return gen != seen; });
+                        seen = gen;
+                        f = fn; ctx = fn_ctx; n = n_chunks;
+                    }
+                    for (size_t c; (c = next.fetch_add(1)) < n;) { f(ctx, c); done.fetch_add(1); }
+                }
+            }).detach();
+    }
+    void run(void (*f)(const void*, size_t), const void* ctx, size_t n) {
+        std::lock_guard<std::mutex> call(call_mu);
+        next = 0; done = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = f; fn_ctx = ctx; n_chunks = n; ++gen;
+        }
+        cv.notify_all();
+        for (size_t c; (c = next.fetch_add(1)) < n;) { f(ctx, c); done.fetch_add(1); }
+        while (done.load() < n) std::this_thread::yield();
+    }
+};
+GatherPool& gather_pool() { static GatherPool* p = new GatherPool; return *p; }
+}  // namespace
+
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
@@ -491,6 +580,20 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        impl_->bytes_read += (uint64_t) n * impl_->rb;
+        return true;
+    }
+    if ((impl_->locked || impl_->reader.ram_staged()) && impl_->data != nullptr && n >= 1024) {
+        struct Ctx { const Impl* im; const uint32_t* rows; float* out; size_t n; } ctx{impl_, rows, out, n};
+        constexpr size_t kChunk = 128;
+        gather_pool().run([](const void* p, size_t c) {
+            const Ctx& x = *static_cast<const Ctx*>(p);
+            const size_t i1 = std::min(x.n, (c + 1) * kChunk);
+            for (size_t i = c * kChunk; i < i1; ++i) {
+                if (x.rows[i] >= x.im->n_rows) std::memset(x.out + i * x.im->hd, 0, (size_t) x.im->hd * sizeof(float));
+                else x.im->decode(x.rows[i], x.im->data + (size_t) x.rows[i] * x.im->rb, x.out + i * x.im->hd);
+            }
+        }, &ctx, (n + kChunk - 1) / kChunk);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -530,24 +633,20 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
         if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
-        if (impl_->n_prefetch >= n_tokens && n_tokens <= Impl::kMaxPrefetch) {
-            bool exact_match = true;
-            for (size_t t = 0; t < n_tokens && exact_match; ++t)
-                exact_match = std::memcmp(impl_->prefetch_keys[t], rows + t * PLE_N_HEADS, sizeof(uint32_t) * PLE_N_HEADS) == 0;
-            if (exact_match) {
-                n_claimed = impl_->n_prefetch;
-                std::memcpy(claimed, impl_->prefetch_tickets, n_claimed * sizeof(claimed[0]));
-                impl_->n_prefetch = 0;
-            }
+        if (impl_->n_prefetch >= n_tokens &&
+            std::memcmp(impl_->prefetch_keys, rows, n_tokens * PLE_N_HEADS * sizeof(uint32_t)) == 0) {
+            n_claimed = impl_->n_tickets;
+            std::memcpy(claimed, impl_->prefetch_tickets, n_claimed * sizeof(claimed[0]));
+            impl_->n_prefetch = 0;
+            impl_->n_tickets = 0;
         }
     }
     if (n_claimed > 0) {
         bool ok = true;
         for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err) && ok;
         if (!ok) return false;
-        for (size_t t = 0; t < n_tokens; ++t)
-            for (int h = 0; h < PLE_N_HEADS; ++h)
-                impl_->decode(impl_->prefetch_keys[t][h], impl_->prefetch_raw[t] + (size_t) h * impl_->rb, out + (t * PLE_N_HEADS + (size_t) h) * impl_->hd);
+        for (size_t i = 0; i < n; ++i)
+            impl_->decode(impl_->prefetch_keys[i], impl_->prefetch_raw + i * impl_->rb, out + i * impl_->hd);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

@@ -43,7 +43,6 @@ public:
 
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<GlmModel>(); }
 
-    const char* model_name(const core::Json&) const override { return "GLM-5.3-Flash"; }
 
     // One sequence: the KDA state and the conv window are per sequence and the model has no batch window, so it takes
     // no slot flags.

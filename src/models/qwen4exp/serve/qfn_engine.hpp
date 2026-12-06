@@ -132,8 +132,6 @@ using ConvStateSizes = basalt::core::ConversationStateSizes;
 // round swap kSatBoost times --adapt-swaps into the main card; the free RAM places are sized for it.  Fewer misses than
 // that are not worth the extra copies.
 inline constexpr int kSatRatio = 2;
-/// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
-inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
 /// Pipelined windows: the least chance (the cumulative draft rule's product up to the guess) a window's successor is
 /// launched on, and how far below the window threshold the chain runs on past its window so there are drafts for it.
 inline constexpr float kPairTheta = 0.50f;
@@ -345,6 +343,8 @@ private:
     static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
+    void release_kept_own();
+    bool keep_own_ = false;            ///< another admission's read follows at once: a read keeps its own buffers for it (round_begin gives them back)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
     int64_t mrope_cells() const { return o.max_context + 64; }
     /// slot b's rotary offset into the image position table (SlotVision::off; 0: the identity rows)
@@ -366,6 +366,7 @@ private:
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
+    std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
@@ -460,7 +461,21 @@ private:
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
+    /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
+    static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
+    void warm_host_planned_graphs();
+    void warm_solo_graphs();
     bool graph_room(uint64_t bytes, std::string& e);
+    /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
+    /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
+    /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.
+    static constexpr int kBatchGraphDense = 64, kBatchGraphStep = 16;
+    bool batch_graphs_warm = false;
+    void warm_batch_graphs();
+    /// Slot 0 reads two internal prompts through the real read path, one a full chunk and a one-row tail, one of an odd half chunk, so the
+    /// first request pays no lazy module load or cuBLAS algorithm pick at its chunks' shapes.  The slot, its cells and the
+    /// loan end as after any request.
+    void warm_prompt_path(QfnSession& s);
     bool cache_regrow(std::string& e);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
@@ -483,7 +498,6 @@ private:
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
     int solo_b_ = -1;
-    int solo_set_b_ = -1;        ///< the slot the slots' one set of solo graphs points at (-1: none captured yet)
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     basalt::model::Result solo_kept(int keep);
@@ -503,6 +517,14 @@ private:
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
     bool solo_own_ = false;
     basalt::core::DraftCumAdapt solo_cum_{};
+    // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
+    bool solo_rule_on_ = false;
+    bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay
+    bool solo_skipped_ = false;   // the last solo round made none (its rows wait in the drafter's store)
+    basalt::core::DraftRuleAdapt solo_rule_{};
+    basalt::core::DraftRule solo_rule_now_{};   // the rule the last chain ran by
+    std::chrono::steady_clock::time_point solo_w0_{};
+    int64_t solo_dpos_ = -1;   // where the last timed draft started (the window after it starts there)
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
     bool zero_slot(int b, std::string& e);
@@ -510,6 +532,7 @@ private:
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
+    uint64_t read_room_wanted(int64_t tokens);   ///< qfn_read.cpp: what a read of `tokens` lacks for buffers of its own
     int64_t room_above_reserve() const;   ///< free device memory past the reserve and the window graphs' room
     int64_t slot_kv_bytes(int b);
     std::string kv_line(int b);

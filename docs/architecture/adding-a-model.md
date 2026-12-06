@@ -31,9 +31,21 @@ Registering it is one word: the id in `BASALT_BUILTIN_MODELS` (`cmake/models.cma
 
 The router then needs one config entry. Nothing in the server names a model.
 
-Its entry in [models.json](../models/models.json) states what it supports, under the name its adapter's `model_name` returns:
+Its entry in [models.json](../models/models.json) states what it supports, under the name of its registry entry (below):
 `type` (`moe` or `dense`), `maxContext` (the trained length), `input` (`text`, `image`, `video`, `audio`), `maxGpus` (the most
 cards any `gpu-mode` takes), `expertsInRam`, `pack` (a Hugging Face URL, or `null`) and `guide`.
+
+## The model registry
+
+`src/models/registry_table.cpp` is the one list of every supported model, and `src/program/model_registry.cpp` matches a pack against it and reads its quant. The pack's display name is read nowhere. The table sits under `src/models/` because shared code may not name a model; it is data only and lists every model whether or not the build has it, so a build of one model reads another's pack the same way. A new model needs:
+
+- A line in the table: the model's name as community rows write it, its architecture (`general.architecture`, and a second spelling when a converted pack keeps the source file's), the key prefix of its `gguf_kv`, and the shape fingerprint (layer count, width and routed expert count, `0` for none), taken from the release as its adapter and loader check it. Two models of one architecture differ by shape. A pack that matches no line is "Unknown": nothing is guessed.
+- The KV format a community row passes when the model does not take int8, in the same line, if any.
+- Nothing for the quant. It is read from the pack's tensor formats: the routed experts' gate/up type with the most bytes in `experts.layout`, else the quantized dense type with the most bytes. A new tensor type needs its label in `format_label` only when its ggml name is not how the format is written.
+- A test entry in `tests/program/model_registry_test.cpp` (the shape, and a case for any new quant rule).
+- The name in `MODELS` of `tools/check_benchmarks.py` and in [models.json](../models/models.json); `tools/test_model_registry.py` and `tools/test_model_metadata.py` fail when either differs from the table.
+
+Check a real pack with `model_registry_test PACK`, which prints the model and quant it reads.
 
 ## Fixtures, flags and loading
 
@@ -54,11 +66,13 @@ cards any `gpu-mode` takes), `expertsInRam`, `pack` (a Hugging Face URL, or `nul
   its bytes arrive; a tier sized before that pin leaves the VRAM the pin maps on its card free (`pin_mapping_bytes`);
   a peer's prompt stages take the shared `core::PromptStage` and its start lines (`basalt/core/prompt_stage.hpp`).
 - Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.
-- Several GPUs: `ModelAdapter::gpu_modes()` states the most cards each `gpu-mode` takes (0: not run; the shared code refuses it before
-  the load, listing the modes the model runs). A mode is a hook class the loaded model derives from, like batching:
-  `model::PeerHooks` (what a peer holds, its room, what the model does with the shared deal) and `model::SplitHooks` (what each layer
-  needs and what each card has; the shared driver cuts by the shares). The model receives `GpuCards` in its `LoadRequest` and writes
-  each card's part of the start line; it never prices a mode or picks a cut. Check it with `--diag-gpu-check` and
+- Several GPUs: `ModelAdapter::gpu_modes()` states the most cards each `gpu-mode` takes (0: not run; the shared code refuses it
+  before the load, listing the modes the model runs). A mode is a hook class the loaded model derives from, like batching:
+  `model::PeerHooks` (what a peer holds, its room, what the model does with the shared deal) and `model::SplitHooks` (what each
+  layer needs and what each card has; the shared driver cuts by the shares). The model receives `GpuCards` in its `LoadRequest` and
+  writes each card's part of the start line; it never prices a mode or picks a cut. A model may price the prompt share of the second
+  card inside the mode it was given - the shared `peer_take` price, not a flag; a layout gate decides which layers are eligible at
+  all. A model whose experts are scattered across every layer has no contiguous peer block. Check it with `--diag-gpu-check` and
   `tools/gpu_identity.py` against one card ([several GPUs](multi-gpu.md)).
 - Slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run the batch
   check, see [batched decoding](batching.md#adding-batching-to-a-model); then back the caches from a KV pool and return the

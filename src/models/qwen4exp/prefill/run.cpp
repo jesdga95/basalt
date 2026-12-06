@@ -31,6 +31,17 @@ bool Prefill::Run::execute() {
     // The PLE rows of a chunk are read from the model file on the host (an SSD read per missed row): the chunk
     // after this one is read on a thread while the GPU runs this one, into the other of two buffers.  The rows
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
+    // cuBLAS's PLE products load a kernel on their first launch at a new row count: the sub-batch sizes this prompt reaches
+    // that the start did not warm (a chunk's short last sub-batch) are warmed on a thread beside the first chunk
+    if (ple_batch) {
+        const int64_t hd = basalt::kernels::ple_hc_dim();
+        const int64_t sb_max = (int64_t) (m.region_bytes / ((uint64_t) (3 * hd + N + 4) * 4 + (uint64_t) N * 2 + 4096));
+        for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
+            const int64_t cl = chunk_len(c0), sb = std::min(cl, sb_max);
+            for (const int64_t rows : {sb, cl % sb})
+                if (rows > 0 && rows != 4096 && rows != 16384 && rows != 32768) basalt::prefill::Gemm::warm_ple_products(rows);
+        }
+    }
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);

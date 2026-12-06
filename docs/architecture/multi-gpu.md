@@ -33,8 +33,7 @@ mode, not part of the shared layer.
 Parsing is `program/gpu_select.cpp`, before any CUDA call. The server asks the engine for the same checks with `--gpu-plan` (one
 JSON line with the cards, mode and shares; it takes the model, so the model's modes are checked too), so a config error stops the
 start before any load. `choose_gpus` checks the cards and `check_gpu_modes` the model's `gpu_modes()`; the shared deal and cut
-(`model/multi_gpu.cpp`) refuse what needs the shares. Texts, as printed (`gpu` is the setting as written, the model its adapter's
-`model_name()`):
+(`model/multi_gpu.cpp`) refuse what needs the shares. Texts, as printed (`gpu` is the setting as written, the model its registry name):
 
 ```
 gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all
@@ -191,8 +190,9 @@ Model-specific peer behaviour worth knowing when extending:
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.
-- **Inkling** peer: spilled experts live on the peer's VRAM only (no RAM copy); `core::PeerExperts` computes those pairs beside
-  the CPU pool in decode, and a prompt layer's rows with a pair on the peer go to a second lane whose partial sums come back.
+- **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
+  prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
+  rows with a pair on the peer go to a second lane whose partial sums come back.
 
 ## Conformance
 

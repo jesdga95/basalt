@@ -62,6 +62,27 @@ int main() {
         CHECK(kv_cache_spare_granules(mapped, gran, 11, slots_after) == 0);   // already below the floor: nothing
         CHECK(kv_cache_spare_granules(0, gran, 0, slots_after) == 0);
     }
+    // the elastic tail pays for a grow to the whole context however little VRAM is left above the reserve once
+    // everything has loaded: the grow frees from the tail what it adds, and what free VRAM is short of the reserve
+    // and the window graphs' headroom (kv_fit's room)
+    {
+        const int64_t mib = 1 << 20, gran = 2 * mib;
+        const auto grow_fits = [&](int64_t kv, int64_t reserve, int64_t headroom, int64_t free_after) {
+            const int64_t room = free_after - reserve - headroom;
+            return kv - room <= kv_tail_bytes(kv, reserve, headroom, gran);
+        };
+        // #1359: one 131072-cell int8 session on a 16 GB card, 1.43 GiB unbacked, 509 MiB free under a 700 MiB reserve
+        CHECK(grow_fits(1464 * mib, 700 * mib, 0, 509 * mib));
+        // two slots with the window graphs' headroom, 108 MiB free under a 1 GiB reserve
+        CHECK(grow_fits(11878 * mib, 1024 * mib, 112 * mib, 108 * mib));
+        // nothing free at all
+        CHECK(grow_fits(1464 * mib, 700 * mib, 112 * mib, 0));
+        // whole granules, rounded up: a KV off the granule grid is still paid in full
+        CHECK(kv_tail_bytes(3 * mib, 0, 0, gran) == 4 * mib);
+        CHECK(kv_tail_bytes(3 * mib, 700 * mib, 112 * mib, gran) % gran == 0);
+        // no unbacked cells: no tail
+        CHECK(kv_tail_bytes(0, 700 * mib, 112 * mib, gran) == 0);
+    }
     // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context
     {
         const auto linear = [](const std::vector<int64_t>& backed) {
