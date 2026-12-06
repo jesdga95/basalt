@@ -656,6 +656,12 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
 #endif
 }
 
+void ram_guard_reclaim_now() {
+#if defined(_WIN32)
+    reclaim_view_now();
+#endif
+}
+
 void start_ram_guard(uint64_t floor_bytes) {
     g_guard_floor = floor_bytes;
     if (g_guard_on.exchange(true)) return;

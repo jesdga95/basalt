@@ -60,13 +60,22 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the head's 2-bit
-    /// copy for a Q8_0 head of `head_bytes`).
+    /// The bytes `load` and `bind` place on the device for `sessions` sessions (weights, session 0's ring set, the scratch
+    /// of `sessions` batch slots, the head's 2-bit copy for a Q8_0 head of `head_bytes`); the other sessions' ring sets
+    /// come on their first use (`rings_for`).
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                uint64_t head_bytes);
-    /// Reads the section's weights to the current device and allocates `sessions` ring sets; `vocab`: the draft vocabulary
-    /// (int32 ids), empty for none.
+    /// Reads the section's weights to the current device and holds `sessions` sessions, session 0's ring set allocated
+    /// (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none.
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
+    /// One session's ring set, in bytes as it is allocated (one allocation).
+    uint64_t ring_set_bytes() const;
+    /// Session `sess` holds its ring set.
+    bool has_rings(int sess) const { return sess >= 0 && (size_t) sess < rings_.size() && rings_[(size_t) sess][0].k != nullptr; }
+    /// Allocates session `sess`'s ring set, zeroed before it returns, unless it holds one; on failure nothing is held. The
+    /// caller makes room for it first (the server counts it against the expert cache); commit, commit_window, draft and
+    /// draft_batch refuse a session without one.
+    bool rings_for(int sess, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
@@ -87,6 +96,11 @@ public:
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
+    /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
+    /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
+    /// knows how many it keeps.
+    bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -155,12 +169,16 @@ private:
     };
     static constexpr int kStages = 4;
     Lane lane_[2];
+    int kv_layers(int T) const;
+    void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream
+    cudaStream_t early_ = nullptr;   // commit_after's
+    cudaEvent_t early_done_ = nullptr;
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
-    float *x_ = nullptr, *bh_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *tmp_ = nullptr;
-    float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
+    float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
+    float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
     float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
     bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
@@ -179,7 +197,7 @@ private:
     int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
     cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
     bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
-    int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
+    int32_t *tok_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned

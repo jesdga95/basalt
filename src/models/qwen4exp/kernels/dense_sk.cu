@@ -17,6 +17,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
@@ -145,113 +146,213 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
 // dp4a form gives it.  A block's int32 dot is exact either way (m16n8k32 over the block's 32 codes); the float side
 // replays dense_sk_kernel's order exactly: logical warp (q, h)'s chain takes the blocks of chunks c = q, q + Q, ..
 // (blocks 4 (4 c + h) .. + 3) in order, each fmaf(block scale, dot, a) from a = 0; h = chain(0, h) + chain(1, h) + ..;
-// then ((h0 + h1) + (h2 + h3)) * row scale.  A CTA takes 16 rows by 32 tokens (blockIdx.y the token tile); warp h runs
-// the h chains, and the four meet in shared memory.
+// then ((h0 + h1) + (h2 + h3)) * row scale.  The chains are independent, so a CTA walks K chain after chain (h, then q,
+// then the chain's chunks): one running chain per output, its h sum, and the finished pair (h0 + h1) and h2.
+//
+// A CTA takes BM rows by BN tokens (blockIdx.y the token tile) in four warps of (BM / 2) x (BN / 2); each step stages a
+// chain's 128-byte piece of K (four blocks) for the rows and the tokens in shared memory (cp.async, kStages deep), and
+// each block is one m16n8k32 per fragment.  The dot leaves the MMA biased by 1.5 * 2^23 (its accumulator input), so the
+// float it is in is one subtraction away and exact (|dot| <= 32 * 127 * 127 < 2^22).
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-constexpr int kMmaTokens = 32, kMmaNt = kMmaTokens / 8;
-constexpr int kMmaWideFrom = 8;   // windows of more columns take the tensor-core form
-constexpr int kMmaWideRm4 = 48;  // and of more than this, its 64-row CTAs
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
+    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+}
+__device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) {   // zero-filled when !valid
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
 
-// RM: the CTA's 16-row tiles (one for windows of few tiles, so the grid fills the device; four for wide windows, so a
-// token tile's codes are read once per 64 rows).  The bits do not depend on RM.
-template <int CH, int RM>
-__global__ void __launch_bounds__(128) dense_sk_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+constexpr int kMmaWideFrom = 8;   // windows of more columns take the tensor-core form
+constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits
+// the shared offset of 16-byte piece j (0..7) of row r of a 128-byte-row tile: swizzled so ldmatrix's eight rows hit
+// distinct banks
+__device__ __forceinline__ int sw(int r, int j) { return r * 128 + ((j ^ (r & 7)) << 4); }
+
+// the step order: step i (0 .. 4 NC - 1) is chain piece (h, c); first / last: the chain's first and last chunk
+template <int CH>
+struct Steps {
+    using C = Chain<CH>;
+    static constexpr int N = 4 * C::NC;
+    __host__ __device__ static constexpr int h(int i) { return i / C::NC; }
+    __host__ __device__ static constexpr int c(int i) {   // the j-th chunk of an h: chain q = 0's chunks, then q = 1's, ..
+        int j = i % C::NC;
+        for (int q = 0; q < C::Q; ++q) {
+            const int len = (C::NC - 1 - q) / C::Q + 1;
+            if (j < len) return q + j * C::Q;
+            j -= len;
+        }
+        return 0;
+    }
+};
+
+template <int CH, int BM, int BN, int WM, int WN, int ST>
+__global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                            const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
                                                            const uint8_t* __restrict__ x, int ncols) {
     using C = Chain<CH>;
-    constexpr int K = C::K, NB = C::NB, Q = C::Q, NC = C::NC, R = 16 * RM;
-    __shared__ float hs[4][R][kMmaTokens + 1];
-    const int hb = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q4 = lane & 3;
-    const int r0 = blockIdx.x * R;   // over both matrices (each a multiple of R rows)
+    using S = Steps<CH>;
+    constexpr int NT = 32 * WM * WN, K = C::K, NB = C::NB, Q = C::Q, TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 8;
+    constexpr int SPAN = 4 * kQ81B;   // a token's four q8_1 blocks of a step, 16-byte aligned (NB and the step's first block are multiples of 4)
+    static_assert(TM % 16 == 0 && TN % 8 == 0, "warp tiles of 16 rows by 8 tokens");
+    extern __shared__ __align__(128) uint8_t smem[];
+    uint8_t* const sa = smem;                       // [ST][BM][128], swizzled
+    uint8_t* const sb = smem + ST * BM * 128;       // [ST][BN][SPAN], the q8_1 blocks as they are
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
+    const int wr = warp / WN, wc = warp % WN;
+    const int r0 = blockIdx.x * BM;   // over both matrices (each a multiple of BM rows)
     const bool second = r0 >= n0;
-    const int row = second ? r0 - n0 : r0, n_out = second ? n1 : n0;
+    const int row0 = second ? r0 - n0 : r0, n_out = second ? n1 : n0;
     const uint8_t* wm = second ? w1 : w0;
-    const uint8_t* wa = wm + (size_t) (row + g) * K + q4 * 4;
-    const int tok0 = blockIdx.y * kMmaTokens;
+    const int tok0 = blockIdx.y * BN;
+    const uint8_t* wrow = wm + (size_t) row0 * K;
+    const int nvalid = min(BN, ncols - tok0);
+
+    auto load_a = [&](int st, int i) {
+        const int off = S::c(i) * 512 + S::h(i) * 128;
+        uint8_t* d = sa + st * BM * 128;
+#pragma unroll
+        for (int u = 0; u < BM * 8 / NT; ++u) {
+            const int e = tid + u * NT, r = e >> 3, j = e & 7;
+            cp16(d + sw(r, j), wrow + (size_t) r * K + off + j * 16);
+        }
+    };
+    auto load_b = [&](int st, int i) {
+        const uint8_t* src = x + ((size_t) tok0 * NB + 4 * (4 * S::c(i) + S::h(i))) * kQ81B;
+        uint8_t* d = sb + st * BN * SPAN;
+        for (int e = tid; e < BN * (SPAN / 16); e += NT) {
+            const int n = e / (SPAN / 16), j = e - n * (SPAN / 16);
+            cp16z(d + n * SPAN + j * 16, src + (size_t) (n < nvalid ? n : 0) * NB * kQ81B + j * 16, n < nvalid);
+        }
+    };
+    // weights first: they do not depend on the kernel before
+#pragma unroll
+    for (int st = 0; st < ST - 1; ++st) load_a(st, st);
     pdl_wait();
     pdl_launch_dependents();
-    float* y = second ? y1 : y0;
-    int tb[kMmaNt], tc0[kMmaNt], tc1[kMmaNt];   // the B column (token tok0 + 8 nt + g) and the C columns, clamped
 #pragma unroll
-    for (int nt = 0; nt < kMmaNt; ++nt) {
-        tb[nt] = min(tok0 + nt * 8 + g, ncols - 1);
-        tc0[nt] = min(tok0 + nt * 8 + 2 * q4, ncols - 1);
-        tc1[nt] = min(tok0 + nt * 8 + 2 * q4 + 1, ncols - 1);
+    for (int st = 0; st < ST - 1; ++st) {
+        load_b(st, st);
+        cp_commit();
     }
-    float v[RM][kMmaNt][4];
+
+    float acc[MI][NI][4], vh[MI][NI][4], pa[MI][NI][4], pb[MI][NI][4];
+    const float bias = __int_as_float(kMmaBias);
 #pragma unroll 1
-    for (int q = 0; q < Q; ++q) {
-        float acc[RM][kMmaNt][4];
+    for (int i = 0; i < S::N; ++i) {
+        cp_wait<ST - 2>();
+        __syncthreads();
+        {   // the next stage's loads go out before this one's products
+            const int nx = i + ST - 1;
+            if (nx < S::N) {
+                load_a(nx % ST, nx);
+                load_b(nx % ST, nx);
+            }
+            cp_commit();
+        }
+        const int st = i % ST, c = S::c(i), h = S::h(i);
+        if (c < Q) {   // a chain's first chunk
 #pragma unroll
-        for (int mi = 0; mi < RM; ++mi)
+            for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
-            for (int nt = 0; nt < kMmaNt; ++nt) acc[mi][nt][0] = acc[mi][nt][1] = acc[mi][nt][2] = acc[mi][nt][3] = 0.0f;
-#pragma unroll 1
-        for (int c = q; c < NC; c += Q) {
-            const int b0 = 4 * (4 * c + hb);
+                for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int b = b0 + k;
-                uint32_t bb[kMmaNt][2];
-                float s0[kMmaNt], s1[kMmaNt];
+                    for (int e = 0; e < 4; ++e) acc[mi][ni][e] = 0.0f;
+        }
+        const uint8_t* A = sa + st * BM * 128;
+        const uint8_t* B = sb + st * BN * SPAN + (wc * TN + g) * SPAN;
 #pragma unroll
-                for (int nt = 0; nt < kMmaNt; ++nt) {
-                    const uint8_t* xb = x + ((size_t) tb[nt] * NB + b) * kQ81B + 4 + q4 * 4;
-                    bb[nt][0] = __ldg(reinterpret_cast<const uint32_t*>(xb));
-                    bb[nt][1] = __ldg(reinterpret_cast<const uint32_t*>(xb + 16));
-                    s0[nt] = __half2float(__ldg(reinterpret_cast<const __half*>(x + ((size_t) tc0[nt] * NB + b) * kQ81B)));
-                    s1[nt] = __half2float(__ldg(reinterpret_cast<const __half*>(x + ((size_t) tc1[nt] * NB + b) * kQ81B)));
-                }
+        for (int k = 0; k < 4; ++k) {
+            uint32_t a[MI][4];
 #pragma unroll
-                for (int mi = 0; mi < RM; ++mi) {
-                    const uint8_t* wr = wa + (size_t) mi * 16 * K + b * 32;
-                    uint32_t a[4];
-                    a[0] = __ldg(reinterpret_cast<const uint32_t*>(wr));
-                    a[1] = __ldg(reinterpret_cast<const uint32_t*>(wr + (size_t) 8 * K));
-                    a[2] = __ldg(reinterpret_cast<const uint32_t*>(wr + 16));
-                    a[3] = __ldg(reinterpret_cast<const uint32_t*>(wr + (size_t) 8 * K + 16));
+            for (int mi = 0; mi < MI; ++mi) {   // rows +0..7 / +8..15 by k 0..15 / 16..31
+                const int r = wr * TM + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                ldsm_x4(a[mi], A + sw(r, 2 * k + (lane >> 4)));
+            }
 #pragma unroll
-                    for (int nt = 0; nt < kMmaNt; ++nt) {
-                        int d[4] = {0, 0, 0, 0};
-                        mma_s8(d, a, bb[nt][0], bb[nt][1]);
-                        acc[mi][nt][0] = fmaf(s0[nt], (float) d[0], acc[mi][nt][0]);   // row g, column 2 q4
-                        acc[mi][nt][1] = fmaf(s1[nt], (float) d[1], acc[mi][nt][1]);   // row g, column 2 q4 + 1
-                        acc[mi][nt][2] = fmaf(s0[nt], (float) d[2], acc[mi][nt][2]);   // row g + 8
-                        acc[mi][nt][3] = fmaf(s1[nt], (float) d[3], acc[mi][nt][3]);
-                    }
+            for (int ni = 0; ni < NI; ++ni) {
+                const uint8_t* bt = B + ni * 8 * SPAN + k * kQ81B;   // token g of the fragment: its block k
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(bt + 4 + 4 * q4);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(bt + 20 + 4 * q4);
+                const uint8_t* bs = B + (ni * 8 + 2 * q4 - g) * SPAN + k * kQ81B;   // the scales of tokens 2 q4, 2 q4 + 1
+                const float s0 = __half2float(*reinterpret_cast<const __half*>(bs));
+                const float s1 = __half2float(*reinterpret_cast<const __half*>(bs + SPAN));
+#pragma unroll
+                for (int mi = 0; mi < MI; ++mi) {
+                    int d[4] = {kMmaBias, kMmaBias, kMmaBias, kMmaBias};
+                    mma_s8(d, a[mi], b0, b1);
+                    acc[mi][ni][0] = fmaf(s0, __int_as_float(d[0]) - bias, acc[mi][ni][0]);   // row g, column 2 q4
+                    acc[mi][ni][1] = fmaf(s1, __int_as_float(d[1]) - bias, acc[mi][ni][1]);   // row g, column 2 q4 + 1
+                    acc[mi][ni][2] = fmaf(s0, __int_as_float(d[2]) - bias, acc[mi][ni][2]);   // row g + 8
+                    acc[mi][ni][3] = fmaf(s1, __int_as_float(d[3]) - bias, acc[mi][ni][3]);
                 }
             }
         }
+        if (c + Q >= C::NC) {   // a chain's last chunk: into its h's sum
+            const bool q0 = c % Q == 0, hl = c % Q == Q - 1;   // hl: the h's last chain
 #pragma unroll
-        for (int mi = 0; mi < RM; ++mi)
+            for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
-            for (int nt = 0; nt < kMmaNt; ++nt)
+                for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
-                for (int e = 0; e < 4; ++e) v[mi][nt][e] = q == 0 ? acc[mi][nt][e] : v[mi][nt][e] + acc[mi][nt][e];
+                    for (int e = 0; e < 4; ++e) {
+                        const float v = q0 ? acc[mi][ni][e] : vh[mi][ni][e] + acc[mi][ni][e];
+                        vh[mi][ni][e] = v;
+                        if (hl) {
+                            if (h == 0) pa[mi][ni][e] = v;
+                            else if (h == 1) pa[mi][ni][e] = pa[mi][ni][e] + v;
+                            else if (h == 2) pb[mi][ni][e] = v;
+                            else pa[mi][ni][e] = pa[mi][ni][e] + (pb[mi][ni][e] + v);
+                        }
+                    }
+        }
     }
+    cp_wait<0>();
+    float* y = second ? y1 : y0;
+    const float* rs = reinterpret_cast<const float*>(wm + (size_t) n_out * K);
 #pragma unroll
-    for (int mi = 0; mi < RM; ++mi)
+    for (int mi = 0; mi < MI; ++mi) {
+        const int r = row0 + wr * TM + mi * 16 + g;
+        const float rs0 = __ldg(rs + r), rs1 = __ldg(rs + r + 8);
 #pragma unroll
-        for (int nt = 0; nt < kMmaNt; ++nt)
-#pragma unroll
-            for (int e = 0; e < 4; ++e) hs[hb][mi * 16 + g + (e >> 1) * 8][nt * 8 + 2 * q4 + (e & 1)] = v[mi][nt][e];
-    __syncthreads();
-    for (int i = threadIdx.x; i < R * kMmaTokens; i += 128) {
-        const int r = i % R, t = i / R;
-        if (tok0 + t >= ncols) break;
-        const float rs = __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row + r);
-        y[(size_t) (tok0 + t) * n_out + row + r] = __fmul_rn((hs[0][r][t] + hs[1][r][t]) + (hs[2][r][t] + hs[3][r][t]), rs);
+        for (int ni = 0; ni < NI; ++ni) {
+            const int t = tok0 + wc * TN + ni * 8 + 2 * q4;
+            if (t < ncols) {
+                y[(size_t) t * n_out + r] = __fmul_rn(pa[mi][ni][0], rs0);
+                y[(size_t) t * n_out + r + 8] = __fmul_rn(pa[mi][ni][2], rs1);
+            }
+            if (t + 1 < ncols) {
+                y[(size_t) (t + 1) * n_out + r] = __fmul_rn(pa[mi][ni][1], rs0);
+                y[(size_t) (t + 1) * n_out + r + 8] = __fmul_rn(pa[mi][ni][3], rs1);
+            }
+        }
     }
 }
 
-template <int CH, int RM>
+template <int CH, int BM, int BN, int WM, int WN, int ST>
 void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
-    launch_pdl(dense_sk_mma_kernel<CH, RM>, dim3((unsigned) ((n0 + n1) / (16 * RM)), (unsigned) ((ncols + kMmaTokens - 1) / kMmaTokens)),
-               dim3(128), (size_t) 0, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
+    constexpr int bytes = ST * (BM * 128 + BN * 4 * kQ81B);
+    static_assert(bytes <= 99 * 1024, "the stages fit a CTA's shared memory");
+    constexpr int kMaxDevices = 16;   // the attribute belongs to the device's copy of the kernel: once a device
+    static std::atomic<bool> done[kMaxDevices];
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (bytes > 48 * 1024 && (dev < 0 || dev >= kMaxDevices || !done[dev].load(std::memory_order_acquire))) {
+        (void) cudaFuncSetAttribute(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
+    }
+    launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, dim3((unsigned) ((n0 + n1) / BM), (unsigned) ((ncols + BN - 1) / BN)),
+               dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
 }
 
 template <int T, int CH>
@@ -264,9 +365,21 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int NB = Chain<CH>::NB;
-    if (ncols > kMmaWideFrom && n0 % 64 == 0 && n1 % 64 == 0) {   // the tensor-core form, the same bits
-        if (ncols > kMmaWideRm4) launch_mma<CH, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-        else launch_mma<CH, 1>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+    // the tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to 32
+    // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
+    const int rows = n0 + n1;
+    const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
+    if (ncols > kMmaWideFrom && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
+        if (rows >= 4096 && by128) {
+            if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        } else if (ncols <= 128) {
+            launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        } else if (rows >= 2048 && by128) {
+            launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        } else {
+            launch_mma<CH, 64, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        }
         return;
     }
     const int full = ncols / 8, rest = ncols % 8;
