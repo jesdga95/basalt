@@ -228,6 +228,13 @@ int QfnEngine::capture_windows() {
         basalt::log::error("basalt serve", "capturing the draft graphs failed: %s", err.c_str());
         return 1;
     }
+    if (dm_on) {   // the block's draft graphs: one per session's rings, the MTP's T1 outputs beside them
+        dmtp.set_draft_sources(mtp.draft_tok_dev(), mtp.draft_prob_dev(), mtp.draft_hidden());
+        if (!dmtp.prewarm(err)) {
+            basalt::log::error("basalt serve", "capturing the dmtp draft graphs failed: %s", err.c_str());
+            return 1;
+        }
+    }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
     // the tiers' placement at READY, which PROBE adapt puts back
     res_at_start = host_res;

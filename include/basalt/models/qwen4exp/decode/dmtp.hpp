@@ -81,15 +81,24 @@ public:
     /// of session sess[i] (one pass of the projections over the window's rows, then each slot's rows into its rings).
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
                        std::string& err);
-    /// One block [A, T1, mask+1..mask+6] at pos .. pos + block - 1 for session `sess`: the target's embedding of the
-    /// tokens, then `draft_core`.  The drafts (ids and chances) land in pinned memory, read by `take`.
-    bool draft(int sess, int32_t anchor, int32_t t1, const float* h_mtp, int64_t pos, cudaStream_t s, std::string& err);
-    /// The block forward on given embedding rows: emb, device [block][n_embd], the tokens' rows (no delta); h_mtp, device
-    /// [n_embd], the conditioner's input (its delta lands on row t1_slot); then, with a head bound, the head and the
-    /// selector.
+    /// One block [A, T1, mask+1..mask+6] at pos .. pos + block - 1 for session `sess`: the round is one captured
+    /// graph launch (the staging copies, the MTP's T1, the gather, the block, the head and the selector, and the
+    /// outputs are its nodes; `prewarm` captures it).  The drafts (T1 first, then ids and chances) land in pinned
+    /// memory, read by `take`.
+    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
+    /// The block forward on given embedding rows (the test's entry: no embedding table, no head): the same graph,
+    /// captured once on its first call.  emb, device [block][n_embd], the tokens' rows (no delta); h_mtp, device
+    /// [n_embd], the conditioner's input (its delta lands on row t1_slot).
     bool draft_core(int sess, const float* emb, const float* h_mtp, int64_t pos, cudaStream_t s, std::string& err);
-    /// The last draft's tokens and chances (drafts() of them, at most max_n; none without a head); syncs `s`.
+    /// The last round's tokens and chances (T1 first, then drafts() of them; at most max_n; none without a head);
+    /// syncs `s` — the round's one read.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// The MTP's device outputs the draft graph reads beside the MTP's captured hidden: the first draft's id, its
+    /// chance, and the hidden the conditioner starts from.  Fixed locations; set once before `prewarm`.
+    void set_draft_sources(const int32_t* t1_tok, const float* t1_prob, const float* h_mtp);
+    /// Captures every session's draft graph now rather than at its first round (the rings' pointers bake in). After
+    /// `bind` and `set_draft_sources`.
+    bool prewarm(std::string& err);
 
     // Tests only: the last `draft_core`'s rows before the head, device [drafts()][n_embd] (the scored rows of the final
     // mixer's output), and its conditioner delta, device [n_embd].
@@ -123,6 +132,14 @@ private:
               const kernels::wgemm::Workspace& ws, cudaStream_t s) const;   // BF16 matrices, one call
     /// One read of the streams: the normed rows xhat_, the low-rank gate, the mixed rows mixed_.
     void mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out);
+    /// The block's launch sequence, conditioner to selector (the draft graph's body, capture or replay).
+    void block_seq(int sess, const float* emb, const float* h_mtp, cudaStream_t s);
+    /// Captures session `sess`'s draft graph on the drafter's own stream.  `staged`: the serving round (the tokens'
+    /// staging copies, the MTP's T1, the gather and the outputs are nodes); else the bare block (the test's entry).
+    bool capture(int sess, bool staged, const float* emb, const float* h_mtp, std::string& err);
+    /// One round: the staging writes, the graph's capture on its first use, its launch.
+    bool draft_launch(int sess, const float* emb, const float* h_mtp, int64_t pos, cudaStream_t s, bool staged,
+                      std::string& err);
     void* dev(size_t bytes, bool& ok);
 
     DmtpConfig c_;
@@ -167,8 +184,16 @@ private:
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
-    int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
+    float* t1p_ = nullptr;   ///< the round's T1 chance, landed from the MTP's staging for the outputs
+    int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned, mapped: m_meta_ / m_ids_ are their device twins
     float* h_conf_ = nullptr;
+    int32_t* m_meta_ = nullptr;
+    int32_t* m_ids_ = nullptr;
+    float* m_conf_ = nullptr;
+    const int32_t* t1_tok_ = nullptr;   ///< set_draft_sources: the MTP's first draft's id, device
+    const float* t1_prob_ = nullptr;    ///< its chance, device
+    const float* h_mtp_src_ = nullptr;  ///< the MTP's captured pre-head hidden (the conditioner's input)
+    std::vector<cudaGraphExec_t> gexec_;   ///< per session: the captured draft round (the rings bake in)
     int64_t att_cells_ = 0;
     // the case dump (--exp dmtp_case=PATH): the context rows' taps and positions shadowed on the host while it waits
     // for the trigger round, then that round's rows beside them, written once
@@ -176,6 +201,7 @@ private:
     float* case_hist_ = nullptr;      // pinned [kCaseRows][tap_ld()]
     std::vector<int64_t> case_pos_;
     float *case_emb_ = nullptr, *case_h_ = nullptr;   // pinned, the trigger round's block rows and h_mtp
+    int32_t* case_tok_ = nullptr;    // pinned, the trigger round's tokens (T1 comes from the device)
     int64_t case_n_ = 0;
     int64_t case_at_pos_ = 0;   ///< the trigger round's block position
     bool case_dumped_ = false;

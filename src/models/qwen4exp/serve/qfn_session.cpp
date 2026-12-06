@@ -204,18 +204,15 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
             s.n_dr_ = 0;
             if (ci < nfull) {
-                rt.mtp.set_cum_th(s.cum_.th());
-                int nd = 0;
-                if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
+                rt.mtp.set_cum_th(0.0f);   // the first draft always runs; its chance joins the window's
+                rt.mtp.set_async(true);   // fire-and-forget: the block's graph waits on the event, not the host
+                if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, nullptr, nullptr))
                     return {Status::Error, err};
-                s.n_dr_ = nd;
+                rt.mtp.set_async(false);
                 s.since_draft_ = 0;
-                if (nd > 0) {
-                    if (cudaEvent_t ev = rt.mtp.done_event()) cudaStreamWaitEvent(st, ev, 0);   // the block reads the hidden
-                    if (!rt.dmtp.draft(s.b_, picks[s.kept_ - 1], s.dr_[0], rt.mtp.draft_hidden(), pos[ord[ci]], st, err))
-                        return {Status::Error, err};
-                    s.n_dr_ = 1 + rt.dmtp.take(st, s.dr_ + 1, s.dp_ + 1, rt.dmtp.drafts());
-                }
+                if (cudaEvent_t ev = rt.mtp.done_event()) cudaStreamWaitEvent(st, ev, 0);   // the block reads the MTP's outputs
+                if (!rt.dmtp.draft(s.b_, picks[s.kept_ - 1], pos[ord[ci]], st, err)) return {Status::Error, err};
+                s.n_dr_ = rt.dmtp.take(st, s.dr_, s.dp_, MR);   // T1 first, then the block's drafts
             } else {
                 ++s.since_draft_;
                 if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};

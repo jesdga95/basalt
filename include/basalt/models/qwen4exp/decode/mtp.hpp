@@ -100,6 +100,15 @@ public:
     void set_host_th(float th) { host_th_ = th; }
     /// The cost-aware rule for the next chains in place of the cumulative threshold (nullptr: the threshold again).
     void set_rule(const DraftRule* r) { rule_ = r != nullptr ? *r : DraftRule{}; }
+    /// Fire-and-forget rounds (the DMTP round): draft() launches the round and returns before it runs; the caller
+    /// orders its work behind done_event().  The host reads nothing (the first draft's id and chance are read on
+    /// the device, see draft_tok_dev / draft_prob_dev).
+    void set_async(bool on) { async_ = on; }
+    /// The first draft's token id on the device (the round's step end leaves it here): fixed location, read by
+    /// whoever waits for done_event().
+    const int32_t* draft_tok_dev() const { return tok_; }
+    /// The first draft's chance on the device (the mapped staging the round's step end writes).
+    const float* draft_prob_dev() const { return m_prob_; }
     /// An event behind everything queued on the drafter's stream so far (a window on this card waits for it: the chain's
     /// kernels and a window's co-resident kernels must not share the card's SMs).
     cudaEvent_t done_event();
@@ -361,6 +370,7 @@ private:
     float cum_th_ = -1.0f;   // < 0: the rule's own threshold
     float host_th_ = -1.0f;  // < 0: cum_th_
     DraftRule rule_{};       // on: the chain's rule (set_rule)
+    bool async_ = false;     ///< set_async: the round goes out without a host wait (the DMTP round)
     int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     float* diag_ = nullptr;                         ///< spec_log: the draft head's logits per chain step (pinned)
