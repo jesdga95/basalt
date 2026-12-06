@@ -3,6 +3,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "models/inkling2/caches.hpp"
@@ -653,8 +654,9 @@ model::Result InklingModel::settle_start() {
         start_settled_ = true;
         return {};
     }
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {   // the count stays as it was
+    bool read_ok = false;
+    uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+    if (!read_ok) {   // the count stays as it was
         (void) cudaGetLastError();
         return {model::Status::Error, "inkling2: the card's free memory could not be read after the server took its buffers"};
     }
@@ -680,8 +682,7 @@ model::Result InklingModel::settle_start() {
 }
 
 void InklingModel::sync_room() {
-    size_t free_b = 0, total_b = 0;
-    room_ = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (int64_t) free_b : 0;
+    room_ = (int64_t) basalt::core::vram_room();   // 0 when the reading is unreadable
 }
 
 std::vector<size_t> InklingModel::copy_candidates() const {

@@ -3,7 +3,7 @@
 #include "models/inkling2/model_internal.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "models/inkling2/caches.hpp"
@@ -530,9 +530,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             std::array<uint64_t, 2> fb{};
             for (int c = 0; c < 2; ++c) {
                 cudaSetDevice(card_device(c));
-                size_t f = 0, tb = 0;
-                basalt::core::gpu_mem_info(&f, &tb);
-                fb[(size_t) c] = f;
+                // the budget's remaining on the primary card when budgeted, this card's free VRAM (host truth) otherwise
+                fb[(size_t) c] = basalt::core::vram_room();
             }
             cudaSetDevice(device_);
             // a floor past either card's room is refused with the count both cards hold, once the context itself fits
@@ -555,9 +554,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // the experts: all on the card when they fit beside the slots' own buffers and the least pool; else the least routed
         // go to RAM, just enough (spill.hpp). --expert-cache N keeps at most N on the card (a diagnostic).
         {
-            size_t free_b = 0, total_b = 0;
-            if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
-                return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
+            const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
             std::vector<uint64_t> stride;
             for (const LayerWeights& w : layers_) stride.push_back(w.expert_stride);
             const bool vmm = core::vmm::supported();
@@ -719,6 +716,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 }
             }
         }
+        const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
+        if (model::Result r = size_pool(0, free_b); !r.ok()) return r;
         ctx_ = want;
         }
         // the sampler's list for a request without a top-k limit (top_k 0 or above 64), counted in the first card's shared

@@ -213,7 +213,21 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     count = 0;
     if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
     basalt::platform::HostMemory hm;
-    const uint64_t avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
+    // with a RAM budget the top-up's room is the budget's remaining (the copy spends the budget; the machine's
+    // free RAM beside it is not the constraint then), the reserve margin already sitting inside that reading;
+    // off it stays the host reading the copy is sized against (`pin` reads the pinnable figure, as everywhere).
+    // An unreadable own usage fills nothing (fail-closed).
+    uint64_t avail;
+    uint64_t reserve;
+    if (basalt::platform::ram_budget_on()) {
+        bool known = false;
+        avail = basalt::platform::ram_budget(&known);
+        if (!known) return 0;
+        reserve = 0;
+    } else {
+        avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
+        reserve = plan_reserve(basalt::platform::ram_reserve());
+    }
     if (avail == 0) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
@@ -221,10 +235,13 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
     const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
-    const uint64_t room =
-        ram_tier_room(avail, reserve + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
+    // the budget's remaining is the room either way, so the pinned extra (the pinnable gap the pin has to spare)
+    // applies only off-budget
+    const uint64_t keep_b = basalt::platform::ram_budget_on()
+        ? keep
+        : (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep);
+    const uint64_t room = ram_tier_room(avail, reserve + keep_b, pin);
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;

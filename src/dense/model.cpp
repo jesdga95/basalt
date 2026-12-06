@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
@@ -521,8 +522,7 @@ namespace {
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
-    size_t free_b = 0, total_b = 0;
-    core::gpu_mem_info(&free_b, &total_b);
+    const uint64_t free_b = core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
     return free_b > spare ? free_b - spare : 0;
 }

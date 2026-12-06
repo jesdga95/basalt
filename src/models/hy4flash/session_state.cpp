@@ -41,12 +41,9 @@ uint64_t Session::kv_room_wanted(int64_t) {
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {
         core::ExpertTier* t = tier_of(c);
         if (!t) continue;
-        int was = 0;
-        cudaGetDevice(&was);
-        cudaSetDevice(m_.card_device(c));
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
-        cudaSetDevice(was);
+        // the primary card's reading is the budget's remaining when budgeted, the card's free VRAM otherwise
+        const uint64_t free_b = free_on_device(m_.card_device(c));
+        want += t->closed_wanted(free_b);
     }
     return want;
 }

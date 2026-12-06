@@ -3,6 +3,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "models/inkling2/caches.hpp"
@@ -590,8 +591,8 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     if (lend_keep_ == 0) lend_keep_ = std::max<uint64_t>(room0, 1);
     const uint64_t clamp = image_lend_clamp(spare_ != 0, elastic_keep());
     const uint64_t want = bytes + image_lend_keep(held_free(clamp), room0, clamp);
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise
+    uint64_t free_b = basalt::core::vram_room();
     if (has_spill_ && room0 < want && promoted() > 0) {
         const int64_t before = promoted();
         const int64_t before_total = card_copies();
@@ -604,7 +605,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
             err = "the expert copies could not go back to RAM for the image encoder";
             return false;
         }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = basalt::core::vram_room();
     }
     for (size_t i = ranges_.size(); i-- > 0 && free_b < want;) {
         Range& r = ranges_[i];
@@ -620,7 +621,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
         }
         r.handle = 0;
         lent_ranges_.push_back({i, std::move(keep)});
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = basalt::core::vram_room();
     }
     lend_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (free_b >= want) return true;

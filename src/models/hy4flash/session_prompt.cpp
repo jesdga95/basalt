@@ -143,8 +143,8 @@ bool Session::open_prompt_both(int total, std::string& err) {
     uint64_t avail[2] = {0, 0};
     for (int c = 0; c < 2; ++c) {
         set_card(c);
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
+        // the primary card's reading is the budget's remaining when budgeted, the card's free VRAM otherwise
+        avail[c] += free_on_device(m_.card_device(c));
         if (tier_)
             for (const auto& sc : tier_->slots_by_card()) avail[c] += (uint64_t) sc.bytes;
     }

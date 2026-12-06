@@ -137,6 +137,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     if (extents_.empty()) reservoir_ = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
     if (reservoir_) return ensure_paged(n, keep_free, err, stream, *reservoir_);
     if (keep_free > 0) {
+        // intentionally host-truth in budget mode (conservative): a host-free refusal never exceeds the budget
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (!device_memory(-1, free_b, total_b, why)) {

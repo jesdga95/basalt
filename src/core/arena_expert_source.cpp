@@ -142,14 +142,27 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
             err = buf;
             return false;
         }
-        // the arena is locked resident: it must leave the reserve free, or the machine swaps
+        // the arena is locked resident: it must leave the reserve free, or the machine swaps.  The host-free disjunct
+        // stays in budget mode on purpose: the arena's pages commit as the load writes them, so real free pages matter
+        // beyond the engine's cap (refusing more is the fail-safe direction)
         bool known = false;
         const uint64_t budget = platform::ram_budget(&known);
-        if ((known && need > budget) || hm.pinnable < need) {
+        const bool over = known && need > budget;   // off mode: above the can-pin line; budget mode: above the
+                                                    // budget's remaining
+        if (over || hm.pinnable < need) {
+            // a budget-mode refusal on the budget names the budget's remaining, not just the host's pinnable RAM
+            // beside it; off mode keeps the host line as it reads it
             std::snprintf(buf, sizeof buf,
-                          "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use --resident-experts or "
-                          "--mmap-experts", (double) need / gib,
-                          (double) (known ? std::min(budget, hm.pinnable) : hm.pinnable) / gib);
+                          over && platform::ram_budget_on()
+                              ? "the experts need %.1f GiB of RAM but the RAM budget leaves only %.1f GiB (%.1f GiB "
+                                "can be pinned); raise --ram-budget-mib or use --resident-experts or --mmap-experts"
+                              : "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use --resident-experts or "
+                                "--mmap-experts",
+                          (double) need / gib,
+                          over && platform::ram_budget_on()
+                              ? (double) budget / gib
+                              : (double) (known ? std::min(budget, hm.pinnable) : hm.pinnable) / gib,
+                          (double) hm.pinnable / gib);
             err = buf;
             return false;
         }

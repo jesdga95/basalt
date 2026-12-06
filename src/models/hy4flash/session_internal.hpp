@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/ggml/ggml.h"
@@ -167,6 +168,13 @@ public:
     std::string kv_pool_line() const override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
+    // the room a card offers the run, read on that card (a const helper cannot set_card, which swaps run state); with a
+    // VRAM budget on, the primary card's reading is the budget's remaining, the other card's the host's free VRAM
+    static uint64_t free_on_device(int device) {
+        basalt::core::OnDevice on(device);
+        bool known = false;
+        return basalt::core::vram_room(&known);
+    }
     // device bytes a sparse layer's pooled keys take a position (a key of idx_dim fp16 values per idx_pool positions)
     uint64_t pool_cell() const { return m_.pool_key_bytes(); }
     // the bytes of a sparse layer's pooled keys that `positions` positions back (the last, partial group's key past them is

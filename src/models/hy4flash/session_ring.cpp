@@ -43,8 +43,8 @@ bool Session::ring_open(int want_cap, bool allow_shrink) {
         cudaGetLastError();
         ring_ = nullptr;
         if (!allow_shrink) return false;
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+        // the primary card's reading is the budget's remaining when budgeted, the card's free VRAM otherwise
+        const uint64_t free_b = free_on_device(m_.card_device(0));
         const uint64_t floor = (tier_ ? tier_->free_floor() : 0) + (64ull << 20);
         if (free_b <= floor + past || stride_ == 0) return false;
         int fit = (int) ((free_b - floor - past) / (2 * stride_));

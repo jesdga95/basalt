@@ -208,10 +208,12 @@ size_t ErnieSession::free_on_device(int device) {
     int was = 0;
     cudaGetDevice(&was);
     cudaSetDevice(device);
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;
+    // the budget's remaining when budgeted (the covered card), this card's free VRAM (host truth) otherwise;
+    // an unreadable reading leaves nothing free, as the failed host-truth read did
+    bool known = false;
+    const uint64_t room = basalt::core::vram_room(&known);
     cudaSetDevice(was);
-    return free_b;
+    return (size_t) (known ? room : 0);
 }
 
 double ErnieSession::card_dsa_cell_bytes(int c) const {

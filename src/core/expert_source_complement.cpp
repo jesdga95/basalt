@@ -167,6 +167,14 @@ bool FileExpertSource::plan_cache_complement(
             const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
             room = std::max(room_avail, ram_tier_room(phys_total, headroom_bytes, pin));
         }
+        // beside a RAM budget (--ram-budget-mib) the copy's room is also capped at the budget's remaining: the
+        // copy's pages are resident, so they spend the budget, and a copy that grows past it would trip the RAM
+        // guard the moment serving began.  An unreadable own usage leaves no room (fail-closed).
+        if (basalt::platform::ram_budget_on()) {
+            bool known = false;
+            const uint64_t left = basalt::platform::ram_budget(&known);
+            room = known ? std::min(room, left) : 0;
+        }
         budget_room = room;
         if (synthesized_budget) budget_room = std::min(budget_room, budget_bytes);   // the derived roof caps the whole arena, swap places included
         if (budget_bytes > room) {

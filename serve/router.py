@@ -593,7 +593,10 @@ class Router(RouterStatus):
 
     def vram(self, reserve_mib):
         """POST /v1/vram: the reserve is the machine's, so every loaded model applies it, and a model loaded later too.
-        The answer is the shown model's; with several loaded, `models` has each one's."""
+        The answer is the shown model's; with several loaded, `models` has each one's.
+
+        With --vram-budget-mib on the engine the reserve is instead the margin inside the engine's VRAM budget.
+        """
         active = self.shown()
         with self.cv:
             others = [s for s in self.active if s is not active] if len(self.active) > 1 else []

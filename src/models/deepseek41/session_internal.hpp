@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/elastic_kv.hpp"

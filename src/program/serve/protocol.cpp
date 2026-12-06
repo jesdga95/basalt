@@ -1,5 +1,5 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
-#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/protocol.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
@@ -259,8 +259,11 @@ bool Runtime::halted() {
     const uint64_t footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
     const uint64_t own = ready_footprint > 0 && footprint > ready_footprint ? footprint - ready_footprint : 0;
     const uint64_t drop = ready_avail > avail ? ready_avail - avail : 0;
+    // with the RAM budget on the drop can only be the engine's own growth (the budget's remaining shrinks with it),
+    // so "the others" is never blamed: the message names the budget
+    const uint64_t others = basalt::platform::ram_budget_on() ? 0 : (drop > own ? drop - own : 0);
     ram_stop_reason = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
-                                                         stalls, drop > own ? drop - own : 0, own);
+                                                         stalls, others, own);
     return true;
 }
 
@@ -501,16 +504,16 @@ int Runtime::init_protocol() {
 // filled to the brim may not fail but page, and a page-in while the verify graph spins on a host flag stalls the request
 // for good
 void Runtime::note_free_vram() {
-    size_t free_b = 0, total_b = 0;
-    const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b);
-    if (e != cudaSuccess) {
-        basalt::log::warn("basalt", "could not measure free VRAM after loading (%s)", cudaGetErrorString(e));
-        return;
-    }
+    // the budget's headroom when budgeted, the card's free VRAM (host truth) otherwise; a failed reading is 0 there,
+    // and a budget-mode failure warns the budget line rather than the host advice
+    const uint64_t free_b = basalt::core::vram_room();
     const int64_t free_mib = (int64_t) (free_b >> 20);
     const int floor = vram_floor_mib();
     if (free_mib >= floor) {
         basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
+    } else if (basalt::core::vram_budget_on()) {
+        basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; the engine's VRAM budget is almost "
+                             "used up, raise --vram-budget-mib or --vram-reserve-mib", (long long) free_mib);
     } else {
         basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). "
                                     "With --expert-cache auto, try raising --vram-reserve-mib", (long long) free_mib, floor);

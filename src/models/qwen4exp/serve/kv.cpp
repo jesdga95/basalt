@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
@@ -72,7 +73,11 @@ int64_t Engine::read_kv_vram_room(int side, int64_t reserve) const {
     const basalt::core::OnDevice on(side > 0 ? stages[(size_t) side - 1]->dev : (stages.empty() ? -1 : 0));
     const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
     size_t avail_b = 0, free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info_after_reserve(base_res, &avail_b, &total_b) == cudaSuccess) {
+    // side 0 with a VRAM budget on: the budget's remaining is the room (the reserve is a margin beside what the
+    // plans allocate); a stage's side is a peer card and keeps the host truth
+    if (side <= 0 && basalt::core::vram_budget_on()) {
+        free_b = (size_t) basalt::core::vram_room();
+    } else if (basalt::core::gpu_mem_info_after_reserve(base_res, &avail_b, &total_b) == cudaSuccess) {
         if (avail_b > 0) free_b = avail_b + base_res;
         else (void) basalt::core::gpu_mem_info(&free_b, &total_b);
     } else if (repro_budget(side)) {
@@ -798,6 +803,12 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     int64_t reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
     const auto read_live_free = [&](size_t& out) -> cudaError_t {
+        // side 0 with a VRAM budget on: the budget's remaining is the room (a stage's side is a peer card and
+        // keeps the host truth); the reserve is a margin beside what the plans allocate
+        if (sd.idx <= 0 && basalt::core::vram_budget_on()) {
+            out = (size_t) basalt::core::vram_room();
+            return cudaSuccess;
+        }
         const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
         size_t avail = 0, tb = 0;
         const cudaError_t me = basalt::core::gpu_mem_info_after_reserve(base_res, &avail, &tb);

@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 namespace basalt::models::qwen35 {
 
@@ -365,8 +366,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
             return false;
         d.present = true;
     }
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in %s; "
                       "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) embd_bytes / 1073741824.0,
                       embd_ ? "page-locked RAM" : "VRAM", (double) free_b / 1073741824.0);
@@ -461,10 +461,9 @@ bool Loaded::plan_cards(const GgufFile& gg, const dense::Geometry& g, const dens
 model::SplitSpec Loaded::split_spec(const model::GpuCards& c) const {
     std::vector<uint64_t> free;
     for (const model::GpuCards::Card& card : c.cards) {
-        size_t free_b = 0, total = 0;
         const core::OnDevice on(card.device);
-        basalt::core::gpu_mem_info(&free_b, &total);
-        free.push_back(free_b);
+        // the budget's remaining on the main card when budgeted, this card's free VRAM (host truth) otherwise
+        free.push_back(basalt::core::vram_room());
     }
     return plan_pack(*gg_, *geo_, *opt_, *bd_, free, vram_reserve(*req_).mib);
 }

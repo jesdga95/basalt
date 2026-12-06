@@ -13,6 +13,7 @@
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include <cstdio>
 #include <optional>
 
@@ -119,10 +120,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         void*& p;
         ~EarlyGuardRelease() { if (p) { cudaFree(p); p = nullptr; } }
     } early_guard_release{early_vram_guard};
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining on the primary card when budgeted,
+                                                     // this card's free VRAM (host-truth) otherwise
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     one_each_ = one_each;
@@ -225,11 +227,29 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
     // planned (0 for the first tier, so a single tier's own reading is unchanged).
     auto available = [&] {
-        const uint64_t free_now = platform::host_available_memory(hm) ? hm.pinnable : 0;
-        free_raw = free_now;
-        return free_now > reads.planned_ram_bytes ? free_now - reads.planned_ram_bytes : 0;
+        // the host read always runs: its cgroup limit feeds the machine's `total` below even in budget mode
+        const uint64_t host_now = platform::host_available_memory(hm) ? hm.pinnable : 0;
+        free_raw = host_now;
+        uint64_t a;
+        if (platform::ram_budget_on()) {
+            // budget mode: the tier's room is the budget's remainder, not the machine's free RAM
+            bool known = false;
+            a = platform::ram_budget(&known);
+            if (!known) a = 0;   // fail-closed: the engine's own RSS is unreadable
+        } else {
+            a = host_now;
+        }
+        // host_cache_keep is not a margin: bytes the model will claim after sizing (the n-gram table), still inside
+        // the budget's remainder at this read, so they are subtracted in budget mode too
+        a = a > s_.host_cache_keep ? a - s_.host_cache_keep : 0;
+        // A split tier's sibling plans before this one and its spans commit only when the load reads them, so the OS still
+        // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
+        // planned (0 for the first tier, so a single tier's own reading is unchanged).
+        return a > reads.planned_ram_bytes ? a - reads.planned_ram_bytes : 0;
     };
-    uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
+    // budget mode leaves the reserve margin free inside available() (the budget's remainder is budget - own -
+    // reserve), so the tier's own line is 0 there; off mode sizes from the reserve as before
+    uint64_t tier_reserve = platform::ram_budget_on() ? 0 : ram_reserve;   // and the file cache's floor once experts stay in the file
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
@@ -330,15 +350,21 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
         if (!ram_given) {
             const uint64_t ram_avail = ram_avail_for(avail, main_homes);
-            const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, ram_reserve, true,
-                                      (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
-                hm.available - hm.pinnable);
+            // budget mode sizes the file cache's floor from the budget's remaining (tier_reserve is 0 there), the
+            // host's free RAM beside the budget is not the room; off mode sizes from the host's free RAM as before
+            const uint64_t keep = core::file_cache_keep(platform::ram_budget_on() ? avail : ram_avail, tier_reserve, true,
+                                                        (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache);
+            // budget mode: the margin is inside `avail` (0 tier_reserve) and the budget's remaining is the room
+            // either way, so the pinned extra (the pinnable gap a pin cannot take) is off-budget only
+            tier_reserve += platform::ram_budget_on() ? keep
+                                                      : core::pinned_cache_keep(keep, hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
-            const uint64_t beside = homes_room(main_homes);
-            const uint64_t extra = unified ? (keep > beside ? keep - beside : 0) : keep;
-            tier_reserve = ram_reserve + extra;
+            if (unified) {
+                const uint64_t beside = homes_room(main_homes);
+                const uint64_t extra = keep > beside ? keep - beside : 0;
+                tier_reserve += extra;
+            }
         }
         // On unified memory, carve a small pinned RAM LRU cache from main_homes when experts spill to the file so the
         // async file reader and VRAM promotion stay active (avoiding unpromotable synchronous mmap faults).

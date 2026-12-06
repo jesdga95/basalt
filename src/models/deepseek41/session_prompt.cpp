@@ -148,8 +148,9 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // The encoder's weights and this picture's work buffers go above the VRAM reserve: in what the tier's extra copies
     // leave, else in the room of all its copies; images_done gives it back. The room is read on the encoder's card.
     const auto above_floor = [&] {
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return true;
+        bool read_ok = false;
+        const uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+        if (!read_ok) return true;
         return !t0 || free_b >= t0->free_floor();
     };
     const auto lend = [&] {
@@ -266,12 +267,20 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     void*& holder = m_.short_prompt_holder();
     if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
     const prefillp::Dims d = m_.prompt_dims();
-    // what every card holds is what the chunk gets: a split sizes to the tighter card
+    // what every card holds is what the chunk gets: a split sizes to the tighter card.  The primary card's
+    // reading is the budget's remaining when budgeted, its host free VRAM otherwise
     uint64_t free_b = ~0ull, total_b = 0;
     std::string why;
     for (int c = 0; c < nc_; ++c) {
         uint64_t f = 0;
-        if (!core::device_memory(m_.card_device(c), f, total_b, why)) {
+        if (c == 0) {
+            bool read_ok = false;
+            f = basalt::core::vram_room(&read_ok);
+            if (!read_ok) {
+                err = basalt::core::vram_room_refusal("deepseek41");
+                return false;
+            }
+        } else if (!core::device_memory(m_.card_device(c), f, total_b, why)) {
             err = "deepseek41: cannot read the free device memory: " + why;
             return false;
         }
@@ -307,7 +316,14 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
             std::string w;
-            fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            // the primary card's reading is the budget's remaining when budgeted, its host free VRAM otherwise
+            if (c == 0) {
+                bool read_ok = false;
+                f = basalt::core::vram_room(&read_ok);
+                fits = read_ok && f >= after;
+            } else {
+                fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            }
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
