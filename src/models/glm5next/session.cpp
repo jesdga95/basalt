@@ -190,7 +190,7 @@ model::Result GlmSession::set_logit_bias(const float* bias) {
 /// One row of the last window, drawn again under the grammar's mask. The row's logits are where the window's own pick
 /// came from - the session's buffer for a single row, the pass's row rows otherwise - and the sampler settings are the
 /// window's, so the mask is the only thing that changes.
-model::Result GlmSession::resample_row(int row, const float* bias, int32_t& token) {
+model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, int32_t& token) {
     // The pass has to exist already: a window is the only thing that leaves logits worth drawing from again.
     if (!forward_) return {model::Status::Error, "glm5next: no window has run, so there is nothing to draw again"};
     std::string err;
@@ -201,18 +201,19 @@ model::Result GlmSession::resample_row(int row, const float* bias, int32_t& toke
         return {model::Status::Error, "glm5next: row " + std::to_string(row) +
                                           " is outside the last window's " + std::to_string(rows) + " rows of logits"};
     const float* src = rows == 1 ? logits_ : f->row_logits() + (size_t) row * n_vocab_;
-    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+    const size_t bytes = (((size_t) n_vocab_ + 31u) / 32u) * sizeof(uint32_t);
     if (!d_mask_) {
         void* v = nullptr;
         if (cudaMalloc(&v, bytes) != cudaSuccess)
             return {model::Status::Error, "glm5next: out of device memory for a grammar mask"};
-        d_mask_ = (float*) v;
+        d_mask_ = (uint32_t*) v;
     }
     // on this session's stream, as set_logit_bias does: the draw below reads what this uploads
-    if (cudaMemcpyAsync(d_mask_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+    if (cudaMemcpyAsync(d_mask_, allow_mask, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
         return {model::Status::Error, "glm5next: the grammar mask upload failed"};
     kernels::SamplerParams sp = sampling_;
-    sp.logit_bias = d_mask_;
+    sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
+    sp.allow_mask = d_mask_;
     sp.counter = draws_++;   // a fresh draw, so the row does not pick what its undrawn draw already picked
     kernels::sample_tokens(src, 1, n_vocab_, nullptr, 0, sp, pick_, stream_);
     int32_t got = -1;

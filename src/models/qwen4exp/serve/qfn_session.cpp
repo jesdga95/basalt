@@ -306,17 +306,16 @@ Result QfnSession::copy_logits(int row, float* out) {
     return {};
 }
 
-Result QfnSession::resample_row(int row, const float* bias, int32_t& token) {
+Result QfnSession::resample_row(int row, const uint32_t* allow_mask, int32_t& token) {
+    const size_t n_words = ((size_t) e_.n_vocab + 31u) / 32u;
     if (solo_now()) {
         std::string err;
-        const std::vector<float> b(bias, bias + e_.n_vocab);
-        if (!e_.ver.resample_row(row, e_.solo_pos_, b, token, err)) return {Status::Error, err};
+        if (!e_.ver.resample_row(row, e_.solo_pos_, allow_mask, n_words, token, err)) return {Status::Error, err};
         return {};
     }
     if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
-    const std::vector<float> b(bias, bias + e_.n_vocab);
     std::string err;
-    if (!e_.ver.resample_row(r0_ + row, pos0_, b, token, err)) return {Status::Error, err};
+    if (!e_.ver.resample_row(r0_ + row, pos0_, allow_mask, n_words, token, err)) return {Status::Error, err};
     e_.win_out[r0_ + row] = token;
     return {};
 }
