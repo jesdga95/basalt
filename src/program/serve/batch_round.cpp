@@ -953,8 +953,8 @@ bool Runtime::batch_round() {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
-        SlotWin w;
         for (const int b : act) {
+            SlotWin w;   // each slot's own record: a window's marks (its emit, its reading) are not the next slot's
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin();
