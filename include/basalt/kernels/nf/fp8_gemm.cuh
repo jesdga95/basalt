@@ -401,7 +401,9 @@ struct alignas(64) TmaMap {
 };
 static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the descriptor's size");
 
-struct alignas(128) Fp8TmaDescriptors {
+// alignas(64), not 128: the maps' 64-byte boundary is what the hardware needs (see TmaMap above), the members' offsets
+// are unchanged either way, and MSVC (C2719) refuses a by-value __grid_constant__ argument that asks for 128.
+struct alignas(64) Fp8TmaDescriptors {
     TmaMap activation;
     TmaMap weight;
 };
