@@ -531,6 +531,9 @@ private:
     int64_t solo_dpos_ = -1;   // where the last timed draft started (the window after it starts there)
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
+    basalt::core::SessionState& stage_state(size_t k, int b);   ///< slot b's state on stage k of a layer split (0: the main card)
+    bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
+    bool cards_idle(const char* what, std::string& e);
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);

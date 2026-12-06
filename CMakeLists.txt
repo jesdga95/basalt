@@ -1321,6 +1321,15 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(reply_checkpoint_test PROPERTIES TIMEOUT 600)
 endif()
 
+# a conversation restored into a slot that served another continues as it did in place (same model variable as above;
+# its args may hold a layer split's --gpu and --gpu-mode)
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME conversation_restore_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/conversation_restore_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
+endif()
+
 # a seeded reply continued in a new run (solo, batch slot, a pass after a thinking budget) draws what one run draws
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME reply_seed_test
