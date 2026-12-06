@@ -1,11 +1,22 @@
 // src/models/qwen4exp/serve/memory.cpp - memory operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/vram_backing.hpp"
 #include "qfn_engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
 
 namespace basalt::models::qwen4exp::serve {
+
+// Windows: the commit WDDM charges for every GPU allocation is given back between requests, once more has been
+// allocated since the last sweep
+void QfnEngine::vram_commit_sweep() {
+    if (!o.release_vram_commit || !basalt::platform::vram_backing_supported()) return;
+    const basalt::platform::BackingSweep sweep = basalt::platform::release_vram_backing();
+    if (sweep.released_bytes >= (64ull << 20))
+        basalt::log::info("basalt serve", "VRAM commit: %.2f GiB more given back (%.2f GiB in all)",
+                          (double) sweep.released_bytes / 1073741824.0, (double) sweep.total_released / 1073741824.0);
+}
 
 // the prompt path's loan with `live` slots: its chunk as large as fits, and the first slot it covers
 int32_t QfnEngine::loan_plan(int64_t live, int64_t& chunk) {

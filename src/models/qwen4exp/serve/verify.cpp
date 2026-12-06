@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/vram_backing.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 #include "../cli/kv_batch.hpp"
@@ -215,6 +216,15 @@ int QfnEngine::capture_windows() {
     if (mtp_on && !mtp.prewarm(err)) {
         basalt::log::error("basalt serve", "capturing the draft graphs failed: %s", err.c_str());
         return 1;
+    }
+    if (o.release_vram_commit && basalt::platform::vram_backing_supported()) {
+        std::string why;
+        if (!basalt::platform::restore_vram_backing_on_suspend(why))
+            basalt::log::warn("basalt", "%s; a sleep may lose the VRAM", why.c_str());
+        const basalt::platform::BackingSweep sweep = basalt::platform::release_vram_backing();
+        basalt::log::info("basalt serve", "VRAM commit: %.2f GiB of VRAM backing given back to the commit (%llu regions; "
+                          "%.2f GiB kept, it holds pages)", (double) sweep.released_bytes / 1073741824.0,
+                          (unsigned long long) sweep.released_regions, (double) sweep.kept_bytes / 1073741824.0);
     }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
     // the tiers' placement at READY, which PROBE adapt puts back

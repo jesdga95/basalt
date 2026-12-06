@@ -439,6 +439,7 @@ public:
         std::printf("INFO elastic_kv_ceiling=%lld\n", (long long) n);
         std::fflush(stdout);
     }
+    void vram_commit_sweep() override { sessions_[0]->vram_commit_sweep(); }
     bool slot_logit_bias() override { return sessions_[0]->slot_logit_bias(); }
     LookupCounts lookup_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = sessions_[0]->expert_counts();

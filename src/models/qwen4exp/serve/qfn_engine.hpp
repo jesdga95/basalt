@@ -462,6 +462,7 @@ private:
     int64_t cache_floor_slots();
     int64_t kv_ceiling();
     void kv_ceiling_note();
+    void vram_commit_sweep();
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
