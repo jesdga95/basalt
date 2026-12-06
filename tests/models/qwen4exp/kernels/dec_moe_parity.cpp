@@ -1286,6 +1286,7 @@ int main(int argc, char** argv) {
                 int32_t* d_kt = dmal<int32_t>(K::kDmCap + 1);
                 ck(cudaMemcpy(d_kt, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice), "stage k");
                 uint8_t* d_stg = dmal<uint8_t>((size_t) K::kDmStageMax * stride);
+                ck(cudaMemset(d_stg, 0, (size_t) K::kDmStageMax * stride), "stage clear");
                 // the reference: CUDA0's kinds, then the last stage_k[m] distinct misses with a host address, every
                 // entry of theirs
                 std::vector<int32_t> rk(n);
@@ -1346,6 +1347,33 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < n; ++i) bst += (rk[i] == 1) != (sseen[i] == 1);
                 std::snprintf(what, sizeof what, "staged split T=%d (%d of %d misses)", T, (int) staged.size(), m);
                 report(what, l, bst, (size_t) n);
+                // Route and stage own disjoint plan fields: running them beside each other preserves the whole plan and bytes.
+                {
+                    const K::DmRing want_ring = h_rings[5];
+                    cudaStream_t side = nullptr;
+                    cudaEvent_t fork = nullptr;
+                    ck(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking), "stage side stream");
+                    ck(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming), "stage fork");
+                    ck(cudaMemsetAsync(d_plan, 0xee, sizeof(K::DmPlan), s0), "concurrent plan clear");
+                    ck(cudaMemsetAsync(d_stg, 0, (size_t) K::kDmStageMax * stride, s0), "concurrent stage clear");
+                    std::memset((void*) (h_rings + 5), 0, sizeof(K::DmRing));
+                    ck(cudaEventRecord(fork, s0), "concurrent fork");
+                    ck(cudaStreamWaitEvent(side, fork, 0), "concurrent fork wait");
+                    K::dec_moe_stage(rs, d_stg, stride, (int64_t) L.bytes, 8, side);
+                    K::dec_moe_route(rs, s0);
+                    ck(cudaStreamSynchronize(s0), "concurrent route");
+                    ck(cudaStreamSynchronize(side), "concurrent stage");
+                    K::DmPlan both;
+                    ck(cudaMemcpy(&both, d_plan, sizeof both, cudaMemcpyDeviceToHost), "concurrent plan");
+                    const auto stg_both = down(d_stg, (size_t) K::kDmStageMax * stride);
+                    size_t bad = std::memcmp(&both, &S, sizeof S) != 0;
+                    bad += std::memcmp(stg_both.data(), stg.data(), stg.size()) != 0;
+                    bad += std::memcmp((void*) (h_rings + 5), &want_ring, sizeof want_ring) != 0;
+                    std::snprintf(what, sizeof what, "staged concurrent route/stage T=%d", T);
+                    report(what, l, bad, stg.size() + sizeof S + sizeof want_ring);
+                    ck(cudaEventDestroy(fork), "stage fork destroy");
+                    ck(cudaStreamDestroy(side), "stage side destroy");
+                }
                 // the tail: CUDA0's groups and the staged ones into parts, then the combine, against the window with the
                 // staged experts resident at the slots of their blobs
                 std::vector<int32_t> res2 = res0;
