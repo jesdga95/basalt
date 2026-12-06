@@ -115,6 +115,7 @@ Flow Request::restore() {
         sb.partial_prompt.clear();
         sb.partial_imgs.clear();
         sb.checks.clear();
+        restored_ = true;
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
         slot_bound = true;
     }
@@ -138,6 +139,7 @@ Flow Request::restore() {
         s0.partial = false;
         s0.partial_prompt.clear();
         s0.partial_imgs.clear();
+        restored_ = true;
         if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
     resume = 0;
@@ -400,6 +402,7 @@ Flow Request::restore() {
                      return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                  }), runtime_.checks.end());
     runtime_.live_ok = false;   // until this request has finished, the session is in between
+    restored_ = true;
     if (resume == 0) {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();

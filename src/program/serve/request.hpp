@@ -145,6 +145,8 @@ protected:
     /// slot, so their replies are the same): many slots' prompts then share one pass over the weights.
     static constexpr int64_t kWindowReadMax = 128;
     double prompt_ms{};
+    bool restored_{};
+    bool finished_{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
@@ -174,6 +176,7 @@ protected:
     virtual void slot_set_sampling(int) {}
     virtual void slot_init(BSlot&) {}
     virtual bool slot_leave() { return true; }
+    virtual void trim_slot_kv() {}
     virtual void report_request(const DoneCounts&) {}
     /// The decode's expert cache line; the server's Experts panel shows the same counts from DONE.
     void report_expert_counts(const DoneCounts& dc) const;

@@ -372,8 +372,10 @@ public:
             }
         }
 
-        if (b >= 0) bs[(size_t) b].cached = false;
-        else if (solo_out != nullptr) solo_out->live_ok = false;
+        if (b >= 0) {
+            bs[(size_t) b].cached = false;
+            bs[(size_t) b].clear_partial();
+        } else if (solo_out != nullptr) solo_out->live_ok = false;
         else live_ok = false;
         ids.clear();
         imgs.clear();
@@ -667,8 +669,9 @@ public:
             const BSlot& sl = bs[(size_t) b];
             if (b != keep && sl.cached && !sl.active && !sl.partial) idle.emplace_back(sl.idle_busy, b);
         }
-        if (solo && keep != 0 && !solo_busy && solo_out == nullptr && live_ok && !live.empty() &&
-            (bs.empty() || (!bs[0].cached && !bs[0].active)))
+        const bool solo_has = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
+                                                  : !solo_busy && live_ok && !live.empty();
+        if (solo && keep != 0 && solo_has && (bs.empty() || (!bs[0].cached && !bs[0].active)))
             idle.emplace_back(solo_idle_busy, -1);
         std::sort(idle.begin(), idle.end());
         return idle;
@@ -679,10 +682,10 @@ public:
     void pool_park(int b) {
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         const auto t0 = Clock::now();
-        std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;
-        std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : live_imgs;
-        std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : checks;
-        const bool cvec = b >= 0 ? bs[(size_t) b].cvec : cvec_cached;
+        std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : solo_out != nullptr ? solo_out->live : live;
+        std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : solo_out != nullptr ? solo_out->live_imgs : live_imgs;
+        std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : solo_out != nullptr ? solo_out->checks : checks;
+        const bool cvec = b >= 0 ? bs[(size_t) b].cvec : solo_out != nullptr ? solo_out->cvec : cvec_cached;
         const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
         const int active = active_;
         set_active(b >= 0 ? b : 0);
@@ -719,8 +722,15 @@ public:
         const bool on_disk = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
         session().kv_trim(0);
         set_active(active);
-        if (b >= 0) bs[(size_t) b].cached = false;
-        else live_ok = false;
+        if (b >= 0) {
+            BSlot& sl = bs[(size_t) b];
+            sl.cached = false;
+            sl.clear_partial();
+        } else if (solo_out != nullptr) {
+            solo_out->live_ok = false;
+        } else {
+            live_ok = false;
+        }
         ids.clear();
         imgs.clear();
         cks.clear();
@@ -749,8 +759,49 @@ public:
             noted = true;
             pool_park(idle.second);
             r = s.kv_back(positions);
-            if (r.status != basalt::model::Status::Refused) return r;
+            if (r.status != basalt::model::Status::Refused) {
+                if (r.ok()) s.kv_room_take();
+                return r;
+            }
         }
+        // Reclaim any idle uncached slot still holding KV pages, then any idle partial prompt read if the pool is still short.
+        bool reclaimed = false;
+        auto try_after_reclaim = [&] {
+            reclaimed = true;
+            r = s.kv_back(positions);
+            if (r.status == basalt::model::Status::Refused) return false;
+            if (r.ok()) s.kv_room_take();
+            return true;
+        };
+        for (int i = 0; i < (int) bs.size(); ++i) {
+            if (i == b) continue;
+            BSlot& sl = bs[(size_t) i];
+            if (sl.active || sl.cached) continue;
+            if (i == 0 && slot0_solo() && (solo_busy || (solo_out != nullptr && solo_out->live_ok) || live_ok)) continue;
+            const int64_t before = sessions_[(size_t) i]->kv_bytes();
+            if (before <= 0) continue;
+            sessions_[(size_t) i]->kv_trim(0);
+            const int64_t after = sessions_[(size_t) i]->kv_bytes();
+            if (after >= before) continue;
+            basalt::log::warn("basalt serve", "KV pool short: trimmed %.0f MiB of orphaned KV from idle uncached slot %d",
+                              (double) (before - after) / 1048576.0, i);
+            if (try_after_reclaim()) return r;
+        }
+        for (int i = 0; i < (int) bs.size(); ++i) {
+            if (i == b) continue;
+            BSlot& sl = bs[(size_t) i];
+            if (sl.active || !sl.partial) continue;
+            basalt::log::info("basalt serve", "KV pool short: dropping partial prompt in idle slot %d", i);
+            sl.cached = false;
+            sl.clear_partial();
+            sl.ids.clear();
+            sl.imgs.clear();
+            sl.checks.clear();
+            if (i == 0 && slot0_solo()) clear_solo_book();
+            sessions_[(size_t) i]->kv_trim(0);
+            if (try_after_reclaim()) return r;
+        }
+        if (reclaimed) s.kv_room_take();
         return r;
     }
     /// Before slot `b` backs `positions` positions: while the model's experts want room back (kv_room_wanted), idle
@@ -1165,6 +1216,10 @@ private:
     }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
+    void trim_slot_kv() override {
+        rt_.session().kv_trim(0);
+        rt_.session().kv_room_take();
+    }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override {
         rt_.session().admissions_follow(runtime_.admit_hold);

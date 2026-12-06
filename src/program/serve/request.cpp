@@ -11,6 +11,19 @@ Flow Request::execute() {
     auto finish_request = [&](Flow flow) -> Flow {
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;
+            if (restored_ && !finished_) {
+                if (in_slot) {
+                    BSlot& sb = runtime_.bs[(size_t) slot_b];
+                    if (!sb.active && !sb.cached) {
+                        auto sfx = std::move(sb.sfx);
+                        sb = BSlot{};
+                        sb.sfx = std::move(sfx);
+                        trim_slot_kv();
+                    }
+                } else if ((runtime_.bs.empty() || !runtime_.bs[0].active) && !runtime_.live_ok) {
+                    trim_slot_kv();
+                }
+            }
             if (!leave_in_slot()) {
                 std::printf("ERR %s\n", runtime_.err.c_str());
                 std::fflush(stdout);

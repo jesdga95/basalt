@@ -57,9 +57,9 @@ Flow Request::complete() {
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
     }
     runtime_.ckd_finish();
-    // A stopped solo read still owns the cells before its completed checkpoints. Rewind its running state
+    // A stopped read in a slot still owns the cells before its completed checkpoints. Rewind its running state
     // before caching the slot, rather than dropping those checkpoints with an invalid live conversation.
-    if (cancelled && solo_req && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+    if (cancelled && (solo_req || in_slot) && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
@@ -205,24 +205,30 @@ Flow Request::complete() {
         std::fflush(stdout);
         runtime_.admit_slot = -1;
     }
-    if (solo_req) {   // the conversation stays in the slot it ran in
+    if ((solo_req || (in_slot && !in_batch)) && yielded_at < 0) {   // the conversation stays in the slot it ran in, or its cells return to the pool
         slot_state_back(slot_b);
-        if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
-            BSlot& sb = runtime_.bs[(size_t) slot_b];
-            auto sfx = std::move(sb.sfx);
-            sb = BSlot{};
-            sb.sfx = std::move(sfx);
-            sb.ids = runtime_.live;
-            sb.cvec = runtime_.cvec_cached;
-            sb.imgs = runtime_.live_imgs;
-            sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
-            sb.idle_busy = runtime_.busy_now();
-            if (sb.cached) sb.checks = std::move(runtime_.checks);
-            if (sb.cached && !slot_draft_keep(slot_b)) {
-                runtime_.err.clear();
-                sb.cached = false;
-            }
+        BSlot& sb = runtime_.bs[(size_t) slot_b];
+        auto sfx = std::move(sb.sfx);
+        sb = BSlot{};
+        sb.sfx = std::move(sfx);
+        sb.ids = runtime_.live;
+        sb.cvec = runtime_.cvec_cached;
+        sb.imgs = runtime_.live_imgs;
+        sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
+        sb.idle_busy = runtime_.busy_now();
+        if (sb.cached) sb.checks = std::move(runtime_.checks);
+        if (sb.cached && !slot_draft_keep(slot_b)) {
+            runtime_.err.clear();
+            sb.cached = false;
         }
+        if (!sb.cached) {
+            sb.ids.clear();
+            sb.imgs.clear();
+            sb.checks.clear();
+            trim_slot_kv();
+        }
+    } else if (!in_slot && !in_batch && yielded_at < 0 && !runtime_.live_ok) {
+        trim_slot_kv();
     }
     if (in_slot) {   // the solo session and its bookkeeping again
         if (!leave_in_slot()) {
@@ -239,6 +245,7 @@ Flow Request::complete() {
         report_request(dc);
     }
 
+    finished_ = true;
     return Flow::next;
 }
 
