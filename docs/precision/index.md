@@ -10,6 +10,8 @@ Each model has one page for what it computes in and what each rounding costs. Th
 - [Calibrated NVFP4 packs](calibrated-nvfp4.md): routed experts rounded against their inputs' statistics (weighted scales, GPTQ error
   feedback, on the GPU), how to build one, and what it buys Qwen4-35B-A3B.
 - [Qwen3.8-27B](qwen38-27b.md): the dense stack's roundings and quality against its BF16 reference.
+- [Qwen4-35B-A3B](qwen4-35b-a3b.md): the pack's per-part formats, decode and prompt roundings, and quality against its BF16
+  reference by kind.
 - [Qwen3.6-35B-A3B](qwen36-35b-a3b.md): NVFP4 routed experts, KV cache roundings, and quality against its BF16 reference.
 - [Qwen3.6-35B-A3B, compute detail](qwen35moe.md): the experts' roundings in decode and in prompt chunks, and long-prompt quality.
 - [Hy4-flash](hy4-flash.md): weights, stages, the attention caches, drafting, quality against its BF16 reference and the lossy
