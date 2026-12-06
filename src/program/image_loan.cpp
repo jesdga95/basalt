@@ -20,12 +20,18 @@ KvVramRoom kv_budget_room(std::optional<int64_t> budget, int64_t tracked_bytes, 
 }
 
 int64_t image_lend_floor(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live) {
+    return image_lend_floor_rows(slot_of, in_ram, live, 0, slot_of.size());
+}
+
+int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live,
+                              size_t row0, size_t row1) {
     int64_t floor = 0;
     if (in_ram.empty()) return floor;
-    for (size_t i = 0; i < slot_of.size(); ++i) {
+    const size_t end = std::min({row1, slot_of.size(), in_ram.size()});
+    for (size_t i = row0; i < end; ++i) {
         const int64_t s = slot_of[i];
         if (s < 0 || s >= live) continue;
-        if (i >= in_ram.size() || in_ram[i] == 0) floor = std::max<int64_t>(floor, s + 1);
+        if (in_ram[i] == 0) floor = std::max<int64_t>(floor, s + 1);
     }
     return floor;
 }

@@ -32,6 +32,19 @@ int main() {
         // an unplaced expert without a RAM copy does not count either
         CHECK(image_lend_floor({-1, 3}, {0, 1}, 10) == 0);
     }
+    // a layer split's encode reads one card's rows alone: the other stages' slot numbers (their own caches) that fall
+    // inside this cache's range must not raise its floor, and neither must a row without a RAM copy outside the range
+    {
+        const std::vector<int32_t> slot_of = {2, 3, 1, 8};   // rows 0-1 main card, rows 2-3 another cache's
+        const std::vector<uint8_t> in_ram = {0, 1, 1, 0};
+        CHECK(image_lend_floor(slot_of, in_ram, 10) == 9);                       // every row: row 0's slot 2, row 3's 8
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 2) == 3);            // main card's rows only
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 0) == 0);            // no rows: nothing pins
+        // an empty in_ram means every expert has a RAM copy: still nothing pins
+        CHECK(image_lend_floor_rows(slot_of, {}, 10, 0, 2) == 0);
+        // a range past the table is clamped, never read out of bounds
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 99) == 9);
+    }
     // idle sessions first, largest spare first; never below keep or the floor; nothing spare is left out
     {
         std::vector<KvHold> h(4);

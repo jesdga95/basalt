@@ -284,8 +284,9 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
-`dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after.
-Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
+`dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
+layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
+then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
 prompt. Gemma 4
 reads images with `dynamic` only, from the room it keeps free beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
