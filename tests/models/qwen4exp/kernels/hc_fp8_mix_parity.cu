@@ -5,15 +5,18 @@
 //     where the read rounds (BF16 normalized rows, E4M3 activations per K segment, the E4M3 rank vector);
 //   - width invariance, bitwise: a token's outputs at every width (either route) equal its outputs alone, and an
 //     in-place read (R_out == R) equals the out-of-place one;
+//   - the dispatch's own q8_1 rows at every width 1..8, byte for byte against the returned mixed rows quantized apart,
+//     and nothing written past the window's rows;
 //   - the stream and the encoded route forced at T 1..4, every output the engine reads bitwise (R_out out of place and
 //     in place, mixed, inject_out, the q8_1 rows), and six in-place reads in a row one at a time against the same reads
-//     programmatically chained in a graph, on each route;
+//     programmatically chained in a graph, on each route; the two sides of every comparison start from different
+//     poison, so a byte neither side writes counts as a difference;
 //   - with --bench: us per read for T 1..8 (consecutive reads in a graph, the first kernel a programmatic dependent of
 //     the previous read as in the decode chain) with the weights hot in L2 and cold (reads cycle through weight sets
 //     larger than L2), and the stream route's two kernels alone (plain back-to-back launches) next to an empty kernel's
 //     launch floor.
 // --dump FILE writes every read's outputs (all modes, widths and tokens, in a fixed order); --compare FILE checks this
-// build's outputs against such a file bit for bit, so a build of the current kernels is the reference for a new one.
+// build's outputs against such a file bit for bit, so one build's file is the reference for another.
 // The source is compiled into this program so the test reaches the route's kernels.  Exit 77 without an sm_120 GPU.
 //
 //     build/hc_fp8_mix_parity [--bench] [--reps N] [--dump FILE | --compare FILE]
@@ -39,7 +42,7 @@
 namespace basalt::kernels::hc_test {
 
 constexpr int H = G::kWidth, S4 = G::kStreams, D = G::kTotal, LR = G::kRank, TM = 8, CK_PARTS = 8;
-constexpr int kColdSets = 24;              // 24 x 4.2 MB of weights: more than L2
+constexpr int kColdSets = 24;              // more weight bytes than L2 holds
 constexpr int kStreamKernelColumns = 4;   // the widest window launch_stream's kernels take
 
 // ---- host rounding --------------------------------------------------------------------------------------------------
@@ -196,7 +199,8 @@ struct DevWeights {
 struct Dev {
     float *R, *Rw, *bo, *parts, *cw, *shared, *inj, *wn, *Rout, *mixed, *injout;
     uint16_t* winj;
-    uint8_t* xq;   // mixed's q8_1 rows [TM][H / 32][36]
+    uint8_t* xq;    // mixed's q8_1 rows [TM][H / 32][36]
+    uint8_t* xq2;   // the same rows quantized apart from the read
     std::vector<DevWeights> sets;
 };
 
@@ -396,18 +400,20 @@ cudaStream_t test_stream() {
     return st;
 }
 
-void clear_outputs(const Dev& d) {
-    CK(cudaMemset(d.Rout, 0xff, (size_t) TM * D * 4));
-    CK(cudaMemset(d.mixed, 0xff, (size_t) TM * H * 4));
-    CK(cudaMemset(d.injout, 0xff, (size_t) TM * S4 * 4));
-    CK(cudaMemset(d.xq, 0xff, (size_t) TM * kXqRow));
+// the outputs filled with `poison` (xq2 with its complement), Rw with the inputs
+void clear_outputs(const Dev& d, uint8_t poison) {
+    CK(cudaMemset(d.Rout, poison, (size_t) TM * D * 4));
+    CK(cudaMemset(d.mixed, poison, (size_t) TM * H * 4));
+    CK(cudaMemset(d.injout, poison, (size_t) TM * S4 * 4));
+    CK(cudaMemset(d.xq, poison, (size_t) TM * kXqRow));
+    CK(cudaMemset(d.xq2, (uint8_t) ~poison, (size_t) TM * kXqRow));
     CK(cudaMemcpy(d.Rw, d.R, (size_t) TM * D * 4, cudaMemcpyDeviceToDevice));
     CK(cudaDeviceSynchronize());   // the reads run on a non-blocking stream
 }
 
 // every output the engine reads (R_out, mixed, inject_out, the q8_1 rows) of one read on a chosen route
-Out run_route(const Dev& d, int T, Mode mode, bool inject, bool in_place, int route) {
-    clear_outputs(d);
+Out run_route(const Dev& d, int T, Mode mode, bool inject, bool in_place, int route, uint8_t poison) {
+    clear_outputs(d, poison);
     HcFusedArgs a = args(d, T, mode, inject, 0, 0, in_place);
     a.xq = d.xq;
     read_route(a, route, test_stream());
@@ -416,8 +422,8 @@ Out run_route(const Dev& d, int T, Mode mode, bool inject, bool in_place, int ro
 
 // `n` in-place reads in a row on one route, each reading the R the previous one wrote: one at a time, or captured in a
 // graph with each read's first kernel a programmatic dependent of the previous read's last (as the decode chain runs)
-Out run_chain(const Dev& d, int T, int route, int n, bool graph) {
-    clear_outputs(d);
+Out run_chain(const Dev& d, int T, int route, int n, bool graph, uint8_t poison) {
+    clear_outputs(d, poison);
     HcFusedArgs a = args(d, T, Mode::Parts, true, 0, 0, true);
     a.xq = d.xq;
     if (!graph) {
@@ -454,6 +460,33 @@ std::array<size_t, 4> differ(const Out& a, const Out& b, bool inject) {
     for (size_t i = 0; inject && i < a.inject.size(); ++i) n[2] += std::memcmp(&a.inject[i], &b.inject[i], 4) != 0;
     for (size_t i = 0; i < a.xq.size(); ++i) n[3] += a.xq[i] != b.xq[i];
     return n;
+}
+
+// The dispatch's read with its q8_1 rows (hc_fp8_mix_read's own quantization) at T tokens: the mixed rows it returns,
+// the q8_1 bytes that differ from those rows quantized apart, and the q8_1 bytes written past the window's rows
+struct XqCheck {
+    std::vector<float> mixed;
+    size_t differ = 0, past = 0;
+};
+XqCheck dispatch_xq(const Dev& d, int T, Mode mode, bool inject) {
+    constexpr uint8_t kPoison = 0xff;
+    clear_outputs(d, kPoison);
+    HcFusedArgs a = args(d, T, mode, inject, 0, 0, false);
+    a.xq = d.xq;
+    read_route(a, 0, test_stream());
+    native_quantize_q8_1(d.mixed, d.xq2, H, T, test_stream());
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+    XqCheck x;
+    x.mixed.resize((size_t) T * H);
+    std::vector<uint8_t> got((size_t) TM * kXqRow), apart(got.size());
+    CK(cudaMemcpy(x.mixed.data(), d.mixed, x.mixed.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got.data(), d.xq, got.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(apart.data(), d.xq2, apart.size(), cudaMemcpyDeviceToHost));
+    const size_t window = (size_t) T * kXqRow;
+    for (size_t i = 0; i < window; ++i) x.differ += got[i] != apart[i];
+    for (size_t i = window; i < got.size(); ++i) x.past += got[i] != kPoison;
+    return x;
 }
 
 void bench(const Dev& d, int reps) {
@@ -559,6 +592,7 @@ int main_(int argc, char** argv) {
     CK(cudaMalloc(&d.mixed, (size_t) TM * H * 4));
     CK(cudaMalloc(&d.injout, (size_t) TM * S4 * 4));
     CK(cudaMalloc(&d.xq, (size_t) TM * kXqRow));
+    CK(cudaMalloc(&d.xq2, (size_t) TM * kXqRow));
     const int sets = do_bench ? kColdSets : 1;
     for (int i = 0; i < sets; ++i) {
         DevWeights s{upload(w.dc), upload(w.uc), upload(w.ds), upload(w.us)};
@@ -580,9 +614,15 @@ int main_(int argc, char** argv) {
             for (int t = 0; t < TM; ++t) ref.push_back(reference(in, w, mode, inject, t));
             std::vector<Out> alone(TM);
             for (int t = 0; t < TM; ++t) alone[t] = run(d, 1, mode, inject, t);
+            size_t xq_differ = 0, xq_past = 0;
             for (int T = 1; T <= TM; ++T) {
                 const Out o = run(d, T, mode, inject, 0);
                 for (const auto* v : {&o.Rout, &o.mixed, &o.inject}) record.insert(record.end(), v->begin(), v->end());
+                const XqCheck x = dispatch_xq(d, T, mode, inject);
+                xq_differ += x.differ;
+                xq_past += x.past;
+                if (!same(x.mixed.data(), o.mixed.data(), o.mixed.size())) fail("mixed with q8_1 rows", mode, inject, T, -1);
+                if (x.differ + x.past != 0) fail("q8_1 rows", mode, inject, T, -1, (double) x.differ, (double) x.past);
                 for (int t = 0; t < T; ++t) {
                     const Ref& r = ref[t];
                     double mx, rms, smax = 0;
@@ -610,18 +650,22 @@ int main_(int argc, char** argv) {
                         fail("width invariance", mode, inject, T, t);
                 }
             }
+            std::printf("mode %-5s inject %d: the dispatch's q8_1 rows at T 1..%d, bytes that differ from its mixed rows "
+                        "quantized apart: %zu, bytes written past the window: %zu\n", mode_name(mode), inject, TM, xq_differ,
+                        xq_past);
             // the stream and encoded routes forced at T 1..4, out of place and in place: every output bitwise
             std::array<size_t, 4> total{};
             for (int T = 1; T <= kStreamKernelColumns; ++T)
                 for (bool in_place : {false, true}) {
-                    const auto n = differ(run_route(d, T, mode, inject, in_place, 1), run_route(d, T, mode, inject, in_place, 2),
-                                          inject);
+                    const auto n = differ(run_route(d, T, mode, inject, in_place, 1, 0xff),
+                                          run_route(d, T, mode, inject, in_place, 2, 0x7f), inject);
                     for (int k = 0; k < 4; ++k) total[k] += n[k];
                     if (n[0] + n[1] + n[2] + n[3] != 0) fail(in_place ? "routes, in place" : "routes", mode, inject, T, -1);
                 }
+            const std::string inj = inject ? std::to_string(total[2]) : "n/a";
             std::printf("mode %-5s inject %d: stream vs encoded route forced at T 1..4 (out of place and in place), values "
-                        "that differ in bits: R_out %zu, mixed %zu, inject %zu, q8_1 bytes %zu\n", mode_name(mode), inject,
-                        total[0], total[1], total[2], total[3]);
+                        "that differ in bits: R_out %zu, mixed %zu, inject %s, q8_1 bytes %zu\n", mode_name(mode), inject,
+                        total[0], total[1], inj.c_str(), total[3]);
         }
     for (int T : {1, 4, 5, 8}) {
         const Out a = run(d, T, Mode::Parts, true, 0), b = run(d, T, Mode::Parts, true, 0, true);
@@ -633,8 +677,8 @@ int main_(int argc, char** argv) {
     for (int T = 2; T <= kStreamKernelColumns; ++T) {
         Out eager[3];
         for (int route = 1; route <= 2; ++route) {
-            eager[route] = run_chain(d, T, route, 6, false);
-            const auto n = differ(eager[route], run_chain(d, T, route, 6, true), true);
+            eager[route] = run_chain(d, T, route, 6, false, route == 1 ? 0xff : 0x7f);
+            const auto n = differ(eager[route], run_chain(d, T, route, 6, true, route == 1 ? 0x7f : 0xff), true);
             std::printf("chain T %d %s route: one at a time vs PDL graph, values that differ: R %zu mixed %zu inject %zu "
                         "q8_1 %zu\n", T, route == 1 ? "stream " : "encoded", n[0], n[1], n[2], n[3]);
             if (n[0] + n[1] + n[2] + n[3] != 0) fail("chain eager vs graph", Mode::Parts, true, T, route);
