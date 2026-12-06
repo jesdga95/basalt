@@ -4,11 +4,13 @@
 // what the workspace's paths store is what the tiles alone store. A product repeated beside copy traffic on another
 // stream (host-to-device and device-to-device) keeps its quiet bits, at a call length for each tile: a stage refilled
 // before every consumer's shared reads completed shows up only under such timing. --stress N: that repeat count
-// (default 100).
+// (default 100).  --bench: after the checks, the Qwen4-35B-A3B prompt read's seven int8 shapes at 16739 tokens and one
+// short call timed (no workspace), us a call, and the read's int8 products summed over their launches.
 #include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,9 +31,11 @@ static uint16_t bf16_rne(float x) {
 
 int main(int argc, char** argv) {
     int stress = 100;
+    bool bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--stress") == 0 && i + 1 < argc) stress = std::atoi(argv[++i]);
-        else { std::printf("usage: %s [--stress N]\n", argv[0]); return 2; }
+        else if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        else { std::printf("usage: %s [--stress N] [--bench]\n", argv[0]); return 2; }
     }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device\n"); return 77; }
@@ -177,6 +181,55 @@ int main(int argc, char** argv) {
         CK(cudaFree(f)); CK(cudaFree(w)); CK(cudaFree(act)); CK(cudaFree(y));
         CK(cudaFree(d1)); CK(cudaFree(d2)); CK(cudaFreeHost(host));
         CK(cudaStreamDestroy(s1)); CK(cudaStreamDestroy(s2));
+    }
+    if (bench) {
+        struct Shape { const char* name; int64_t rows, K, T; int calls; };
+        // the read's products at a 16739-token chunk and their launches a read; then a short call (the Mid tile)
+        const Shape shapes[] = {{"GDN in-proj qkv+z", 12288, 2048, 16739, 30}, {"GDN ssm_out", 2048, 4096, 16739, 30},
+                                {"QSA q/k/v", 9216, 2048, 16739, 10},         {"QSA indexer q/k", 640, 2048, 16739, 10},
+                                {"QSA attn_output", 2048, 4096, 16739, 10},   {"shared gate/up", 1024, 2048, 16739, 40},
+                                {"shared down", 2048, 512, 16739, 40},        {"short call", 2048, 2048, 600, 0}};
+        const int64_t TB = 16739, KB = 4096, RB = 12288;
+        std::vector<float> h((size_t) TB * KB);
+        uint32_t x = 0x9e3779b9u;
+        for (auto& v : h) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            v = (float) (int32_t) x * 0x1p-31f;
+        }
+        float *f = nullptr, *y = nullptr;
+        void *w = nullptr, *act = nullptr;
+        CK(cudaMalloc(&f, h.size() * 4));
+        CK(cudaMalloc(&w, i8::plane_bytes(RB, KB)));
+        CK(cudaMalloc(&act, i8::plane_bytes(TB, KB)));
+        CK(cudaMalloc(&y, (size_t) TB * RB * 4));
+        CK(cudaMemcpy(f, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+        double read_us = 0.0;
+        for (const Shape& sh : shapes) {
+            i8::quantize(f, i8::In::F32, sh.rows, sh.K, sh.K, w, nullptr);
+            i8::quantize(f, i8::In::F32, sh.T, sh.K, sh.K, act, nullptr);
+            const i8::Segment seg{w, sh.rows, y, sh.rows, nullptr};
+            i8::gemm_segmented(&seg, 1, sh.K, act, sh.T, i8::Epilogue::Store, nullptr);
+            CK(cudaDeviceSynchronize());
+            double best = 1e30;
+            for (int set = 0; set < 3; ++set) {
+                CK(cudaEventRecord(e0));
+                for (int c = 0; c < 5; ++c) i8::gemm_segmented(&seg, 1, sh.K, act, sh.T, i8::Epilogue::Store, nullptr);
+                CK(cudaEventRecord(e1));
+                CK(cudaEventSynchronize(e1));
+                float ms = 0.f;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                best = std::min(best, 1000.0 * ms / 5);
+            }
+            read_us += best * sh.calls;
+            std::printf("bench i8 %-18s rows %5lld K %4lld T %5lld: %8.1f us a call\n", sh.name, (long long) sh.rows,
+                        (long long) sh.K, (long long) sh.T, best);
+        }
+        std::printf("bench i8 a 16K read's int8 products: %.2f ms\n", read_us / 1000.0);
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        CK(cudaFree(f)); CK(cudaFree(w)); CK(cudaFree(act)); CK(cudaFree(y));
     }
     std::printf(bad ? "FAILED\n" : "all passed\n");
     return bad ? 1 : 0;
