@@ -41,6 +41,8 @@ struct QsaSegSlot {
     int8_t *k_q = nullptr, *v_q = nullptr;            ///< INT8 codes
     uint16_t *k_scale = nullptr, *v_scale = nullptr;
     uint8_t *k_q80 = nullptr, *v_q51 = nullptr;       ///< K8V5 blocks, or null
+    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;         ///< the rotated Q4_0 or NVFP4 cells (kv_q4.hpp)
+    bool kv_fp4 = false;                              ///< NVFP4 codes when set, else Q4_0
     int32_t* page_table = nullptr;
     KvHostPools host;                                 ///< the host copy; all null when resident
     KvStreamMap map;                                  ///< a streamed slot's residency map; null `ctl` when resident
@@ -53,6 +55,7 @@ struct QsaSegSlot {
         QsaAttnPools p;
         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
         p.k_q80 = k_q80; p.v_q51 = v_q51;
+        p.k_q4 = k_q4; p.v_q4 = v_q4; p.kv_fp4 = kv_fp4;
         p.page_table = page_table;
         return p;
     }
@@ -105,6 +108,11 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
 /// qsa_decode_attn_batch over rows of different sequences for K8V5 pools (bit-identical to solo K8V5).
 void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps,
                               int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+
+/// qsa_decode_attn_batch over rows of different sequences for the rotated 4-bit pools (bit-identical to solo):
+/// `fp4` selects the NVFP4 codes, else Q4_0.
+void qsa_decode_attn_seg_q4(const float* q, const QsaSegTable& t, bool fp4, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
 struct QsaSegCommitLayer {
     const QsaSegSlot* slots = nullptr;   ///< this layer's slots
