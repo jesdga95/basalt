@@ -36,6 +36,11 @@ namespace basalt::core {
 /// layout, a checkpoint state.
 inline constexpr uint32_t kConversationFormat = 2;
 
+/// K/V cells per block file: the granularity a streamed park's blocks and its tail are cut at.  The store writes and
+/// the model's streamed seam reads agree on it, so a tail begins at a block boundary and each block's cells fill its
+/// slot exactly.  serve hands it to the model's save_cells_streaming() so both cut at the same granularity.
+inline constexpr int64_t kConversationBlockCells = 4096;
+
 struct ConversationStoreBuffer;
 
 /// Whether the writer's queue takes an image of `bytes` behind `queued` bytes of images (waiting or being written):
@@ -56,6 +61,12 @@ struct ConversationRate {
 /// cells over the block's range and its pooled rows, in section order (layer 0's k, v and scales, pooled, then the
 /// next layer's, ...).  False with `error` on failure; the store reads the slot after this returns.
 using StreamBlockSource = std::function<bool(int64_t block, uint8_t* dst, uint64_t slot_bytes, std::string& error)>;
+
+/// Bytes one K/V block file's payload holds: every layer's k, v, k_scale and v_scale cells over the block's range
+/// and its pooled rows.  A streamed block is drawn through a slot of exactly this size; serve uses this figure to
+/// size the windowed gate's host-RAM footprint for a streamed park.
+uint64_t conversation_block_payload_bytes(const std::vector<ConversationRate>& rates,
+                                          const std::vector<ConversationKv>& kv, int64_t ib);
 
 class ConversationStore {
 public:
