@@ -7,7 +7,7 @@
 #include "basalt/platform/file.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/control_vectors.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "models/glm5next/cache.hpp"
 #include "models/glm5next/prefill_plan.hpp"      // window_bytes/kMaxChunk: what a prompt's window costs beside the homes
 #include "models/glm5next/forward.hpp"             // forward_footprint_bytes, what the pass keeps off its window

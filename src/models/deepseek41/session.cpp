@@ -9,7 +9,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/session.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/ggml/ggml.h"
 
 #include "basalt/kernels/native_mmvq.hpp"

@@ -27,7 +27,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/mhc.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"   // cvec_apply, after the FFN write
+#include "basalt/kernels/cvec.hpp"   // cvec_apply, after the FFN write
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"

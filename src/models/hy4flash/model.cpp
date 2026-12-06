@@ -14,7 +14,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
 #include "models/hy4flash/control_vectors.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>
 

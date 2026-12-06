@@ -9,7 +9,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
