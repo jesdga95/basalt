@@ -14,6 +14,7 @@
 #include "models/deepseek41/attn_batch.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "models/deepseek41/layer_ops.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -111,6 +112,7 @@ struct CardScratch {
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
+    float *lora_sc = nullptr, *lora_sc_br = nullptr;
     // the experts' staging, made with the card's tier
     bool experts = false;
     void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
@@ -232,6 +234,18 @@ public:
         const size_t max_rows = (size_t) ctx_ + 1;
         if (!shared_scratch() || !shared_iws(indexer_workspace_bytes((int) max_rows))) return oom(err);
         if (cudaHostAlloc((void**) &h_pos_, (size_t) nl * kPosStride * 4, cudaHostAllocPortable) != cudaSuccess) return oom(err);
+        if (m_.loop_active() && card_ == m_.head_card()) {
+            const DsLoopAdapter& la = *m_.loop_adapter();
+            const int n_passes = la.passes();
+            pass_ring_.assign((size_t) std::max(1, n_passes), std::vector<uint8_t*>((size_t) nl, nullptr));
+            for (int p = 1; p < n_passes; ++p) {
+                for (int il = la.core_start(); il < la.core_end(); ++il) {
+                    if (m_.card_of(il) != card_) continue;
+                    if (!alloc((void**) &pass_ring_[(size_t) p][(size_t) il], (size_t) kWindowSlots * win_row_bytes(fmt_)))
+                        return oom(err);
+                }
+            }
+        }
         return true;
     }
 
@@ -257,6 +271,12 @@ public:
                 !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
                 !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
                 return false;
+            if (m_.loop_active() && card_ == m_.head_card()) {
+                const int r = std::max(m_.loop_adapter()->lora_rank(), 1);
+                if (!c->alloc((void**) &c->lora_sc, (size_t) R * kAttnGroups * (size_t) r * sizeof(float)) ||
+                    !c->alloc((void**) &c->lora_sc_br, (size_t) R * (size_t) r * sizeof(float)))
+                    return false;
+            }
             cudaMemset(c->ids, 0xff, (size_t) R * kTopK * 4);
             w = c;
         }
@@ -279,6 +299,8 @@ public:
         sh_h_ = sc_->sh_h;
         sh_q1_ = sc_->sh_q1;
         sh_q2_ = sc_->sh_q2;
+        lora_sc_ = sc_->lora_sc;
+        lora_sc_br_ = sc_->lora_sc_br;
         return true;
     }
 
@@ -364,6 +386,9 @@ public:
             if (ring_[il]) total += ring_b;
             if (st_kv_[il]) total += 2 * (size_t) g_.compress_ratio[il] * kLatent * 4;
         }
+        for (size_t p = 1; p < pass_ring_.size(); ++p)
+            for (uint8_t* r : pass_ring_[p])
+                if (r) total += ring_b;
         return total;
     }
 
@@ -377,6 +402,9 @@ public:
                 out.push_back({st_sc_[il], n});
             }
         }
+        for (size_t p = 1; p < pass_ring_.size(); ++p)
+            for (uint8_t* r : pass_ring_[p])
+                if (r) out.push_back({r, ring_b});
     }
 
     void turn_restored() override { win_n_ = 0; }
@@ -411,6 +439,7 @@ public:
         batch_.reset();
         AttnCaches c;
         c.ring = &ring_;
+        c.pass_ring = pass_ring_.empty() ? nullptr : &pass_ring_;
         c.comp_kv = &comp_kv_;
         c.comp_ik = &comp_ik_;
         c.st_kv = &st_kv_;
@@ -420,6 +449,7 @@ public:
         c.freq[1] = freq_[1];
         c.rope = rope_;
         batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
+        if (batch_) batch_->set_loop_state(loop_pass_, loop_lora_);
         return batch_ != nullptr;
     }
     void close_batch() override {
@@ -481,6 +511,11 @@ public:
         return shared_impl(il, T, x, out, stream, err);
     }
     bool graph_capable() const override { return true; }
+    void set_loop_state(int pass, bool lora_active) override {
+        loop_pass_ = pass;
+        loop_lora_ = lora_active;
+        if (batch_) batch_->set_loop_state(pass, lora_active);
+    }
 
     // Backs the compressed caches up to `positions` from the model's KV pool: refused, with nothing changed, when the pool
     // is short (kv_pool_short). When the card is full the expert tier gives back its loan of spare slots and the mapping is
@@ -675,13 +710,19 @@ public:
         };
         const auto dpos = [&](int i) { return seg[i]->dpos_ + il * kPosStride; };   // pos, window start, rows, visible rows
 
+        const DsLayerLoRA* ll = active_lora(il);
+
         // window latents, beside the query path: one product over every row, each segment's rows into its ring
         kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
         kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        if (ll && ll->wkv.valid() &&
+            !ds41_lora_add(x, kAttnEmbd, kvraw_, kLatent, ll->wkv.a, ll->wkv.b_eff, ll->wkv.in_dim, ll->wkv.out_dim,
+                           ll->wkv.rank, R, lora_sc_br_, br_[0]))
+            return failed("wkv lora");
         for (int i = 0; i < n_segs; ++i)
             kv_window(kvraw_ + (size_t) row0[i] * kLatent, (const float*) kvn->ptr, dpos(i), nr[i], g_.rms_eps, freq_[kind], nullptr,
-                      seg[i]->ring_[il], fmt_, br_[0]);
+                      seg[i]->active_ring(il), fmt_, br_[0]);
 
         // the compressor and the indexer's head weights read only x: beside the query path as well
         const int ks = ratio ? kv_source(il) : -1;
@@ -730,7 +771,15 @@ public:
 
         // query path; its latent is also the indexer's input
         QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-        q_latent(xq_, qw, R, qr_, xq2_, stream);
+        if (ll && ll->wq_a.valid()) {
+            kernels::native_mmvq(qw.wq_a_type, qw.wq_a, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
+            if (!ds41_lora_add(x, kAttnEmbd, qr_, kAttnQRank, ll->wq_a.a, ll->wq_a.b_eff, ll->wq_a.in_dim,
+                               ll->wq_a.out_dim, ll->wq_a.rank, R, lora_sc_, stream))
+                return failed("wq_a lora");
+            q_norm_q8_1(qr_, qw.q_norm, qw.rms_eps, R, xq2_, stream);
+        } else {
+            q_latent(xq_, qw, R, qr_, xq2_, stream);
+        }
         if (indexing) {
             // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
             // head weights follow the last selection on the same branch (one workspace)
@@ -740,7 +789,15 @@ public:
                 indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
             }
         }
-        q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+        if (ll && ll->wq_b.valid()) {
+            kernels::native_mmvq(qw.wq_b_type, qw.wq_b, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
+            if (!ds41_lora_add(qr_, kAttnQRank, q_, kAttnHeads * kAttnHeadDim, ll->wq_b.a, ll->wq_b.b_eff,
+                               ll->wq_b.in_dim, ll->wq_b.out_dim, ll->wq_b.rank, R, lora_sc_, stream))
+                return failed("wq_b lora");
+            rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
+        } else {
+            q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+        }
         if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
             return failed("attention branch");
         const int sel = ratio ? kTopK : 0;
@@ -749,7 +806,7 @@ public:
             MqaArgs a;
             a.n_tokens = nr[i];
             a.q = q_ + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
-            a.win = seg[i]->ring_[il];
+            a.win = seg[i]->active_ring(il);
             a.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
             a.win_cap = kWindowSlots;
             a.win_start = dp + kMaxT;
@@ -769,7 +826,20 @@ public:
         }
 
         AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-        attn_out(attn_, ow, R, xq_, oa_, out, stream);
+        if (ll && (ll->wo_a.valid() || ll->wo_b.valid())) {
+            attn_wo_a(attn_, ow, R, xq_, oa_, stream);
+            if (ll->wo_a.valid() &&
+                !ds41_grouped_wo_a_lora_add(attn_, oa_, ll->wo_a.a, ll->wo_a.b_eff, ll->wo_a.n_groups,
+                                            ll->wo_a.group_in, ll->wo_a.group_out, ll->wo_a.rank, R, lora_sc_, stream))
+                return failed("wo_a lora");
+            attn_wo_b(oa_, ow, R, xq_, out, stream);
+            if (ll->wo_b.valid() &&
+                !ds41_lora_add(oa_, kAttnGroups * kAttnOutRank, out, kAttnEmbd, ll->wo_b.a, ll->wo_b.b_eff,
+                               ll->wo_b.in_dim, ll->wo_b.out_dim, ll->wo_b.rank, R, lora_sc_, stream))
+                return failed("wo_b lora");
+        } else {
+            attn_out(attn_, ow, R, xq_, oa_, out, stream);
+        }
         return true;
     }
 
@@ -1211,16 +1281,44 @@ public:
             return false;
         }
         const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+        const DsLayerLoRA* ll = active_lora(il);
         kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
         kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
+        if (ll && ll->sh_w1.valid() &&
+            !ds41_lora_add(x, kAttnEmbd, sh_g_, nf, ll->sh_w1.a, ll->sh_w1.b_eff, ll->sh_w1.in_dim, ll->sh_w1.out_dim,
+                           ll->sh_w1.rank, T, lora_sc_, stream)) {
+            err = "deepseek41: sh_w1 lora launch failed";
+            return false;
+        }
         kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+        if (ll && ll->sh_w3.valid() &&
+            !ds41_lora_add(x, kAttnEmbd, sh_u_, nf, ll->sh_w3.a, ll->sh_w3.b_eff, ll->sh_w3.in_dim, ll->sh_w3.out_dim,
+                           ll->sh_w3.rank, T, lora_sc_, stream)) {
+            err = "deepseek41: sh_w3 lora launch failed";
+            return false;
+        }
         kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
         kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
         kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+        if (ll && ll->sh_w2.valid() &&
+            !ds41_lora_add(sh_h_, nf, out, kAttnEmbd, ll->sh_w2.a, ll->sh_w2.b_eff, ll->sh_w2.in_dim, ll->sh_w2.out_dim,
+                           ll->sh_w2.rank, T, lora_sc_, stream)) {
+            err = "deepseek41: sh_w2 lora launch failed";
+            return false;
+        }
         return true;
     }
 
 private:
+    uint8_t* active_ring(int il) const {
+        if (loop_pass_ >= 1 && (size_t) loop_pass_ < pass_ring_.size() &&
+            (size_t) il < pass_ring_[(size_t) loop_pass_].size() && pass_ring_[(size_t) loop_pass_][(size_t) il])
+            return pass_ring_[(size_t) loop_pass_][(size_t) il];
+        return ring_[(size_t) il];
+    }
+    const DsLayerLoRA* active_lora(int il) const {
+        return loop_lora_ && m_.loop_adapter() ? m_.loop_adapter()->lora_for(il) : nullptr;
+    }
     /// The rows layer `il`'s caches hold for `positions` positions.
     int64_t rows_of(int il, int64_t positions) const { return (int64_t) ctxp::cache_rows(positions, g_.compress_ratio[(size_t) il]); }
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
@@ -1264,6 +1362,10 @@ private:
     std::unique_ptr<AttnBatch> batch_;
     std::vector<void*> allocs_;
     std::vector<uint8_t*> ring_, comp_kv_, comp_ik_;
+    std::vector<std::vector<uint8_t*>> pass_ring_;   // [pass][layer] extra SWA rings for loop passes >= 1
+    int loop_pass_ = 0;
+    bool loop_lora_ = false;
+    float *lora_sc_ = nullptr, *lora_sc_br_ = nullptr;
     std::vector<core::PooledKv> pk_;   // [layer] a kv-source layer's comp_kv_ and comp_ik_, counted in rows
     core::PooledKv fixed_;             // the conversation's rings, compressor state and positions (and the session's add_fixed)
     std::shared_ptr<CardScratch> sc_;  // the card's scratch every session's ops share

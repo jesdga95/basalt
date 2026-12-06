@@ -441,6 +441,7 @@ endif()
 if(BASALT_MODEL_DEEPSEEK41)
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
   src/models/deepseek41/model.cpp src/models/deepseek41/session.cpp src/models/deepseek41/layer_ops.cpp
+  src/models/deepseek41/loop_adapter.cpp src/models/deepseek41/loop_adapter.cu
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_kernels.cu)
@@ -658,6 +659,13 @@ if(BUILD_TESTING)
   target_link_libraries(ds41_prefill_ffn_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})
   basalt_gpu_test(NAME ds41_prefill_ffn_parity COMMAND ds41_prefill_ffn_parity)
   set_tests_properties(ds41_prefill_ffn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the loop adapter: the sushi loader, the entry / LoopCD / LoRA CUDA kernels against double-precision CPU
+  # references, and the zero-gate identity (GPU; the buffers it touches are tiny, so it is safe beside a running server)
+  add_executable(ds41_loop_adapter_test src/models/deepseek41/loop_adapter_test.cpp src/models/deepseek41/loop_adapter.cpp src/models/deepseek41/loop_adapter.cu)
+  target_include_directories(ds41_loop_adapter_test PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ds41_loop_adapter_test PRIVATE warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME ds41_loop_adapter_test COMMAND ds41_loop_adapter_test)
+  set_tests_properties(ds41_loop_adapter_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 include(src/models/deepseek41/vision/vision.cmake)
 endif()

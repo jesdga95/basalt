@@ -58,11 +58,16 @@ __global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const floa
 
 size_t q_path_scratch_bytes(int n_tokens) { return kernels::native_q8_1_bytes(kAttnQRank, n_tokens); }
 
+void q_norm_q8_1(float* qr, const float* q_norm, float rms_eps, int n_tokens, void* qr_q8_1, void* stream) {
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_norm_q8_1: n_tokens");
+    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, q_norm, kAttnQRank, rms_eps,
+                                                                       static_cast<kernels::Q81Fm*>(qr_q8_1));
+}
+
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
     kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
-    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, kAttnQRank, w.rms_eps,
-                                                                       static_cast<kernels::Q81Fm*>(qr_q8_1));
+    q_norm_q8_1(qr, w.q_norm, w.rms_eps, n_tokens, qr_q8_1, stream);
 }
 
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,

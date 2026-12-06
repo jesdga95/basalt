@@ -78,6 +78,8 @@ void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32
             void* qr_q8_1, float* qr, float* q, void* stream);
 /// The two halves of q_path: the normed latent qr and its q8_1 rows, then the heads q from them.
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
+/// Applies q_norm in-place to `qr` [n_tokens][1280] and quantises the result into `qr_q8_1` (used when wq_a LoRA runs before norm).
+void q_norm_q8_1(float* qr, const float* q_norm, float rms_eps, int n_tokens, void* qr_q8_1, void* stream);
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream);
 
@@ -133,5 +135,10 @@ size_t attn_out_scratch_floats(int n_tokens);
 /// `oa_scratch`: attn_out_scratch_floats.
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream);
+/// The two halves of attn_out, allowing grouped wo_a / wo_b LoRA deltas to be added in between.
+void attn_wo_a(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+               void* stream);
+void attn_wo_b(const float* oa_scratch, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* out,
+               void* stream);
 
 }  // namespace basalt::models::deepseek41

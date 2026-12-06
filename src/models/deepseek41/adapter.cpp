@@ -19,6 +19,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -93,6 +94,9 @@ public:
         else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
         else if (a == "--diag-teacher") o.diag_teacher = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+        else if (a == "--loop-adapter") o.loop_adapter = args.next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(args.next("--loop-passes"));
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(args.next("--loop-cd-omega"), nullptr);
         else return false;
         return true;
     }
@@ -118,12 +122,23 @@ public:
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
         }
+        if (!o.loop_adapter.empty()) {
+            if (o.loop_passes == 0) o.loop_passes = 2;
+            if (o.loop_passes < 1 || o.loop_passes > 16) {
+                basalt::log::error("basalt deepseek41", "--loop-passes %d: expected 1..16", o.loop_passes);
+                return 2;
+            }
+            if (!std::isfinite(o.loop_cd_omega)) {
+                basalt::log::error("basalt deepseek41", "--loop-cd-omega must be finite");
+                return 2;
+            }
+        }
         core::ModelFile file;
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err);
         const bool drafter = opened && file.find("dspark/gguf") != nullptr;
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
-        // a token file drafts in its place
+        // a token file drafts in its place. Looped mode supports DSpark and --suffix-draft natively (lossless verify).
         if (!o.spec_given) {
             o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kMaxT : 0);
             if (opened && !drafter)
