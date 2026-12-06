@@ -466,6 +466,7 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.mtp_experts = m.range("mtp/experts");
     s.mtp_draft_vocab = m.range("mtp/draft_vocab");
     s.dflash2 = m.range("dflash2");
+    s.dmtp = m.range("dmtp");
     s.vision = m.range("vision/mmproj");
     s.model_path = m.path();
 }

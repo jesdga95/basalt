@@ -174,6 +174,29 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             r_narrow(m.Rb, T * D, m.cs);
         }
     }
+    // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
+    // final norm), what the drafter's context rows hold at their positions
+    if (l + 1 == LE && owner.df_taps_ != nullptr)
+        for (size_t k = 0; k < owner.df_layers_.size(); ++k)
+            if (owner.df_layers_[k] + 1 == LE) {
+                const int64_t nt = owner.dflash2_tap_rows(T);
+                const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
+                                      *hu = m.wt->find("output_hc_up.weight");
+                if (nt > 0 && hn && hd && hu) {
+                    const int64_t off = (T - nt) * HC * N;   // the chunk's last rows (R is final after the last write)
+                    gr_norm_rs(m.R + off, (const float*) hn->data, EPS, m.grs, m.xn16, nt, m.cs);
+                    if (bf16_proj(m.gemm, hd, m.xn16, m.lo, nt, "output_hc_down.weight", err)) {
+                        gr_silu(m.lo, m.lo16, nt, m.cs);
+                        float* mx = m.mixed + (T - nt) * N;
+                        up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, m.R + off, m.grs,
+                               (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                        cudaMemcpy2DAsync(owner.df_taps_ + (size_t) k * N, (size_t) owner.df_ld_ * sizeof(float), mx,
+                                          (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) nt,
+                                          cudaMemcpyDeviceToDevice, m.cs);
+                    }
+                }
+                break;
+            }
     return true;
 }
 

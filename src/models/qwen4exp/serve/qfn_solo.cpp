@@ -167,6 +167,7 @@ Result QfnEngine::solo_kept(int keep) {
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
         return {Status::Error, e};
+    if (dm_on && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
@@ -176,6 +177,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
+    if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (df_on) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
@@ -241,6 +243,35 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    return {};
+}
+
+// the DMTP drafter: the MTP proposes T1 (its pre-head hidden beside it), the block drafts T2..T7 behind it; the round's
+// proposals are [T1, d1..d6], T1's chance the MTP draft's own
+Result QfnEngine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
+    std::string e, ce;
+    if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
+    const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+    const int a = solo_kept_ - 1;
+    solo_out[a] = anchor;
+    mtp.set_cum_th(solo_cum_.th());
+    mtp.set_host_th(solo_cum_.th());
+    if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
+    bool flushed = true;
+    mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
+        flushed = ver.commit_flush(ce);
+        if (hook != nullptr) (*hook)();
+    });
+    int nd = 0;
+    const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &nd);
+    mtp.set_launch_hook(nullptr);
+    if (!drafted) return {Status::Error, e};
+    if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
+    if (nd < 1) return {};   // the rule stopped the first draft: a plain window this round
+    const cudaStream_t s = ver.stream();
+    if (cudaEvent_t ev = mtp.done_event()) cudaStreamWaitEvent(s, ev, 0);   // the block reads the MTP's hidden
+    if (!dmtp.draft(sess, anchor, solo_draft_[0], mtp.draft_hidden(), pos, s, e)) return {Status::Error, e};
+    solo_n_ = 1 + dmtp.take(s, solo_draft_ + 1, solo_conf_ + 1, dmtp.drafts());
     return {};
 }
 

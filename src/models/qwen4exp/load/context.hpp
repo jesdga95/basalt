@@ -6,6 +6,7 @@
 #include "dense_i8.hpp"
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -81,6 +82,8 @@ struct Context {
     const bool* mtp_on = nullptr;
     basalt::core::Dflash2Drafter* dflash2 = nullptr;
     const bool* df_on = nullptr;
+    basalt::core::DmtpDrafter* dmtp = nullptr;
+    const bool* dm_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;
     const int64_t* n_vocab = nullptr;
     std::optional<basalt::program::grammar::PackVocab>* grammar_vocab = nullptr;

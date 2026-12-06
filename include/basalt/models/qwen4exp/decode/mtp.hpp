@@ -84,6 +84,11 @@ public:
     void note_candidates(const int32_t* ids, int n);
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    /// With one draft a round, its forward also copies the draft row's pre-head hidden (the row that proposed T1)
+    /// into the buffer `draft_hidden` reads; set before `prewarm`, so the copy is in the captured graphs.
+    void set_capture_hidden(bool on) { capture_h_ = on; }
+    /// The captured row, device [n_embd]; null while the capture is off.
+    const float* draft_hidden() const { return capture_h_ ? draft_h_ : nullptr; }
     /// Captures every conditional draft graph (each draft-head tier, each window width) now rather than at its first
     /// use. After `bind` and `set_max_drafts`.
     bool prewarm(std::string& err);
@@ -408,6 +413,8 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;
+    float* draft_h_ = nullptr;   ///< set_capture_hidden: the draft row's pre-head hidden, one row
+    bool capture_h_ = false;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr, *out_ids_ = nullptr;
     uint8_t* hit_xq_ = nullptr;
     unsigned long long* grp_ptr_ = nullptr;
