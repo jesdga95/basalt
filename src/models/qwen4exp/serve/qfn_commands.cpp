@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/program/qwen_forms.hpp"
+#include "basalt/program/slot_contexts.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
@@ -218,7 +219,15 @@ std::string QfnEngine::info_words() {
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
                   (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
                                              : basalt::kernels::cpu::expert_layout().total) >> 20));
-    return line;
+    std::string out = line;
+    const int side = basalt::program::slot_contexts::side_index(o.batch, o.side_context);
+    if (side >= 0 && (size_t) side < slot_cap.size()) {   // the server keeps ordinary requests out of it
+        std::string caps;
+        for (const int64_t c : slot_cap) caps += (caps.empty() ? "" : ",") + std::to_string((long long) c);
+        out += "side_slot=" + std::to_string(side) + " side_context=" + std::to_string((long long) slot_cap[(size_t) side]) +
+               " slot_contexts=" + caps + " ";
+    }
+    return out;
 }
 
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made

@@ -64,6 +64,9 @@ struct Options : CommonOptions {
     /// Opt-in: the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
+    /// --side-context N: the last slot (--max-running counts it) is the side slot and holds N cells (at most --max-context),
+    /// for short calls beside the conversations in the other slots.  0 = off.  It keeps no conversation checkpoints.
+    int64_t side_context = 0;
     int64_t vram_segment_mib = 512;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;

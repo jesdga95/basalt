@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/program/slot_contexts.hpp"
 #include "context.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
@@ -305,10 +306,15 @@ int sessions(Context& context) {
             o.batch = 0;
         }
     }
+    if (o.side_context > 0 && o.batch < 2) {
+        basalt::log::warn("basalt generate", "--side-context is off: it needs --max-running with 2 or more slots");
+        o.side_context = 0;
+    }
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
-        slot_cap.assign((size_t) o.batch, o.max_context);
+        slot_cap = basalt::program::slot_contexts::plan(o.batch, o.max_context, o.side_context);
         slot0_is_solo = stages.empty();   // one GPU: the solo session's state is slot 0's
+        const int asked = o.batch;   // the slots asked for, side slot included
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -381,7 +387,16 @@ int sessions(Context& context) {
             slot_cap.clear();
             o.batch = 0;
             slot0_is_solo = false;
+            if (o.side_context > 0) {
+                basalt::log::warn("basalt generate", "--side-context is off with the slots");
+                o.side_context = 0;
+            }
         } else {
+            if (o.side_context > 0 && basalt::program::slot_contexts::side_after_fit(asked, fit, o.side_context) < 0) {
+                basalt::log::warn("basalt generate", "--side-context is off: the side slot did not fit (%d of %d slots)",
+                                  fit, asked);
+                o.side_context = 0;
+            }
             o.batch = fit;
             for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session allocated, solo state included
                 for (int b = 0; b < o.batch; ++b)
@@ -407,6 +422,9 @@ int sessions(Context& context) {
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
                          (double) kept / 1073741824.0);
+            if (o.side_context > 0)
+                basalt::log::info("basalt generate", "--side-context: slot %d is the side slot, %lld tokens, no conversation "
+                                     "checkpoints", o.batch - 1, (long long) slot_cap[(size_t) o.batch - 1]);
         }
     }
 

@@ -504,6 +504,8 @@ public:
     }
     int admit_slot{};
     int solo_slot{};
+    int side_slot = -1;   // the slot carved as the side slot (--side-context), else -1
+    bool side_req{};      // the request in hand runs in the side slot
     long long admit_max_new{};
     // BGEN ... more=1: the server has another request waiting for admission, so the next round waits for its lines
     // (up to kAdmitHoldMs) instead of running between the two admissions
