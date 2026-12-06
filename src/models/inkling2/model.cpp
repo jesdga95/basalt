@@ -1211,7 +1211,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     // that cannot be met is never silently served
     if (spare_) {
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
             return {model::Status::Error,
                     "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) + " MiB cannot be met after loading: only " +
                         std::to_string(free_b / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};
