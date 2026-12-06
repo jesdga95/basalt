@@ -352,6 +352,22 @@ Flow Request::restore() {
                 for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
                 runtime_.bs[(size_t) slot_source].partial = false;
             }
+            // the slot's root comes along (slot_root_checkpoint), ahead of the point the resume starts at; a read
+            // that gave way, above, brought the slot's whole chain already
+            if (runtime_.checks.empty()) {
+                const BSlot& src = runtime_.bs[(size_t) slot_source];
+                const size_t root = slot_root_checkpoint(
+                    src.checks, slot_ck, slot_ck != nullptr ? slot_ck->ids : src.ids,
+                    slot_ck != nullptr ? slot_ck->imgs : src.imgs,
+                    [this](const std::vector<ImgKey>& m, int64_t l) { return runtime_.imgs_below(m, l); },
+                    [](const int32_t* a, size_t n_ids, const int32_t* b) {
+                        return basalt::core::conversation_ids_equal(a, n_ids, b);
+                    });
+                if (root < src.checks.size()) {
+                    runtime_.checks.push_back(src.checks[root]);
+                    runtime_.checks.back().used = ++runtime_.check_clock;
+                }
+            }
             if (slot_ck != nullptr) {
                 runtime_.live = slot_ck->ids;
                 runtime_.checks.push_back(*slot_ck);   // the main session's chain has it now
