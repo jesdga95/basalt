@@ -33,14 +33,33 @@ What the `qwen35moe` model computes in, where it rounds, and how far that is fro
 ## Measured error
 
 Real experts from the first layer, random tokens routed as in a chunk, against a double-precision reference (dequantize the blob,
-add in double). Relative RMS of the routed output (`qwen35_moe_parity_test`):
+add in double). Relative RMS of the routed output (`qwen35_moe_parity_test`, which takes the widths from the pack):
 
-| Path | Against the double reference | Against the decode path |
-| --- | --- | --- |
-| FP16 activations, tensor cores (decode) | 0.035% | |
-| FP4, two terms (prompt chunks) | 1.5% | 1.5% |
+| Path | Qwen3.6-35B-A3B (2048 x 512): against the double reference | against the decode path | Ornith-1.5-122B (3072 x 1024): against the double reference | against the decode path |
+| --- | --- | --- | --- | --- |
+| FP16 activations, tensor cores (decode) | 0.035% | | 0.034% | |
+| FP4, two terms (prompt chunks) | 1.5% | 1.5% | 3.6% | 3.7% |
 
 The FP4 path is noisier per product than the decode path. The quality suite's conversations are read as prompts of 64 or more rows in a layer,
-so its scores include it.
+so its scores include it. The 122B's SwiGLU rows have heavier tails (the largest value about 14 times the row's RMS, against about 8
+for Ornith-1.5-35B-A3B at the 35B-A3B widths), and with one FP32 scale per row the second FP4 term of a typical block sits lower in
+UE4M3's range, so its products round more coarsely; the decode path is unaffected.
 
 Rounding to one FP4 term instead of two is not used: it is no faster here and it loses quality.
+
+## Experts in RAM
+
+When the card cannot hold every routed expert (the expert tier: [Ornith-1.5-122B](../models/ornith-1.5-122b.md#memory-and-cards)),
+a decode window's pairs among the experts in RAM run on the CPU pool from the same blobs: the row rounded to Q8_0 per 32
+values, FP32 sums, the SwiGLU with the blob's tail scales in FP32, and its output rounded to Q8_0 again for the down product.
+A prompt chunk reads every expert on the card, so its rows are the card's.
+
+- Per expert, against a double-precision expert on the unrounded activations (`moe_ffn_parity`, both widths): the CPU's rows
+  1.2% relative RMS, the card's tile 0.035%; the CPU's against the tile's 1.2%. The CPU's activation rounding is the
+  difference.
+- Whole model, Qwen3.6-35B-A3B with 192 of each layer's 256 experts forced to RAM (`--diag-tier-vram 64`), the quality
+  suite's smoke slice: mean KLD 0.0107 ± 0.0014, top-1 agreement 97.13 ± 0.36%, PPL ratio 1.011, against every expert on the
+  card's 0.0119 ± 0.0004 and 96.82 ± 0.10% on the full set ([its precision page](qwen36-35b-a3b.md#quality-against-bf16)).
+- Ornith-1.5-122B's first 8 layers, every expert on the card against 212 of 256 in RAM: mean KL 0.0001 between the two over
+  99 decoded rows, top-1 the same on every row.
+

@@ -9,6 +9,7 @@
 // of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
 #pragma once
 
+#include "basalt/core/expert_staging.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -58,8 +59,6 @@ private:
     void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
-    // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
-    void issue(int l);
 
     const Gemma4Model* m_ = nullptr;
     void* base_ = nullptr;
@@ -85,19 +84,7 @@ private:
     float* ex_ = nullptr;                                                     // the experts' outputs [C k][E]
     void *k16_ = nullptr, *v16_ = nullptr;   // a full layer's keys (and an E4M3 cache's values) as fp16, [context][n_kv][hd]
     unsigned long long* tabs_ = nullptr;    // [layer][n_expert] each expert's blob for the products: its card slot or its staging
-    // the staging of the experts off the card (begin .. end): two buffers of the most a layer has, a copy stream, and per
-    // layer its RAM experts (staging index, host blob, bytes)
-    struct Staged {
-        int k;
-        const uint8_t* host;
-        uint64_t bytes;
-    };
-    std::vector<std::vector<Staged>> ram_;
-    uint8_t* staging_ = nullptr;
-    int stage_n_ = 0;                        // experts a buffer holds
-    bool began_ = false;                     // begin ran (end gives the copies beside the homes back)
-    cudaStream_t copy_ = nullptr;
-    cudaEvent_t copied_[2] = {}, done_[2] = {};
+    core::ExpertStaging experts_;            // the staging of the experts off the card (begin .. end)
     cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
 };

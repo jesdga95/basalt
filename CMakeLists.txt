@@ -300,8 +300,7 @@ add_library(gemma4_kernels STATIC src/models/gemma4/kernels/attn.cu src/models/g
 target_include_directories(gemma4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(gemma4_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_gemma4 STATIC src/models/gemma4/adapter.cpp src/models/gemma4/pack.cpp src/models/gemma4/model.cpp
-  src/models/gemma4/prompt.cpp src/models/gemma4/session.cpp src/models/gemma4/vision.cpp src/models/gemma4/vision_encoder.cpp
-  src/models/gemma4/experts.cpp)
+  src/models/gemma4/prompt.cpp src/models/gemma4/session.cpp src/models/gemma4/vision.cpp src/models/gemma4/vision_encoder.cpp)
 target_include_directories(model_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_gemma4 PUBLIC model engine_session gemma4_kernels expert_tier tiers kernels kernels_cpu window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 core
   vision_cuda ${_gpu_runtime_target})
@@ -453,7 +452,7 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
+target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 expert_tier core warnings ${_gpu_runtime_target})
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
@@ -854,6 +853,7 @@ endif()
 # reference is the whole point - a kernel checked against another copy of itself proves nothing.
 add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/expert_plan.cu
+                        src/kernels/cuda/expert_bell.cu
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
                         src/kernels/cuda/elementwise.cu
@@ -939,7 +939,7 @@ add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp sr
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
-add_library(expert_tier STATIC src/core/expert_tier.cpp)
+add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/tier_experts.cpp src/core/expert_staging.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
@@ -1362,9 +1362,20 @@ add_executable(gdn_seg_split_parity tests/kernels/gdn_seg_split_parity.cpp)
 target_link_libraries(gdn_seg_split_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_seg_split_parity COMMAND gdn_seg_split_parity)
 set_tests_properties(gdn_seg_split_parity PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(gdn_gating_proj_parity tests/kernels/gdn_gating_proj_parity.cpp)
+target_link_libraries(gdn_gating_proj_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_gating_proj_parity COMMAND gdn_gating_proj_parity 64 3072)
+basalt_gpu_test(NAME gdn_gating_proj_parity_32 COMMAND gdn_gating_proj_parity 32 2048)
+set_tests_properties(gdn_gating_proj_parity gdn_gating_proj_parity_32 PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(gdn_prompt_ref_parity tests/kernels/gdn_prompt_ref_parity.cpp)
+target_link_libraries(gdn_prompt_ref_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_prompt_ref_parity COMMAND gdn_prompt_ref_parity 64)
+basalt_gpu_test(NAME gdn_prompt_ref_parity_32 COMMAND gdn_prompt_ref_parity 32)
+set_tests_properties(gdn_prompt_ref_parity gdn_prompt_ref_parity_32 PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(moe_ffn_parity tests/kernels/moe_ffn_parity.cpp)
-target_link_libraries(moe_ffn_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(moe_ffn_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_ffn_parity COMMAND moe_ffn_parity)
+basalt_gpu_test(NAME moe_ffn_parity_3072 COMMAND moe_ffn_parity 3072 1024)   # Ornith-1.5-122B's widths
 add_executable(q8_wide_window_test tests/kernels/q8_wide_window_test.cpp)
 target_link_libraries(q8_wide_window_test PRIVATE window_gemm kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q8_wide_window_test COMMAND q8_wide_window_test)

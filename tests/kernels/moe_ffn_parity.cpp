@@ -1,11 +1,16 @@
 // tests/kernels/moe_ffn_parity.cpp - the routed-expert kernels of moe_ffn.hpp at the Qwen3.6-35B-A3B geometry (hidden 2048, expert
-// width 512, 256 experts, 8 used) on random weights and activations, against a CPU reference in double precision.
+// width 512, 256 experts, 8 used), or with `3072 1024` at Ornith-1.5-122B's widths, on random weights and activations, against a
+// CPU reference in double precision.
 //
 //   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
-//     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows.
+//     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 512 rows.
+//   - the CPU tier's expert (one held in RAM): it reads the blob in the tiles' layout, and its rows against the double expert
+//     and against the tile's.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -18,15 +23,18 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace moe = basalt::kernels::moe;
 
 namespace {
-constexpr int H = 2048, F = 512, E = 256, K = 8;
+int H = 2048, F = 512;   // the hidden size and the expert width (argv: H F)
+constexpr int E = 256, K = 8;
 std::mt19937 rng(11);
 int fails = 0;
 
@@ -107,7 +115,16 @@ float bf16_to_f(uint16_t b) { return u2f((uint32_t) b << 16); }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3) {
+        H = std::atoi(argv[1]);
+        F = std::atoi(argv[2]);
+    }
+    if ((argc != 1 && argc != 3) || !((H == 2048 && F == 512) || (H == 3072 && F == 1024))) {
+        std::fprintf(stderr, "usage: moe_ffn_parity [HIDDEN FF] (2048 512, the default, or 3072 1024)\n");
+        return 2;
+    }
+    std::printf("hidden %d, expert width %d\n", H, F);
     const size_t blob = moe::blob_bytes(H, F), tail_at = moe::tail_offset(H, F);
     const size_t mat_bytes = (size_t) F * (H / 64) * 36;                  // gate (and up, and down: the same size)
     std::printf("qwen35moe expert kernels: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
@@ -290,7 +307,7 @@ int main() {
         std::vector<unsigned long long> tb(E);
         for (int e = 0; e < E; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
         unsigned long long* dtb = up(tb);
-        const int RW = 128, PW = RW * K;
+        const int RW = 512, PW = RW * K;   // the most rows one plan takes (kPlanMaxPairs pairs): every tile shape
         std::vector<float> gx((size_t) RW * H);
         for (float& v : gx) v = nd(rng);
         for (int t = 0; t < RW; ++t) gx[(size_t) t * H + rng() % H] *= 12.0f;
@@ -356,14 +373,66 @@ int main() {
             }
             report("gate_up_tile", "double, f16 activations", sh, 2e-3, hmax);
             report("down_tile", "double, the kernel's f16 h", sy, 1e-4, ymax);
+
+            // the CPU tier's rows for the same pairs (an expert held in RAM): it reads the blob as the tiles do (gate, up,
+            // down, then the FP32 tail) with its own Q8_0 activations; the pair's whole expert in double on the unrounded
+            // activations is the reference for both paths
+            namespace cpu = basalt::kernels::cpu;
+            cpu::NativeFmt f;
+            std::string err;
+            const bool fmt = cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, H, F, f, err);
+            const bool same_layout = fmt && f.up_off == mat_bytes && f.down_off == 2 * mat_bytes && f.bytes - f.tail == tail_at &&
+                                     f.bytes <= blob;
+            std::printf("  CPU tier layout: gate/up/down at 0/%zu/%zu, tail at %zu (the blob's: 0/%zu/%zu, %zu)  %s\n", f.up_off,
+                        f.down_off, f.bytes - f.tail, mat_bytes, 2 * mat_bytes, tail_at, same_layout ? "ok" : "FAIL");
+            fails += !same_layout;
+            if (same_layout) {
+                Stat sc, st, sct;
+                double emax = 0;
+                std::vector<uint8_t> act(cpu::kNativeActBytes), hq(cpu::kNativeHBytes);
+                std::vector<float> ff((size_t) cpu::kNativeMaxFF), out((size_t) H);
+                for (int p = 0; p < n * K; p += 3) {
+                    const int t = p / K, e = gi[(size_t) p];
+                    const float* xt = gx.data() + (size_t) t * H;
+                    const uint8_t* b = hexperts.data() + (size_t) e * blob;
+                    cpu::native_quant_act(f, xt, act.data());
+                    const void* ap[1] = {act.data()};
+                    float* fp[1] = {ff.data()};
+                    cpu::native_gu_rows(f, b, ap, 1, fp, 0, F);
+                    cpu::native_quant_h(f, ff.data(), hq.data());
+                    const void* hpp[1] = {hq.data()};
+                    float* op[1] = {out.data()};
+                    cpu::native_down_rows(f, b, hpp, 1, op, 0, H);
+                    std::vector<double> h(F);
+                    for (int r = 0; r < F; ++r) {
+                        double g = 0, u = 0;
+                        for (int c = 0; c < H; ++c) {
+                            g += gate[e].at(r, c) * xt[c];
+                            u += upm[e].at(r, c) * xt[c];
+                        }
+                        h[(size_t) r] = g / (1 + std::exp(-g)) * u;
+                    }
+                    for (int c = 0; c < H; ++c) {
+                        double a = 0;
+                        for (int r = 0; r < F; ++r) a += dn[e].at(c, r) * h[(size_t) r];
+                        emax = std::max(emax, std::fabs(a));
+                        sc.add(out[(size_t) c], a);
+                        st.add(y[(size_t) p * H + c], a);
+                        sct.add(out[(size_t) c], y[(size_t) p * H + c]);
+                    }
+                }
+                report("CPU tier expert", "double, unrounded activations", sc, 3e-2, emax);
+                report("tile expert", "double, unrounded activations", st, 3e-2, emax);
+                report("CPU tier expert", "tile expert", sct, 3e-2, emax);
+            }
         }
-        // invariance: row 5 alone, then inside windows of 8, 31, 64 and 128 rows
+        // invariance: row 5 alone, then inside windows of 8, 31, 64, 128 and 512 rows (each gate/up and down shape)
         int bad_t = 0;
         for (const int spread : {E, 12}) {
             const auto all = choices(RW, spread);
             std::vector<float> y1, h1;
             run(5, 1, std::vector<int32_t>(all.begin() + 5 * K, all.begin() + 6 * K), y1, h1);
-            for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 31}, {0, 64}, {0, 128}}) {
+            for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 31}, {0, 64}, {0, 128}, {0, 512}}) {
                 std::vector<float> yy, hh;
                 run(t0, n, std::vector<int32_t>(all.begin() + (size_t) t0 * K, all.begin() + (size_t) (t0 + n) * K), yy, hh);
                 const int row = 5 - t0;

@@ -1,12 +1,14 @@
 // tests/kernels/gdn_seg_split_parity.cpp - dec_gdn_gates, then dec_gdn_rec_seg_split (split kernel per segment, then
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
-// segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, the
-// norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
+// segment mixes up to the batch window's 16 rows, with and without SegDst, three widths and both output gates, the
+// norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment
+// (dec_gdn_parity).  --bench: a microbench line of both paths per width, for a 1-row and an 8-row window.
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -63,7 +65,7 @@ struct Geo {
     int n_embd, h_k, h_v;
 };
 
-void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place, bool tree = false) {
+void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place, bool tree = false, bool bench = false) {
     const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
     int rows = 0, max_n = 0;
     for (int n : seg) { rows += n; max_n = std::max(max_n, n); }
@@ -148,6 +150,38 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     std::printf("%s%s%s%s: %s\n", use_dst ? ", dst" : "", gate == GdnGate::Silu ? ", silu" : "", in_place ? ", in place" : "",
                 tree ? ", tree" : "", ok ? "bitwise" : "FAIL");
     if (!ok) ++fails;
+    if (bench) {   // the median of 50 launches after 5, each path as above; the state is read and written once a segment
+        float med[2];
+        for (int p = 0; p < 2; ++p) {
+            DecRecArgs b = a;
+            b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq; b.o = o[p].o;
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            std::vector<float> ms;
+            for (int i = 0; i < 55; ++i) {
+                cudaEventRecord(e0, S0);
+                if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
+                else {
+                    dec_gdn_gates(b, rows, gates, S0);
+                    dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[1], 0, 0, gates);
+                }
+                cudaEventRecord(e1, S0);
+                cudaEventSynchronize(e1);
+                float t = 0;
+                cudaEventElapsedTime(&t, e0, e1);
+                if (i >= 5) ms.push_back(t);
+            }
+            std::sort(ms.begin(), ms.end());
+            med[p] = ms[ms.size() / 2];
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+        }
+        const double state = 2.0 * (double) SS * g.h_v * SS * 4 * seg.size();
+        std::printf("  bench n_embd %d, %d value heads, %d rows: dec_gdn_rec_seg %.1f us (%.0f GB/s of state), gates + split %.1f us "
+                    "(%.0f GB/s)\n", E, g.h_v, rows, med[0] * 1e3, state / (med[0] * 1e-3) * 1e-9, med[1] * 1e3,
+                    state / (med[1] * 1e-3) * 1e-9);
+    }
     for (float* p : states) cudaFree(p);
     for (int32_t* p : parents) cudaFree(p);
     for (const void* p : {(const void*) d_rows, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x, (const void*) a.w_alpha,
@@ -162,18 +196,24 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
-    const Geo big{5120, 16, 48}, small{2560, 16, 32};
+    const Geo big{5120, 16, 48}, small{2560, 16, 32}, wide{3072, 16, 64};   // wide: Ornith-1.5-122B's
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
-    for (const Geo& g : {big, small})
+    for (const Geo& g : {big, small, wide})
         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
+    run(wide, {6, 3}, true, GdnGate::Sigmoid, true);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
     run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
+    run(wide, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
+    if (bench)
+        for (const Geo& g : {big, small, wide})
+            for (int n : {1, 8}) run(g, {n}, false, GdnGate::Sigmoid, false, false, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

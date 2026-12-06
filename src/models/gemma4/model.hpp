@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/tier_experts.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -38,7 +39,7 @@ struct LayerWeights {
     const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr;
     const float *ffn_norm = nullptr, *post_ffw = nullptr, *scalar = nullptr;
     Mat q, k, v, o, gate, up, down;       ///< v empty on a layer whose keys are its values; the MLP's three FP8 or NVFP4
-    // the experts (a layer with experts; core::ExpertTier keeps their blobs, experts.hpp their tables)
+    // the experts (a layer with experts; core::ExpertTier keeps their blobs, core/tier_experts.hpp their tables)
     const float *post_ffw1 = nullptr, *post_ffw2 = nullptr, *pre_ffw2 = nullptr;
     const float* router = nullptr;        ///< F32 [n_expert][n_embd], its input scale folded in
     size_t blob_bytes = 0;
@@ -72,7 +73,6 @@ struct DrafterWeights {
 };
 
 class PromptPath;
-class TierExperts;
 
 class Gemma4Model final : public model::LoadedModel {
 public:
@@ -107,9 +107,9 @@ public:
     /// [vision] The sessions' prompt path (session.cpp's shared scratch registers it, null once it is gone): its buffers are
     /// the room the image encoder borrows.
     void set_prompt(PromptPath* p) const { prompt_ = p; }
-    /// The routed experts' placement (null for a dense model) and their tables and hand-off (experts.hpp).
+    /// The routed experts' placement (null for a dense model) and their tables and hand-off (core/tier_experts.hpp).
     core::ExpertTier* tier() const { return tier_.get(); }
-    TierExperts* experts() const { return experts_.get(); }
+    core::TierExperts* experts() const { return experts_.get(); }
     /// A prompt's staging of the experts off the card: the experts a layer's buffer holds (0: every expert is on the card)
     /// and the bytes of each.
     int stage_experts() const { return stage_experts_; }
@@ -117,7 +117,7 @@ public:
     /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
     /// its conversation grows, its rings and logits while it holds one.
     bool pooled() const { return pooled_; }
-    /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
+    /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kernels::kBellPairs) and a prompt stages the
     /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
     bool experts_off() const;
     /// The rows of a batch window: kBatchRows (kRows for a pack with experts without the KV pool or with experts off the
@@ -148,8 +148,8 @@ private:
     cudaStream_t clear_stream_ = nullptr;
     uint64_t least_ = 0, pool_spare_ = 0;
     uint64_t pool_room() const;   ///< the device memory the pool may take now
-    std::unique_ptr<TierExperts> experts_;
-    float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
+    std::unique_ptr<core::TierExperts> experts_;
+    float* tier_rows_ = nullptr;   ///< mapped [kernels::kBellPairs][n_embd]: the host's expert rows
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);

@@ -12,7 +12,7 @@
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
-#include "models/gemma4/experts.hpp"
+#include "basalt/core/tier_experts.hpp"
 #include "models/gemma4/model.hpp"
 
 #include <algorithm>
@@ -86,9 +86,8 @@ uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, 
 
 PromptPath::~PromptPath() {
     end();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], pace_[0], pace_[1]})
+    for (cudaEvent_t e : {pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
-    if (copy_) cudaStreamDestroy(copy_);
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
     if (io_h_) cudaFreeHost(io_h_);
@@ -99,17 +98,16 @@ bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&copied_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&copied_[1], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&done_[0], cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&done_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();
         err = "out of memory for the prompt path\x27s staging";
         return false;
     }
+    std::vector<uint64_t> blob_bytes;
+    for (int l = 0; l < m.geo().n_layers; ++l) blob_bytes.push_back(m.geo().moe() ? m.layer(l).blob_bytes : 0);
+    if (!experts_.init(m.geo().n_layers, m.geo().n_expert, m.stage_slot(), std::move(blob_bytes), m.stage_experts(), err))
+        return false;
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
     if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
@@ -145,82 +143,13 @@ bool PromptPath::unpark(std::string& err) {
 
 bool PromptPath::begin(cudaStream_t st, std::string& err) {
     const Gemma4Model& m = *m_;
-    const Geometry& g = m.geo();
     core::ExpertTier* tier = m.tier();
     if (!tier) return true;
     if (!m.experts()->prompt_begin(st, err)) return false;
-    // every copy lands (the promotions the last window queued too); with experts off the card, the copies beside the
-    // homes give the staging its room
-    if (m.stage_experts() > 0) tier->shrink();
-    tier->settle();
-    const int NE = g.n_expert;
-    ram_.assign((size_t) g.n_layers, {});
-    int most = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        int n = 0;
-        for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
-        most = std::max(most, n);
-    }
-    if (most > m.stage_experts()) {
-        if (m.stage_experts() > 0) tier->grow();
-        err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
-              std::to_string(most) + " off the card";
-        return false;
-    }
-    if (most > 0) {
-        stage_n_ = most;
-        // zeroed bytes after the last blob: the products' last loads read past it
-        const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            staging_ = nullptr;
-            if (m.stage_experts() > 0) tier->grow();
-            err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
-            return false;
-        }
-    }
-    began_ = true;
-    std::vector<unsigned long long> tab((size_t) g.n_layers * NE);
-    for (int l = 0; l < g.n_layers; ++l) {
-        int k = 0;
-        for (int e = 0; e < NE; ++e) {
-            const core::ExpertTier::Source s = tier->locate(l, e);
-            if (s.dev) {
-                tab[(size_t) l * NE + e] = (unsigned long long) s.dev;
-                continue;
-            }
-            tab[(size_t) l * NE + e] = (unsigned long long) (staging_ + ((size_t) (l & 1) * stage_n_ + k) * m.stage_slot());
-            ram_[(size_t) l].push_back({k++, tier->host_blob(l, e), m.layer(l).blob_bytes});
-        }
-    }
-    if (cudaMemcpyAsync(tabs_, tab.data(), tab.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess) {
-        cudaGetLastError();
-        err = "cannot write the prompt's expert tables";
-        return false;
-    }
-    return true;
+    return experts_.begin(*tier, tabs_, st, err);
 }
 
-void PromptPath::end() {
-    if (!began_) return;
-    began_ = false;
-    if (staging_) {
-        cudaStreamSynchronize(copy_);
-        cudaFree(staging_);
-        staging_ = nullptr;
-        stage_n_ = 0;
-    }
-    if (m_->stage_experts() > 0) m_->tier()->grow();
-}
-
-void PromptPath::issue(int l) {
-    const int b = l & 1;
-    cudaStreamWaitEvent(copy_, done_[b], 0);
-    for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
-    cudaEventRecord(copied_[b], copy_);
-}
+void PromptPath::end() { experts_.end(); }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(staged_);
@@ -253,8 +182,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int64_t F = m.n_ff_pad();
     const float eps = g.rms_eps;
     const int32_t* pos = io_ + kChunk;
-    if (staging_)
-        for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
+    experts_.prime();
     constexpr int kSlice = 4;   // layers a paced slice launches
     for (int l = 0; l < g.n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
@@ -318,8 +246,8 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             bk::router_select(rlog_, nullptr, rows, ra, ids_, rw_, st);
             bk::rms_norm_rows(x_, w.pre_ffw2, rows, E, eps, xn_, st);
             bk::moe_sort(ids_, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
-            const unsigned long long* blobs = tabs_ + (size_t) l * NE;
-            if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+            const unsigned long long* blobs = experts_.tab(l);
+            experts_.before(l, st);
             const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, Fe);
             if (w.gu_type == kTypeMxfp8) {   // E4M3 activations per 32 values; H rounded to fp16 between the products
                 const int64_t Fk = (Fe + 127) / 128 * 128;   // the down rows' padded width: H's columns past Fe stay zero
@@ -349,10 +277,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
                 dn.a4 = a4h_, dn.gs = gsh_, dn.tile_off = tile_off_, dn.dst = ex_, dn.dst_ids = dst_, dn.ld_dst = E;
                 fp4::run(dn, st);
             }
-            if (staging_) {   // the buffer is free for the layer after the next
-                cudaEventRecord(done_[l & 1], st);
-                if (l + 2 < g.n_layers) issue(l + 2);
-            }
+            experts_.after(l, st);
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         ffn_end(fe, rows, E, st);

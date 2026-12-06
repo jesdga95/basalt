@@ -1,6 +1,7 @@
 // src/dense/forward.cpp - the layer loop of a decode window and of a prompt chunk, and the drafter's passes.
 #include "internal.hpp"
 
+#include "basalt/kernels/expert_bell.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -334,6 +335,9 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
 // join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
 // (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.
 // `shared_ready`: the event the shared expert's output is complete at (made on another stream).
+// With an expert tier the experts' blobs are the tier's: a chunk reads them through the prompt's staging tables (every
+// expert on the card for the chunk), a decode window through the hand-off's tables in tiles of kernels::kBellRows rows,
+// the pairs off the card computed by the CPU pool and merged into the products' rows.
 void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
                cudaEvent_t shared_ready = nullptr) {
     namespace mmq = prefill::mmq;
@@ -341,8 +345,13 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
     const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
+    core::TierExperts* tier = L.tier_layer >= 0 ? m.tier_experts.get() : nullptr;
+    const bool hand_off = tier && !chunk && tier->off_card();
+    const unsigned long long* tab = !tier ? L.expert_blobs : chunk ? m.staging.tab(L.tier_layer) : tier->tab(L.tier_layer);
+    const int step = hand_off ? kernels::kBellRows : kMoeTile;
+    if (tier && chunk) m.staging.before(L.tier_layer, s);
+    for (int t0 = 0; t0 < T; t0 += step) {
+        const int n = std::min(step, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
@@ -354,7 +363,8 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
             fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
             fp4::Product p;
-            p.base = L.experts;
+            if (tier) p.blobs = tab;
+            else p.base = L.experts;
             p.stride = ex.blob;
             p.blk_off = ms.blk_off;
             p.blocks = fp4::max_blocks(pairs, E);
@@ -391,14 +401,17 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
+            if (hand_off) tier->ring(L.tier_layer, n, x, nullptr, ms.idx, s);
+            kernels::moe_plan(ms.idx, n, K, E, tab, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
+            if (hand_off) tier->merge(L.tier_layer, n, ms.idx, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         }
     }
+    if (tier && chunk) m.staging.after(L.tier_layer, s);
 }
 
 void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
@@ -660,10 +673,12 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         gemm(m, L.gate, b.g, T, s);
         if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
         gemm(m, L.up, b.u, T, s);
-        kernels::swiglu_scaled(b.g, b.u, L.gate.scale, L.up.scale, b.h, T, g.n_ff, g.n_ff, s);
+        // an F8 or NVFP4-planes product applies its tensor scale itself (post_scale is null for those), as the decode
+        // window's products do: applied again here it would square the scale and all but delete the shared expert
+        kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
         chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
         gemm(m, L.down, b.tmp, T, s);
-        if (L.down.scale) kernels::scale_values(b.tmp, L.down.scale, (int64_t) T * H, s);
+        if (const float* ds = post_scale(L.down)) kernels::scale_values(b.tmp, ds, (int64_t) T * H, s);
         moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
         return;
     }
@@ -907,7 +922,18 @@ bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, in
         const core::OnDevice on(m.split_dev);
         if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree)) return false;
     }
-    return launch_window(m, st, tokens, T, pos, pos3, err, tree);
+    // an expert tier: the last window's choices through its lookups and promotions before this one, this one's copies
+    // behind its layers once it is launched, and its choices logged for the next
+    if (m.tier_experts && !m.tier_experts->begin_window(st.stream, err)) {
+        err = m.o.arch + ": " + err;
+        return false;
+    }
+    if (!launch_window(m, st, tokens, T, pos, pos3, err, tree)) return false;
+    if (m.tier_experts) {
+        m.tier_experts->issue_copies();
+        m.tier_experts->end_window(T, st.stream);
+    }
+    return true;
 }
 
 namespace {
@@ -1267,6 +1293,26 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
                    const int32_t* pos3, std::string& err, bool paced) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
+    // an expert tier: the routed experts off the card staged on it for this chunk (the tier's queued copies land first),
+    // the staging freed once the chunk has run
+    struct Staged {
+        Model& m;
+        cudaStream_t s;
+        bool on = false;
+        ~Staged() {
+            if (!on) return;
+            cudaStreamSynchronize(s);
+            m.staging.end();
+        }
+    } staged{m, st.stream};
+    if (m.tier_experts) {
+        if (!m.tier_experts->prompt_begin(st.stream, err) || !m.staging.begin(*m.o.tier, m.stage_tabs, st.stream, err)) {
+            err = m.o.arch + ": " + err;
+            return false;
+        }
+        staged.on = true;
+        m.staging.prime();
+    }
     chunk_start(m, st, tokens, rows, T, pos3);
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
     if (!paced) {

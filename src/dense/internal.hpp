@@ -1,7 +1,9 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
+#include "basalt/core/expert_staging.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/tier_experts.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -209,6 +211,11 @@ public:
     cudaStream_t ffn_side = nullptr;
     cudaEvent_t ffn_fork = nullptr, ffn_join = nullptr;
     cudaEvent_t ws_done = nullptr;               // orders non-captured multi-stream accesses to shared ws
+    // with Options::tier (attach_tier): the decode windows' hand-off of the routed-expert pairs off the card, and the
+    // prompts' staging of those experts with its tables (device [tier layers][moe_experts])
+    std::unique_ptr<core::TierExperts> tier_experts;
+    core::ExpertStaging staging;
+    unsigned long long* stage_tabs = nullptr;
     // the GDN commits since the last window (each on its session's side stream, reading the window scratch's GDN rows): the
     // next window waits for them before it writes those rows again (rec_wait), the commits themselves run side by side
     std::vector<cudaEvent_t> commit_ev;

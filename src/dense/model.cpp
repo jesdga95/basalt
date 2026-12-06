@@ -319,6 +319,39 @@ bool decode_drafter(Model& m, std::string& err) {
 
 }  // namespace
 
+bool attach_tier(Model& m, std::string& err) {
+    if (!m.o.tier) return true;
+    const Geometry& g = m.g;
+    const int tier_layers = g.n_layers + (m.w.mtp.present ? 1 : 0);
+    core::TierExpertsShape shape;
+    shape.name = m.o.arch;
+    shape.n_layers = tier_layers;
+    shape.n_expert = g.moe_experts;
+    shape.k = g.moe_used;
+    shape.width = g.n_embd;
+    shape.staged = m.o.stage_experts > 0;
+    if (!m.o.tier->attach(err) || !(m.tier_experts = core::TierExperts::make(shape, *m.o.tier, m.o.tier_rows, err))) {
+        err = m.o.arch + ": " + err;
+        return false;
+    }
+    // a prompt chunk stages the body's layers (the drafter's experts never run in a chunk)
+    const uint64_t blob = kernels::moe::blob_bytes(g.n_embd, g.moe_ff);
+    void* tabs = nullptr;
+    if (cudaMalloc(&tabs, (size_t) g.n_layers * g.moe_experts * sizeof(unsigned long long)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = m.o.arch + ": out of device memory for the prompt's expert tables";
+        return false;
+    }
+    m.owned.push_back(tabs);
+    m.stage_tabs = (unsigned long long*) tabs;
+    if (!m.staging.init(g.n_layers, g.moe_experts, m.o.stage_slot, std::vector<uint64_t>((size_t) g.n_layers, blob),
+                        m.o.stage_experts, err)) {
+        err = m.o.arch + ": " + err;
+        return false;
+    }
+    return true;
+}
+
 bool attach_drafter(Model& m, std::string& err) {
     if (m.drafter_steps.empty()) return true;
     void* tmp = nullptr;
@@ -721,9 +754,8 @@ bool Model::ensure_chunk(std::string& err) {
 }
 
 namespace {
-// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
-bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
-    const Geometry& g = m.g;
+// the bytes moe_scratch reserves for R rows
+size_t moe_scratch_size(const Geometry& g, size_t R, bool grouped) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
     const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
@@ -731,8 +763,18 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
-    if (!arena.reserve(floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256))
-        return false;
+    return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
+}
+
+// A routed-expert layer's scratch for R rows at a time; `grouped`: also the grouped FP4 products' buffers (a prompt chunk's).
+bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool grouped) {
+    const Geometry& g = m.g;
+    const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
+    const size_t F = (size_t) g.moe_ff, P = R * K;
+    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
+    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
+    if (!arena.reserve(moe_scratch_size(g, R, grouped))) return false;
     ms.logits = arena.take<float>(R * (E + 1));
     ms.idx = arena.take<int32_t>(R * K);
     ms.wgt = arena.take<float>(R * K);
@@ -759,6 +801,10 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
 }
 }  // namespace
 
+uint64_t moe_bytes(const Geometry& g) {
+    return g.moe_experts > 0 ? moe_scratch_size(g, kMoeTile, true) + moe_scratch_size(g, kBatch, false) : 0;
+}
+
 namespace {
 // with the KV pool: one position's cells across the session's caches, and the device memory the pool may take now (what is
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
@@ -766,10 +812,20 @@ namespace {
 uint64_t pool_position_bytes(const Model& m) {
     return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
 }
+}  // namespace
+
+uint64_t pool_spare(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
+
+uint64_t prompt_bytes(const Geometry& g) { return chunk_bytes(g, kChunk); }
+
+namespace {
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    // an expert tier's prompt stages up to stage_experts of a layer's experts in two buffers (core::ExpertStaging): that
+    // room stays free too
+    const uint64_t staging = m.o.tier ? 2 * (uint64_t) m.o.stage_experts * m.o.stage_slot + 4096 : 0;
+    const uint64_t spare = reserve + pool_spare(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g)) + staging;
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -806,6 +862,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->g = g;
     m->w = w;
     m->o = o;
+    if (o.tier) {   // the tier's layers: the routed-expert layers in order, then the drafter's
+        for (size_t il = 0; il < m->w.layers.size(); ++il) m->w.layers[il].tier_layer = (int) il;
+        if (m->w.mtp.present) m->w.mtp.layer.tier_layer = g.n_layers;
+    }
     if (const std::string e = g.check(); !e.empty()) {
         err = o.arch + ": " + e;
         return nullptr;
