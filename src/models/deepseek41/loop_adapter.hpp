@@ -9,8 +9,9 @@
 // LoopCD-Hidden.  All activations are FP32.
 //
 // The FP32 math mirrors the exported reference (entry_apply, loop_cd, lora_delta, grouped_wo_a_lora_delta); the
-// device bundle is loaded from a `sushi-dsv41-loop-v1` export directory.  The loader (host, `loop_adapter.cpp`) is
-// free of CUDA so a CPU test can drive it; the CUDA kernels and the device upload live in `loop_adapter.cu`.
+// device bundle is loaded from a `sushi-dsv41-loop-v1` export directory (format & reference math attribution: see
+// THIRD_PARTY_LICENSES).  The loader (host, `loop_adapter.cpp`) is free of CUDA so a CPU test can drive it; the CUDA
+// kernels and the device upload live in `loop_adapter.cu`.
 #pragma once
 
 #include <cmath>
