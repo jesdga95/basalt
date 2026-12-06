@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
     check(a.ok, "one card with the block drafter serves" + a.err);
     const Run a0 = drive(bin, cli({"--gpu", "0", "--spec", "0"}), 24, prompt, "dflash2_split_one_plain.log");
     check(a0.ok, "one card with drafting off serves" + a0.err);
-    // cut 18: the taps read layers 20..24's block inputs, which a cut at most that low puts on the last stage
+    // cut 18: the taps read layers 20, 24, 28, 32 and 36's block inputs, which a cut at most that low puts on the last stage
     const Run b = drive(bin, cli({"--gpu", "0,1", "--gpu-mode", "split", "--drafter", "dflash2",
                                    "--diag-gpu-cut", "18"}), 24, prompt, "dflash2_split_two.log");
     check(b.ok, "the layer split with the block drafter on its last stage serves" + b.err);
@@ -219,7 +219,8 @@ int main(int argc, char** argv) {
               "the MTP drafter drafts (split accepted " + std::to_string(m.accepted) +
                   ", one card accepted " + std::to_string(m0.accepted) + ")");
     }
-    // a cut leaving a tap's reader on CUDA0 (layer 30 starts the second stage; the taps read layers 21..37): the refusal
+    // a cut leaving a tap's reader on CUDA0 (layer 30 starts the second stage; the readers are layers 20, 24, 28, 32 and
+    // 36, so 20, 24 and 28 stay there): the refusal
     const std::vector<int32_t> small(prompt.begin(), prompt.begin() + 64);
     const Run d = drive(bin, cli({"--gpu", "0,1", "--gpu-mode", "split", "--drafter", "dflash2",
                                    "--diag-gpu-cut", "30"}), 4, small, "dflash2_split_cut.log");

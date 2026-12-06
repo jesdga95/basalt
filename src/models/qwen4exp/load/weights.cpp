@@ -5,7 +5,6 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 

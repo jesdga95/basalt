@@ -43,6 +43,46 @@ float bf16_to_f32(uint16_t h) {
     return f;
 }
 
+// the window gemm's workspace every call shape of one lane needs: the plan's terms and the list `load` allocates from,
+// at `resident_blocks` for the plan (kPlanResidentBlocks) or a negative for this card's own residency (load)
+void workspace_shapes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int64_t resident_blocks,
+                      size_t& partial_floats, size_t& ticket_floats) {
+    const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, KV = (int64_t) c.n_kv * c.head_dim,
+                  groups = N / c.conv_group;
+    const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), Dflash2Drafter::kBatchSlots);
+    partial_floats = ticket_floats = 0;
+    auto need = [&](int64_t K, std::initializer_list<int64_t> rs, int T) {
+        for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4}) {
+            wg::Call cl;
+            cl.fmt = f;
+            cl.K = K;
+            cl.n = 0;
+            for (int64_t r : rs) cl.m[cl.n++].rows = r;
+            size_t p = 0, t = 0;
+            if (resident_blocks < 0) wg::workspace_need(cl, p, t);
+            else wg::workspace_need_at(cl, resident_blocks, p, t);
+            const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
+            partial_floats = std::max(partial_floats, p * gr);
+            ticket_floats = std::max(ticket_floats, t * gr);
+        }
+    };
+    need(N * (int64_t) c.targets.size(), {N}, Dflash2Drafter::kTapRows);
+    need(N, {KV, KV}, Dflash2Drafter::kTapRows);
+    need(N, {4LL * groups}, (int) rows);
+    need(N, {AQ, KV, KV}, (int) rows);
+    need(AQ, {N}, (int) rows);
+    need(N, {c.ff, c.ff}, (int) rows);
+    need(c.ff, {N}, (int) rows);
+    need(N, {c.rank}, (int) rows);
+}
+
+// both lanes (plan_bytes)
+uint64_t plan_workspace(const Dflash2Config& c, const ModelGeometry& g, int sessions) {
+    size_t p = 0, t = 0;
+    workspace_shapes(c, g, sessions, Dflash2Drafter::kPlanResidentBlocks, p, t);
+    return 2 * ((uint64_t) p * 4 + (uint64_t) t * 4);
+}
+
 }  // namespace
 
 bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& c,
@@ -99,7 +139,7 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
 
 Dflash2Drafter::~Dflash2Drafter() {
     const OnDevice on_device(device_);
-    for (void* p : allocs_) cudaFree(p);
+    for (const auto& a : allocs_) cudaFree(a.first);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
@@ -112,12 +152,13 @@ Dflash2Drafter::~Dflash2Drafter() {
 
 void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
     void* p = nullptr;
-    if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
+    const size_t n = std::max<size_t>(bytes, 16);
+    if (!ok || cudaMalloc(&p, n) != cudaSuccess) {
         ok = false;
         (void) cudaGetLastError();
         return nullptr;
     }
-    allocs_.push_back(p);
+    allocs_.emplace_back(p, n);
     return p;
 }
 
@@ -125,17 +166,31 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
                                     uint64_t head_bytes) {
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
-    const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
     // the draft scratch for a block per batch slot
     const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), kBatchSlots);
-    const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
+    const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, KV = (int64_t) c.n_kv * c.head_dim,
+                groups = N / c.conv_group;
+    // one lane's six buffers, as load fills them per lane and in this order; load fills two lanes
+    const uint64_t lane = (uint64_t) kTapRows * c.targets.size() * N * 4 +   // taps
+                          (uint64_t) kTapRows * c.targets.size() * N * 2 +   // act
+                          (uint64_t) kTapRows * N * 4 +                      // ctx
+                          (uint64_t) kTapRows * KV * 4 +                     // kb
+                          (uint64_t) kTapRows * KV * 4 +                     // vb
+                          (uint64_t) kTapRows * 3 * 4;                       // pos3
+    // the f32 copies of the norms and the convolution bases (load's f32(): elements * 4)
+    const uint64_t norms = ((uint64_t) 2 * N + (uint64_t) c.layers * (10 * N + 2 * c.head_dim)) * 4;
     const uint64_t per_row = (uint64_t) (4 * N + 4 * groups + 3 * AQ + 3 * (int64_t) c.ff + c.rank + kernels::kLogprobStride) * 4 + 2 * N;
     // the solo draft's mask-token rows and candidate_path's pair scores
     const uint64_t solo = (uint64_t) (c.block - 1) * N * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
-    const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
+    // the flat row buffers (pos3_, tok_, picks_, ids_, conf_) and hq_'s 4096-byte tail
+    const uint64_t small = ((uint64_t) rows * 3 + (uint64_t) (4 * rows + 64) + (uint64_t) (rows + 64) * 3) * 4 + 4096;
+    // load's attention cells are cap_ + 64, then the block's rows
+    const uint64_t att = kernels::gqa_decode_scratch_floats(cap + 64 + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
     const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
-    return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
+    // the window gemm's workspace (both lanes), priced at the planning residency
+    const uint64_t ws = plan_workspace(c, g, sessions);
+    return section_bytes + rings + 2 * lane + norms + topk + solo + (uint64_t) rows * per_row + small + att + ws + (64ull << 20);
 }
 
 int Dflash2Drafter::tap_slot(int64_t l) const {
@@ -336,30 +391,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return false;
     }
     cudaMemset(picks_, 0, (size_t) (RB + 64) * 4);
-    // the window gemm's workspace: every call shape, for the most rows a call takes
+    // the window gemm's workspace: the same shape list the plan prices, at this card's own residency
     size_t need_p = 0, need_t = 0;
-    auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
-        for (wg::Format f : {wg::Format::Bf16, wg::Format::Q8, wg::Format::Nvfp4}) {
-            wg::Call cl;
-            cl.fmt = f;
-            cl.K = K;
-            cl.n = 0;
-            for (int64_t r : rows) cl.m[cl.n++].rows = r;
-            size_t p = 0, t = 0;
-            wg::workspace_need(cl, p, t);
-            const size_t gr = (size_t) (T + wg::kRows - 1) / wg::kRows;
-            need_p = std::max(need_p, p * gr);
-            need_t = std::max(need_t, t * gr);
-        }
-    };
-    need(N * NT, {N}, R);
-    need(N, {KV, KV}, R);
-    need(N, {4LL * groups}, RB);
-    need(N, {AQ, KV, KV}, RB);
-    need(AQ, {N}, RB);
-    need(N, {c_.ff, c_.ff}, RB);
-    need(c_.ff, {N}, RB);
-    need(N, {c_.rank}, RB);
+    workspace_shapes(c_, g, sessions, -1, need_p, need_t);
     for (Lane& ln : lane_) {
         ln.ws.partial = (float*) dev(need_p * 4, ok);
         ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
@@ -372,6 +406,18 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     std::vector<int32_t> tk((size_t) RB, c_.mask_id);
     cudaMemcpy(tok_, tk.data(), (size_t) RB * 4, cudaMemcpyHostToDevice);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
+    // the tripwire: what load placed against the plan's non-workspace price plus the workspace this card needed (the
+    // plan prices the workspace at kPlanResidentBlocks; the head is not bound yet, so no top-k is placed)
+    const uint64_t measured_ws = 2 * ((uint64_t) need_p * 4 + (uint64_t) need_t * 4);
+    const uint64_t planned = plan_bytes(c_, g, sessions, section.bytes, 0) - plan_workspace(c_, g, sessions) + measured_ws;
+    uint64_t placed = 0;
+    for (const auto& a : allocs_) placed += a.second;
+    basalt::log::info("basalt dflash2", "planned %llu MiB, placed %llu MiB", (unsigned long long) (planned >> 20),
+                      (unsigned long long) (placed >> 20));
+    if (placed > planned)
+        basalt::log::warn("basalt dflash2", "placed %llu MiB over the %llu MiB plan", (unsigned long long) (placed >> 20),
+                          (unsigned long long) (planned >> 20));
+
     return true;
 }
 
@@ -391,19 +437,22 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     }
     if (native_embed() == nullptr) { err = "dflash2: the target's embedding is not the native table"; return false; }
     if (sel_rows_ != n_vocab) { err = "dflash2: the selector's vocabulary is not the target's"; return false; }
-    cudaPointerAttributes pa{};
-    if (cudaPointerGetAttributes(&pa, head->weights()) == cudaSuccess && pa.type == cudaMemoryTypeDevice &&
-        pa.device != device_) {
-        err = "dflash2: the head is on another device";
-        return false;
-    }
-    (void) cudaGetLastError();
     head_ = head;
     mask_x_set_ = false;   // the mask rows again from the embedding bound now
     n_vocab_ = n_vocab;
     bool ok = true;
     const int B = c_.block;
-    if (head->i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
+    const bool topk = head->i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop;
+    // the head on this device: the pointer the taken path reads (the int8 rows, or the weights the MMVQ reads)
+    const void* head_ptr = topk ? head->i8() : head->weights();
+    cudaPointerAttributes pa{};
+    if (head_ptr != nullptr && cudaPointerGetAttributes(&pa, head_ptr) == cudaSuccess && pa.type == cudaMemoryTypeDevice &&
+        pa.device != device_) {
+        err = "dflash2: the head is on another device";
+        return false;
+    }
+    (void) cudaGetLastError();
+    if (topk) {
         // the int8 rows' 16 best per column, no logits: over the draft vocabulary's rows and the context rows when the pack
         // lists one, else over every row
         int64_t scored = n_vocab;

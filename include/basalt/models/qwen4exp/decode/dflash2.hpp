@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -62,8 +63,11 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the head's 2-bit
-    /// copy for a Q8_0 head of `head_bytes`).
+    /// The device bytes `load` places for `sessions` ring sets, plus the head's top-k scratch: the section, the rings,
+    /// the two tap lanes' six buffers each, the f32 norms, the per-row block scratch, the small row buffers, the solo mask
+    /// rows and `candidate_path`'s pair scores, the attention scratch, the head's top-k scratch for a head of `head_bytes`,
+    /// the window workspace and a margin.  What `bind` places beyond the top-k (a GGUF head's logits and log-prob
+    /// scratch, the draft vocabulary's id map) is not priced here; the margin covers it.
     static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                uint64_t head_bytes);
     /// Reads the section's weights to the current device and allocates `sessions` ring sets; `vocab`: the draft vocabulary
@@ -104,6 +108,10 @@ public:
     /// takes rows [i * block, +block) of every projection, its own rings in the attention.  The drafts land in pinned
     /// memory, read by `take_batch` once `s` has run.
     static constexpr int kBatchSlots = 64;
+
+    /// The residency the window gemm's workspace is priced at: past the blocks any card holds, so the slice count has
+    /// saturated there; the 64 MiB margin plan_bytes adds covers the spread below it.
+    static constexpr int64_t kPlanResidentBlocks = 512;
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
     int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
@@ -135,7 +143,7 @@ private:
     Dflash2Config c_;
     int device_ = 0;   ///< the device load ran on
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
-    std::vector<void*> allocs_;
+    std::vector<std::pair<void*, size_t>> allocs_;   ///< every device pointer dev() placed, with its bytes
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;
