@@ -128,16 +128,16 @@ inline void load_fence() {
 #endif
 }
 
-/// A read prefetch of the line at `p` into every cache level (`near`) or into L2 and beyond.
-inline void prefetch(const void* p, bool near = true) {
+/// A read prefetch of the line at `p` into every cache level (`is_near`) or into L2 and beyond.
+inline void prefetch(const void* p, bool is_near = true) {
 #if defined(BASALT_ARCH_X86)
-    if (near) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
+    if (is_near) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
     else _mm_prefetch((const char*) p, _MM_HINT_T1);
 #elif defined(_MSC_VER)
-    if (near) __prefetch2(p, 0);   // PLDL1KEEP; the operation is a compile-time constant on MSVC
+    if (is_near) __prefetch2(p, 0);   // PLDL1KEEP; the operation is a compile-time constant on MSVC
     else __prefetch2(p, 2);        // PLDL2KEEP
 #else
-    if (near) __builtin_prefetch(p, 0, 3);
+    if (is_near) __builtin_prefetch(p, 0, 3);
     else __builtin_prefetch(p, 0, 2);
 #endif
 }
@@ -149,7 +149,7 @@ inline float f16_round(float x) {
     // fcvt to half and back, in the FPCR's rounding mode (nearest even, which nothing in the engine changes)
     return vgetq_lane_f32(vcvt_f32_f16(vcvt_f16_f32(vdupq_n_f32(x))), 0);
 #elif defined(_MSC_VER)
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
 #else
     return (float) (_Float16) x;
 #endif
