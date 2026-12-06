@@ -243,7 +243,33 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { basalt::log::error("basalt", "--eos-ids: %s", e.c_str()); return 2; }
             o.stop_eos = true;
         }
-        else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
+        else if (a == "--peer-reserve-mib") {
+            const std::string raw = next("--peer-reserve-mib");
+            std::vector<int> vals;
+            size_t pos = 0;
+            bool ok = !raw.empty();
+            while (ok && pos <= raw.size()) {
+                const size_t comma = raw.find(',', pos);
+                const size_t end = comma == std::string::npos ? raw.size() : comma;
+                if (end == pos) { ok = false; break; }
+                int64_t number = 0;
+                const auto r = std::from_chars(raw.data() + pos, raw.data() + end, number);
+                if (r.ec != std::errc{} || r.ptr != raw.data() + end || number < 0 || number > INT32_MAX) {
+                    ok = false;
+                    break;
+                }
+                vals.push_back((int) number);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (!ok || vals.empty()) {
+                basalt::log::error("basalt", "--peer-reserve-mib needs a nonnegative integer or comma-separated list (like 450,2600)");
+                return 2;
+            }
+            o.peer_reserve_mib = vals[0];
+            o.peer_reserves_mib.clear();
+            if (vals.size() > 1) o.peer_reserves_mib = std::move(vals);
+        }
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--resident-budget-gib") {
             const char* raw = next("--resident-budget-gib");

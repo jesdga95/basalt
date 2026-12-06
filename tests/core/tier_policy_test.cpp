@@ -521,7 +521,30 @@ int main() {
             split_by_bytes(std::vector<uint64_t>(2, rnd(9000000)), {card, card, card}, reserve, 384, h);
             CHECK(h == 0);
         }
-        // (f) optimal against brute force on seeded small cases
+        // (f) asymmetric peer reserves
+        {
+            const std::vector<uint64_t> lb(10, 100);
+            const std::vector<uint64_t> room = {1000, 1000};
+            int h_uniform = -1, h_per_peer = -1;
+            const PeerBlocks bu = split_by_bytes(lb, room, 500, 10, h_uniform);
+            const PeerBlocks bp = split_by_bytes(lb, room, std::vector<uint64_t>{100, 500}, 10, h_per_peer);
+            CHECK(h_uniform == 1 && bu.hi[0] >= 1);
+            // With 900 net on peer 0 and 500 net on peer 1, 7+3 layers at 1 home gives 700<=900 and 300<=500,
+            // and 6+4 layers at 1 home also fits; check higher homes: at h=1 (1000 total) fits, at h=2 needs 2000 > 1400.
+            // Use 6 layers of 100: uniform 500 reserve -> 500+500 = 1000 (h=1); per-peer {100, 500} -> 900+500 = 1400 (h=2: 4+2 layers!)
+            const std::vector<uint64_t> lb6(6, 100);
+            int hu6 = -1, hp6 = -1;
+            split_by_bytes(lb6, room, 500, 10, hu6);
+            const PeerBlocks bp6 = split_by_bytes(lb6, room, std::vector<uint64_t>{100, 500}, 10, hp6);
+            CHECK(hu6 == 1 && hp6 == 2 && bp6.lo[0] == 0 && bp6.hi[0] == 4 && bp6.lo[1] == 4 && bp6.hi[1] == 6);
+            int h_zero = -1, h_extra = -1;
+            split_by_bytes(lb6, room, std::vector<uint64_t>{0, 0}, 10, h_zero);
+            split_by_bytes(lb6, room, std::vector<uint64_t>{100, 500, 9999}, 10, h_extra);
+            CHECK(h_zero == 3 && h_extra == hp6);
+            (void) bp;
+            (void) h_per_peer;
+        }
+        // (g) optimal against brute force on seeded small cases
         {
             uint64_t seed = 12345;
             auto next = [&seed] { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };

@@ -450,6 +450,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.pool_affinity = o.pool_affinity;
         lreq.pool_affinity_given = o.pool_affinity_given;
         lreq.peer_reserve_mib = o.peer_reserve_mib;
+        lreq.peer_reserves_mib = o.peer_reserves_mib;
         lreq.prompt_skip = !o.no_prompt_skip;
         lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
         lreq.vram_reserve_given = o.vram_reserve_given;

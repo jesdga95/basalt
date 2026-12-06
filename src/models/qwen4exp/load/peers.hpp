@@ -34,6 +34,7 @@ public:
         std::vector<std::function<bool(std::string&)>>* after = nullptr;      ///< checks once the pass landed
         int64_t n_layers = 0, n_expert = 0, n_embd = 0, n_ff = 0;
         uint64_t reserve = 0;           ///< what every peer leaves free past its experts (--peer-reserve-mib, 128 MiB at least)
+        std::vector<uint64_t> reserves; ///< reserve bytes in peer order
         std::function<uint64_t(size_t card)> keep;   ///< what a card keeps free besides: its prompt buffers and splits
         bool stages = false;            ///< a long prompt's chunk is read in stages over the cards
         /// Room a peer has left after the experts the main card does not hold takes copies of the main card's
