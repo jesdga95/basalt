@@ -88,7 +88,11 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
         checks.erase(checks.begin() + (std::ptrdiff_t) *i);
 }
 
-/// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there.
+/// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there, and
+/// keeps the chain shortest first, as conv_cache.hpp has it: the evictors pin a chain's first checkpoint as its root.
+/// Appended, the slot's root would sit behind the turn ends its admission left in the chain, unpinned and with the
+/// stalest stamp of all (a turn that continues the conversation never mounts it): the first to leave once the chain
+/// passes --prompt-cache, and a new chat would read the whole system prompt again.
 template <class Checkpoint, class IdsEqual>
 void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint>& dst, IdsEqual ids_equal) {
     for (Checkpoint& c : src) {
@@ -99,6 +103,8 @@ void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint
         if (!have) dst.push_back(std::move(c));
     }
     src.clear();
+    std::stable_sort(dst.begin(), dst.end(),
+                     [](const Checkpoint& a, const Checkpoint& b) { return a.ids.size() < b.ids.size(); });
 }
 
 /// Moves checkpoints from `src` that are valid prefixes of (`live`, `live_imgs`) into `dst`, skipping duplicates,

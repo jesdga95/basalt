@@ -1,9 +1,13 @@
 // tests/program/prompt_parts_test.cpp - where a prompt read from token 0 places the chain's root (header-only, CPU).
 #include "program/serve/prompt_parts.hpp"
 
+#include "basalt/program/conv_cache.hpp"
+
+#include <cstdint>
 #include <cstdio>
 #include <vector>
 
+using basalt::program::conv_cache::eviction_victim;
 using basalt::program::serve::root_boundary;
 
 namespace {
@@ -161,6 +165,45 @@ int run_prompt_parts_test() {
         basalt::program::serve::merge_slot_checkpoints(src, dst, eq);
         check(src.empty() && dst.size() == 4 && dst[2].imgs == std::vector<int32_t>{7} && dst[3].ids.size() == 5,
               "merging idle slot 0 checkpoints back skips exact duplicates and preserves distinct checkpoints");
+    }
+    {
+        // slot 0's root back from its slot: first in the chain again, ahead of the turn ends its admission left there
+        std::vector<FakeCk> dst = {{{1, 2, 3}, {}}, {{1, 2, 3, 4}, {}}};
+        std::vector<FakeCk> src = {{{1, 2}, {}}, {{1, 2, 3, 4, 5}, {}}};
+        basalt::program::serve::merge_slot_checkpoints(src, dst, eq);
+        check(dst.size() == 4 && dst[0].ids.size() == 2 && dst[1].ids.size() == 3 && dst[2].ids.size() == 4 &&
+                  dst[3].ids.size() == 5,
+              "merging slot 0's checkpoints back keeps the chain shortest first: its root first");
+    }
+    {
+        // slot 0's turns as the serve loop runs them: each request merges the slot's checkpoints back into the solo
+        // chain and checkpoints its turn end there (past --prompt-cache the evictor drops one, pinning the chain's
+        // first), and its admission moves the slot's share out again.  No turn mounts the root, so its stamp is the
+        // stalest of all: it outlives the turns only where the evictor pins it.
+        struct StampedCk {
+            std::vector<int32_t> ids;
+            std::vector<int32_t> imgs;
+            uint64_t used;
+        };
+        std::vector<StampedCk> chain, slot;
+        uint64_t clock = 0;
+        const int64_t cap = 6;   // --prompt-cache's default
+        std::vector<int32_t> live(100, 1);   // the system prompt
+        chain.push_back({live, {}, ++clock});
+        bool root_kept = true;
+        for (int32_t t = 0; t < 12; ++t) {
+            basalt::program::serve::merge_slot_checkpoints(slot, chain, eq);
+            live.insert(live.end(), 10, 2 + t);   // the turn
+            chain.push_back({live, {}, ++clock});
+            while ((int64_t) chain.size() > cap) {
+                std::vector<uint64_t> stamps;
+                for (const StampedCk& c : chain) stamps.push_back(c.used);
+                chain.erase(chain.begin() + (std::ptrdiff_t) eviction_victim(stamps.data(), stamps.size(), cap));
+            }
+            basalt::program::serve::select_slot_checkpoints(chain, live, eq, slot);
+            root_kept = root_kept && !slot.empty() && slot.front().ids.size() == 100;
+        }
+        check(root_kept, "slot 0's root outlives any number of turns: merged back first, it stays pinned");
     }
     {
         // Slot 0 parked after batch admission: middle checkpoint left behind in solo chain travels into the parked
