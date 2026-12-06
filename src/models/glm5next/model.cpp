@@ -6,6 +6,8 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/glm5next/model.hpp"
+#include "models/glm5next/control_vectors.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "models/glm5next/cache.hpp"
 #include "models/glm5next/prefill_plan.hpp"      // window_bytes/kMaxChunk: what a prompt's window costs beside the homes
 #include "models/glm5next/forward.hpp"             // forward_footprint_bytes, what the pass keeps off its window
@@ -284,6 +286,7 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (req.paths.empty()) return {model::Status::Error, "glm5next: no model path"};
     std::string err;
     if (!load(req.paths.front(), reads, err)) return {model::Status::Error, "glm5next: " + err};
+    if (!load_control_vectors(req, pack_.geo, err)) return {model::Status::Error, "glm5next: " + err};
 
     // Size the three caches and one session from the pack geometry; the session owns its caches, stream and logits.
     const Geometry& g = geo();

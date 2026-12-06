@@ -13,6 +13,8 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/control_vectors.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>
 
@@ -381,6 +383,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
+    if (!load_control_vectors(req, pack_.geo, err)) return {model::Status::Error, "hy4flash: " + err};
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;
     tier_lo_ = {g.n_dense, g.n_dense};

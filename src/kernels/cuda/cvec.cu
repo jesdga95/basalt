@@ -1,6 +1,6 @@
-// src/models/qwen4exp/kernels/cvec.cu - see include/basalt/models/qwen4exp/kernels/cvec.hpp.
+// src/kernels/cuda/cvec.cu - see include/basalt/kernels/cvec.hpp.
 #include "basalt/core/device_copy.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>
 
@@ -10,7 +10,7 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int THREADS = 256;
-constexpr int MAXK = 16;   // n_embd up to 4096, held in registers between the dot and the update
+constexpr int MAXK = 20;   // n_embd up to 5120, held in registers between the dot and the update
 
 Cvec g_cvec;                 // the description; its device pointers are the uploading device's
 bool g_on_host = false;

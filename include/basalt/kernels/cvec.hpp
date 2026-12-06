@@ -1,6 +1,6 @@
-// include/basalt/models/qwen4exp/kernels/cvec.hpp - a control vector on the residual stream: the engine's side of llama.cpp's
+// include/basalt/kernels/cvec.hpp - a control vector on the residual stream: the engine's side of llama.cpp's
 // `llama_adapter_cvec` with the `--cvec-mode` / `--cvec-dir` extension of the `experimental-speed-projection`
-// package (its `02-cvec-projection-mode.patch`, and `01-qwen4exp-cvec-hooks.patch` for WHERE it applies).
+// package (its `02-cvec-projection-mode.patch`, and the upstream hooks patch for WHERE it applies).
 //
 // After layer l's FFN write - llama.cpp's `build_cvec(res_hc, il)` right after the layer's second
 // `build_hc_combine` - every one of the hc residual streams h of every token becomes

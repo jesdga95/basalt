@@ -251,7 +251,7 @@ add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/model
   src/models/hy4flash/kernels/indexer.cu)
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy4flash_kernels PUBLIC ${_gpu_runtime_target})
-add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
+add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/control_vectors.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
   src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
   src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -439,7 +439,7 @@ endif()
 endif()
 
 if(BASALT_MODEL_DEEPSEEK41)
-add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
+add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/control_vectors.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
   src/models/deepseek41/model.cpp src/models/deepseek41/session.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
@@ -496,7 +496,7 @@ endif()
 if(BASALT_MODEL_GLM5NEXT)
 # GLM-5.3-Flash (glm5next): the model directory, ported bottom-up. The registry answers the architecture: the adapter
 # validates and describes the file and loads it into a GlmModel; the experts are resident, so the model runs on one card.
-add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm5next/pack.cpp
+add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm5next/control_vectors.cpp src/models/glm5next/pack.cpp
                                   src/models/glm5next/model.cpp src/models/glm5next/cache.cpp
                                   src/models/glm5next/cache_buf.cpp
                                   src/models/glm5next/session.cpp
@@ -851,7 +851,8 @@ endif()
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
 # reference is the whole point - a kernel checked against another copy of itself proves nothing.
-add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
+add_library(kernels STATIC src/kernels/cuda/cvec.cu
+                        src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/expert_plan.cu
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
@@ -1902,9 +1903,9 @@ if(BASALT_BUILD_BENCH)
   target_link_libraries(q4_attn_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME q4_attn_bench COMMAND q4_attn_bench)
 endif()
-add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
+add_executable(cvec_parity tests/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(cvec_parity PRIVATE kernels core model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
 
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
