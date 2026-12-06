@@ -40,6 +40,12 @@ int main() {
           "the top-up is in the serve's checkpoint size, the load's smaller blocks counted in it");
     check(checkpoint_topup(1ull << 40, sb, 4096 * MiB, 1, 4) == 0, "a load that holds them all: no top-up");
     check(checkpoint_topup(0, sb, 100 * MiB, 1, 4) == 0, "a limit under two checkpoints: no pool, no top-up");
+    // a layer split: the load holds every stage's part, the serve's checkpoint is the first card's running state alone
+    const CheckpointBlocks split_solo = checkpoint_blocks(60 * MiB, {30 * MiB, 30 * MiB}, 100 * MiB, 1, 0);
+    const uint64_t first = 30 * MiB + 4108;
+    check(checkpoint_topup(split_solo.pinned, first, 100 * MiB, 1, 4) > 0 &&
+              checkpoint_topup(split_solo.pinned, 60 * MiB + 4108, 100 * MiB, 1, 4) == 0,
+          "a split under a binding limit: the first card's checkpoints fit a pool the stages' sum would not");
 
     // the experts: 3000 MiB of them, a profile of 1 MiB blobs that covers them all, 2000 MiB of cache room
     PinFacts base;

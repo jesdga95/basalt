@@ -156,7 +156,8 @@ int cache_size(Context& context) {
         }
         // the deferred checkpoint copy's spare device buffer (one running state, its head included) is allocated after the
         // cache, so it comes out of the reserve
-        if (o.serve && o.prompt_cache > 0 && !multi_gpu) {
+        // (the first card's running state, on a layer split too)
+        if (o.serve && o.prompt_cache > 0) {
             late_b += (int64_t) (basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes);
         }
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
@@ -211,11 +212,14 @@ int cache_size(Context& context) {
                 std::vector<uint64_t> parts;
                 checkpoint_parts(g, ss, stages, bytes, parts);
                 // the load reserves the solo chain's blocks before the RAM copy plans; the serve start tops the pool up to the
-                // slots' count after it, in running states of its own size, and those blocks are mapped too
+                // slots' count after it, in running states of its own size (the first card's session with its head, on a
+                // layer split too), and those blocks are mapped too
                 const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
                 pf.checkpoints = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0).pinned;
-                pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, bytes + basalt::core::kRunningHeadBytes, limit,
-                                                       o.prompt_cache, o.batch);
+                pf.checkpoint_topup = checkpoint_topup(pf.checkpoints,
+                                                       basalt::core::conversation_checkpoint_bytes(ss, g) +
+                                                           basalt::core::kRunningHeadBytes,
+                                                       limit, o.prompt_cache, o.batch);
             }
             const uint64_t pinned = pinned_after_cache(pf).total();
             if (pinned > 0) {
