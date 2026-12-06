@@ -309,8 +309,26 @@ A layer's projections of one input share one q8_1 quantization, and every reader
 quantizes its own input into the same block; a product in between would hand the next reader another activation's
 blocks.
 
+## `--kv int8`: the latent rows at a quarter of the bytes
+
+`--kv int8` stores the sparse (MLA) layers' latent rows - the drafter's too - as one int8 code per value with a
+power-of-two scale byte per 32 values: 528 bytes a row against fp32's 2048, so a 512-wide row costs 6,336 B a token
+across the model's 11 sparse layers plus the drafter's one, where fp32 costs 24,576. The KDA recurrent state, its conv
+window and the indexer's pooled keys stay fp32: the state is a running sum that would carry a code error forward
+through every later token, and the keys are 5% of the cache. At the 131072-token context the caches go from 3.31 GiB
+to 1.10 GiB; at 262144, from 6.49 GiB to 2.16 GiB. What the saved memory is worth is the expert tier's: every GiB the
+caches give back is a GiB of experts that stay on the card.
+
+`--kv` (default `fp32`) | rows | per token (11 sparse layers + drafter + pooled keys)
+---|---|---
+`fp32` | 2048 B | 25,984 B
+`int8` | 528 B | 7,744 B
+
+A parked or disk-cached conversation carries its row format with it (`format` 2 for fp32, 3 for int8), so a
+conversation parked under one mode is refused by the other rather than read back wrong.
+
 ## Not measured
 
-`gpu-mode split`; idle sleep and wake; `--kv` alternatives; pictures; prompt skip. `--logprobs` with
+`gpu-mode split`; idle sleep and wake; pictures; prompt skip. `--logprobs` with
 `K` is refused: the session reads a window's rows for the perplexity gate (`copy_logits`) but does not
 implement `row_logprobs`, so a request asking for `K` gets "this model keeps no logits".

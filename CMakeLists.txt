@@ -507,6 +507,7 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/kernels/kpool.cu src/models/glm5next/kernels/idx_score.cu
                                   src/models/glm5next/kernels/idx_select.cu src/models/glm5next/kernels/mla_sparse.cu
                                   src/models/glm5next/kernels/cell_expand.cu
+                                  src/models/glm5next/kernels/latent_store.cu
                                   src/models/glm5next/kernels/head_transpose.cu
                                   src/models/glm5next/kernels/expert_sum.cu)
 target_include_directories(model_glm5next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})

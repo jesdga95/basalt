@@ -284,6 +284,9 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (req.paths.empty()) return {model::Status::Error, "glm5next: no model path"};
     std::string err;
     if (!load(req.paths.front(), reads, err)) return {model::Status::Error, "glm5next: " + err};
+    // `--kv int8` narrows the latent rows (the model's and the drafter's); the KDA state, its conv window and the
+    // indexer's pooled keys stay fp32. Set here, before the caches are sized, which is what reads it.
+    pack_.geo.kv_q8 = req.kv == "int8" ? 1 : 0;
 
     // Size the three caches and one session from the pack geometry; the session owns its caches, stream and logits.
     const Geometry& g = geo();
@@ -297,6 +300,9 @@ model::Result GlmModel::plan(const model::LoadRequest& req, core::LoadPlan& read
     req_ = req;
     req_.sessions = 1;
     cache_bytes_ = cache_bytes(dims, (uint64_t) context, 1);
+    basalt::log::info("basalt glm5next", "kv cache: %s latent rows, %llu B a row, %.2f GiB of caches at %lld tokens",
+                      dims.kv_q8 ? "int8" : "fp32", (unsigned long long) dims.latent_row_bytes(),
+                      (double) cache_bytes_ / 1073741824.0, (long long) context);
     footprint_ = forward_footprint_bytes(g, pack_, wide_windows_asked());
     if (!ensure_tier(reads, err)) return {model::Status::Error, "glm5next: " + err};
     // A drafter that cannot open its tier is a loss of speed, not of correctness: every draft the engine would verify

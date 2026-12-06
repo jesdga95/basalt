@@ -29,6 +29,7 @@ CacheDims cache_dims(const Geometry& g) {
         d.draft_latent_elems = (uint64_t) g.nextn * g.kv_lora;
     }
     d.kpool = g.kpool;
+    d.kv_q8 = g.kv_q8;
     d.idx_pooled_elems = (uint64_t) d.n_idx * g.idx_dim;
     // the pool being filled is the only one with un-pooled members, and it holds at most kpool-1 of them
     d.idx_pending_elems = (uint64_t) d.n_idx * g.idx_dim * kIndexerPendingRows * (g.kpool > 1 ? g.kpool - 1 : 0);
@@ -37,10 +38,11 @@ CacheDims cache_dims(const Geometry& g) {
 
 uint64_t cache_bytes(const CacheDims& d, uint64_t context, int n_seq) {
     if (n_seq <= 0) return 0;
-    const uint64_t per_seq = d.kda_state_elems + d.kda_conv_elems + d.idx_pending_elems +
-                             context * (d.mla_latent_elems + d.draft_latent_elems) +
-                             d.n_pools(context) * d.idx_pooled_elems;
-    return (uint64_t) n_seq * per_seq * sizeof(float);
+    // The latent rows are counted in bytes, because `--kv int8` narrows them; every other block stays fp32.
+    const uint64_t lat_bytes = context * (uint64_t) d.latent_row_bytes() * (uint64_t) (d.n_mla + d.n_mla_draft);
+    const uint64_t fp32_elems = d.kda_state_elems + d.kda_conv_elems + d.idx_pending_elems +
+                                d.n_pools(context) * d.idx_pooled_elems;
+    return (uint64_t) n_seq * (fp32_elems * sizeof(float) + lat_bytes);
 }
 
 }  // namespace basalt::models::glm5next
