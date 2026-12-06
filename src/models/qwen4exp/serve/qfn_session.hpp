@@ -54,6 +54,8 @@ public:
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
+    int64_t slot_cells() const override;
+    bool side_slot() const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }

@@ -3,6 +3,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/slot_contexts.hpp"
 #include "qfn_session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -361,6 +362,14 @@ Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
     std::string err;
     if (!e_.slot_running_restored(b_, pos, head, err)) return {Status::Error, err};
     return {};
+}
+
+int64_t QfnSession::slot_cells() const {
+    return b_ >= 0 && (size_t) b_ < e_.slot_cap.size() && e_.slot_cap[(size_t) b_] < e_.o.max_context ? e_.slot_cap[(size_t) b_] : 0;
+}
+
+bool QfnSession::side_slot() const {
+    return basalt::program::slot_contexts::side_index(e_.o.batch, e_.o.side_context) == b_;
 }
 
 size_t QfnSession::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
