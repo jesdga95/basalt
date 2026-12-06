@@ -20,6 +20,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+class ExpertTier;   // basalt/core/expert_tier.hpp: held by pointer here, so the header stays free of it
+}  // namespace basalt::core
+
 namespace basalt::dense {
 
 // rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so many sessions'
@@ -58,6 +62,7 @@ struct Layer {
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
+    int tier_layer = -1;   ///< the layer's place in the expert tier (Options::tier: its experts' tables and staging), -1: none
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -149,6 +154,14 @@ struct Options {
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
+    /// The routed experts where an expert tier keeps them (the adapter's, opened in the start's plan): the card holds some
+    /// of each layer's, the others are in RAM.  A decode window hands the pairs off the card to the CPU pool
+    /// (core/tier_experts.hpp) and a prompt chunk stages them on the card (core/expert_staging.hpp).  Null: every expert in
+    /// the layers' own blobs.
+    core::ExpertTier* tier = nullptr;
+    float* tier_rows = nullptr;         ///< mapped [kernels::kBellPairs][n_embd]: the CPU pool's rows of a window's pairs
+    int stage_experts = 0;              ///< the most experts a layer may have off the card in a prompt's staging
+    uint64_t stage_slot = 0;            ///< a staging place's bytes
 };
 
 class Model;
@@ -165,6 +178,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
 /// Once the weights have landed (make_model takes them still to be read): the forms decode windows read made from them
 /// (the block drafter's planes and copies).
 bool attach_drafter(Model& m, std::string& err);
+/// With Options::tier, once the start's reads have run: the tier's placement into the decode windows' tables and the
+/// prompts' staging.
+bool attach_tier(Model& m, std::string& err);
 std::unique_ptr<model::ModelSession> make_session(Model& m, std::string& err);
 /// With the KV pool, once every session is made: the prompt workspaces placed, then the pool sized from the device memory
 /// left past `reserve` bytes and the spare the batch windows' graphs take; it holds one session of the whole context or
@@ -210,6 +226,13 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes (with streaming, the VRAM copy a prompt chunk reads one layer's far cells from).
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv = 0, int64_t kv_resident = 0);
+/// The routed experts' scratch a model allocates (a prompt chunk's and the decode windows'), beside its weights.
+uint64_t moe_bytes(const Geometry& g);
+/// The device memory the KV pool leaves free beside its reserve, for what the engine allocates after it (the batch
+/// windows' graphs, the image encoder's per-request buffers).
+uint64_t pool_spare(const Options& o);
+/// The prompt workspaces of a full chunk (ensure_chunk's, before the KV pool takes what is left).
+uint64_t prompt_bytes(const Geometry& g);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)

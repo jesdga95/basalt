@@ -328,7 +328,7 @@ void TierExperts::issue_copies() {
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
-    p.log_rows = rows;
+    p.log_rows = std::min(rows, kBellRows);   // a wider window rang in tiles of kBellRows rows: its last tile's are logged
     if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.n_layers * kBellPairs * sizeof(int32_t),
                                                cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)

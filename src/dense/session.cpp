@@ -835,6 +835,10 @@ protected:
                   std::to_string(kernels::kWindowSegsMax) + ")";
             return false;
         }
+        if (m_.tier_experts && !m_.tier_experts->begin_window(v.stream, err)) {   // as forward_window's
+            err = m_.o.arch + ": " + err;
+            return false;
+        }
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
             if (se.drafter_)
@@ -859,6 +863,10 @@ protected:
     }
 
     void batch_take(const model::BatchView& v, int i) override {
+        if (m_.tier_experts && i == 0) {   // once a window, after its launch (as forward_window's)
+            m_.tier_experts->issue_copies();
+            m_.tier_experts->end_window(v.w.rows, v.stream);
+        }
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const WindowScratch& b = m_.ws;
@@ -958,7 +966,8 @@ protected:
     }
 
 public:
-    int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
+    // an expert tier's prompt stages its experts on the card and borrows the tier's room, so it reads alone, between windows
+    int prefill_window_rows() const override { return m_.split || m_.prompt_split || m_.o.tier ? 0 : kChunk; }
 
     Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens == 0) return {};
