@@ -525,17 +525,29 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     // a batch window's row t: its inputs and outputs at row t, its cells those of its segment's session from the segment's
     // first position (the same arithmetic as the segment's own launch)
     int64_t seg_t = t;
+    int64_t seg_cell0 = cell0;
     if constexpr (!std::is_same_v<Segs, NoPrepSegs>) {
-        const AttnBatchMeta& m = *segs.meta;
         int sk = 0;
-        while (sk + 1 < m.n && t >= m.row0[sk + 1]) ++sk;
-        seg_t = t - m.row0[sk];
-        const AttnSegKv& kv = segs.kv[(size_t) sk * (size_t) segs.kv_stride];
-        k_cache = (__half*) kv.kc;
-        v_cache = (__half*) kv.vc;
-        cell0_dev = m.pos0 + sk;
-        q8 = kv.q8;
-        far_kv = kv.far_kv;
+        if constexpr (std::is_same_v<Segs, DevPrepSegs>) {
+            const AttnBatchMeta& m = *segs.meta;
+            while (sk + 1 < m.n && t >= m.row0[sk + 1]) ++sk;
+            seg_t = t - m.row0[sk];
+            const AttnSegKv& kv = segs.kv[(size_t) sk * (size_t) segs.kv_stride];
+            k_cache = (__half*) kv.kc;
+            v_cache = (__half*) kv.vc;
+            cell0_dev = m.pos0 + sk;
+            q8 = kv.q8;
+            far_kv = kv.far_kv;
+        } else {
+            while (sk + 1 < segs.n && t >= segs.row0[sk + 1]) ++sk;
+            seg_t = t - segs.row0[sk];
+            k_cache = (__half*) segs.kc[sk];
+            v_cache = (__half*) segs.vc[sk];
+            cell0_dev = segs.cell0[sk];
+            seg_cell0 = segs.cell_host[sk];
+            q8 = segs.q8[sk];
+            far_kv = segs.far_kv[sk];
+        }
     }
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
@@ -568,7 +580,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         stf(q_out + (t * n_head + head) * HDW + d, y);
         return;
     }
-    const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : cell0;
+    const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : seg_cell0;
     int64_t cell = cap > 0 ? (c0 + seg_t) % cap : c0 + seg_t;
     const bool fa = cell >= far_kv.at;   // a split cache's far cell: its row in the far buffers
     if (fa) cell -= far_kv.at;
@@ -740,10 +752,16 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int n, int32_t* __restrict__ ids,
                                       float* __restrict__ conf, CandidateDraw draw,
-                                      const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
+                                      const float* __restrict__ u_scale, const float* __restrict__ c_scale,
+                                      int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot) {
     __shared__ float score[64];
     __shared__ int32_t prev_s;
     const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
+    lp_rows += (size_t) blockIdx.x * lp_slot;   // a launch of several slots: this block's
+    h += (size_t) blockIdx.x * h_slot;
+    anchor += (size_t) blockIdx.x * anchor_slot;
+    ids += (size_t) blockIdx.x * out_slot;
+    conf += (size_t) blockIdx.x * out_slot;
     if (r == 0) prev_s = *anchor;
     __syncthreads();
     for (int p = 0; p < n; ++p) {
@@ -1083,6 +1101,28 @@ void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* 
     check("attn_qk_prepare_segs_dev");
 }
 
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs& segs, void* stream, int hd, bool gated, int64_t cap) {
+    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 ||
+        (hd != 128 && hd != 256)) {
+        basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
+        std::exit(1);
+    }
+    const dim3 grid((unsigned) segs.row0[segs.n], (unsigned) (n_head + n_kv));
+    const RopeSpec r = rope_tables(rope);
+    const int qs = gated ? 2 * hd : hd;
+    if (hd == 256)
+        launch_pdl(attn_qk_prepare_kernel<256, float, float, PrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
+                   (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    else
+        launch_pdl(attn_qk_prepare_kernel<128, float, float, PrepSegs>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs, cap,
+                   (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    check("attn_qk_prepare_segs");
+}
+
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
                           int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
@@ -1125,12 +1165,26 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
         candidate_walk_kernel<<<1, 32, 0, st>>>(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw, u_scale, c_scale);
     } else {
         candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
-                                                  u_scale, c_scale);
+                                                  u_scale, c_scale, 0, 0, 0, 0);
     }
     check("candidate_path");
 }
 
 size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * top; }
+
+void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
+                          const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
+                          int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream) {
+    if (n <= 0 || nslots <= 0) return;
+    if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
+        basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
+        std::exit(1);
+    }
+    candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
+        lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, nullptr, lp_slot, h_slot,
+        anchor_slot, out_slot);
+    check("candidate_path_slots");
+}
 
 __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,

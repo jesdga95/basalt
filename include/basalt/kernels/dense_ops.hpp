@@ -79,6 +79,21 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
                               float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream);
+/// attn_qk_prepare for a batch window's segments in one launch (gated, hd 256): rows row0[k] .. row0[k + 1] are segment k's,
+/// written to its caches (kc/vc or q8, far) from cell *cell0[k] on; the same bits as one call a segment.
+struct PrepSegs {
+    int n = 0;
+    int row0[kWindowSegsMax + 1] = {};
+    uint16_t* kc[kWindowSegsMax] = {};
+    uint16_t* vc[kWindowSegsMax] = {};
+    const int32_t* cell0[kWindowSegsMax] = {};
+    int64_t cell_host[kWindowSegsMax] = {};   ///< a segment's first cell when it has no cell0 pointer
+    KvInt8 q8[kWindowSegsMax] = {};
+    KvFar far_kv[kWindowSegsMax] = {};
+};
+void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
+                          float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
+                          const PrepSegs& segs, void* stream, int hd = 256, bool gated = true, int64_t cap = 0);
 /// The prompt chunk's form: BF16 q_full (gated, hd 256), k and v; BF16 q_out; the cache at cells cell0 + t.
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
@@ -126,6 +141,12 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
 size_t candidate_path_pair_floats(int n, int top);
+/// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
+/// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call (the
+/// default `draw`: no sampling, no q outputs).
+void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
+                          const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
+                          int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream);
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {

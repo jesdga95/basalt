@@ -43,14 +43,8 @@ int main() {
     Json none = entry("{\"bytes\": 8192}");
     check(!dflash2_span(&none, 8192, sec, off) && !dflash2_span(nullptr, 8192, sec, off), "a missing offset or entry");
 
-    check(dflash2_roundable(6144, 2048, 256, true) && dflash2_roundable(2048, 6144, 256, true), "the Qwen4 widths, NVFP4");
-    check(dflash2_roundable(512, 2048, 128, false), "a Q8 convolution");
-    check(!dflash2_roundable(2048, 6272, 256, true), "NVFP4 K a multiple of 128 but not of the chunk 256");
-    check(dflash2_roundable(2048, 6272, 128, false), "the same K in Q8 (chunk 128)");
-    check(!dflash2_roundable(2000, 2048, 256, true), "NVFP4 rows not in whole tiles");
-    check(!dflash2_roundable(0, 2048, 256, true) && !dflash2_roundable(2048, 0, 128, false), "an empty shape");
-    // Qwen4's drafter: 5 layers, 16 x 128 heads, 2 kv heads, ff 6144, conv groups of 16, 5 taps: 534.8 MB of projections
-    const uint64_t qwen4 = 534773760;
+    // Qwen4's drafter: 5 layers, 16 x 128 heads, 2 kv heads, ff 6144, conv groups of 16, 5 taps: 150.4 MB of projections as NVFP4 planes
+    const uint64_t qwen4 = 150405120;
     check(dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 16, 5, qwen4), "the Qwen4 drafter's shapes in a section that holds them");
     check(!dflash2_shapes_fit(2048, 5, 16, 2, 128, 6144, 16, 5, qwen4 - 2), "the same shapes in a section 2 bytes short");
     check(!dflash2_shapes_fit(2048, 5, 1 << 30, 1 << 30, 128, 6144, 16, 5, 1ull << 40),

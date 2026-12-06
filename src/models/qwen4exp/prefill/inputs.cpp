@@ -9,12 +9,26 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
+#include <chrono>
 #include <future>
 
 namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::inputs() {
+    // ---- the QSA step records of every position in the chunk, first on the stream: this copy comes from pageable memory,
+    // so it reaches the copy engine only when the stream does, and the expert stream's copies (started right after the
+    // inputs) would be ahead of it there - the layer would wait for a whole layer of experts before its first kernel
+    // ---- the QSA step records of every position in the chunk
+    for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
+    cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
+                    cudaMemcpyHostToDevice, m.cs);
+    // a chunk whose PLE gather is done (read ahead during the previous chunk) lands its rows here too, ahead of the expert
+    // stream's copies: queued after them on the one H2D engine, the rows' upload would wait for all the experts they
+    // started (the first chunk's gather is still running: its rows land before layer 1)
+    if (ple_on && ple_pending && ple_next.valid() && ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+        !ple_land(true))
+        return false;
     // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
     // previous stage handed on
     if (owner.hand_in_ != nullptr) {
@@ -68,7 +82,8 @@ bool Prefill::Run::Chunk::inputs() {
             return false;
         }
     }
-    if (first_stage) gr_broadcast(m.emb, m.R, T, m.cs);
+    if (first_stage) gr_broadcast(m.emb, m.Rb, T, m.cs);
+    else r_narrow(m.Rb, T * D, m.cs);   // the rows handed on, or left by the run before (FP32): BF16 inside the chunk
     // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
     // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
     // layer 1 on, and gathering them here first would leave the GPU idle for the whole read
@@ -77,10 +92,6 @@ bool Prefill::Run::Chunk::inputs() {
             return run.ple_gather(c0, b, run.ple_next_err);
         });
     for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
-    // ---- the QSA step records of every position in the chunk
-    for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
-    cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
-                    cudaMemcpyHostToDevice, m.cs);
     for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
     return true;
 }
