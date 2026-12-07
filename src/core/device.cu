@@ -119,8 +119,9 @@ DeviceRates device_rates(int ordinal) {
         // NVML_SUCCESS: a plan built on that 0.25 GB/s "link" is worse off than on nothing, which is what a card
         // NVML cannot open leaves as unknown.
         int integrated = 0;
-        const bool on_link = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) != cudaSuccess ||
-                             integrated == 0;
+        const bool asked = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) == cudaSuccess;
+        if (!asked) cudaGetLastError();   // a probe that failed leaves its code for whatever reads the last error next
+        const bool on_link = !asked || integrated == 0;
         if (on_link && gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6)
             r.link_bytes = kLaneBytes[g] * w;
         if (clk && clk(h, 1 /* NVML_CLOCK_SM */, &mhz) == 0) r.sm_hz = (double) sms * mhz * 1e6;
