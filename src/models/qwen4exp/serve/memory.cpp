@@ -107,6 +107,12 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
             "after loading; the smallest safe value is " + std::to_string(vram_floor_mib());
         return false;
     }
+    // a layer split: each card's cache and its rows of the residency table are its own, and this command walks CUDA0's
+    // cache over the whole table
+    if (!stages.empty()) {
+        e = for_sleep ? "SLEEP and WAKE: not with a layer split (--gpu-mode split)" : "VRAM: not with a layer split (--gpu-mode split)";
+        return false;
+    }
     if ((!o.vram_elastic && !for_sleep) || !xcache.segmented()) {
         e = for_sleep ? "SLEEP needs a segmented expert cache (an elastic KV cache or --vram-elastic)"
                       : "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
