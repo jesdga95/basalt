@@ -274,6 +274,12 @@ rows.
   call, where it sits among them, or which conversations the others belong to. Products take a fixed reduction order per row
   whatever the column count; experts compute per (row, expert) entry; attention splits a row's keys by its own key count,
   never by the launch's bound; convolutions read only their own segment.
+- **Scope:** batch identity holds when every routed expert of a token is computed on one side: all on the GPU (Qwen4-35B-A3B
+  resident, any fully resident pack) or all on the CPU. A routed expert's bits depend on the kernel that computes it, and the
+  GPU's and the CPU's differ in activation rounding and summation order. With experts split between VRAM and RAM (an expert
+  cache, the CPU pool, the PCIe share of a wide window) a token's bits can depend on where its experts ran, which follows the
+  cache's contents and history: outputs can then differ in the last bits between two runs and between a request alone and
+  the same request batched. The kernels' row invariance above still holds on each side.
 - **A request alone in its slot** runs the solo path: one busy slot is a group of one, which runs `decode_window`, the same
   code as one slot. Its tokens are bitwise those of one slot.
 - **Concurrent requests** each give the tokens they give alone, greedy: their rows' logits are bitwise the same, and verify

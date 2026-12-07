@@ -20,6 +20,11 @@ waits for a running one to end, and a running slot that cannot grow is preempted
 `--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
 fixed at start: no slot waits for room or parks, at N times the KV.
 
+A request's tokens are the same alone and batched (greedy) when every routed expert is computed on one side: all on the GPU
+(Qwen4-35B-A3B resident) or all on the CPU. With experts split between VRAM and RAM (an expert cache, the CPU pool, the PCIe
+share) a token's bits can depend on where its experts ran, which depends on the cache's history, so outputs can differ in the
+last bits between runs and between alone and batched ([batching](architecture/batching.md#lossless-identity)).
+
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.
 
