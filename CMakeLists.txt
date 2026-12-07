@@ -2495,7 +2495,8 @@ endif()
 
 add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
             src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
-            src/kernels/cpu/q2_avx2_vnni.cpp)
+            src/kernels/cpu/q2_avx2_vnni.cpp
+            src/kernels/cpu/hadamard.cpp)
 target_include_directories(kernels_cpu PUBLIC include)
 # only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
@@ -2542,11 +2543,15 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
                                          src/kernels/cpu/kq_avx2.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
+                                         src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp
                                          src/kernels/cpu/exl3_cpu.cpp src/kernels/cpu/exl3_avx2.cpp
                                          src/kernels/cpu/exl3_avx512.cpp
                                          src/kernels/cpu/stq_pair_cpu.cpp src/kernels/cpu/stq_pair_avx2.cpp
                                          src/kernels/cpu/stq_pair_avx2_vnni.cpp src/kernels/cpu/stq_pair_avx512.cpp
                                          $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+# the APR trellis experts' CPU kernels (tq_cpu.hpp): tq_cpu.cpp runs on any x86-64 and picks one at run time
+set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
 if(MSVC)
@@ -2840,6 +2845,23 @@ if(BUILD_TESTING)
   add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
+  # the APR trellis experts and their Hadamard fold: CPU and GPU paths against a float reference (--bench: timings)
+  add_executable(tq_expert_parity tests/kernels/tq_expert_parity.cpp)
+  target_include_directories(tq_expert_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(tq_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
+  if(BUILD_TESTING)
+    basalt_gpu_test(NAME tq_expert_parity COMMAND tq_expert_parity)
+    set_tests_properties(tq_expert_parity PROPERTIES TIMEOUT 300)
+  endif()
+  # tq_expert_parity covers CPU and GPU against a float reference; these pin the pieces a merge can quietly move:
+  # the scalar kernel's bits (frozen hashes no ISA may change), the transform with its sign vectors, and the
+  # device dot at a Gyro expert's geometry without any quantizer in the way
+  add_executable(tq_cpu_test tests/kernels/cpu/tq_cpu_test.cpp)
+  target_link_libraries(tq_cpu_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME tq_cpu_test COMMAND tq_cpu_test)
+  add_executable(hadamard_test tests/kernels/cpu/hadamard_test.cpp)
+  target_link_libraries(hadamard_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME hadamard_test COMMAND hadamard_test)
   if(BASALT_BUILD_BENCH)
     add_executable(native_expert_bench tests/kernels/native_expert_bench.cpp)
     target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
