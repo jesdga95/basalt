@@ -62,6 +62,10 @@ inline const kernels::LoopLora* loop_lora(const LoopAdapter* a, const LoopStep& 
 /// is planned, which prices the core's extra passes and must not cut the core.
 bool loop_checkpoint_read(const std::string& path, int passes, const ModelGeometry& g, model::loop::Checkpoint& ck,
                           std::string& err);
+/// The card the adapter's tables go on: under a layer split whose later stages start at `split_at` on `split_devs`, the
+/// card of the stage that runs the core; -1 (the current card) on one card, in peer mode and when the first stage holds it.
+int loop_device(const model::loop::Config& c, const std::vector<int64_t>& split_at, const std::vector<int>& split_devs,
+                int64_t n_layers);
 /// Uploads `ck` into `a` on the current device; `summary` describes it.
 bool loop_adapter_upload(const model::loop::Checkpoint& ck, LoopAdapter& a, std::string& summary, std::string& err);
 

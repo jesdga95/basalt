@@ -101,6 +101,17 @@ void test_stages() {
     check(!lp::check_cuts(c, {0, 6, 20, 30}, 40, err) && err.find("cut at layer 20 ") != std::string::npos,
           "of several cuts, the one inside the core is named");
     check(lp::check_cuts(config(1), {0, 20}, 40, err), "one pass: any cut");
+    // the stage that runs the core (its card holds the adapter's tables and every loop buffer)
+    check(lp::core_stage(c, {0}, 40) == 0, "one stage runs the core");
+    check(lp::core_stage(c, {0, 8}, 40) == 1, "a cut before the core: the second stage");
+    check(lp::core_stage(c, {0, 12}, 40) == 1, "a cut at the core's first layer: the second stage");
+    check(lp::core_stage(c, {0, 28}, 40) == 0, "a cut at the core's end: the first stage");
+    check(lp::core_stage(c, {0, 33}, 40) == 0, "a cut after the core: the first stage");
+    check(lp::core_stage(c, {0, 4, 8}, 40) == 2 && lp::core_stage(c, {0, 6, 30}, 40) == 1 &&
+          lp::core_stage(c, {0, 12, 28}, 40) == 1 && lp::core_stage(c, {0, 28, 34}, 40) == 0,
+          "three stages: the one holding the whole core");
+    check(lp::core_stage(c, {0, 20}, 40) == -1 && lp::core_stage(config(1), {0, 8}, 40) == -1,
+          "none with a cut inside the core or the adapter off");
 
     const std::vector<lp::Visit> tail = lp::schedule(c, 28, 40);
     bool ok = tail.size() == 12;

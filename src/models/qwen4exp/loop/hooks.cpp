@@ -92,6 +92,14 @@ bool loop_checkpoint_read(const std::string& path, int passes, const ModelGeomet
     return model::loop::read_checkpoint(path, passes, loop_model_spec(g), ck, err);
 }
 
+int loop_device(const model::loop::Config& c, const std::vector<int64_t>& split_at, const std::vector<int>& split_devs,
+                int64_t n_layers) {
+    std::vector<int> first{0};
+    for (const int64_t k : split_at) first.push_back((int) k);
+    const int s = model::loop::core_stage(c, first, n_layers);
+    return s > 0 && (size_t) s <= split_devs.size() ? split_devs[(size_t) s - 1] : -1;
+}
+
 bool loop_adapter_upload(const model::loop::Checkpoint& ck, LoopAdapter& a, std::string& summary, std::string& err) {
     if (!a.upload(ck, err)) return false;
     summary = ck.summary();

@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
@@ -207,11 +208,19 @@ int weights(Context& context) {
     basalt::model::loop::Adapter loop_adapter;
     if (context.loop_ck != nullptr) {
         std::string summary, le;
-        if (!basalt::core::loop_adapter_upload(*context.loop_ck, loop_adapter, summary, le)) {
-            basalt::log::error("basalt generate", "%s", le.c_str());
-            return 2;
+        // on the card whose stage runs the core: a layer split's later stage reads its tables from its own memory
+        const int loop_dev = multi_gpu ? basalt::core::loop_device(context.loop_ck->cfg, *context.split_at, *context.split_devs,
+                                                                   g.n_layers)
+                                       : -1;
+        {
+            const basalt::core::OnDevice on(loop_dev);
+            if (!basalt::core::loop_adapter_upload(*context.loop_ck, loop_adapter, summary, le)) {
+                basalt::log::error("basalt generate", "%s", le.c_str());
+                return 2;
+            }
         }
         *context.loop_ck = {};   // the host tables are on the card now
+        if (loop_dev >= 0) summary += ", on CUDA" + std::to_string(loop_dev) + " (the stage that runs the core)";
         basalt::log::info("basalt generate", "loop adapter %s", summary.c_str());
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {

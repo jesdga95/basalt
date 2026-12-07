@@ -44,6 +44,12 @@ bool check_cuts(const Config& c, const std::vector<int>& first, int64_t n_layers
     return true;
 }
 
+int core_stage(const Config& c, const std::vector<int>& first, int64_t n_layers) {
+    for (size_t i = 0; i < first.size(); ++i)
+        if (runs(c, first[i], i + 1 < first.size() ? first[i + 1] : n_layers)) return (int) i;
+    return -1;
+}
+
 std::vector<Visit> schedule(const Config& c, int64_t lb, int64_t le) {
     std::vector<Visit> v;
     const auto coda_lora = [&](Visit& s) {

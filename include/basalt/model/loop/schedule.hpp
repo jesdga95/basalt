@@ -66,6 +66,10 @@ bool check_stage(const Config& c, int64_t lb, int64_t le, std::string& err);
 /// A layer split whose stages start at `first` (first[0] = 0, increasing) over `n_layers`: false with `err` naming the
 /// first cut that lands inside the core, so that every pass of a token runs on one card.
 bool check_cuts(const Config& c, const std::vector<int>& first, int64_t n_layers, std::string& err);
+/// Of a layer split whose stages start at `first` (first[0] = 0, increasing) over `n_layers`, the stage that runs the
+/// core's passes (`runs`), whose card holds the adapter's tables and every loop buffer; -1 when none does (the adapter is
+/// off, or a cut lands inside the core).
+int core_stage(const Config& c, const std::vector<int>& first, int64_t n_layers);
 /// The stage's visits in order.  A stage that does not run the core visits each of its layers once, still with the
 /// coda's LoRAs where it holds them.
 std::vector<Visit> schedule(const Config& c, int64_t lb, int64_t le);

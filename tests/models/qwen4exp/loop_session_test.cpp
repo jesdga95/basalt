@@ -107,6 +107,30 @@ int main() {
                                           ") uses its own carve's slots, each once" + at);
             }
         check(stages == (int) (g.n_layers - c.core_le) + (int) c.core_lb, "every split stage that holds the core was checked" + at);
+        // the adapter's card under a split (later stages from `split_at` on `split_devs`; -1 the first stage's, the current
+        // card): the card of the one stage that runs the core, where its session, verifier and prompt path carve the
+        // loop's buffers (loop_runs)
+        struct Plan { std::vector<int64_t> at; std::vector<int> devs; int want; const char* what; };
+        const Plan plans[] = {
+            {{}, {}, -1, "one card"},
+            {{8}, {1}, 1, "a cut before the core"},
+            {{16}, {1}, 1, "a cut at the core's first layer"},
+            {{32}, {1}, -1, "a cut at the core's end"},
+            {{40}, {1}, -1, "a cut after the core"},
+            {{4, 8}, {1, 2}, 2, "three stages, the core on the third"},
+            {{6, 36}, {1, 2}, 1, "three stages, the core on the second"},
+            {{16, 32}, {1, 2}, 1, "three stages, the core the second whole"},
+            {{32, 40}, {1, 2}, -1, "three stages, the core on the first"},
+        };
+        for (const Plan& p : plans) {
+            const int dev = loop_device(c, p.at, p.devs, g.n_layers);
+            int runs_on = -2, running = 0;
+            for (size_t i = 0; i <= p.at.size(); ++i) {
+                const int64_t lb = i == 0 ? 0 : p.at[i - 1], le = i < p.at.size() ? p.at[i] : g.n_layers;
+                if (loop_runs(lp, lb, le)) { runs_on = i == 0 ? -1 : p.devs[i - 1]; ++running; }
+            }
+            check(dev == p.want && running == 1 && runs_on == dev, std::string("the adapter's card: ") + p.what + at);
+        }
     }
     // without an adapter the enlarged carve is refused
     SessionState ss;
