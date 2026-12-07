@@ -1,5 +1,6 @@
-"""The language model of a .basalt pack read from an EXL3 checkpoint (ExLlamaV3's safetensors, as in
-the Qwen3.8-Flash-Next-exl3 repository on Hugging Face), for tools/convert/convert.py --exl3.  The format is in exl3.py.
+"""The language model of a .basalt pack read from an EXL3 checkpoint (ExLlamaV3's safetensors, as in the
+Qwen3.8-Flash-Next-exl3 and Qwen4-35B-A3B-exl3 repositories on Hugging Face), for tools/convert/convert.py --exl3.
+The format is in exl3.py.
 
   experts          per expert [gate trellis | up trellis | down trellis | suh_g svh_g suh_u svh_u suh_d svh_d]:
                    the trellis words as stored, tiles reordered output-major (tile (kt, nt) of the checkpoint at
@@ -567,10 +568,10 @@ class Exl3Dense(C.CheckpointDense):
             step = max(128, C.VALUES_PER_JOB // ne0 // 128 * 128)
             for r in range(0, ne1, step):
                 yield ("rows", parts, r, min(step, ne1 - r), None, t.type_name)
-        elif t.how in ("vrows", "zrows"):
-            yield ("all_rows", parts, 0, ne1, C._index(t.how, ne1, 2 * S.GDN_K_HEADS * S.GDN_HEAD), t.type_name)
+        elif t.how in ("vrows", "zrows"):   # the checkpoint's own GDN heads, as values() reorders a BF16 tensor
+            yield ("all_rows", parts, 0, ne1, C._index(t.how, ne1, self.gdn_first, self.gdn[1], self.gdn[0], self.gdn[2]), t.type_name)
         elif t.how == "vcols":
-            yield ("all_cols", parts, 0, ne1, C._index(t.how, ne0, 0), t.type_name)
+            yield ("all_cols", parts, 0, ne1, C._index(t.how, ne0, 0, self.gdn[1], self.gdn[0], self.gdn[2]), t.type_name)
         else:
             raise S.ConvertError(f"{name}: no {t.type_name} path for the transform {t.how}")
 
