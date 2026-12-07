@@ -21,6 +21,7 @@
 //    builds `qa`/`qb` once per 32 output rows instead of twice; non-unrolled g/k loops keep code compact in L1i.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <cstdlib>
 #include <immintrin.h>
@@ -28,11 +29,7 @@
 namespace basalt::kernels::cpu::exl3_detail {
 namespace {
 
-#if defined(_MSC_VER)
-#define STQ_FORCEINLINE __forceinline
-#else
-#define STQ_FORCEINLINE __attribute__((always_inline)) inline
-#endif
+#define STQ_FORCEINLINE BASALT_FORCEINLINE
 
 struct OddChunk {
     alignas(32) uint8_t bctl[32];

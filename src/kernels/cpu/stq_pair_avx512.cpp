@@ -16,6 +16,7 @@
 //    `q512` activations once per 32 output rows instead of twice.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -24,11 +25,7 @@
 namespace basalt::kernels::cpu::exl3_detail {
 namespace {
 
-#if defined(_MSC_VER)
-#define STQ512_FORCEINLINE __forceinline
-#else
-#define STQ512_FORCEINLINE __attribute__((always_inline)) inline
-#endif
+#define STQ512_FORCEINLINE BASALT_FORCEINLINE
 
 struct OddGroup512 {
     alignas(64) uint8_t bctl[64];
