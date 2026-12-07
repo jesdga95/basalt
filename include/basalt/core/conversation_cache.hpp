@@ -416,6 +416,25 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     return (int64_t) n;
 }
 
+// The returning request must still follow the shared turn, not just the shared system prompt.
+inline bool untiered_shares_turn(const std::vector<ConversationCheckpoint>& outgoing,
+                                 const std::vector<ConversationCheckpoint>& incoming,
+                                 const std::vector<int32_t>& prompt, const std::vector<ConversationImageKey>& images,
+                                 int64_t restored) {
+    int64_t root = 0;
+    for (const auto* chain : {&outgoing, &incoming})
+        for (const auto& c : *chain)
+            if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, (int64_t) c.ids.size());
+    for (const auto& c : incoming) {
+        const int64_t pos = (int64_t) c.ids.size();
+        if (c.source != ConversationCheckpoint::kTurnEnd || pos <= root || pos > restored ||
+            !conversation_prefix(c, prompt, images)) continue;
+        for (const auto& old : outgoing)
+            if (old.source == ConversationCheckpoint::kTurnEnd && old.ids == c.ids && old.imgs == c.imgs) return true;
+    }
+    return false;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -536,6 +555,14 @@ public:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         forget(out);
         return out;
+    }
+
+    // Release the old one-slot park before allocating its replacement.
+    bool drop_untiered_park() {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
+        (void) take(0);
+        ++evictions_;
+        return true;
     }
 
     // Reserve before allocating a snapshot. held is an incoming image removed
