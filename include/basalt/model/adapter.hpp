@@ -32,6 +32,7 @@ class GgufFile;
 }
 namespace basalt::core {
 struct ConversationKv;
+class ConversationSegmentPool;
 struct Json;
 class LoadPlan;
 class ModelFile;
@@ -345,6 +346,14 @@ public:
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// An untiered park can fund its fresh capture with this many interchangeable full segments.
+    virtual size_t park_cells_bytes(int64_t positions, size_t& full_segments) const {
+        full_segments = 0;
+        return cells_bytes(positions);
+    }
+    virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
+        return save_cells(kv, positions);
+    }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }

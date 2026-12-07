@@ -355,6 +355,7 @@ struct SavedConversation {
     bool cvec = true;
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
     bool from_slot = false;
+    bool recycle_segments = false; // an untiered park with an interchangeable fresh-capture layout
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
@@ -420,6 +421,24 @@ public:
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t evictions() const { return evictions_; }
+    ConversationSegmentPool& segment_pool() { return segment_pool_; }
+    bool has_recyclable_slot() const {
+        return std::any_of(entries_.begin(), entries_.end(), [](const auto& image) { return image.recycle_segments; });
+    }
+    // Keep only segments from this discarded image, never a second retained image's worth.
+    void recycle_slot(SavedConversation&& image, size_t limit) {
+        if (!image.from_slot || !image.recycle_segments || enabled() || spill_) return;
+        image.recycle_segments = false;
+        segment_pool_.clear();
+        if (limit < ConversationBuffer::segment_bytes) return;
+        for (auto& layer : image.kv) {
+            segment_pool_.recycle(layer.k, limit);
+            segment_pool_.recycle(layer.v, limit);
+            segment_pool_.recycle(layer.k_scale, limit);
+            segment_pool_.recycle(layer.v_scale, limit);
+            segment_pool_.recycle(layer.pooled, limit);
+        }
+    }
     /// the entry at `index` was just taken for a request: it paid for its RAM, so the value policy weighs its
     /// reuse. Out-of-range indices are ignored.
     void note_hit(size_t index) {
@@ -511,13 +530,13 @@ public:
     /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
     /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
     /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
-    void put_slot(SavedConversation&& image, size_t keep) {
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+    void put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
         while (slot_count_ > 0 &&
                (slot_count_ >= limit || (enabled() && slot_count_ >= keep && slot_bytes_ + n > budget_)) &&
-               evict_oldest(true)) {}
+               evict_oldest(true, recycle_limit)) {}
         if (limit == 0) {
             if (spill_) spilled_.push_back(std::move(image));
             return;
@@ -567,7 +586,7 @@ public:
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
     // shares the system prompt's root with it), is kept.  Returns how many were dropped.
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, size_t recycle_limit = 0) {
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -584,6 +603,7 @@ public:
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                 forget(gone);
+                recycle_slot(std::move(gone), recycle_limit);
                 ++dropped;
                 continue;
             }
@@ -601,6 +621,7 @@ public:
         if (spill_)
             for (auto& e : entries_) spilled_.push_back(std::move(e));
         entries_.clear();
+        segment_pool_.clear();
         bytes_ = 0;
         slot_bytes_ = 0;
         slot_count_ = 0;
@@ -634,7 +655,7 @@ private:
     // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
     // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
     // that kind.
-    bool evict_oldest(bool from_slot) {
+    bool evict_oldest(bool from_slot, size_t recycle_limit = 0) {
         size_t pick = entries_.size();
         double best = 0;
         if (value_eviction_) {
@@ -655,6 +676,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
         forget(gone);
         if (spill_) spilled_.push_back(std::move(gone));
+        else recycle_slot(std::move(gone), recycle_limit);
         ++evictions_;
         return true;
     }
@@ -671,6 +693,7 @@ private:
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;
+    ConversationSegmentPool segment_pool_;
     ConversationKvReuse reuse_;
     const void* reuse_owner_ = nullptr;
 };

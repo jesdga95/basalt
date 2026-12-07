@@ -126,6 +126,8 @@ public:
     /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
     bool capture_admit_shedding(uint64_t need, uint64_t floor);
+    uint64_t untiered_park_floor() const;
+    size_t park_recycle_limit();
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);

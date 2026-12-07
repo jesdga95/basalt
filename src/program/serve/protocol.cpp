@@ -120,7 +120,9 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
 bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
-    if (!conversations || !(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
+    if (!conversations) return false;
+    conversations->segment_pool().clear();
+    if (!(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
         return false;   // (no telemetry is not a shortage: it never sheds)
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
@@ -140,6 +142,15 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
         basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
                           shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
     return capture_admit(need, floor);
+}
+
+uint64_t Runtime::untiered_park_floor() const {
+    return std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
+}
+
+size_t Runtime::park_recycle_limit() {
+    basalt::core::Admission room;
+    return capture_admit(0, untiered_park_floor(), &room) ? (size_t) (room.available - room.floor) : 0;
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {

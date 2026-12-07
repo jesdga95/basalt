@@ -27,7 +27,8 @@ Each slot keeps three checkpoints (end of the system prompt, last two turns), so
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
 prefix moves the conversation it displaces to RAM, one at a time while RAM stays above `--ram-reserve-mib`, and the conversation's
-next turn resumes from it.
+next turn resumes from it. Qwen4 can keep full host K/V allocations from a discarded image for the next park.
+Only storage is reused, within the park's free-RAM floor; the RAM guard can release it without losing a conversation.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
