@@ -539,6 +539,7 @@ public:
         const size_t target = std::min(full_segments, est / segment);
         pool.trim(target, /*reclaim_heap=*/false);
         const bool dropped = conversations->drop_untiered_park(target * segment);
+        if (dropped && !pool.bytes()) basalt::platform::release_free_heap();
         if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
             basalt::platform::release_free_heap();
             if (dropped) report_conversations();

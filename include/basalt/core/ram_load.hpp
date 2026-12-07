@@ -65,6 +65,22 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
                const uint8_t** device = nullptr);
 std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped);
 
+/// Keeps [base, base + bytes) of filled host memory that only the CPU reads (an n-gram table) in physical memory, for
+/// ngram::RamHold. Where the driver's registration is unbounded it page-locks the range, which no locked-memory limit
+/// of the process caps; where registration draws on an adapter's shared-memory budget, which the expert tiers are
+/// sized against, the working set holds it. Call it on a thread whose current device is the main card, before
+/// anything is sized from that card's free memory: a registration takes pin_mapping_bytes on every card. False when
+/// the range is not held, with the refusal in `note`.
+bool hold_ram(void* base, uint64_t bytes, std::string& note);
+/// Lets go of a range hold_ram holds, before it is freed.
+void release_ram(void* base, uint64_t bytes);
+/// Where a card reads a range hold_ram holds, `base` its start: the registration's device address, or nullptr where
+/// the hold is not a registration with the driver (a card that wants the bytes then registers them itself).
+const uint8_t* held_ram_device(const void* base);
+/// The RAM `bytes` of host memory take once hold_ram holds them: the bytes and, where the driver registers them, its
+/// tracking of their pages. A plan made before the hold counts this for them.
+uint64_t held_ram_bytes(uint64_t bytes);
+
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.

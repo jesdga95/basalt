@@ -16,7 +16,7 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override { return 0; }
-    basalt::model::Result prepare() override { return {}; }
+    basalt::model::Result prepare() override;
     int batch_rows() const override;
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;

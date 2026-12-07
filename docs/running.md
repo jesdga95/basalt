@@ -4,8 +4,8 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 
 ## Start-up
 
-The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
-show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
+The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load, and `Loading n-gram table` with that table's own percent and bar while a start locks it in RAM (`--ple-io ram`); choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/metrics` (`live.load`) and `/v1/status` (`load`)
+show the load: `kind` is what loads now (`weights`, or `ngram` for that table), and `percent` and `gib` are its figures; for the weights, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). `/health` carries the `percent`. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
 ## Concurrent requests
 
@@ -32,7 +32,9 @@ Each slot keeps three checkpoints (end of the system prompt, last two turns), so
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
 prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
-`--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's next turn resumes from it.
+`--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
+next turn resumes from it.
+
 With neither conversation tier enabled, Qwen4 can feed full host K/V allocations from the old park into its replacement
 and prepare missing allocations during decode or idle time. The spare storage is bounded by the live image's
 need and the park's free-RAM floor. Idle without a live image drops the spare storage; the RAM guard can also
