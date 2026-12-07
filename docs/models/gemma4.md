@@ -110,9 +110,11 @@ every expert of a layer the card has room for is a home there, the rest go to pa
 short, the pack file), as they do on one card. `--expert-cache` caps the homes and `--resident-budget-gib`
 (`--resident-cpu-experts`) sizes the RAM tier, so the split no longer needs every expert on the cards. The first card holds
 the embedding and output head; a prompt chunk or decode window crosses the cut once, and a decode window's final rows
-return to the first card for the head. Split runs one session; each card backs its layers' caches from that card's own KV pool, so a short
-conversation maps only what it uses. With an explicit `--spec N` of at least 2, the assistant drafter runs on the second
-card beside the last layers it reads (automatic drafting stays off). With
+return to the first card for the head. Split runs one session unless `--max-running N` asks for more, and then up to N
+slots share each card's KV pool and read their prompt chunks between the decode windows (a split's prefill and its batch
+forward share both cards' scratch and streams). Each card backs its layers' caches from that card's own KV pool, so a
+short conversation maps only what it uses. With an explicit `--spec N` of at least 2, the assistant drafter runs on the
+second card beside the last layers it reads and every slot keeps its own drafts (automatic drafting stays off). With
 `--vision dynamic`, the image encoder runs on the first card; each picture's embeddings cross the split once during prefill.
 
 ## Chat

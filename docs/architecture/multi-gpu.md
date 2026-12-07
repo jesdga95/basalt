@@ -174,7 +174,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | ERNIE-5.5-Flash | 4 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
-| Gemma 4 | refused | 2 cards for the 12B, 26B A4B and 31B, one session; each card's KV pool backs its caches and its own expert tier (homes with RAM spill); optional assistant drafter on the second card | refused |
+| Gemma 4 | refused | 2 cards for the 12B, 26B A4B and 31B; each card's KV pool backs its caches and its own expert tier (homes with RAM spill); `--max-running N` slots (one without it), prompt chunks between the windows; optional assistant drafter on the second card, each slot with its own drafts | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
 
 `peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
