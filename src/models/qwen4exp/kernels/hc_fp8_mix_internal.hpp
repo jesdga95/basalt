@@ -9,7 +9,7 @@ namespace basalt::kernels::hc_fp8_mix_internal {
 constexpr int kWidth = 2048, kRank = 256, kStreams = 4, kTotal = kWidth * kStreams;
 constexpr int kDownParts = 16;            // the down product's K segments, an E4M3 activation scale each
 constexpr int kStreamColumns = 2;         // the widest window the dispatch sends to the stream route
-constexpr int kStreamKernelColumns = 4;   // the widest window the stream route's kernels take
+constexpr int kStreamKernelColumns = 2;   // the widest window the stream route's kernels take
 
 enum class Route {
     Stream,         // up to kStreamKernelColumns tokens

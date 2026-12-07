@@ -7,7 +7,7 @@
 //     in-place read (R_out == R) equals the out-of-place one;
 //   - the dispatch's own q8_1 rows at every width 1..8, byte for byte against the returned mixed rows quantized apart,
 //     and nothing written past the window's rows;
-//   - the stream and the encoded route forced at T 1..4, every output the engine reads bitwise (R_out out of place and
+//   - the stream and the encoded route forced at T 1..2, every output the engine reads bitwise (R_out out of place and
 //     in place, mixed, inject_out, the q8_1 rows), and six in-place reads in a row one at a time against the same reads
 //     programmatically chained in a graph, on each route; the two sides of every comparison start from different
 //     poison, so a byte neither side writes counts as a difference;
@@ -622,7 +622,7 @@ int main_(int argc, char** argv) {
             std::printf("mode %-5s inject %d: the dispatch's q8_1 rows at T 1..%d, bytes that differ from its mixed rows "
                         "quantized apart: %zu, bytes written past the window: %zu\n", mode_name(mode), inject, TM, xq_differ,
                         xq_past);
-            // the stream and encoded routes forced at T 1..4, out of place and in place: every output bitwise
+            // the stream and encoded routes forced at T 1..2, out of place and in place: every output bitwise
             std::array<size_t, 4> total{};
             for (int T = 1; T <= kStreamKernelColumns; ++T)
                 for (bool in_place : {false, true}) {
@@ -632,7 +632,7 @@ int main_(int argc, char** argv) {
                     if (n[0] + n[1] + n[2] + n[3] != 0) fail(in_place ? "routes, in place" : "routes", mode, inject, T, -1);
                 }
             const std::string inj = inject ? std::to_string(total[2]) : "n/a";
-            std::printf("mode %-5s inject %d: stream vs encoded route forced at T 1..4 (out of place and in place), values "
+            std::printf("mode %-5s inject %d: stream vs encoded route forced at T 1..2 (out of place and in place), values "
                         "that differ in bits: R_out %zu, mixed %zu, inject %s, q8_1 bytes %zu\n", mode_name(mode), inject,
                         total[0], total[1], inj.c_str(), total[3]);
             // the encoded route at T 1..8: down_small as a programmatic dependent against its plain launch
