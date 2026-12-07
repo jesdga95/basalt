@@ -84,6 +84,14 @@ template <int H> __device__ __forceinline__ void nvfp4_row_half(const uint4 (&w)
     nvfp4_block<8 * H + 18 * 3, 4 * H + 3>(w, dst, sc);
 }
 
+// the byte arithmetic above is affine in these constants; pin the shapes the two-thread split and the windows
+// were derived from, so a future CH/HD/QK4_0 change re-derives loudly instead of silently mis-tileing
+static_assert((HD / QK4_0) * (int) sizeof(block_q4_0) == 9 * 16,
+              "the one-chunk pipeline assumes 144-byte 16-byte-aligned KV rows (eight 18-byte blocks)");
+static_assert(64 + 5 * 16 == (HD / QK4_0) * (int) sizeof(block_q4_0),
+              "half 1's 80-byte window starts at byte 64 and ends exactly at the row's last byte");
+static_assert((HD / QK4_0) % 2 == 0, "the row splits into two halves of four blocks");
+
 // This thread's row half of the chunk whose cells start at c0, loaded straight into registers: the gather runs one
 // chunk ahead (each iteration issues the next chunk's loads before the scores), so the pool reads' latency hides
 // under the chunk's MMA work.  Cells past the list zero-fill; the nvfp4 decode turns a zero window into zero codes
@@ -234,6 +242,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     // one-chunk register pipeline: chunk 0's windows load here, and every iteration then issues the next chunk's
     // loads before its scores, hiding the pool reads under the chunk's tensor-core work
     constexpr int NV_ITEMS = (4 * CH + THREADS - 1) / THREADS;
+    static_assert((2 * CH) % 32 == 0,
+                  "a warp's 32 items stay inside one (kv, half) pair: the half a thread decodes is warp-uniform");
     [[maybe_unused]] uint4 wreg[NV_ITEMS][5];
     if constexpr (KV_MODE == 5 || KV_MODE == 4) {
 #pragma unroll
