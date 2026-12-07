@@ -150,10 +150,13 @@ struct PleIoOptions {
     PleConsts consts = ple_artifact_consts();
 };
 
+#ifdef BASALT_PLE_CAPTURE_SEAM
 /// Test seam — set only by tests, never by the engine (off by default): a PLE gather helper sleeps this long
 /// after capturing a generation and before its first chunk claim, widening the window in which a capture can
-/// overlap the next gather.  0 disables it.
+/// overlap the next gather.  0 disables it.  The declaration exists only when BASALT_PLE_CAPTURE_SEAM is
+/// defined: the gather-pool test compiles ngram.cpp with it, the shipping build without.
 void ple_gather_set_capture_delay_us(double us);
+#endif
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag the file reader and the I/O ring into every
 /// translation unit that wants the hash.

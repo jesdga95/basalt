@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#ifdef BASALT_PLE_CAPTURE_SEAM
 #include <chrono>
+#endif
 #include <condition_variable>
 #include <mutex>
 #include <memory>
@@ -558,9 +560,11 @@ struct GatherPool {
     // Keeps one gather's run() body away from another's for throughput (the helpers stay on a single split);
     // correctness does not rest on it - concurrent gathers are safe by construction above.
     std::mutex call_mu;
+#ifdef BASALT_PLE_CAPTURE_SEAM
     // Test seam: a helper sleeps this long after capturing a generation and before its first claim, widening
     // the window in which a capture can overlap the next gather (0 = off).
     static inline std::atomic<double> capture_delay_us{0};
+#endif
     GatherPool() {
         for (int i = 0; i < kHelpers; ++i)
             std::thread([this] {
@@ -573,8 +577,10 @@ struct GatherPool {
                         seen = gen;
                         job = cur;
                     }
+#ifdef BASALT_PLE_CAPTURE_SEAM
                     const double delay = capture_delay_us.load();
                     if (delay > 0) std::this_thread::sleep_for(std::chrono::duration<double, std::micro>(delay));
+#endif
                     for (size_t c; (c = job->next.fetch_add(1)) < job->n;) {
                         job->fn(job->ctx, c);
                         // The job's shared_ptr copy keeps it alive across this notify: the caller may have
@@ -608,7 +614,9 @@ struct GatherPool {
 GatherPool& gather_pool() { static GatherPool* p = new GatherPool; return *p; }
 }  // namespace
 
+#ifdef BASALT_PLE_CAPTURE_SEAM
 void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.store(us); }
+#endif
 
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;

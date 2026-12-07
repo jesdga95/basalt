@@ -154,7 +154,7 @@ int main() {
         return 77;   // ctest SKIP_RETURN_CODE
     }
 
-    // One pooled gather of the shape the field crash reported (160 tokens = 2560 rows), before any threads:
+    // One pooled gather at 160 tokens (2560 rows), before any threads:
     // the same gate the stress runs under, checked against the oracle.
     {
         const int n_tokens = 160;
