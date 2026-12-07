@@ -24,6 +24,7 @@
 #include <malloc.h>   // malloc_trim
 #include <linux/mman.h>   // MAP_HUGE_2MB
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -100,26 +101,41 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
                                 : quota_note + "; locked " + locked + " with the quota already in place";
     return r;
 #else
-    if (!progress) {
-        if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
-        r.ok = true;
-        r.locked_bytes = bytes;
-        r.note = "mlock";
-        return r;
-    }
+    // Chunked, so a refusal leaves the exact locked size. The soft locked-memory limit is raised to the hard one the
+    // first time it stops a chunk, as other servers do; only a hard limit below the region needs the user.
     const uint64_t chunk = 256ull << 20;
+    bool raised = false;
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
-        if (mlock((uint8_t*) p + off, (size_t) n) != 0) {
-            r.note = "mlock failed (raise ulimit -l)";
+        int rc = mlock((uint8_t*) p + off, (size_t) n);
+        if (rc != 0 && (errno == ENOMEM || errno == EPERM) && !raised) {
+            raised = true;
+            struct rlimit rl {};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < rl.rlim_max) {
+                rl.rlim_cur = rl.rlim_max;
+                if (setrlimit(RLIMIT_MEMLOCK, &rl) == 0) rc = mlock((uint8_t*) p + off, (size_t) n);
+            }
+        }
+        if (rc != 0) {
+            const int err = errno;
             r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
+            std::ostringstream o;
+            o << "mlock locked " << (r.locked_bytes >> 20) << " of " << (bytes >> 20) << " MiB: ";
+            struct rlimit rl {};
+            auto mib = [](rlim_t v) { return v == RLIM_INFINITY ? std::string("unlimited") : std::to_string((unsigned long long) (v >> 20)) + " MiB"; };
+            if ((err == ENOMEM || err == EPERM) && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+                o << "the locked-memory limit is " << mib(rl.rlim_cur) << " (hard " << mib(rl.rlim_max) << "); set it to at least "
+                  << (bytes >> 20) << " MiB plus the engine's other locks: `ulimit -l unlimited`, systemd LimitMEMLOCK=infinity, or memlock in /etc/security/limits.conf";
+            else
+                o << std::strerror(err);
+            r.note = o.str();
             return r;
         }
         r.locked_bytes = off + n;
-        progress(r.locked_bytes);
+        if (progress) progress(r.locked_bytes);
     }
     r.ok = true;
-    r.note = "mlock";
+    r.note = raised ? "mlock, soft limit raised to the hard limit" : "mlock";
     return r;
 #endif
 }
@@ -656,6 +672,12 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
 #endif
 }
 
+void ram_guard_reclaim_now() {
+#if defined(_WIN32)
+    reclaim_view_now();
+#endif
+}
+
 void start_ram_guard(uint64_t floor_bytes) {
     g_guard_floor = floor_bytes;
     if (g_guard_on.exchange(true)) return;
@@ -1107,6 +1129,34 @@ ThpAdviceResult apply_thp_advice(void* p, uint64_t bytes) {
 }
 }  // namespace
 #endif
+
+bool hugepage_hint_withheld() {
+#if defined(_WIN32)
+    return false;
+#else
+    return thp_policy().stalls;
+#endif
+}
+
+Collapse collapse_hugepages(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    (void) p;
+    (void) bytes;
+    return Collapse::Unavailable;
+#else
+    constexpr uint64_t kHugePage = 2ull << 20;
+    constexpr int kMadvCollapse = 25;   // MADV_COLLAPSE (Linux 6.1), absent from older headers
+    if (p == nullptr) return Collapse::Unavailable;
+    const uintptr_t lo = ((uintptr_t) p + kHugePage - 1) & ~(uintptr_t) (kHugePage - 1);
+    const uintptr_t hi = ((uintptr_t) p + (uintptr_t) bytes) & ~(uintptr_t) (kHugePage - 1);
+    if (hi <= lo) return Collapse::Unavailable;
+    if (madvise((void*) lo, (size_t) (hi - lo), kMadvCollapse) == 0) return Collapse::Done;
+    if (errno == EINVAL) {   // a kernel without MADV_COLLAPSE: khugepaged collapses a hinted range in the background
+        if (madvise((void*) lo, (size_t) (hi - lo), MADV_HUGEPAGE) == 0) return Collapse::Deferred;
+    }
+    return Collapse::Unavailable;
+#endif
+}
 
 void advise_hugepages(void* p, uint64_t bytes) {
     constexpr uint64_t kHugePage = 2ull << 20;

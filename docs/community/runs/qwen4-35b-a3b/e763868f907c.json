@@ -1,0 +1,43 @@
+{
+  "submitter": "mmknet2025",
+  "date": "2026-12-06",
+  "commit": "c4beef52cc",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.8
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.8
+    }
+  ],
+  "ram_gib": 60,
+  "cpu": "AMD Ryzen 7 9700X, 8 cores",
+  "ram_gbps": 56.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6837.2,
+  "prefill_64k_tps": 11479.8,
+  "decode_tps": 180.0,
+  "decode_conv_tps": 142.6,
+  "decode_struct_tps": 200.5,
+  "decode_prose_tps": 129.7,
+  "accept_conv_pct": 72.5,
+  "accept_struct_pct": 77.1,
+  "accept_prose_pct": 65.9,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 1.1,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "2x RTX 5060 Ti 16 GB, gpu-mode peer; 512-wide experts fall back to system RAM (device-planned MoE tail off, basalt#1415); self-built main c4beef52."
+}

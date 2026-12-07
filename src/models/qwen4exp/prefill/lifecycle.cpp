@@ -47,6 +47,7 @@ void Prefill::release() {
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) { cudaFreeHost(impl_->hand[b]); impl_->hand[b] = nullptr; }
         if (impl_->ple_copied[b]) { cudaEventDestroy(impl_->ple_copied[b]); impl_->ple_copied[b] = nullptr; }
+        if (impl_->ple_go) { cudaEventDestroy(impl_->ple_go); impl_->ple_go = nullptr; }
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
         impl_->ple_emb_host[b] = nullptr;
     }
@@ -153,6 +154,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
+        if (!m.ple_go && cudaEventCreateWithFlags(&m.ple_go, cudaEventDisableTiming) != cudaSuccess) ok = false;
         m.ple_rows[b].resize(T * basalt::kernels::PLE_N_HEADS);
     }
     if (m.guess_host == nullptr) {   // the routing guess of a chunk below stream_all_min(), outside the loan

@@ -33,6 +33,11 @@ struct MidChainArgs {
     bool out = true;                 ///< the output projection in the chain; false: the chain ends with rec.yq, `bo` is
                                      ///< the caller's (dense_tc after the chain)
     unsigned long long* stamps = nullptr;   ///< bench: [ord][kMidStampCtas][kMidStampPts] phase times (null: no stamping)
+    /// A one-row window writes the state and conv history after its row in place, the commit of that row bitwise (the
+    /// commit then passes the layer: GdnCommitLayers::in_place).  Wider windows leave them to the commit.
+    bool in_place = false;
+    /// The rec heads start on per-tile readiness flags of their own qkv rows instead of the grid-wide pair count (bitwise).
+    bool rec_flags = false;
 };
 constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 
@@ -43,7 +48,7 @@ bool mid_chain_supported(const MidChainArgs& a);
 // the pair ring's slot count for a type triple (always even)
 int mid_chain_ring_slots(int type_q, int type_z, int type_o);
 /// Whether the chain's output projection has dense_tc's bits for this output weight on the current device.
-bool mid_chain_out_exact(int type_o, const void* wo);
+bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out);
 /// Enqueue the layer's middle on `stream`.  Aborts on invalid arguments.
 void mid_chain(const MidChainArgs& a, void* stream);
 

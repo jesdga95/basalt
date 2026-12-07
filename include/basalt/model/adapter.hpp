@@ -7,6 +7,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -24,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt {
@@ -188,19 +190,31 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
-    /// The rows a round of `slots` running windows fills at most (up to batch_rows()): a model whose rows cost more than
-    /// drafts return when many slots run returns fewer (with one row a slot, no slot drafts).
+    /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many
+    /// slots run returns fewer (with one row a slot, no slot drafts). Past batch_rows() the round runs several windows of at
+    /// most batch_rows() rows each.
     virtual int round_rows(int slots) const {
         (void) slots;
         return batch_rows();
     }
+    /// The most rows at or below `rows` a window of this model runs from a graph captured ahead (at least the slots' one
+    /// row each when `rows` holds them): the planner trims draft rows down to it, so a round never captures. `rows` itself:
+    /// every row count is captured ahead, or captures on first use.
+    virtual int window_rows_class(int rows) const { return rows; }
+    /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
+    /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
+    virtual bool timed_windows() const { return true; }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
-    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), or one slot while the others wait
-    /// (SerialPolicy), where that gave more tokens a ms.
+    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), where that gave more tokens a ms.
     /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
     /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
     /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
+    /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
+    /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
+    virtual bool full_draft_windows() const { return false; }
+    /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
+    virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().
@@ -250,6 +264,8 @@ public:
     virtual Result prepare() { return {}; }
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
+    /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.
+    virtual void admissions_follow(bool more) { (void) more; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
@@ -269,6 +285,8 @@ public:
     /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
     /// a window of its shape costs once captured.
     virtual double window_capture_ms() const { return 0.0; }
+    /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
+    virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
@@ -375,6 +393,10 @@ public:
     /// grow would send back; 0 when none. While it is above 0, idle conversations leave VRAM before the session backs
     /// them (kv_back): cached KV gives way to experts.
     virtual uint64_t kv_room_wanted(int64_t positions) { (void) positions; return 0; }
+    /// The device bytes a prompt read of `tokens` tokens wants beyond what the cards have free for buffers of its own; 0
+    /// when none. Without them the read borrows from the experts (and gives them back after it), so while it is above 0
+    /// idle conversations leave VRAM before the read starts, as for kv_room_wanted.
+    virtual uint64_t prompt_room_wanted(int64_t tokens) { (void) tokens; return 0; }
     /// Between windows, once caches gave room back: the experts take what is free.
     virtual void kv_room_take() {}
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
@@ -385,6 +407,9 @@ public:
     /// Trim an elastic KV down to at least `keep` positions (0: down to its start base) and return freed VRAM to the expert
     /// tier. Returns the positions given back (0 without an elastic KV or when already at or below the target).
     virtual int64_t trim_kv(int64_t keep) { (void) keep; return 0; }
+    /// The VRAM reply line of the last set_vram_reserve or set_low_memory when the model writes its own (with what it
+    /// lent and could lend); empty: the shared server writes its short line.  Taken once.
+    virtual std::string take_vram_line() { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {
@@ -486,13 +511,13 @@ public:
     /// The most slots the model batches: each slot's window takes at least one row of a batch window. A start asking for
     /// more (--max-running) is refused; a model of one slot takes no slot flag.
     virtual int max_slots() const = 0;
-    /// The slots a served start with these flags makes from the model's KV pool (continuous.md): up to this many while the
-    /// pool holds one conversation of the whole context beside them, --max-running capping them (vLLM's max_num_seqs). 1: a
-    /// start whose sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running
-    /// asks for more. 0: a model of one slot.
-    virtual int pool_slots(const program::CommonOptions& o) const {
+    /// Whether a served start with these flags backs its slots from the model's KV pool (continuous.md): it then runs every
+    /// request in a slot, --max-running of them (vLLM's max_num_seqs, 1 when unset). False: a start whose sessions hold
+    /// their own cells (--kv-pool off, --kv-resident, a layer split), which serves one request at a time in its solo
+    /// session unless --max-running asks for more slots.
+    virtual bool pooled_slots(const program::CommonOptions& o) const {
         (void) o;
-        return 0;
+        return false;
     }
     /// Whether a start with these flags may read a prompt on a worker thread beside other slots' windows (its sessions'
     /// prefill_window_rows above 0 and prefill_beside_rows within it). Batched serving then loads every kernel at start

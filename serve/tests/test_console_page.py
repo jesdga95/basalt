@@ -212,32 +212,9 @@ vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + `
 ctx.run(() => answer, posts).then(o => process.stdout.write(JSON.stringify(o)));
 """
 
-
-@unittest.skipUnless(NODE, "needs node")
-class LoadControls(unittest.TestCase):
-    """Unload and Load: one post per click, a word while in flight, settled by the models list, restored on a refusal."""
-
-    def test_the_steps(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-            f.write(CONTROLS)
-        self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        o = json.loads(r.stdout)
-        self.assertEqual(o["unloadPosts"], 1)                            # repeated clicks and a load meanwhile post nothing
-        self.assertEqual((o["during"]["disabled"], o["during"]["label"]), (True, "Unloading…"))
-        self.assertTrue(o["stillPending"])
-        self.assertTrue(o["after"]["hidden"])                            # unloaded: the button goes, as with nothing loaded
-        self.assertTrue(o["cleared"])
-        self.assertFalse(o["failedPending"])                             # refused: the button is back, the error in the header
-        self.assertEqual(o["failed"], "Unload failed: a request is running")
-        self.assertEqual((o["restored"]["disabled"], o["restored"]["label"]), (False, "Unload"))
-        self.assertEqual(o["loadPending"], "v1/load")
-        self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
-        self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
-
-    def test_asleep_and_parked_models(self):
-        script = r"""
+# logs.js and app.js run in node over a DOM that keeps what the page writes (one element per selector), so a test can
+# draw() a state and read the page back; `posts` lists the page's posts
+PAGE = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
 function makeEl(tag = "div") {
   const classes = new Set(), attrs = {};
@@ -307,6 +284,34 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder,
 };
+"""
+
+
+@unittest.skipUnless(NODE, "needs node")
+class LoadControls(unittest.TestCase):
+    """Unload and Load: one post per click, a word while in flight, settled by the models list, restored on a refusal."""
+
+    def test_the_steps(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(CONTROLS)
+        self.addCleanup(os.unlink, f.name)
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = json.loads(r.stdout)
+        self.assertEqual(o["unloadPosts"], 1)                            # repeated clicks and a load meanwhile post nothing
+        self.assertEqual((o["during"]["disabled"], o["during"]["label"]), (True, "Unloading…"))
+        self.assertTrue(o["stillPending"])
+        self.assertTrue(o["after"]["hidden"])                            # unloaded: the button goes, as with nothing loaded
+        self.assertTrue(o["cleared"])
+        self.assertFalse(o["failedPending"])                             # refused: the button is back, the error in the header
+        self.assertEqual(o["failed"], "Unload failed: a request is running")
+        self.assertEqual((o["restored"]["disabled"], o["restored"]["label"]), (False, "Unload"))
+        self.assertEqual(o["loadPending"], "v1/load")
+        self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
+        self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
+
+    def test_asleep_and_parked_models(self):
+        script = PAGE + r"""
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
@@ -379,6 +384,51 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertEqual((o["unloadIdleAsleep"]["hidden"], o["unloadIdleAsleep"]["id"], o["unloadIdleAsleep"]["disabled"]),
                          (False, "A", False))
         self.assertEqual(o["idleAsleepRowCls"], "opt go")
+
+
+@unittest.skipUnless(NODE, "needs node")
+class LoadBar(unittest.TestCase):
+    """The header while a model loads: what is loading, its percent and the bar, each from `live.load`."""
+
+    def draw(self, loads):
+        """(state word, percent or None, bar width or None, the fill's transition) the page shows for each `live.load`,
+        drawn in turn."""
+        script = PAGE + r"""
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+  globalThis.out = input.map(load => {
+    M = { live: { state: "loading", load, queued: 0, slots: { total: 1, active: 0 } }, engine: { model: "A" },
+          models: [{ id: "A", status: { value: "loading" }, asleep: false, parked_mib: null }] };
+    draw();
+    return [$("#state").textContent, $("#pct").hidden ? null : $("#pct").textContent,
+            $("#pbar").hidden ? null : $("#pbar").firstElementChild.style.width, $("#pbar").firstElementChild.style.transition];
+  });`, Object.assign(ctx, { input }));
+process.stdout.write(JSON.stringify(ctx.out));
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(script)
+        self.addCleanup(os.unlink, f.name)
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
+                           input=json.dumps(loads), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [tuple(x) for x in json.loads(r.stdout)]
+
+    def test_the_bar_moves_through_the_table_and_the_weights(self):
+        """What LoadBars.progress() sends over a start that locks its n-gram table in RAM, then places its weights."""
+        shown = self.draw([{"kind": "weights", "percent": None, "gib": 0.0},        # nothing counted yet
+                           {"kind": "ngram", "percent": 0, "gib": 0.0},
+                           {"kind": "ngram", "percent": 48, "gib": 9.7},
+                           {"kind": "ngram", "percent": 99, "gib": 20.3},
+                           {"kind": "weights", "percent": 0, "gib": 0.0},
+                           {"kind": "weights", "percent": 62, "gib": 13.2},
+                           {"kind": "wake"}])                                       # a wake counts nothing: no bar
+        self.assertEqual(shown, [("Loading", None, "0%", ""),
+                                 ("Loading n-gram table", "0%", "0%", ""),
+                                 ("Loading n-gram table", "48%", "48%", ""),
+                                 ("Loading n-gram table", "99%", "99%", ""),
+                                 ("Loading", "0%", "0%", "none"),            # the bar starts over: set at once, not slid back
+                                 ("Loading", "62%", "62%", ""),
+                                 ("Waking up", None, None, "none")])
 
 
 class LogStreamAndLevels(unittest.TestCase):
@@ -550,7 +600,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             "placeholder": ["The server restarted."],
         })
 
-    def test_three_slot_grid_storage_guard_and_null_ccd(self):
+    def test_three_slot_grid_storage_guard_and_hardware_panel(self):
         self.assertIn(".scards.n3, .scards.n4", APP_CSS)
         self.assertIn(".scards.n2, .scards.n3, .scards.n4", APP_CSS)
         if not NODE:
@@ -587,7 +637,9 @@ const ctx = {
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   setTab("hw");
   $("#auth").onsubmit({ preventDefault() {} });
-  drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 1, ram_total: 2 }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
+  const GiB = 1024 ** 3;
+  drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
+    ram_parts: { experts: 20 * GiB, other: 40 * GiB, page_cache: 16 * GiB } }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
   globalThis.out = { tab, apiKey, hwHtml: $("#p-hw").innerHTML };`, ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 """
@@ -605,3 +657,6 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertIn("<b>-</b>", o["hwHtml"])
         self.assertIn("<span>CCD 2</span>", o["hwHtml"])
         self.assertIn("<b>0%</b>", o["hwHtml"])
+        self.assertEqual(re.findall(r'title="([^"]+ [\d.]+ GiB)"', o["hwHtml"]),
+                         ["Experts 20.0 GiB", "Other 40.0 GiB", "Available 4.0 GiB"])
+        self.assertIn("<dt>Page cache</dt><dd>16.0", o["hwHtml"])

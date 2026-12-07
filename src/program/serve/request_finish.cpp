@@ -57,9 +57,9 @@ Flow Request::complete() {
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
     }
     runtime_.ckd_finish();
-    // A stopped solo read still owns the cells before its completed checkpoints. Rewind its running state
-    // before caching the slot, rather than dropping those checkpoints with an invalid live conversation.
-    if (cancelled && solo_req && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+    // A stopped read still owns the cells before its completed checkpoints. Rewind its running state before its
+    // slot keeps them, rather than holding those checkpoints with an invalid live conversation (which no park moves out).
+    if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
@@ -174,6 +174,11 @@ Flow Request::complete() {
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
+            if (basalt::core::diagnostics().decode_timing) {
+                sl.decode_timing.emplace();
+                sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();
+                sl.decode_timing->first_tokens = sl.produced;
+            }
             sl.sum_prompt = prompt_txt;
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
@@ -187,8 +192,8 @@ Flow Request::complete() {
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
-            // the slot keeps its conversation's longest checkpoint (its next turn) and its shortest (the
-            // system prompt, which other requests may share)
+            // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
+            // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
             select_slot_checkpoints(runtime_.checks, runtime_.live,
                                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
                                         return basalt::core::conversation_ids_equal(a, n_ids, b);
@@ -205,7 +210,7 @@ Flow Request::complete() {
         std::fflush(stdout);
         runtime_.admit_slot = -1;
     }
-    if (solo_req) {   // the conversation stays in the slot it ran in
+    if (in_slot && !in_batch) {   // the conversation stays in the slot it ran in (a batch admission's too, ended here)
         slot_state_back(slot_b);
         if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
             BSlot& sb = runtime_.bs[(size_t) slot_b];

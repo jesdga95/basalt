@@ -16,8 +16,8 @@ bool Prefill::Run::Chunk::Experts::fused() {
         basalt::log::info("basalt", "prompt experts on the fused int8 kernels");
     }
     // the layer's input to int8 once per token; the rows of each expert from the router's ids
-    if (fused_nat) fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
-    else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+    if (fused_nat) fused::quantize_act_native(m.mixed32(T, m.cs), T, N, m.Xq, m.cs);
+    else fused::quantize_act(m.mixed32(T, m.cs), T, N, m.Xq, m.cs);
     fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
     // launches over the experts in id order, each at most kMaxBatch experts of which at most a
     // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert

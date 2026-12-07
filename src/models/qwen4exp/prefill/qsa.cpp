@@ -15,6 +15,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -37,13 +38,37 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-    if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
-    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
-    if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
-    norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0, basalt::kernels::rope_scaling(),
-              m.cs);
+    // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
+    const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
+    auto indexer_bf16 = [&]() {
+        return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
+               bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
+    };
+    if (m.qsa_bf16) {
+        // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
+        // filled and stay FP32 (their rows are small)
+        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
+                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
+            !(idx_i8 ? dense_proj(m.gemm, false, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                     : indexer_bf16()))
+            return false;
+        norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
+    } else {
+        if (idx_i8) {
+            if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
+                            {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
+                             {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+                return false;
+        } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                               {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err) ||
+                   !indexer_bf16()) {
+            return false;
+        }
+        norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
+    }
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
     const bool staged = st.kv_mode == 1;
@@ -53,7 +78,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
-    if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
+    if (m.qsa_bf16) {   // the default int8 / FP16 KV
+        kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                  st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                  host_w, staged ? &m.stage : nullptr);
+    } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
@@ -78,14 +107,18 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       host_w, staged ? &m.stage : nullptr);
     }
     // q from q_full's q halves, normed and rotated
-    norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
-              basalt::kernels::rope_scaling(), m.cs);
+    if (m.qsa_bf16)
+        norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
+    else
+        norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
     if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
     norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
               basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-    const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+    const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
     // the chunk's appends in three launches instead of one per token (the same end state:
     // the queries below read it only after the whole chunk is appended).
     try {
@@ -110,30 +143,57 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     namespace tp = basalt::kernels::two_pass;
     static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
     static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
-    const uint64_t tp_bytes = (uint64_t) T * ZV * sizeof(float);
+    const uint64_t tp_bytes = m.attn_bytes;
     const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
                                                              basalt::kernels::kStepNBid)];
-    const bool tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
-                       basalt::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, m.sel_batch, m.max_blocks, m.attn,
-                                                          tp_bytes, m.cs);
-    for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
-        const int64_t nb = std::min(m.sel_batch, T - t0);
+    // the two-pass keys are prepared once, for a card where the BF16 scorer declines
+    bool tp_ok = false, tp_tried = false;
+    // The BF16 scorer's rows are as wide as the chunk's last query reaches, not as wide as the longest context the start
+    // allows: the scores scratch (sel_batch rows of max_blocks) holds proportionally more queries a call, so a short
+    // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
+    // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
+    int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
+    if (basalt::kernels::qsa_block_scores_bf16_ready(s)) {
+        const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
+        // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
+        constexpr int64_t kWindowScoreBytes = 24ll << 20;
+        const int64_t rows = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
+        if (rows > m.sel_batch) {
+            sel_win = std::min<int64_t>(rows, 4096);
+            sel_stride = cols;
+        }
+    }
+    for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
+        const int64_t nb = std::min(sel_win, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
         // the grid reaches the batch's last query's n_bid (they rise with the position)
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
                                                                 basalt::kernels::kStepNBid)] + 1;
-        const bool tp_call = tp_ok && active >= tp::kMinBlocks &&
-                             basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                        steps0, nb, m.sel_batch, m.max_blocks, s,
+        // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
+        const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                    steps0, nb, sel_stride, s, m.sel_scores, m.cs,
+                                                                    active);
+        if (!bf_call && !tp_tried) {
+            tp_tried = true;
+            tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
+                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, st.idx_pooled_stride, tp_nbid, m.sel_batch, sel_stride, m.attn,
+                                                       tp_bytes, m.cs);
+        }
+        const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
+                             basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                        steps0, nb, m.sel_batch, sel_stride, s,
                                                                         m.sel_scores, m.attn, tp_bytes, m.cs, active);
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
-        if (!tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                         steps0, nb, m.max_blocks, s, m.sel_scores,
+        if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                         steps0, nb, sel_stride, s, m.sel_scores,
                                                                          m.cs, active))
-            basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
-                                              m.max_blocks, s, m.sel_scores, m.cs, active);
-        basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
-                                        m.sel_ids + t0 * m.cap, m.cs, active);
+            basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
+                                              sel_stride, s, m.sel_scores, m.cs, active);
+        // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch); the same ids
+        if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+                                                              m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
+            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+                                            m.sel_ids + t0 * m.cap, m.cs, active);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
             if (m.tp_ref_sc == nullptr) {
@@ -153,7 +213,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
             float* const ref_sc = m.tp_ref_sc;
             int32_t* const ref_ids = m.tp_ref_ids;
-            if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
+            if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
                                                       m.max_blocks, s, ref_sc, m.cs, active)) {
                 err = "qsa_two_pass_check: the tensor-core scorer did not run";
                 return false;
@@ -190,9 +250,26 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
     // V dequantized from its q4_0 blocks to fp16 at gather)
     // INT8 / FP16 KV without the rotation: the gate runs in the attention kernel's epilogue
-    const bool gated = !st.kv_rot && !st.kv_hybrid &&
-                       basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                              m.attn_h, T, m.cs);
+    // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
+    // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
+    void* plane = !g.native_dense ? m.gemm.i8_plane() : nullptr;
+    if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
+                                               m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
+                                               tp_bytes, m.cs, (int8_t*) plane,
+                                               plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr))) {
+        err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
+        return false;
+    }
+    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+                         basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                                                                m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
+                                                                (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
+    const bool gated = m.qsa_bf16 || rows_i8 ||
+                       (!st.kv_rot && !st.kv_hybrid &&
+                        (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                                                                m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
+                         basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                                                               m.attn_h, T, m.cs)));
     if (!gated) {
         if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
@@ -204,7 +281,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
-    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+    // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
+    if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
+                    i8::Epilogue::StoreBF16))
+        return false;
     ++qsa_index;
     return true;
 }

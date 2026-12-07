@@ -263,6 +263,74 @@ int main(int argc, char** argv) {
         if (miss > 1 || past || bits) fail = 1;
         free_head(t);
     }
+    // 6. the likeliest rows of several columns: every column of a T-column call is bitwise the one-column call's (the batch
+    // identity of the score launches' column groups), and the widest call's hash is printed for a comparison across builds
+    {
+        constexpr int TMAX = 224, KK = 4, STRIDE = 16;
+        void *xq40 = nullptr, *tscratch = nullptr;
+        float *x40 = nullptr, *o40 = nullptr, *o1 = nullptr;
+        ck(cudaMalloc(&x40, (size_t) TMAX * n_in * 4), "x40");
+        ck(cudaMalloc(&xq40, k::native_q8_1_bytes(n_in, TMAX)), "xq40");
+        ck(cudaMalloc(&tscratch, k::q80_screen_topk_scratch_bytes(h.rows, TMAX)), "tscratch");
+        ck(cudaMalloc(&o40, (size_t) TMAX * STRIDE * 4), "o40");
+        ck(cudaMalloc(&o1, (size_t) STRIDE * 4), "o1");
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> hx((size_t) TMAX * n_in);
+        for (auto& v : hx) v = nd(rng) * xs;
+        ck(cudaMemcpy(x40, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x40 up");
+        k::native_quantize_q8_1(x40, xq40, n_in, TMAX, s);
+        const size_t xbytes = k::native_q8_1_bytes(n_in, 1);
+        std::vector<float> ref((size_t) TMAX * STRIDE), got((size_t) TMAX * STRIDE), one(STRIDE);
+        k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, TMAX, KK, tscratch, o40, STRIDE, s);
+        ck(cudaStreamSynchronize(s), "topk 40");
+        ck(cudaMemcpy(ref.data(), o40, ref.size() * 4, cudaMemcpyDeviceToHost), "ref");
+        int differ = 0;
+        for (const int T : {1, 3, 8, 9, 16, 17, 31, 32, 33, 40, 100}) {
+            k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, T, KK, tscratch, o40, STRIDE, s);
+            ck(cudaStreamSynchronize(s), "topk T");
+            ck(cudaMemcpy(got.data(), o40, (size_t) T * STRIDE * 4, cudaMemcpyDeviceToHost), "got");
+            for (int c = 0; c < T; ++c)
+                differ += std::memcmp(&got[(size_t) c * STRIDE], &ref[(size_t) c * STRIDE], (2 + 2 * KK) * 4) != 0;
+        }
+        for (int c = 0; c < TMAX; c += 37) {
+            k::q80_screen_topk(h.screen, h.w, (const char*) xq40 + (size_t) c * xbytes, n_in, h.rows, 1, KK, tscratch, o1, STRIDE, s);
+            ck(cudaStreamSynchronize(s), "topk 1");
+            ck(cudaMemcpy(one.data(), o1, STRIDE * 4, cudaMemcpyDeviceToHost), "one");
+            differ += std::memcmp(one.data(), &ref[(size_t) c * STRIDE], (2 + 2 * KK) * 4) != 0;
+        }
+        uint64_t hash = 1469598103934665603ull;
+        for (int c = 0; c < TMAX; ++c)
+            for (int i = 0; i < 2 + 2 * KK; ++i) {
+                uint32_t v;
+                std::memcpy(&v, &ref[(size_t) c * STRIDE + i], 4);
+                hash = (hash ^ v) * 1099511628211ull;
+            }
+        std::printf("topk columns: T-column calls against the widest call and one-column calls: %s (%d differ); hash %016llx\n",
+                    differ ? "FAIL" : "bitwise", differ, (unsigned long long) hash);
+        if (differ) fail = 1;
+        {   // cold timing of the widest call (L2 flushed between calls)
+            void* fl = nullptr;
+            ck(cudaMalloc(&fl, 512u << 20), "fl");
+            cudaEvent_t t0, t1;
+            cudaEventCreate(&t0);
+            cudaEventCreate(&t1);
+            std::vector<float> ms;
+            for (int rep = 0; rep < 9; ++rep) {
+                cudaMemsetAsync(fl, rep, 512u << 20, s);
+                cudaEventRecord(t0, s);
+                k::q80_screen_topk(h.screen, h.w, xq40, n_in, h.rows, TMAX, KK, tscratch, o40, STRIDE, s);
+                cudaEventRecord(t1, s);
+                ck(cudaEventSynchronize(t1), "time");
+                float m = 0;
+                cudaEventElapsedTime(&m, t0, t1);
+                ms.push_back(m);
+            }
+            std::sort(ms.begin(), ms.end());
+            std::printf("topk %d columns, cold: %.1f us (median of 9)\n", TMAX, ms[4] * 1000.0f);
+            cudaFree(fl);
+        }
+        cudaFree(x40); cudaFree(xq40); cudaFree(tscratch); cudaFree(o40); cudaFree(o1);
+    }
     // 5. cold microbench: the screen against native_mmvq + the greedy sampler, on a flat activation (every tile near the
     // best: the overflow path) and on a planted one (a few rows near the best)
     {

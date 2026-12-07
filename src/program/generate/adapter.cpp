@@ -479,7 +479,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (started.model->context() != 0) o.max_context = started.model->context();
         if (o.batch > 0) o.batch = (int) started.sessions.size();   // a model may make fewer slots than asked (the memory left)
         if (o.serve) return basalt::program::serve::run_session(o, model_file, *adapter, started);
-        if (o.diag_batch_check) {   // every session's windows alone against the same windows batched, bitwise
+        if (o.diag_batch_check) {   // every session's windows alone from a fresh start against the same windows in company, bitwise
             if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
             std::vector<basalt::model::ModelSession*> ss;
             for (auto& s : started.sessions) ss.push_back(s.get());
@@ -489,8 +489,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
                                                                        started.model->desc().n_vocab, bc);
             std::printf("%s", bc.report.c_str());
             if (!r.ok()) return fatal_start_error(r.message);
-            std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
-            if (bc.differ) return 1;
+            std::printf("%s", bc.summary().c_str());
+            if (bc.failed()) return 1;
             // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
             // rounds, not beside them, has no such step)
             if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;

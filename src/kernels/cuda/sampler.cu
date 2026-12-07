@@ -722,7 +722,7 @@ constexpr int kSplitWarpSpan = 32 * kSplitPerLane;              // 1,024 logits 
 constexpr int kSplitWarps = 4;
 constexpr int kSplitBlockSpan = kSplitWarps * kSplitWarpSpan;   // 4,096 logits per block
 constexpr int kSplitMaxBlocks = 64;                             // lists the merge holds: n_vocab <= 262,144
-constexpr int kSplitMaxRows = 64;                               // rows per split launch (the scratch's bound)
+constexpr int kSplitMaxRows = 256;                             // rows per split launch (the scratch's bound: a batch verify window)
 
 /// Merge `nl` (<= 64) lists of `k` candidates - list L at `lists[L * stride]`, each in the selection order and
 /// padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for i = 0..k-1 with the
@@ -1246,9 +1246,20 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
 /// `sampler_split_merge_kernel` finds, so the same token and probabilities, bit for bit.
 __global__ void __launch_bounds__(kSortWarps * 32)
 sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
-                    const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand, unsigned* __restrict__ done,
-                    int* __restrict__ out, const int* __restrict__ query, int nq, float* __restrict__ qprob) {
+                    const SamplerParams pv, int k, int n_blocks, int2* __restrict__ cand, unsigned* __restrict__ done,
+                    int* __restrict__ out, const int* __restrict__ query, int nq, float* __restrict__ qprob,
+                    const SamplerParams* __restrict__ prow = nullptr) {
+    // Rows of one launch with a SamplerParams each (prow, a device array over the rows): row t is a one-row call of its
+    // own, so its draw index, history and output are the one-row launch's (tl = 0, out + t).  A greedy row is not sampled
+    // here; its slot is the caller's.
     const int t = blockIdx.y;
+    const SamplerParams& p = prow != nullptr ? prow[t] : pv;
+    if (prow != nullptr) {
+        if (p.greedy || p.temperature <= 0.0f) return;
+        k = sampled_k(p.top_k, n_vocab);
+        out += t;
+    }
+    const int tl = prow != nullptr ? 0 : t;
     const float* l = logits + (size_t) t * n_vocab;
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     const int blo = (int) blockIdx.x * kSortBlockSpan;
@@ -1331,7 +1342,7 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
         ts.id[lane] = r.id < n_vocab ? r.id : 0;
     }
     tail_pair_sync();
-    sampled_tail_pair(ts, k, p, t, out, query, nq, qprob);
+    sampled_tail_pair(ts, k, p, tl, out, query, nq, qprob);
 }
 
 // A stream being captured into a graph must not reach `split_scratch` (cudaMalloc): it
@@ -1348,10 +1359,10 @@ bool stream_capturing(void* stream) {
 
 // The split's block lists, one buffer per (device, stream): launches on one stream run in order, so a stream reuses
 // its buffer with no sync, and two streams never share one.  Grown on demand (at least doubling, up to the size of
-// `kSplitMaxRows` rows at the widest vocabulary: 2 MB), never shrunk.  A grown-out buffer is retired, not freed: a
+// `kSplitMaxRows` rows at the widest vocabulary), never shrunk.  A grown-out buffer is retired, not freed: a
 // pointer handed out earlier (to another host thread on the same stream, say) may still be waiting for its launch,
 // and freeing it would need a sync that proves nothing about that thread.  Doubling keeps a slot's retired buffers
-// smaller than its live one, so a slot holds about 4 MB at most (0.5 MB for the engine's <= 16 rows).  nullptr
+// smaller than its live one, so a slot holds twice the cap at most.  nullptr
 // when the memory cannot be had, and the caller falls back to the one-block kernel; a failed grow is remembered, so
 // later calls of that size do not retry cudaMalloc each time.
 int2* split_scratch(void* stream, size_t entries, unsigned** done) {
@@ -2005,6 +2016,65 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
 }
 
 }  // namespace
+
+bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream) {
+    if (n_rows <= 0 || n_rows > kSplitMaxRows || stream_capturing(stream)) return false;
+    if ((n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan > kSplitMaxBlocks) return false;
+    for (int t = 0; t < n_rows; ++t) {
+        const SamplerParams& p = host[t];
+        if (p.greedy || p.temperature <= 0.0f) continue;
+        if (sampled_k(p.top_k, n_vocab) > kSortSpan || p.n_drawn > 0) return false;
+    }
+    return true;
+}
+
+namespace {
+// the params' device copy, one per (device, stream) like the split's scratch; never freed
+SamplerParams* rows_params_device(void* stream) {
+    struct Slot { int device; void* stream; SamplerParams* ptr; };
+    static std::mutex mu;
+    static std::vector<Slot> slots;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return nullptr;
+    std::lock_guard<std::mutex> lock(mu);
+    for (const Slot& sl : slots)
+        if (sl.device == device && sl.stream == stream) return sl.ptr;
+    SamplerParams* d = nullptr;
+    if (cudaMalloc((void**) &d, kSplitMaxRows * sizeof(SamplerParams)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    slots.push_back({device, stream, d});
+    return d;
+}
+}  // namespace
+
+void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
+                        const SamplerParams* host_params, int* out, void* stream) {
+    const cudaStream_t cs = (cudaStream_t) stream;
+    SamplerParams* d_params = rows_params_device(stream);
+    if (d_params == nullptr ||
+        cudaMemcpyAsync(d_params, host_params, (size_t) n_rows * sizeof(SamplerParams), cudaMemcpyHostToDevice, cs) !=
+            cudaSuccess) {
+        basalt::log::error("basalt", "sample_rows_sorted: the params upload failed");
+        std::exit(1);
+    }
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    unsigned* done = nullptr;
+    int2* scratch = split_scratch(stream, (size_t) (n_rows > 16 ? n_rows : 16) * n_blocks * kSelMax, &done);
+    if (scratch == nullptr) {
+        basalt::log::error("basalt", "sample_rows_sorted: no scratch");
+        std::exit(1);
+    }
+    SamplerParams unused;
+    sampler_sort_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSortWarps * 32, 0, cs>>>(
+        logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "sample_rows_sorted launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
 
 void sample_tokens_probe(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                          const SamplerParams& p, int* out, const int* query, int n_query, float* qprob, void* stream) {
