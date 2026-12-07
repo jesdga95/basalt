@@ -22,6 +22,27 @@ without the official tuned drafter is slower than the official file.
 
 Each pack's sections, inputs and converter command are on the page for its model.
 
+## Any source, recognised by itself
+
+```sh
+python3 tools/convert/convert.py --source PATH --out MODEL.basalt [--work-dir DIR] [other options]
+```
+
+`--source` stands for `--gguf`/`--mmproj`, `--checkpoint` or `--exl3` and recognises what it is given
+([source_formats.py](../tools/convert/source_formats.py)):
+
+- a GGUF, or the first part of a split one (the other parts and an `mmproj` beside it are found), or a folder holding one;
+- an Ollama model by name (`qwen3:8b`, `namespace/model:tag`) or its manifest file: its model blob and projector blob are GGUFs
+  (`OLLAMA_MODELS` or `~/.ollama/models`);
+- a checkpoint directory in BF16, FP8 or NVFP4 (read by `--checkpoint` as it is), or an EXL3 one (`--exl3`);
+- a GPTQ (2, 4 or 8 bits, act-order, both zero conventions), AWQ (GEMM, 4 bits) or MLX (any bits, mixed per layer, stacked experts)
+  checkpoint: read back to a BF16 checkpoint in `--work-dir` (as large as the model in BF16; delete it afterwards), then converted
+  like one. The pack is then quantized from the quantizer's own weights, so it is never closer to the original model than that
+  checkpoint was: convert the original BF16 checkpoint when there is one.
+
+EXL2 and the other weight-only formats (compressed-tensors, bitsandbytes, HQQ, AQLM, quanto, EETQ) are recognised and refused with
+what to convert instead. The architecture must still be one the converter knows.
+
 ## DeepSeek pack
 
 Sections, the DSpark drafter and how to attach it: [DeepSeek packs](model-file/deepseek.md#deepseek-pack).

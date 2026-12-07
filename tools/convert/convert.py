@@ -1584,6 +1584,35 @@ def checkpoint_model_type(d: Path) -> str | None:
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
 
+def use_source(a, ap) -> None:
+    """--source: the kind of input is recognised and put where the rest of the converter reads it."""
+    import source_formats
+    if a.gguf or a.checkpoint or a.exl3:
+        ap.error("--source stands for --gguf, --checkpoint and --exl3: give one or the other")
+    try:
+        info = source_formats.detect(a.source)
+    except S.ConvertError as e:
+        die(str(e))
+    kind = info["kind"]
+    if kind in ("gguf", "ollama"):
+        a.gguf = info["gguf"]
+        if info["mmproj"] and not a.mmproj and not a.no_vision:
+            a.mmproj = info["mmproj"]
+    elif kind == "checkpoint":
+        a.checkpoint = info["dir"]
+    elif kind == "exl3":
+        a.exl3 = info["dir"]
+    else:
+        if not a.work_dir:
+            ap.error(f"--source is a {kind.upper()} checkpoint: name --work-dir for its BF16 copy")
+        print(f"{kind.upper()} checkpoint: reading it back to BF16 into {a.work_dir}", flush=True)
+        try:
+            a.checkpoint = source_formats.dequantize(info, a.work_dir)
+        except S.ConvertError as e:
+            die(str(e))
+    print(f"--source: {kind}" + (f", {len(a.gguf)} GGUF file(s)" if a.gguf else "") + (f", projector {a.mmproj}" if a.mmproj else ""), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sections-from", metavar="PACK.basalt",
@@ -1683,10 +1712,22 @@ def main():
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+    ap.add_argument("--source", metavar="PATH",
+                    help="what to convert, recognised by itself: a GGUF (or the first part of a split one, with an mmproj beside it), "
+                         "an Ollama model (its name, like qwen3:8b, or its manifest), a checkpoint directory (BF16, FP8, NVFP4), an "
+                         "EXL3 directory, or a GPTQ, AWQ or MLX checkpoint (read back to BF16 into --work-dir first); it stands for "
+                         "--gguf/--mmproj, --checkpoint or --exl3")
+    ap.add_argument("--work-dir", metavar="DIR",
+                    help="with a GPTQ, AWQ or MLX --source: a new or empty directory for its BF16 copy (as large as the model in "
+                         "BF16; delete it after the conversion)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.work_dir and not a.source:
+        ap.error("--work-dir goes with --source")
+    if a.source:
+        use_source(a, ap)
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
