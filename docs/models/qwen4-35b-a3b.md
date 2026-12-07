@@ -56,7 +56,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 
 | Setting | What it does here |
 | --- | --- |
-| `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
+| `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. The lock needs a locked-memory limit of at least the table (10.7 GiB for the published pack): `ulimit -l unlimited`, systemd `LimitMEMLOCK=infinity` or `memlock unlimited` in `/etc/security/limits.d/`. |
 | `--kv` | `fp16` (default) or `int8` (recommended). `nvfp4`, `q4_0`, `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default on one card) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |

@@ -581,7 +581,7 @@ struct PleReader::Impl {
             const platform::LockResult lr = platform::lock_resident(ram_region, span);
             locked = lr.ok && lr.locked_bytes >= span;
             if (!locked) {
-                basalt::log::warn("basalt", "PLE table lock incomplete (%s): anonymous pages remain resident but unlocked",
+                basalt::log::warn("basalt", "PLE table not fully locked (%s); its pages stay resident but can be paged out",
                                   lr.note.c_str());
             }
             // The fill ran on base pages when the kernel's defrag policy would have stalled it on compaction; every
