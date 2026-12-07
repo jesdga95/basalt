@@ -188,6 +188,7 @@ slot waits for another's turn.
 | --- | --- |
 | `kv_back(positions)`, `kv_trim(positions)`, `kv_pool_line()`, `kv_bytes()` | the session's cells from the model's pool; `core::PooledKv` (`add_cells`: every per-position cache in one range, the kernels reading cells `KvInt8::cs` apart; `add_fixed`: the state) and `core::SharedKvPool` do the work |
 | `save_cells(kv, positions)`, `restore_cells(kv, positions)` | swap preemption, the conversation cache |
+| `copies_cells()`, `can_copy_cells_from(from, positions)`, `copy_cells_from(from, positions)` | with two or more slots, a request can start from another slot's checkpoint, even while that slot decodes. A source missing the checkpoint's draft window is skipped before comparing it with the request's own prefix and the RAM/disk tiers. The chosen source's cells are copied device to device, then its running state. |
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |

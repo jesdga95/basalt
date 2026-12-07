@@ -41,6 +41,11 @@ need and the park's free-RAM floor. Idle without a live image drops the spare st
 release it without losing a conversation. The engine signals the worker to stop before prompt reads and parks,
 without waiting. Park admission accounts for the worker's in-flight segment.
 
+With the RAM conversation cache enabled, continuing the latest turn does not
+park the same conversation again. On displacement the RAM cache can reuse an image that covers the outgoing tokens,
+images and checkpoints. It becomes the newest park; restoring it uses the older capture's running state, which need
+not be bitwise identical to the outgoing state.
+
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
 
@@ -248,6 +253,9 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | GPU number | sidecar `bin/basalt-vision` on that card | a slice of its expert cache | GPU encode |
 | `dynamic` | inside the engine, on the main GPU | none at rest (some pinned RAM) | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
+
+`--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
+default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after.
 Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a

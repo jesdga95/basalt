@@ -571,10 +571,21 @@ def make_handler(target: Service | Router):
                 shown = router.shown()
                 with shown.status_lock:
                     s = dict(shown.status)
+                    live = list(shown.live_reqs.values())
+                    if live:                          # batch mode: self.status is a start-time copy;
+                        st = dict(live[-1][0])        # serve the newest request
+                        st.setdefault("started", shown.status.get("started"))
+                        s.update(st)
+                    elif not s.get("busy"):           # no request running: a finished copy is stale
+                        s.update(phase=None, generated=0)
+                    # the rate belongs to the service, as in metrics(): any running request decoding,
+                    # though the one shown may still be reading its prompt
+                    decoding = any(st.get("first_token") is not None for st, _ in live) or \
+                               (not live and s.get("first_token"))
                 now = time.time()
                 if s.get("busy"):
                     s["elapsed_s"] = round(now - s["started"], 1)
-                    if s.get("first_token"):
+                    if decoding:
                         s["tokens_per_s"] = round(shown._tok_s(), 1)
                         s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
                 for k in ("started", "first_token"):

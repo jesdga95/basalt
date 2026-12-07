@@ -101,6 +101,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
         return false;
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
+    if (!finish_loan_return(true, e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;
