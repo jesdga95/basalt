@@ -636,6 +636,7 @@ bool Model::ready_products(std::string& err) {
         }
         prefill::mmq::load(l->type, l->rows);
     }
+    if (g.attn_layers() > 0) kernels::gqa_warmup();
     return true;
 }
 
