@@ -188,6 +188,10 @@ free above `conversation-cache-min-free-mib`, and the RAM is given back once the
 whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
 conversation off the disk.
 
+An idle conversation the RAM tier cannot stage is streamed to disk one 4096-cell K/V block at a time, and a stored one too big
+to stage is streamed back the same way: a machine with little free RAM keeps its biggest conversations and reads them back in
+seconds, instead of losing them and re-prefilling them cold.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its
