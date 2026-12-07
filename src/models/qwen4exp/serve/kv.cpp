@@ -9,7 +9,33 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-int64_t QfnEngine::tracked_kv_vram() const {
+std::optional<int64_t> QfnEngine::repro_budget(int side) const {
+    if (side <= 0) return repro_kv_budget_;
+    return (size_t) side <= stage_repro_kv_budget_.size() ? stage_repro_kv_budget_[(size_t) side - 1] : std::nullopt;
+}
+
+// a prompt part's own scratch, counted in the plan of the card whose cache the part reads beside
+void QfnEngine::repro_prompt_note(const basalt::core::ExpertCache* cache, uint64_t bytes) {
+    if (cache == &xcache) {
+        if (repro_kv_budget_) repro_prompt_bytes_.store(bytes);
+        return;
+    }
+    for (size_t k = 0; k < stage_repro_kv_budget_.size(); ++k)
+        if (cache == &stages[k]->cache && stage_repro_kv_budget_[k]) stage_repro_prompt_bytes_[k].store(bytes);
+}
+
+int64_t QfnEngine::tracked_kv_vram(int side) const {
+    if (side > 0) {   // a layer split's stage: what its own card maps after the start (no solo sets or drafter rings there)
+        const size_t k = (size_t) side;
+        const auto& st = *stages[k - 1];
+        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(st.ss);
+        if (k < bslot_ss.size())
+            for (const auto& slot : bslot_ss[k])
+                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+        bytes += st.ver.batch_graph_charge() + st.ver_b.batch_graph_charge();
+        if (stage_repro_prompt_bytes_) bytes += stage_repro_prompt_bytes_[k - 1].load();
+        return (int64_t) bytes;
+    }
     uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(ss);
     if (!bslot_ss.empty())
         for (const auto& slot : bslot_ss[0])
@@ -25,10 +51,11 @@ int64_t QfnEngine::tracked_kv_vram() const {
     return (int64_t) bytes;
 }
 
-int64_t QfnEngine::kv_vram_room(int64_t live_free, int64_t reserve) const {
+int64_t QfnEngine::kv_vram_room(int side, int64_t live_free, int64_t reserve) const {
     if (!o.reproducible) return live_free - reserve;
-    const int64_t tracked = repro_kv_budget_ ? tracked_kv_vram() : 0;
-    const auto room = basalt::program::kv_budget_room(repro_kv_budget_, tracked, reserve, live_free);
+    const std::optional<int64_t> budget = repro_budget(side);
+    const int64_t tracked = budget ? tracked_kv_vram(side) : 0;
+    const auto room = basalt::program::kv_budget_room(budget, tracked, reserve, live_free);
     if (room.usable < room.planned && !repro_kv_pressure_noted_.exchange(true, std::memory_order_relaxed)) {
         basalt::log::warn("basalt serve", "reproducible elastic KV: live room %lld bytes below plan (usable %lld bytes after reserve)",
                           (long long) (room.planned - room.usable), (long long) room.usable);
@@ -36,13 +63,16 @@ int64_t QfnEngine::kv_vram_room(int64_t live_free, int64_t reserve) const {
     return room.usable;
 }
 
-int64_t QfnEngine::read_kv_vram_room(int64_t reserve) const {
+int64_t QfnEngine::read_kv_vram_room(int side, int64_t reserve) const {
+    // a stage's side reads its own card; side 0 reads CUDA0 even when the caller is on a stage's device
+    // (kv_ceiling_note runs inside a stage's kv_fit_side / kv_release_side). One card: -1, no switch.
+    const basalt::core::OnDevice on(side > 0 ? stages[(size_t) side - 1]->dev : (stages.empty() ? -1 : 0));
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess && repro_kv_budget_) {
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess && repro_budget(side)) {
         (void) cudaGetLastError();
         free_b = 0;
     }
-    return kv_vram_room((int64_t) free_b, reserve);
+    return kv_vram_room(side, (int64_t) free_b, reserve);
 }
 
 // the expert cache never shrinks below the slots the prompt path's smallest loan needs (a 256-token chunk, and
@@ -90,7 +120,7 @@ basalt::program::KvCeiling QfnEngine::kv_ceiling_side(const KvSide& sd) {
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
     // the tail pays for any cell
-    int64_t spare = read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
+    int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
     if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         spare += gran * basalt::program::kv_cache_spare_granules(
@@ -244,10 +274,10 @@ bool QfnEngine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
-    const int64_t room = read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
+    const int64_t room = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
     if (room <= 0) return true;
     std::string gerr;
-    if (!xc.grow(xc.mapped_bytes() + room, gerr) && repro_kv_budget_) {
+    if (!xc.grow(xc.mapped_bytes() + room, gerr) && repro_budget(sd.idx)) {
         static std::atomic<bool> noted{false};
         if (!noted.exchange(true, std::memory_order_relaxed))
             basalt::log::warn("basalt serve", "reproducible elastic KV: expert-cache regrow limited by driver: %s", gerr.c_str());
@@ -406,7 +436,7 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
     const int64_t headroom = pool_headroom();
     const int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
     // Signed: the shrink frees any shortfall below the reserve and headroom as well as the grow.
-    int64_t room = read_kv_vram_room(reserve_b);
+    int64_t room = read_kv_vram_room(sd.idx, reserve_b);
     if (!shrink && add > room) { e.clear(); return false; }
     // Slots running together prefer to keep every expert resident: one expert out of VRAM puts the
     // zero-doorbell windows back on host-planned rows. A grow past the free room first takes the
@@ -469,7 +499,7 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
             add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
             if (add <= 0) break;
             // telemetry on a paged driver can overestimate usable VRAM: force a shrink from xcache
-            if (repro_kv_budget_)
+            if (repro_budget(sd.idx))
                 basalt::log::warn("basalt serve", "reproducible elastic KV: driver refused a planned grow, reclaiming more cache");
             driver_oom = true;
             room = std::min<int64_t>(room, 0);
@@ -550,11 +580,11 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
         // are left to the adaptive rounds
         if (sd.idx == 0 && cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
         driver_oom = false;
-        room = read_kv_vram_room(reserve_b);
+        room = read_kv_vram_room(sd.idx, reserve_b);
         // On paged drivers, allow a brief settle read if telemetry still appears short right after unmapping.
         if (add > std::max<int64_t>(0, room) && basalt::platform::gpu_memory_pages()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            room = read_kv_vram_room(reserve_b);
+            room = read_kv_vram_room(sd.idx, reserve_b);
         }
     }
     const int64_t mapped_delta = (int64_t) (basalt::core::session_kv_mapped_bytes(s) - kv_before);
@@ -607,8 +637,9 @@ bool QfnEngine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e
         return false;
     }
     const int64_t reserve = (int64_t) o.vram_reserve_mib << 20;
-    const int64_t budget_room = kv_vram_room((int64_t) free_b, reserve);
-    const int64_t room = repro_kv_budget_ ? budget_room : std::max<int64_t>(0, budget_room);
+    const bool planned = repro_budget(sd.idx).has_value();   // the side's card has a reproducible plan
+    const int64_t budget_room = kv_vram_room(sd.idx, (int64_t) free_b, reserve);
+    const int64_t room = planned ? budget_room : std::max<int64_t>(0, budget_room);
     const int64_t add = (int64_t) bytes;
     if (add <= room || !xc.segmented()) return true;
     // a slot's own allocation waits beside slots that keep every expert resident, as its KV grow does (kv_fit)
@@ -647,13 +678,13 @@ bool QfnEngine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e
     basalt::log::info("basalt serve", "%s: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms", what,
                       (double) add / 1048576.0, (long long) before, (long long) xc.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-    if (repro_kv_budget_) {
+    if (planned) {
         if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
             (void) cudaGetLastError();
             e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
             return false;
         }
-        if (add > kv_vram_room((int64_t) free_b, reserve)) {
+        if (add > kv_vram_room(sd.idx, (int64_t) free_b, reserve)) {
             e = std::string(what) + ": the cache cut did not leave enough VRAM above the reserve";
             kv_short = true;
             return false;

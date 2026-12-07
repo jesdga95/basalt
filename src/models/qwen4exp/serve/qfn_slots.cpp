@@ -182,14 +182,14 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
         const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
         if (add <= 0) continue;
         const basalt::core::OnDevice on(sd.dev);
-        const int64_t room = room_above_reserve();
+        const int64_t room = room_above_reserve(k);
         if (add > room) want = std::max<uint64_t>(want, (uint64_t) (add - room));
     }
     return want;
 }
 
-int64_t QfnEngine::room_above_reserve() const {
-    return std::max<int64_t>(0, read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
+int64_t QfnEngine::room_above_reserve(int side) const {
+    return std::max<int64_t>(0, read_kv_vram_room(side, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
 }
 
 int64_t QfnEngine::slot_kv_bytes(int b) {
