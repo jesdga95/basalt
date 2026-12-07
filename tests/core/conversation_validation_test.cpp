@@ -330,6 +330,60 @@ void tail_capture_test() {
     check(draft.pooled.empty() && draft.pooled_rows == 0 && draft.k.size() == tail.k.size(),
           "the draft tail carries no pooled rows and the same K/V range");
 }
+
+// A layer the block seam cannot read out of a pool - a batch-spec draft's, which its owner keeps in the drafter's K/V
+// store - is captured whole, cut for the tail, and copied from that image block by block.  Both halves are checked
+// against the pool path over the same cells: the same tail bytes and metadata, the same block slot byte for byte, so
+// a batch-spec streamed park writes the files a whole-image park writes (#1559 R7.5).
+void host_image_layer_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    const int64_t upto = 12, ib = 4, tail_from = 8, cell_start = 4, cell_count = 4;
+    const auto ramp = [](int k, uint64_t pos) { return (uint8_t) (pos + 1 + k * 101); };
+    Pools draft(g, 0);   // a draft layer: its attention carries no indexer
+    for (int k : {0, 1}) for (size_t j = 0; j < draft.data[k].size(); ++j) draft.data[k][j] = ramp(k, j);
+    auto bytes = [](const ConversationBuffer& b) {
+        std::vector<uint8_t> out(b.size());
+        b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t at) { std::memcpy(out.data() + at, p, n); return true; });
+        return out;
+    };
+    std::string error;
+    ConversationKv whole;
+    check(conversation_kv_save(whole, draft.st, g, upto, false, error), "the drafter's layer captured whole");
+    check(whole.cells == upto && whole.pooled_rows == 0 && whole.pooled.empty(), "the whole image spans the extent");
+    ConversationKv cut, drawn;
+    check(conversation_kv_tail_from_image(cut, whole, tail_from, error), "the layer's tail cut from the whole image");
+    check(conversation_kv_save_tail(drawn, draft.st, g, tail_from, upto, false, error), "the same tail drawn from the pools");
+    check(cut.cells == drawn.cells && cut.pooled_rows == drawn.pooled_rows && cut.format == drawn.format &&
+              cut.page_size == drawn.page_size && cut.heads == drawn.heads && cut.head_dim == drawn.head_dim &&
+              cut.idx_dim == drawn.idx_dim,
+          "the cut tail carries the same whole-extent metadata");
+    check(bytes(cut.k) == bytes(drawn.k) && bytes(cut.v) == bytes(drawn.v) && bytes(cut.pooled) == bytes(drawn.pooled),
+          "the cut tail holds the pool draw's cells past tail_from");
+    check(!bytes(cut.k).empty() && bytes(cut.k)[0] == ramp(0, 128 * (uint64_t) tail_from),
+          "the cut tail starts at the tail's cells, not at zero");
+    check(!conversation_kv_tail_from_image(cut, whole, upto + 4, error), "a tail start past the extent is refused");
+
+    std::vector<ConversationRate> rates(1);
+    check(conversation_kv_rates(draft.st, g, upto, false, rates[0], error), "the draft layer's rates");
+    ConversationKvLayer from_pool[1] = {{&draft.st, false}};
+    ConversationKvLayer from_image[1] = {{nullptr, false, &whole}};
+    uint64_t slot_bytes = 0;
+    for (int k = 0; k < 5; ++k)
+        slot_bytes += (k < 4 ? rates[0].cell[k] : rates[0].row) * (uint64_t) (k < 4 ? cell_count : cell_count / ib);
+    std::vector<uint8_t> pool_slot(slot_bytes, 0xCC), image_slot(slot_bytes, 0xEE);
+    check(conversation_kv_block_save(pool_slot.data(), from_pool, 1, g, rates, ib, cell_start, cell_count, upto, error),
+          "the block drawn out of the pools");
+    check(conversation_kv_block_save(image_slot.data(), from_image, 1, g, rates, ib, cell_start, cell_count, upto, error),
+          "the same block copied out of the layer's image");
+    check(pool_slot == image_slot && image_slot[0] == ramp(0, 128 * (uint64_t) cell_start),
+          "an image-backed layer's block is the pool layer's block, byte for byte");
+    check(!conversation_kv_block_save(image_slot.data(), from_image, 1, g, rates, ib, upto, cell_count, upto, error),
+          "a block past the layer's extent is refused");
+    check(!conversation_kv_block_restore(image_slot.data(), from_image, 1, g, rates, ib, cell_start, cell_count, upto,
+                                         error),
+          "an image-backed layer is not restored back through the seam");
+}
 #endif
 
 // The rates a streamed park is given are pure geometry: the layout's bytes over its cells and rows.  Checked
@@ -355,6 +409,7 @@ int main() {
 #if defined(CONVERSATION_TEST_TRANSFERS)
     block_seam_test();
     tail_capture_test();
+    host_image_layer_test();
 #endif
     rates_test();
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);

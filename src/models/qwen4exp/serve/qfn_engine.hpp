@@ -606,7 +606,7 @@ private:
     bool slot_save_cells_streaming(int b, std::vector<basalt::core::ConversationKv>& kv,
                                   std::vector<basalt::core::ConversationRate>& rates,
                                   std::function<bool(int64_t, uint8_t*, uint64_t, std::string&)>& blocks, int64_t positions,
-                                  int64_t block_cells, std::string& e);
+                                  int64_t block_cells, uint64_t& whole_bytes, std::string& e);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
     bool slot_copy_cells(int from, int to, int64_t positions, std::string& e);
     bool slot_restore_cells_streaming(int b, const std::vector<basalt::core::ConversationKv>& kv,
