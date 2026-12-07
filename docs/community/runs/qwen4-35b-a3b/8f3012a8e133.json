@@ -11,7 +11,7 @@
       "vram_gib": 32,
       "power_w": 575,
       "pcie": "5.0 x8",
-      "h2d_gbps": 25.1
+      "h2d_gbps": 25.7
     },
     {
       "name": "RTX 5090",
@@ -27,17 +27,17 @@
   "os": "Linux",
   "quant": "NVFP4",
   "kv": "int8",
-  "prefill_16k_tps": 14996.4,
-  "prefill_64k_tps": 19703.3,
-  "decode_tps": 458.8,
-  "decode_conv_tps": 396.1,
-  "decode_struct_tps": 496.3,
-  "decode_prose_tps": 350.4,
-  "accept_conv_pct": 71.3,
-  "accept_struct_pct": 88.5,
-  "accept_prose_pct": 64.8,
-  "draft_len_conv": 1.5,
-  "draft_len_struct": 2.2,
-  "draft_len_prose": 1.1,
+  "prefill_16k_tps": 15023.4,
+  "prefill_64k_tps": 19645.2,
+  "decode_tps": 476.3,
+  "decode_conv_tps": 385.9,
+  "decode_struct_tps": 526.0,
+  "decode_prose_tps": 350.2,
+  "accept_conv_pct": 69.5,
+  "accept_struct_pct": 79.3,
+  "accept_prose_pct": 62.1,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 1.2,
   "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8"
 }
