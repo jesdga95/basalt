@@ -129,8 +129,11 @@ class NgramTable:
                 raise S.ConvertError(f"{k} in {self.path.name} holds {b - a} bytes, but {v['dtype']} {v['shape']} is "
                                      f"{size * int(np.prod(v['shape'], dtype=np.int64))}")
         md = head.get("__metadata__") or {}
-        if (md.get("format"), md.get("codebook"), md.get("row_dim")) != ("exl3_ngram_trellis", "mul1", str(X.NGRAM_DIM)):
-            raise S.ConvertError(f"{self.path}: not an exl3_ngram_trellis table of mul1 rows of {X.NGRAM_DIM} values")
+        if (md.get("format"), md.get("codebook")) != ("exl3_ngram_trellis", "mul1"):
+            raise S.ConvertError(f"{self.path}: not an exl3_ngram_trellis table of mul1 rows")
+        if md.get("row_dim") != str(X.NGRAM_DIM):
+            raise S.ConvertError(f"{self.path}: rows of {md.get('row_dim')} values, not {X.NGRAM_DIM}; "
+                                 "--ngram-from-base takes the base pack's table instead")
 
         def one(suffix, dtype, shape):
             found = [(k, v) for k, v in head.items() if k.endswith(suffix)]

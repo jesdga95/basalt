@@ -128,6 +128,14 @@ class NgramTableTest(unittest.TestCase):
                 ng = E.NgramTable(p, NG_KV, NG_ROWS)
                 self.assertEqual((ng.type_id, ng.row_bytes), (180 + k, 2 + 20 * k))
 
+    def test_a_table_of_another_row_width_names_the_flag_that_skips_it(self):
+        # Qwen4-35B-A3B's table is 128 values a row (n_embd 2048 / 16); the engine's EXL3R_<K> rows are 160
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            make_ngram(p, k=3, md={"row_dim": "128"})
+            with self.assertRaisesRegex(S.ConvertError, "rows of 128 values.*--ngram-from-base"):
+                E.NgramTable(p, NG_KV, NG_ROWS)
+
     def test_other_tables_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
