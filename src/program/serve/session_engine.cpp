@@ -485,11 +485,15 @@ public:
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
         int64_t deepest = 0;
         for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        // a request that resumes from this conversation's latest checkpoint continues it: nothing is displaced
-        if (!conversations->enabled() && !disk.enabled()) return (kept > 0 && kept >= deepest) || park_untiered();
-        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
-        bool to_disk = !conversations->enabled();
+        // A request continuing the latest checkpoint does not displace the conversation.
+        if (kept > 0 && kept >= deepest) return true;
+        const bool ram_on = conversations->enabled();
+        if (!ram_on && !disk.enabled()) return park_untiered();
+        if (ram_on && conversations->covers_park(live, live_imgs, checks, cvec_cached)) return true;
+        const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
+        bool to_disk = !ram_on;
         if (to_disk && !disk_wants) return true;
+        const auto t0 = to_disk ? Clock::time_point{} : Clock::now();
         if (!to_disk)
             if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
                 basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
@@ -512,7 +516,15 @@ public:
             err.clear();
             return true;
         }
-        (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
+        if (to_disk) {
+            (void) disk.put(std::move(image), kDiskQueueCap);
+        } else {
+            const size_t bytes = image.bytes();
+            if (conversations->put(std::move(image), held))
+                basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
+                                  live.size(), (double) bytes / 1048576.0,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
         report_conversations();
         for (auto& s : conversations->take_spilled())
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);

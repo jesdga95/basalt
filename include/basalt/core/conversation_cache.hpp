@@ -478,6 +478,24 @@ public:
         return best;
     }
 
+    /// Whether a parked image can restore the live state and every checkpoint of the outgoing conversation.
+    /// A longer image needs a checkpoint at the exact live boundary; matching a slice of its tokens is not enough.
+    bool covers_park(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                     const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        if (ids.empty()) return false;
+        for (const auto& e : entries_) {
+            if (e.cvec != cvec || e.live.ids.size() < ids.size()) continue;
+            const auto live_key = [&](const ConversationCheckpoint& c) { return c.ids == ids && c.imgs == images; };
+            if (!live_key(e.live) && !std::any_of(e.checkpoints.begin(), e.checkpoints.end(), live_key)) continue;
+            if (std::all_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& wanted) {
+                    return std::any_of(e.checkpoints.begin(), e.checkpoints.end(), [&](const ConversationCheckpoint& c) {
+                        return c.source == wanted.source && c.ids == wanted.ids && c.imgs == wanted.imgs;
+                    });
+                })) return true;
+        }
+        return false;
+    }
+
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
     /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
     /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry

@@ -275,6 +275,48 @@ int run_conversation_cache_test() {
         check(!lone.shares_start_only(lone.best(b_prompt, {}, true)), "a root-only image is taken as before");
     }
     {
+        const std::vector<int32_t> live = {1, 2, 3};
+        const std::vector<ConversationImageKey> images = {{1, 42}};
+        ConversationCheckpoint root;
+        root.source = ConversationCheckpoint::kRoot;
+        root.ids = {1, 2};
+        root.imgs = images;
+        const std::vector<ConversationCheckpoint> chain = {root};
+        ConversationCache cache(1 << 20, 4);
+        SavedConversation exact = image({1, 2, 3});
+        exact.live.imgs = images;
+        exact.checkpoints = chain;
+        check(cache.put(std::move(exact)), "park an image with a root checkpoint");
+        check(cache.covers_park(live, images, chain, true), "an unchanged live state and chain need no recapture");
+        check(!cache.covers_park({1, 2, 3, 4}, images, chain, true), "a grown live state needs a capture");
+        check(!cache.covers_park({1, 2, 9}, images, chain, true), "a shared root is not the live state");
+        check(!cache.covers_park(live, {{1, 43}}, chain, true), "different image content needs a capture");
+        check(!cache.covers_park(live, images, chain, false), "different steering needs a capture");
+        ConversationCheckpoint earlier;
+        earlier.ids = {1};
+        check(!cache.covers_park(live, images, {root, earlier}, true), "a missing checkpoint still needs a capture");
+        const auto match = cache.best(std::vector<int32_t>{1, 2, 3, 8}, images, true);
+        check(match.tokens == 3 && match.live && cache.size() == 1 && cache.superseded() == 0,
+              "the lookup leaves the original image available for restore");
+        (void) cache.take(match.index);
+        check(!cache.covers_park(live, images, chain, true), "an image already taken from RAM cannot cover a park");
+
+        SavedConversation longer = image({1, 2, 3, 4, 5});
+        longer.live.imgs = images;
+        longer.checkpoints = chain;
+        check(cache.put(std::move(longer)), "park a longer image without the live checkpoint");
+        check(!cache.covers_park(live, images, chain, true), "a raw prefix of the longer image cannot restore its state");
+        longer = cache.take(0);
+        ConversationCheckpoint boundary;
+        boundary.ids = live;
+        boundary.imgs = images;
+        longer.checkpoints.push_back(std::move(boundary));
+        check(cache.put(std::move(longer)), "park a longer image with the live checkpoint");
+        check(cache.covers_park(live, images, chain, true), "the longer image restores the exact live boundary");
+        const auto shorter = cache.best(std::vector<int32_t>{1, 2, 3, 8}, images, true);
+        check(shorter.tokens == 3 && !shorter.live, "a turn that branches at the live boundary finds the checkpoint");
+    }
+    {
         ConversationCache disabled(0,4), no_slots(1024,0);
         check(!disabled.enabled() && !no_slots.enabled(), "both disable switches");
         check(!disabled.put(image({1,2,3})) && !no_slots.put(image({1,2,3})), "disabled cache stores nothing");
