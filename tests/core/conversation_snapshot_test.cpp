@@ -10,9 +10,11 @@
 #include "basalt/platform/system.hpp"
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -515,6 +517,215 @@ void elastic_backing() {
     check(conversation_kv_restore(image,f.state,f.g,3,true,err)==false,"a shorter extent than the image is incompatible");
     f.state.kv_arena=nullptr;
 }
+
+// A tenant of a session group's shared range under --indexer-fp8 (and the FP32 control). The group interleaves
+// `layers` states' pooled rows one state's row apart, so this state's rows sit `idx_dim * layers` bytes (fp8)
+// or floats (fp32) from their neighbours inside one range, and its KV pages sit `page_mul` pages apart the
+// same way. The grouped-stride bugs the fp8 review fixed - the snapshot span's unconditional sizeof(float)
+// pitch, and qsa_state_zero's flat fp8 memset - hid in the first fixture's fp32-sized alias, where
+// conversation_kv_verify could not see them: it walks both sides through the same span. Here the three
+// neighbours are salt canaries, every row and page of the state is compared to its expected bytes, and the
+// pooled range keeps the old fixture's slack, so a reintroduced pitch bug moves the save's reads, the
+// restore's or copy's writes or the zero's clears onto the salt and fails explicitly.
+void grouped_indexer_state(bool fp8) {
+    const ModelGeometry g;
+    const QsaShapes s = qsa_real_shapes();
+    const int64_t layers = 4, pages = 8, cells = pages * s.page_size;
+    const int64_t tenant = 1, other = 2;   // this state's slot, and the copy's, in the shared rows
+    const size_t per = kv_q4_bytes_per_head((int) g.head_dim);
+    const size_t page_kv = (size_t) g.n_head_kv * s.page_size * per;
+    const size_t row = (size_t) g.idx_key_dim * (fp8 ? 1u : 4u);   // one pooled row's bytes
+    const size_t pitch = row * (size_t) layers;   // one state's row pitch in the shared pooled range
+    const size_t kv_pitch = page_kv * (size_t) layers;
+    const size_t state_rows = (size_t) pages + 2; // the pages' rows plus the two spares
+    const size_t range_bytes = 4 * pitch * state_rows;   // 4x the real reservation: the slack the first
+                                                          // fixture's fp32-sized buffer gave the bug
+    const size_t kv_range_bytes = kv_pitch * (size_t) pages + page_kv;
+    const int64_t upto = 17;   // mid-page and mid-block: five KV pages, five pooled rows including the spare
+    const int64_t image_rows = upto / s.idx_block + 1, image_pages = (upto + s.page_size - 1) / s.page_size;
+    const std::string tag = fp8 ? "fp8" : "fp32";
+    std::string err;
+    KvArena arena;   // the session's shared range, as the guards see it (cells() only; the pools point aside)
+    if (!arena.open({page_kv}, pages, s.page_size, err) || !arena.map(cells, err)) {
+        std::printf("grouped %s indexer state: skipped (%s)\n", tag.c_str(), err.c_str());
+        return;
+    }
+    uint8_t *fp8_range = nullptr, *fp32_range = nullptr, *kv1 = nullptr, *kv2 = nullptr;
+    float *idx_tail = nullptr, *idx_dead = nullptr;
+    int32_t* block_pos = nullptr;
+    cuda_check(cudaMalloc((void**) &fp8_range, range_bytes));
+    cuda_check(cudaMalloc((void**) &fp32_range, range_bytes));
+    cuda_check(cudaMalloc((void**) &kv1, kv_range_bytes));
+    cuda_check(cudaMalloc((void**) &kv2, kv_range_bytes));
+    cuda_check(cudaMalloc((void**) &idx_tail, (size_t)(s.idx_block - 1) * g.idx_key_dim * 4));
+    cuda_check(cudaMalloc((void**) &idx_dead, (size_t) g.idx_key_dim * 4));
+    cuda_check(cudaMalloc((void**) &block_pos, 4));
+    const uint8_t salt_pool = 0x5a, salt_kv = 0x39;
+    auto row_expected = [&](std::vector<uint8_t>& out, int64_t t, int64_t k) {
+        out.resize(row);
+        if (fp8)
+            for (size_t d = 0; d < row; ++d) out[d] = (uint8_t)(t * 31 + k * 7 + (int64_t) d * 13 + 1);
+        else
+            for (size_t d = 0; d < row; d += 4) {
+                const float v = (float)((t * 97 + k * 13 + (int64_t)(d / 4)) % 251 - 125) * 0.25f;
+                std::memcpy(out.data() + d, &v, 4);
+            }
+    };
+    auto kv_page = [&](std::vector<uint8_t>& out, int64_t t, int64_t p) {
+        out.resize(page_kv);
+        for (size_t j = 0; j < page_kv; ++j) out[j] = (uint8_t)(t * 11 + p * 5 + (int64_t) j * 3 + 2);
+    };
+    auto state_at = [&](int64_t t) {
+        QsaState st{};
+        st.kv_q4 = true; st.kv_fp4 = true; st.kv_rot = true;
+        st.kv_mode = 0; st.n_pages = pages; st.n_slots = pages; st.max_cells = cells;
+        st.page_mul = layers; st.kv_group = &arena;
+        st.k_q4 = kv1 + (size_t) t * page_kv;
+        st.v_q4 = kv2 + (size_t) t * page_kv;
+        st.idx_pooled_rows = (int64_t) state_rows;
+        st.idx_fp8 = fp8;
+        if (fp8) { st.idx_pooled_fp8 = fp8_range + (size_t) t * row; st.idx_pooled = nullptr; }
+        else { st.idx_pooled = (float*)(fp32_range + (size_t) t * row); st.idx_pooled_fp8 = nullptr; }
+        st.idx_pooled_stride = s.idx_dim * layers;
+        st.idx_tail = idx_tail; st.idx_dead = idx_dead; st.idx_block_pos = block_pos;
+        return st;
+    };
+    auto write_state = [&](int64_t t) {
+        std::vector<uint8_t> e;
+        for (int64_t k = 0; k < (int64_t) state_rows; ++k) {
+            row_expected(e, t, k);
+            cuda_check(cudaMemcpy((fp8 ? fp8_range : fp32_range) + (size_t) t * row + (size_t) k * pitch,
+                                  e.data(), e.size(), cudaMemcpyHostToDevice));
+        }
+        for (int64_t p = 0; p < pages; ++p) {
+            kv_page(e, t, p);
+            cuda_check(cudaMemcpy(kv1 + (size_t) t * page_kv + (size_t) p * kv_pitch, e.data(), page_kv, cudaMemcpyHostToDevice));
+            cuda_check(cudaMemcpy(kv2 + (size_t) t * page_kv + (size_t) p * kv_pitch, e.data(), page_kv, cudaMemcpyHostToDevice));
+        }
+    };
+    auto junk_state = [&](int64_t t, int64_t rows, int64_t kv_pages) {
+        for (int64_t k = 0; k < rows; ++k)   // the rows interleave: junk this tenant's spans, never a run
+            cuda_check(cudaMemset((fp8 ? fp8_range : fp32_range) + (size_t) t * row + (size_t) k * pitch, 0xee, row));
+        for (int64_t p = 0; p < kv_pages; ++p) {
+            cuda_check(cudaMemset(kv1 + (size_t) t * page_kv + (size_t) p * kv_pitch, 0xee, page_kv));
+            cuda_check(cudaMemset(kv2 + (size_t) t * page_kv + (size_t) p * kv_pitch, 0xee, page_kv));
+        }
+    };
+    // `at` is where the state's tenant lives in the shared ranges; `ct` is the tenant whose bytes should be
+    // there (the copy puts the source's bytes at the destination's slot)
+    auto check_state = [&](const char* what, int64_t at, int64_t ct, bool zeroed, int64_t n_rows, int64_t n_pages) {
+        std::vector<uint8_t> e, got;
+        for (int64_t k = 0; k < n_rows; ++k) {
+            got.resize(row);
+            cuda_check(cudaMemcpy(got.data(), (fp8 ? fp8_range : fp32_range) + (size_t) at * row + (size_t) k * pitch,
+                                  row, cudaMemcpyDeviceToHost));
+            if (zeroed)
+                check(std::all_of(got.begin(), got.end(), [](uint8_t b) { return b == 0; }),
+                      (std::string(what) + ": the state's own pooled row is zero").c_str());
+            else {
+                row_expected(e, ct, k);
+                check(got == e, (std::string(what) + ": the state's own pooled row is byte-exact").c_str());
+            }
+        }
+        for (int64_t p = 0; p < n_pages; ++p) for (uint8_t* kv : {kv1, kv2}) {
+            got.resize(page_kv);
+            cuda_check(cudaMemcpy(got.data(), kv + (size_t) at * page_kv + (size_t) p * kv_pitch, page_kv, cudaMemcpyDeviceToHost));
+            if (zeroed)
+                check(std::all_of(got.begin(), got.end(), [](uint8_t b) { return b == 0; }),
+                      (std::string(what) + ": the state's own KV page is zero").c_str());
+            else {
+                kv_page(e, ct, p);
+                check(got == e, (std::string(what) + ": the state's own KV page is byte-exact").c_str());
+            }
+        }
+    };
+    // every byte outside the skipped tenants' own rows and pages is still salt: the neighbour is the
+    // discriminator the old fixture's aliasing lost
+    auto check_salts = [&](const char* what, std::vector<int64_t> ts) {
+        auto salted = [&](const char* array, uint8_t* dev, size_t bytes, uint8_t salt, size_t t_stride, size_t span,
+                          size_t row_pitch, int64_t rows) {
+            std::vector<uint8_t> got(bytes);
+            cuda_check(cudaMemcpy(got.data(), dev, bytes, cudaMemcpyDeviceToHost));
+            std::vector<size_t> skip;
+            for (int64_t t : ts)
+                for (int64_t k = 0; k < rows; ++k) skip.push_back((size_t) t * t_stride + (size_t) k * row_pitch);
+            std::sort(skip.begin(), skip.end());
+            size_t i = 0;
+            bool ok = true;
+            for (size_t lo : skip) {
+                for (; ok && i < lo; ++i) ok = got[i] == salt;
+                i = lo + span;
+            }
+            for (; ok && i < bytes; ++i) ok = got[i] == salt;
+            check(ok, (std::string(what) + ": " + array + "'s neighbours stay byte-identical").c_str());
+        };
+        salted("pooled", fp8 ? fp8_range : fp32_range, range_bytes, salt_pool, row, row, pitch, (int64_t) state_rows);
+        salted("idle storage", fp8 ? fp32_range : fp8_range, range_bytes, salt_pool, 0, 0, 0, 0);
+        salted("k_q4", kv1, kv_range_bytes, salt_kv, page_kv, page_kv, kv_pitch, pages);
+        salted("v_q4", kv2, kv_range_bytes, salt_kv, page_kv, page_kv, kv_pitch, pages);
+    };
+    {
+        std::vector<uint8_t> fill(range_bytes, salt_pool), fill_kv(kv_range_bytes, salt_kv);
+        cuda_check(cudaMemcpy(fp8_range, fill.data(), range_bytes, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(fp32_range, fill.data(), range_bytes, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(kv1, fill_kv.data(), kv_range_bytes, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(kv2, fill_kv.data(), kv_range_bytes, cudaMemcpyHostToDevice));
+    }
+    write_state(tenant);
+    cuda_check(cudaDeviceSynchronize());
+    QsaState st = state_at(tenant), st2 = state_at(other);
+    ConversationKv a;
+    check(conversation_kv_save(a, st, g, upto, true, err), ("the grouped " + tag + " state saves its image").c_str());
+    check(a.format == 4 + (fp8 ? 64 : 0), "the image carries the kv4 and fp8 format bits");
+    check((int64_t) a.pooled.size() == image_rows * (int64_t) row, "the image holds just the extent's pooled rows");
+    {
+        std::vector<uint8_t> e, got;
+        for (int64_t k = 0; k < image_rows; ++k) {
+            row_expected(e, tenant, k);
+            got.resize(row);
+            check(a.pooled.read(got.data(), (size_t) k * row, row) && got == e,
+                  (tag + ": the image's pooled row comes off the state's bytes at the grouped pitch").c_str());
+        }
+        for (int64_t p = 0; p < image_pages; ++p) {
+            kv_page(e, tenant, p);
+            got.resize(page_kv);
+            check(a.k.read(got.data(), (size_t) p * page_kv, page_kv) && got == e &&
+                  a.v.read(got.data(), (size_t) p * page_kv, page_kv) && got == e,
+                  "the image's KV pages are the state's pages at the grouped pitch");
+        }
+    }
+    check_salts("after the save", {tenant});
+    junk_state(tenant, (int64_t) state_rows, pages);
+    cuda_check(cudaDeviceSynchronize());
+    check(conversation_kv_restore(a, st, g, upto, true, err),
+          ("the image restores into the grouped " + tag + " state").c_str());
+    check_state("after the restore", tenant, tenant, false, image_rows, image_pages);
+    check_salts("after the restore", {tenant});
+    {
+        ConversationKv back;
+        check(conversation_kv_save(back, st, g, upto, true, err), "read back the restored grouped state");
+        check(equal(a, back), ("grouped " + tag + " A/B/A byte-exact").c_str());
+    }
+    junk_state(tenant, (int64_t) state_rows, pages);
+    qsa_state_zero(st, g, nullptr);
+    cuda_check(cudaDeviceSynchronize());
+    check_state("after the zero", tenant, tenant, true, (int64_t) state_rows, pages);
+    check_salts("after the zero", {tenant});
+    write_state(tenant);
+    junk_state(other, (int64_t) state_rows, pages);
+    cuda_check(cudaDeviceSynchronize());
+    check(conversation_kv_copy(st, st2, g, upto, true, err), "the state copies into the group's next tenant");
+    check_state("after the copy", other, tenant, false, image_rows, image_pages);
+    check_state("after the copy", tenant, tenant, false, image_rows, image_pages);
+    check_salts("after the copy", {tenant, other});
+    cuda_check(cudaFree(fp8_range));
+    cuda_check(cudaFree(fp32_range));
+    cuda_check(cudaFree(kv1));
+    cuda_check(cudaFree(kv2));
+    cuda_check(cudaFree(idx_tail));
+    cuda_check(cudaFree(idx_dead));
+    cuda_check(cudaFree(block_pos));
+}
 }
 
 int main() {
@@ -524,6 +735,8 @@ int main() {
     ring_pages();
     grouped_streams(false);
     grouped_streams(true);
+    grouped_indexer_state(true);
+    grouped_indexer_state(false);
     for (int fmt : std::array<int,7>{kKvF16,kKvInt8,kKvQ4,4,3,5,6}) for (int mode : {0,1,2}) {
         if ((fmt==3 || fmt==5) && mode!=0) continue;
         Fixture f(fmt,mode);
