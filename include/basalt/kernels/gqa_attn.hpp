@@ -139,6 +139,8 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
 /// The device whose SM count plans the int8 prompt attention's launch (its key splits, so its rounding); -1 (the default):
 /// the current one.  A card that reads some of the main card's layers plans as the main card, so its rows are the main card's.
 void gqa_prompt_plan_device(int device);
+/// Opt in dynamic shared-memory limits for decode attention kernels on the current device ahead of graph capture.
+void gqa_warmup();
 /// The first `cells` cells of an NVFP4 cache `f4` (every KV head, K and V) into the int8 buffers `out`: the decoded
 /// values rounded by the int8 cache's rule.  A prompt chunk reads them through the int8 kernel.
 void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, void* stream);
