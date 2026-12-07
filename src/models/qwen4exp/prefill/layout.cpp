@@ -198,6 +198,13 @@ const MmqPlan& mmq_plan() {
                 p.fallback = true;
                 continue;
             }
+            // APR: a Hadamard-folded layer rotates its activations only on the FP16 path (expert_fp16.cpp calls
+            // hadamard_rows_f16 on the gathered rows).  The MMQ, fused and FP4 kernels quantize the activations as
+            // they are, so those paths stay off for a folded layer rather than run the weights in the wrong basis.
+            if (lay.native && (lay.fmt[(size_t) l].had_gu || lay.fmt[(size_t) l].had_d)) {
+                p.fallback = true;
+                continue;
+            }
             p.layer[(size_t) l] = 1;
             p.any = true;
             p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, plan_ff, plan_n));
