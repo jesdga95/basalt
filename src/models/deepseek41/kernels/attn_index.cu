@@ -397,7 +397,7 @@ __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __re
     }
 }
 
-// Native SM120a MXFP4 tensor-core indexer scoring for CacheFormat::Fp8: queries (already rounded to E2M1 with
+// Block-scaled MXFP4 tensor-core indexer scoring for CacheFormat::Fp8: queries (already rounded to E2M1 with
 // power-of-two UE8M0 scales per 32 by idx_rope_round_kernel) are packed once per warp directly into MMA operand
 // registers, and the 80-byte FP4p key rows (64 B E2M1 codes + 4 B UE8M0 scales + 12 B pad) stream via 2-stage
 // cp.async.cg into conflict-free smem (stride 20 u32) for two m16n8k64.ue8m0 MMAs per 8-key tile.
@@ -470,7 +470,7 @@ __device__ __forceinline__ uint32_t pack_q_group32(const float* q_g32, int tig, 
     a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
     const float s = rows::pow2_ceil(fmaxf(a, 6.0f * 1.1754943508222875e-38f) * (1.0f / 6.0f));
     sb = (__float_as_uint(s) >> 23) & 0xffu;
-    const float inv_s = __uint_as_float((254u - sb) << 23);
+    const float inv_s = sb < 254u ? __uint_as_float((254u - sb) << 23) : 0.f;
     return pack_e2m1x8(f0, f1, inv_s);
 }
 
