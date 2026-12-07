@@ -26,12 +26,21 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
+import ggufq  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile  # noqa: E402
 import arch as A  # noqa: E402
 
 CHUNK = 64 << 20
 ROLES = ("gate", "up", "down")
 EXPERT = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
+
+
+def requant_nbytes(tensor, dst: str) -> int:
+    """The size a float source tensor has once requantized to `dst` (whole blocks along ne0)."""
+    block, size = ggufq.GGML_QUANT_SIZES[ggufq.GGMLQuantizationType[dst]]
+    if tensor.elements % block:
+        raise ValueError(f"{tensor.name}: {tensor.elements} values are not whole {dst} blocks of {block}")
+    return tensor.elements // block * size
 
 
 def sha(view: np.ndarray) -> str:
@@ -94,11 +103,14 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
-    arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
+    # The block was kept for the MTP writer when the pack has no base; a pack made with --sections-from dropped it.
+    keep_nextn = "sections_from" not in meta and str((meta.get("mtp") or {}).get("from", "")).startswith("gguf")
+    arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()}, drop_nextn=not keep_nextn)
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
     file_map = np.memmap(pack, dtype=np.uint8, mode="r")
+    requant = {r["name"]: r for r in conv.get("gguf", []) if isinstance(r, dict) and "name" in r}
     print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
@@ -176,7 +188,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
-    missing = [n for n in src.where if n not in where]
+    mtp_source = arch.verify_gguf_mtp(src, m, meta, bad, workers)
+    missing = [n for n in src.where if n not in where and n not in mtp_source]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
 
@@ -202,7 +215,14 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             pass
         else:
             e = loc[3]
-            if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+            shape_ok = [int(x) for x in e["shape"]] == [int(x) for x in t.shape]
+            if loc[0] == "gguf" and name in requant:
+                dst = requant[name]["dst_type"]
+                if e["type"] != dst or e["type_id"] != int(ggufq.GGMLQuantizationType[dst]) \
+                        or e["bytes"] != requant_nbytes(t, dst) or not shape_ok:
+                    bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the requantized "
+                        f"{dst} {list(t.shape)} {requant_nbytes(t, dst)} bytes")
+            elif e["bytes"] != nb or e["type_id"] != t.type_id or not shape_ok:
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
@@ -228,8 +248,15 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         a = sha(raw)
         t = src.where[name][1]
         conv_res = None
+        requant_res = None
         for loc in where[name]:
-            if loc[0] in ("dense", "mtp/dense") and name in converted:
+            if loc[0] == "gguf" and name in requant:
+                if requant_res is None:
+                    data = S.requant_bytes(raw, t.type_name, requant[name]["dst_type"])
+                    requant_res = (len(data), hashlib.sha256(data).hexdigest())
+                if loc[2] != requant_res[0] or requant_res[1] != pack_bytes_hash(name, loc):
+                    return name, False
+            elif loc[0] in ("dense", "mtp/dense") and name in converted:
                 if conv_res is None:
                     got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
                     if isinstance(got, str):

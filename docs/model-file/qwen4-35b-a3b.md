@@ -36,6 +36,43 @@ checkpoint again with the converter's current rule: the table keeps its place in
 other section is copied byte for byte. `--ple-q q8_0` the same way builds the pack with its table as Q8_0 rows (about 10 GB larger,
 20.3 GiB of RAM with `--ple-io ram`); the other tensors of `gguf` keep their bytes and move with the larger table.
 
+## From Unsloth's GGUF
+
+Unsloth's Q8_K_XL GGUF keeps llama.cpp's next-n block as its last block. The converter writes that block as the engine's
+MTP sections, so the resulting pack runs with the GGUF's own drafter:
+
+```sh
+# no vision: the pack is the trunk plus mtp/dense, mtp/dense.index and mtp/experts
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+    --compat-bf16 --no-vision --out Qwen4-35B-A3B-Q8_K_XL.basalt
+
+# with the vision projector, when the release ships one beside the shards
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+    --mmproj mmproj.gguf --compat-bf16 --out Qwen4-35B-A3B-Q8_K_XL.basalt
+```
+
+Name shard 1; the other shards are found beside it. The source declares 41 blocks with one next-n layer, so the pack
+records `qwen4exp.block_count = 40` (the trunk) and keeps `nextn_predict_layers = 1`; the per-layer lists
+(`attention.compress_ratios`, `attention.recurrent_layers`) are trimmed to 40. Every `blk.40.*` tensor leaves `dense`,
+`gguf` and `meta.tensors` (the drafter's indexer tensors are dropped: the engine's MTP attention reads no indexer state);
+its attention, norms, hyper-connections and shared expert become the engine's `mtp/dense`
+rows (26 of them, including the six `input_mix_weight_*` matrices whose `hc8` copies the pack also carries, and the two
+`block_inject_weight` ones), and its routed experts, already quantized in the UD release, are rounded a second time to Q2_0
+for `mtp/experts` (so the drafter is a little weaker than the checkpoint-built one). `--compat-bf16` is required: the trunk's
+`hc_*_down_inject` and
+`ssm_beta_alpha` are stored Q8_0 and the engine reads them as BF16 (the routers are exactly BF16 already, so they
+convert without rounding). Without `--mmproj` there is no vision section, so pass `--no-vision` rather than relying on the
+default. The shipped draft vocabulary is added automatically for the 248320-token vocabulary; `--draft-vocab FILE` selects another one.
+
+The trunk's BF16 attention, GDN and shared-expert projections (`.attn_qkv`, `.attn_gate`, `.ssm_out`, the QSA
+`.attn_q/.attn_k/.attn_v/.attn_output` and `.ffn_gate_shexp/.ffn_up_shexp/.ffn_down_shexp`) cannot be served as they
+are: the engine's native dense path uploads only quantized matrices, so the converter dequantizes each and rounds it
+once to Q8_0 in `gguf` (the GGUF's own Q8_0/Q6_K projections are kept as they are). `meta.conversions.gguf` names
+the ten, and `--verify` repeats the rounding and compares the bytes.
+
+With `--sections-from`, a base pack supplies the drafter and vision tower and the next-n block is left out of the trunk instead.
+Quality of this pack against BF16: [precision](../precision/qwen4-35b-a3b.md#from-the-ud-q8_k_xl-gguf).
+
 ## Sections
 
 - `experts`, `experts.layout`: 256 routed experts per layer, NVFP4 blobs ending in an FP32 tail `{s_gate, s_up, s_down, 0}`. The

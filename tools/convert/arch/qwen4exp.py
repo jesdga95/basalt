@@ -34,6 +34,10 @@ FORM = {
 }
 # PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
+# The trunk's native dense matrices: the engine's decode path reads them from `gguf` only as quantized blocks.
+NATIVE_DENSE = re.compile(r"blk\.\d+\.(attn_qkv|attn_gate|ssm_out|attn_q|attn_k|attn_v|attn_output|"
+                          r"ffn_gate_shexp|ffn_up_shexp|ffn_down_shexp)\.weight")
+FLOAT_SOURCE = ("F32", "F16", "BF16")
 
 
 class Qwen4Exp(Arch):
@@ -43,15 +47,74 @@ class Qwen4Exp(Arch):
     not_in_dense = frozenset({"per_layer_token_embd.weight"})
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
 
+    def mtp_layers(self, kv):
+        n = int(kv.get("qwen4exp.block_count", 0))
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0))
+        return list(range(n - k, n)) if k else []
+
+    def gguf_mtp(self, model, kv, compat_bf16):
+        """The engine's mtp sections from the GGUF's next-n block, when it is the last block and it is alone."""
+        ids = self.mtp_layers(kv)
+        if not ids:
+            return None
+        if len(ids) != 1 or ids[0] != int(kv.get("qwen4exp.block_count", 0)) - 1:
+            from model_sections import ConvertError
+            raise ConvertError(f"the GGUF has {len(ids)} next-n layers; the engine's MTP sections take exactly one, "
+                               "as the last block")
+        from qwen4_gguf_mtp import Qwen4GgufMtp
+        return Qwen4GgufMtp(model, compat_bf16)
+
+    def requant_gguf(self, name, tensor):
+        """A float attention/GDN/shared-expert projection becomes Q8_0 in `gguf`: the engine's native dense path uploads
+        only quantized matrices, so a BF16 source tensor would leave it with nothing to serve. Quantized sources keep
+        their type (the pack serves them from `gguf` as they are)."""
+        if NATIVE_DENSE.fullmatch(name) is None or tensor.type_name not in FLOAT_SOURCE:
+            return None
+        ne0 = int(tensor.shape[0])
+        if ne0 % 32:
+            if ne0 < 32:
+                # narrower than one Q8_0 block: not a native dense matrix at all, so the dense pool keeps it
+                return None
+            from model_sections import ConvertError
+            raise ConvertError(f"{name}: a row of {ne0} values is not whole Q8_0 blocks of 32, so it cannot be a "
+                               "native dense matrix")
+        return "Q8_0"
+
+    def pack_kv(self, kv):
+        """The trunk's metadata: the next-n block leaves block_count, and every per-layer list loses its row."""
+        n = int(kv.get("qwen4exp.block_count", 0))
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0))
+        if not k or k >= n:
+            return kv
+        trunk = n - k
+        out = dict(kv)
+        out["qwen4exp.block_count"] = trunk
+        for key, value in kv.items():
+            if key.startswith("qwen4exp.") and isinstance(value, list) and len(value) == n:
+                out[key] = value[:trunk]
+        return out
+
+    def verify_gguf_mtp(self, src, pack, meta, bad, workers=16):
+        if not str((meta.get("mtp") or {}).get("from", "")).startswith("gguf"):
+            return set()
+        from qwen4_gguf_mtp import verify_gguf_mtp
+        return verify_gguf_mtp(src, pack, meta, bad, workers)
+
+    def default_draft_vocab(self, n_vocab):
+        from convert import qwen4_draft_vocab
+        return qwen4_draft_vocab(n_vocab)
+
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)
 
-    def split_source(self, model, kv):
+    def split_source(self, model, kv, drop_nextn=True):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the
         checkpoint is not pre-quantized: `attn_qkv_gate`, `ssm_beta_alpha`, `hc_attn_down_inject`, `hc_ffn_down_inject`. The pack
         keeps them apart as Flash-Next's GGUFs did: each half is the rows of the merged tensor, a view of the same bytes.
-        A GGUF that carries the model's next-n (MTP) layers as its last blocks has them left out first (drop_nextn)."""
-        kv = self.drop_nextn(model, kv)
+        `drop_nextn`: a base pack supplies the drafter, so the GGUF's next-n blocks are left out first; keeping them lets
+        `gguf_mtp` build the engine's MTP sections from the last one."""
+        if drop_nextn:
+            kv = self.drop_nextn(model, kv)
         S = int(kv.get("qwen4exp.ssm.state_size", 0))
         k_heads, v_heads = int(kv.get("qwen4exp.ssm.group_count", 0)), int(kv.get("qwen4exp.ssm.time_step_rank", 0))
         lowrank, hc = int(kv.get("qwen4exp.hyper_connection.low_rank", 0)), int(kv.get("qwen4exp.hyper_connection.count", 0))
