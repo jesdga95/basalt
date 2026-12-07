@@ -193,17 +193,30 @@ int64_t QfnEngine::room_above_reserve() const {
 }
 
 int64_t QfnEngine::slot_kv_bytes(int b) {
+    // CUDA0's share only, as upstream: kv_bytes() is read per card, and a stage's KV would land on CUDA0's row
     basalt::core::SessionState& u = slot_state(b);
     return (int64_t) (basalt::core::session_kv_mapped_bytes(u) + basalt::core::session_kv_bytes_for(u, 0));
 }
 
 std::string QfnEngine::kv_line(int b) {
     if (kv_floor <= 0) return "KV: whole";
+    // the cells the slot backs on every side: the least over the sides
+    int64_t cells = -1;
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const int64_t c = basalt::core::session_kv_cells(stage_state(k, b));
+        cells = cells < 0 ? c : std::min(cells, c);
+    }
     char line[200];
     std::snprintf(line, sizeof line, "elastic KV: slot %d backs %lld cells, the expert cache %lld of %lld slots", b,
-                  (long long) basalt::core::session_kv_cells(slot_state(b)), (long long) xcache.slots(),
-                  (long long) xcache.full_slots());
-    return line;
+                  (long long) cells, (long long) xcache.slots(), (long long) xcache.full_slots());
+    std::string out = line;
+    for (const auto& st : stages) {
+        char part[80];
+        std::snprintf(part, sizeof part, ", CUDA%d %lld of %lld", st->dev, (long long) st->cache.slots(),
+                      (long long) st->cache.full_slots());
+        out += part;
+    }
+    return out;
 }
 
 // ---- the running state and the cells
