@@ -52,8 +52,17 @@ struct TilePlan {
     const int32_t* tok = nullptr;
     int pairs = 0;
 };
+/// Pre-sets dynamic shared memory attributes and caches persistent grid occupancy on the current CUDA device
+/// (call at init time before CUDA graph capture). Returns false without aborting on CUDA error.
+bool prepare_tile();
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
+/// Non-aborting variants with optional side-stream SM reservation (`reserve_sms` SMs withheld from the persistent grid
+/// when > 0, e.g. `sms / 8` on partial-resident `dm` windows running beside side streams).
+bool gate_up_tile_checked(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h,
+                          void* stream, int reserve_sms = 0);
+bool down_tile_checked(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream,
+                       int reserve_sms = 0);
 
 /// resid[t][c] (BF16) = resid[t][c] + sum_k wgt[t][k] y[t * n_used + k][c] + sigmoid(sgate[t * ld]) shared[t][c], in fp32,
 /// rounded once.
