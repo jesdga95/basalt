@@ -225,7 +225,8 @@ def main() -> int:
     ap.add_argument("--synthetic", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--ctx", type=int, default=3000)
-    ap.add_argument("--test-exe", type=Path, default=ROOT / "build-ada-test" / "qwen4exp_dmtp_forward_test.exe")
+    default_exe = ROOT / "build" / ("qwen4exp_dmtp_forward_test.exe" if os.name == "nt" else "qwen4exp_dmtp_forward_test")
+    ap.add_argument("--test-exe", type=Path, default=default_exe)
     ap.add_argument("--work", type=Path, help="where the case, the reference's output and the mini pack go (a temp dir)")
     ap.add_argument("--tol", type=float, default=HIDDEN_REL_TOL)
     ap.add_argument("--engine-case", type=Path, help="a case the engine captured (--exp dmtp_case PATH): reference vs engine on it")
@@ -235,7 +236,9 @@ def main() -> int:
     base = Path(os.environ.get("TEMP", str(ROOT))) / "opencode"
     work = a.work or Path(tempfile.mkdtemp(prefix="dmtp_parity_", dir=base if base.is_dir() else None))
     work.mkdir(parents=True, exist_ok=True)
-    exe = a.test_exe if a.test_exe.suffix == ".exe" else a.test_exe.with_suffix(".exe")
+    exe = a.test_exe
+    if os.name == "nt" and exe.suffix != ".exe" and not exe.is_file():
+        exe = exe.with_suffix(".exe")
     if not exe.is_file():
         die(f"{exe} is not built (BUILD_TESTING=ON builds qwen4exp_dmtp_forward_test)")
     ref = ROOT / "tools" / "dmtp_reference.py"

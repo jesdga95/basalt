@@ -194,7 +194,7 @@ def add_dmtp(a, source_record=None) -> None:
     kv = meta.get("gguf_kv") or {}
     if kv.get("general.architecture") != "qwen4exp":
         die(f"{pack} is no qwen4exp pack")
-    name = kv.get("general.name") or ""
+    name = kv.get("general.name") or meta.get("name") or ""
     if name.split(" (")[0] not in DMTP_MODELS:
         die(f"{pack} is {name or 'a pack that does not name its model'}, a model no dmtp draft exists for")
     if SECTION in m.names() or meta.get(SECTION):

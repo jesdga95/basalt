@@ -7,6 +7,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -16,6 +17,7 @@
 #include "basalt/models/qwen4exp/decode/dmtp_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -143,6 +145,7 @@ const char* const draft_models[] = {"Qwen4-35B-A3B"};
 std::string pack_model(const Json& meta) {
     const Json* kv = meta.get("gguf_kv");
     const Json* n = kv ? kv->get("general.name") : nullptr;
+    if (n == nullptr || !n->is_string() || n->s.empty()) n = meta.get("name");
     if (n == nullptr || !n->is_string()) return {};
     std::string name = n->s;
     const size_t paren = name.find(" (");
@@ -635,7 +638,7 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
 
 bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
     if (head == nullptr) { head_ = nullptr; return true; }   // the block forward alone
-    if (!head->loaded() || head->planes() || !kernels::native_mmvq_supported(head->type())) {
+    if (!head->loaded() || (head->i8() == nullptr && !head->planes() && !kernels::native_mmvq_supported(head->type()))) {
         err = "dmtp: the target's head is not in a form the drafter reads";
         return false;
     }
@@ -644,7 +647,15 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
     n_vocab_ = n_vocab;
     bool ok = true;
     const int B = c_.block;
-    if (head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
+    if (head->i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
+        topk_scr_ = dev(kernels::head_topk::scratch_bytes(n_vocab, B), ok);
+        if (!ok) { err = "dmtp: out of device memory for the head's top-k scratch"; return false; }
+        i8_codes_ = static_cast<const int8_t*>(head->i8());
+        i8_scales_ = reinterpret_cast<const float*>(i8_codes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
+        return true;
+    }
+    if (head->weights() == nullptr) { err = "dmtp: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
+    if (!head->planes() && head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
         screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
         if (!ok) { err = "dmtp: out of device memory for the head's 2-bit copy"; return false; }
@@ -939,13 +950,21 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
     if (head_ != nullptr) {
         const float* rows = debug_hidden();
         wg::pack(rows, N, N, Dn, act_, s);
-        kernels::native_quantize_q8_1(rows, hq_, (int) N, Dn, s);
-        if (screen_ != nullptr) {
-            kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, Dn, c_.top_k, screen_scr_, lp_,
-                                     kernels::kLogprobStride, s);
+        if (topk_scr_ != nullptr) {
+            kernels::head_topk::run(static_cast<const uint16_t*>(act_), Dn, Dn, Dn, i8_codes_, i8_scales_, nullptr,
+                                    n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
         } else {
-            kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, Dn, s);
-            kernels::row_logprobs(logits_, Dn, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
+            kernels::native_quantize_q8_1(rows, hq_, (int) N, Dn, s);
+            if (screen_ != nullptr) {
+                kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, Dn, c_.top_k, screen_scr_, lp_,
+                                         kernels::kLogprobStride, s);
+            } else {
+                if (head_->planes())
+                    kernels::q80p_mmvq(head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, Dn, s);
+                else
+                    kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, Dn, s);
+                kernels::row_logprobs(logits_, Dn, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
+            }
         }
         {
             const Mat w[1] = {sel_h_};

@@ -199,6 +199,9 @@ private:
     float *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr, *selh_ = nullptr;
     void* hq_ = nullptr;
     void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
+    void* topk_scr_ = nullptr;   // head_i8 top-k scratch
+    const int8_t* i8_codes_ = nullptr;
+    const float* i8_scales_ = nullptr;
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
