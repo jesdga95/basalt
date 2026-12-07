@@ -25,7 +25,7 @@ ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
-    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
+    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens", "video-fps"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
 
@@ -598,6 +598,20 @@ def video_tokens(text: str) -> int:
     return n
 
 
+def video_fps(text: str) -> float:
+    """argparse type: the default video sampling rate for parts that ask for no `fps`, 0.5 to 60 fps
+    (the ENCV per-call ceiling). A part without an explicit `fps` is sampled at this rate, capped at
+    the 256 MP held-pixel wall by the Service. Values ≤ 2 reproduce the historical engine default
+    (raw pass-through — the rollback setting)."""
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number from 0.5 to 60, not {text!r}") from None
+    if not 0.5 <= v <= 60:
+        raise argparse.ArgumentTypeError(f"expected a number from 0.5 to 60, not {v}")
+    return v
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)
@@ -736,6 +750,12 @@ def build_parser() -> argparse.ArgumentParser:
                          f"budget, else {VIDEO_MAX_TOKENS}): "
                          "frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and "
                          "max_frames) and scaled down together to fit")
+    ap.add_argument("--video-fps", type=video_fps, default=2.0, metavar="F",
+                    help=f"default sampling rate for video parts that ask for no fps (default {2.0} fps; an "
+                         "explicit part fps always wins): source cadence up to the 248-frame full-res "
+                         "768x1344 wall (the 256 MP held-pixel cap, ~10.3 s at 24 fps), then even full-res "
+                         "sampling at 248/duration on longer takes — source-cadence semantics, as the \"\n"
+                         "historical llama.cpp router's --video-fps flag offered")
     ap.add_argument("--answer-room", type=answer_room, default="auto", metavar="auto|N",
                     help="output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at "
                          "least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget "

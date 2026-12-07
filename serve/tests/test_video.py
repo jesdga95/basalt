@@ -141,7 +141,7 @@ class Prompt(unittest.TestCase):
             svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
                           vision=vision, video_max_tokens=2048)
             svc.prepare(user(VIDEO), None, {})
-            self.assertEqual(vision.jobs[0][2], {"max_tokens": 2048})
+            self.assertEqual(vision.jobs[0][2], {"max_tokens": 2048, "fps": 2.0})   # a part that asks no fps gets the server's default rate
 
 
 class Refusals(unittest.TestCase):
