@@ -24,6 +24,7 @@ from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
+from serve.engine.process import WakeEvent
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -324,7 +325,7 @@ def make_handler(target: Service | Router):
         def _client_cancel(self) -> threading.Event:
             """The event set when this request's client hangs up, watched from the first call."""
             if self.cancel is None:
-                self.cancel = threading.Event()
+                self.cancel = WakeEvent()
                 self._watch_client(self.cancel)
             return self.cancel
 
@@ -365,19 +366,57 @@ def make_handler(target: Service | Router):
             self.svc = self.turn.replica
 
         def _watch_client(self, cancel: threading.Event) -> None:
-            """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
-            read is EOF (the request is fully read, so data is not a hang-up)."""
-            done = self.watch_done = threading.Event()
+            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the
+            request is fully read, so data is not a hang-up). Uses a socketpair to wake on done/cancel without polling."""
+            done = self.watch_done = WakeEvent()
             sock = self.connection
 
             def watch():
+                wake_r = wake_w = None
+                detach_done = detach_cancel = None
+                try:
+                    wake_r, wake_w = socket.socketpair()
+                    def wake():
+                        try:
+                            wake_w.send(b"\x00")
+                        except OSError:
+                            pass
+                    done.add_callback(wake)
+                    detach_done = lambda: done.remove_callback(wake)
+                    if hasattr(cancel, "add_callback"):
+                        cancel.add_callback(wake)
+                        detach_cancel = lambda: cancel.remove_callback(wake)
+                    while not done.is_set() and not cancel.is_set():
+                        readable, _, _ = select.select([sock, wake_r], [], [])
+                        if wake_r in readable:
+                            return
+                        if sock in readable and sock.recv(1, socket.MSG_PEEK) == b"":
+                            cancel.set()
+                            return
+                except (ConnectionError, TimeoutError):
+                    cancel.set()
+                    return
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    if detach_done is not None:
+                        detach_done()
+                    if detach_cancel is not None:
+                        detach_cancel()
+                    for s in (wake_r, wake_w):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+                # Fallback if socketpair/select is unavailable (e.g. a mock connection without a socket fd)
                 while not done.wait(0.5) and not cancel.is_set():
                     try:
                         readable, _, _ = select.select([sock], [], [], 0)
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
-                    except (OSError, ValueError):            # socket closed: the request has ended
+                    except (OSError, ValueError):
                         return
                     if gone:
                         cancel.set()
