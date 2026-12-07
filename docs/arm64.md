@@ -13,7 +13,7 @@ Linux needs CUDA 13, GCC 13+ and CMake 3.24+, as on x86.
 
 ```sh
 export CUDACXX=/usr/local/cuda/bin/nvcc
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all -DBUILD_TESTING=ON
 cmake --build build -j
 ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
 ```
@@ -34,7 +34,7 @@ MSVC 19.52 are tested) and an MSVC toolchain with the Arm64 compilers. From an A
 `vcvarsarm64.bat`, as in [building on Windows](platforms.md#building-on-windows):
 
 ```bat
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all -DBUILD_TESTING=ON
 cmake --build build
 ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
 ```
