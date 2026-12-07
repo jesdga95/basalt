@@ -126,6 +126,9 @@ jobs:
       - name: Migration tests
         run: python -m unittest discover -s tools/migrations -p "test_*.py"
 
+  # build-test runs the matrix when a build is needed and is a stub when none is, so the check name always
+  # reports: a required check that never reports stays pending and wedges the pull request. The two jobs can
+  # never run together (native true vs not), so they share the name and the required list stays one name.
   build-test:
     needs: changes
     if: needs.changes.outputs.native == 'true'
@@ -209,8 +212,6 @@ jobs:
           path: build/Testing/Temporary/
           if-no-files-found: ignore
 
-  # The stub keeps the required check reported on a pull request that builds nothing: a required check that never
-  # reports stays pending and wedges the pull request.
   build-test-stub:
     needs: changes
     if: needs.changes.outputs.native != 'true'
