@@ -413,7 +413,7 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
     // most cells that fit without evicting; if even `min_cells` does not fit beside other slots'
     // cells, clamp to `min_cells` and fall through to the shrink loop rather than refusing while
     // the cache still has slots above its floor.
-    if (add > room && o.batch > 1 && ver.zero_doorbell() && xc.segmented() && xc.slots() >= (int64_t) host_res.size()) {
+    if (add > room && o.batch > 1 && side_all_resident(sd)) {
         // a pool slot's grow asks for as many cells again as it holds: where the room is short, the most cells on the 256-cell
         // grid that fit it, down to the `min_cells` the slot needs now
         if (min_cells > 0 && min_cells < cells && (int64_t) basalt::core::session_kv_grow_bytes(s, min_cells) <= room) {
@@ -426,7 +426,7 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
             cells = best;
             add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         }
-        if (const int others = add > room ? resident_peers(s) : 0; others > 0) {
+        if (const int others = add > room ? resident_peers_side(sd, s) : 0; others > 0) {
             // Back only what the slot needs now, so one step evicts the least it can.
             if (min_cells > 0 && min_cells < cells) {
                 cells = min_cells;
@@ -434,7 +434,7 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
             }
             int who = -1;
             for (int b = 0; b < o.batch; ++b)
-                if (&slot_state(b) == &s) { who = b; break; }
+                if (&stage_state((size_t) sd.idx, b) == &s) { who = b; break; }
             const std::string who_s = who >= 0 ? "slot " + std::to_string(who) : std::string("a session");
             basalt::log::info("basalt serve",
                               "elastic KV: %s grows +%lld MiB past %lld MiB free beside %d other slots' cells; "
@@ -567,15 +567,23 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
     return true;
 }
 
-int QfnEngine::resident_peers(const basalt::core::SessionState& self) {
-    if (o.batch <= 1 || !ver.zero_doorbell() || !xcache.segmented() || xcache.slots() < (int64_t) host_res.size()) return 0;
+// every expert of the side's layers has a slot in the side's cache, and the side's verifier runs the zero-doorbell windows
+bool QfnEngine::side_all_resident(const KvSide& sd) {
+    basalt::core::Verifier& v = sd.idx == 0 ? ver : stages[(size_t) (sd.idx - 1)]->ver;
+    return v.zero_doorbell() && sd.cache->segmented() && sd.cache->slots() >= (sd.le - sd.lb) * g.n_expert;
+}
+
+int QfnEngine::resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self) {
+    if (o.batch <= 1 || !side_all_resident(sd)) return 0;
     int others = 0;
     for (int b = 0; b < o.batch; ++b) {
-        const basalt::core::SessionState& u = slot_state(b);
+        const basalt::core::SessionState& u = stage_state((size_t) sd.idx, b);
         if (&u != &self && basalt::core::session_kv_cells(u) > 0) ++others;
     }
     return others;
 }
+
+int QfnEngine::resident_peers(const basalt::core::SessionState& self) { return resident_peers_side(kv_side(0), self); }
 
 // A batch window's graphs take `bytes` of device memory: with less than that above the reserve the cache's tail segments go,
 // as for a KV grow, so the graphs are counted in the same budget
@@ -604,7 +612,7 @@ bool QfnEngine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e
     const int64_t add = (int64_t) bytes;
     if (add <= room || !xc.segmented()) return true;
     // a slot's own allocation waits beside slots that keep every expert resident, as its KV grow does (kv_fit)
-    if (const int others = self != nullptr && sd.cache == &xcache ? resident_peers(*self) : 0; others > 0) {
+    if (const int others = self != nullptr ? resident_peers_side(sd, *self) : 0; others > 0) {
         kv_short = true;
         e = std::string(what) + ": +" + std::to_string(add >> 20) + " MiB would take experts out of VRAM beside " +
             std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";

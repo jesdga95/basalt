@@ -554,6 +554,9 @@ private:
     };
     KvSide kv_side(int k);
     int64_t cache_floor_slots_side(const KvSide& sd);
+    /// the side's own version: its cache holds every expert of its layers and its verifier runs the zero-doorbell windows
+    bool side_all_resident(const KvSide& sd);
+    int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     bool cache_regrow_side(const KvSide& sd, std::string& e);
