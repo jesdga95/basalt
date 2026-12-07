@@ -35,6 +35,11 @@ prefix moves the conversation it displaces to RAM, one at a time, if free RAM st
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
+With the RAM conversation cache enabled, continuing the latest turn does not
+park the same conversation again. On displacement the RAM cache can reuse an image that covers the outgoing tokens,
+images and checkpoints. It becomes the newest park; restoring it uses the older capture's running state, which need
+not be bitwise identical to the outgoing state.
+
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
 
