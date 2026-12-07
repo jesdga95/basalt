@@ -116,8 +116,13 @@ class Prompt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             vision = FakeVision(d)
             tok, svc = service(vision)
-            ids, _, _ = svc.prepare(user({"type": "image", "source": "a.png"}, {"type": "text", "text": "then"},
-                                         dict(VIDEO, fps=1, max_frames=8)), None, {})
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                ids, _, _ = svc.prepare(user({"type": "image", "source": "a.png"}, {"type": "text", "text": "then"},
+                                             dict(VIDEO, fps=1, max_frames=8)), None, {})
+            self.assertRegex(output.getvalue(), r"images=1 videos=1 image_tokens=4 vision_mode=unknown media_ms=\d+\.\d")
+            self.assertNotIn("a.png", output.getvalue())
+            self.assertNotIn("clip.mp4", output.getvalue())
             self.assertEqual([(k, o) for k, _, o in vision.jobs],
                              [("image", None), ("video", {"max_tokens": 8192, "fps": 1, "max_frames": 8})])
             ipad = tok.encode("<|image_pad|>", parse_special=True)[0]
