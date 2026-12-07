@@ -1389,8 +1389,6 @@ void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, in
 // card takes the main card's path (the two paths round differently)
 template<int TYPE>
 bool one_ok(const void* w, int n_in, int n_out) {
-    // (Q8_0 rows of 4096 or more take the two-warp-group layout, the order the mid chain's Q8_0 output phase adds in)
-    if (TYPE == 8 && n_in >= 4096) return false;
     return ((uintptr_t) w & 15) == 0 && (n_in / 256) * Fmt<TYPE>::SB % 16 == 0 &&
            (n_out + 15) / 16 <= basalt::core::plan_sms() && one_smem_bytes<TYPE, 24>(n_in) <= 99 * 1024;
 }
