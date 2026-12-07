@@ -135,7 +135,7 @@ bool Verifier::capture_commit(std::string& err) {
                 q.tail_snap = tail_snap_ + (size_t) (qsa_index + qa.n_layers - 1) * TS;
                 q.gamma = (const float*) wikn->data;
                 q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
-                q.max_cells = (int) st.max_cells;
+                q.max_cells = (int) st.max_cells; q.pooled_stride = (int) st.idx_pooled_stride;
             }
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);

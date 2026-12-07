@@ -382,10 +382,10 @@ public:
             for (const MtpHist& h : hist)
                 if (h.st) act.push_back(h);
             std::string err;
-            for (size_t a = 0; a < act.size();) {   // passes of at most kBatch rows and kWindowSegsMax segments
+            for (size_t a = 0; a < act.size();) {   // passes of at most Model::rows rows and kWindowSegsMax segments
                 size_t b = a;
                 int rows = 0;
-                while (b < act.size() && (int) (b - a) < kernels::kWindowSegsMax && rows + act[b].n + 1 <= kBatch)
+                while (b < act.size() && (int) (b - a) < kernels::kWindowSegsMax && rows + act[b].n + 1 <= m_.rows)
                     rows += act[b++].n + 1;
                 if (b == a) ++b;
                 if (!mtp_history_batch(m_, act.data() + a, (int) (b - a), s0, err)) return fail(err);
@@ -453,7 +453,7 @@ public:
         if (count <= 0) return {};
         if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
         if (drafter_) return draft_batch_mtp(peers, anchors, pos, n, count);
-        if (!block_ || 2 * m_.w.dflash.block > kBatch) return ModelSession::draft_batch(peers, anchors, pos, n, count);
+        if (!block_ || 2 * m_.w.dflash.block > m_.rows) return ModelSession::draft_batch(peers, anchors, pos, n, count);
         std::vector<Session*> ss((size_t) count);
         for (int i = 0; i < count; ++i) {
             ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);
@@ -470,7 +470,7 @@ public:
             if (Result r = ss[(size_t) i]->settle(pos[i], true); !r.ok()) return r;   // its commit beside the rest
         if (max_window() < 2) return {};
         // a slot's next window shares the batch's rows: no more drafts than its share takes
-        const int share = std::max(1, std::min(max_window(), kBatch / count) - 1);
+        const int share = std::max(1, std::min(max_window(), m_.rows / count) - 1);
         std::vector<Session*> act_ss;
         std::vector<SessionState*> act_sts;
         std::vector<int32_t> act_anchors;
@@ -500,7 +500,7 @@ public:
         const cudaStream_t s0 = act_sts[0]->stream;
         for (int i = 0; i < n_act;) {
             int k = 0, rows = 0;
-            while (i + k < n_act && rows + act_width[(size_t) (i + k)] <= kBatch) rows += act_width[(size_t) (i + k++)];
+            while (i + k < n_act && rows + act_width[(size_t) (i + k)] <= m_.rows) rows += act_width[(size_t) (i + k++)];
             if (!block_draft_batch(m_, act_sts.data() + i, act_anchors.data() + i, act_pos.data() + i, act_width.data() + i, k, err, s0)) {
                 (void) cudaStreamSynchronize(s0);
                 (void) cudaGetLastError();
@@ -698,7 +698,7 @@ public:
                 kernels::TreePath tp{};
                 tp.len = L;
                 for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
-                kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, kBatch, C, HV, tp, s);
+                kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, m_.rows, C, HV, tp, s);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
                 auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
@@ -753,12 +753,12 @@ public:
         return {};
     }
 
-    int batch_rows() const override { return kBatch; }
+    int batch_rows() const override { return m_.rows; }
     // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
     // (no drafts, and a one-row window writes its state in place, so no state commit either)
     int round_rows(int slots) const override {
         if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
-        return std::min(kBatch, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
+        return std::min(m_.rows, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
     }
 
 protected:
@@ -912,7 +912,7 @@ protected:
                 for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
                 const size_t r0c = (size_t) st_.rec_row * C, r0v = (size_t) st_.rec_row * HV;
                 kernels::compact_tree_rec(st_.dacc, H, b.rec_h + r0c, b.rec_qkv + r0c, b.rec_gate + r0v,
-                                          b.rec_beta + r0v, m_.n_gdn, kBatch, C, HV, tp, v.stream);
+                                          b.rec_beta + r0v, m_.n_gdn, m_.rows, C, HV, tp, v.stream);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
                 auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {

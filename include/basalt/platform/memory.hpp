@@ -353,6 +353,10 @@ void release_free_heap();
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
 void ram_guard_reclaim_view(const void* base, uint64_t bytes);
 
+/// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
+/// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
+void ram_guard_reclaim_now();
+
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`
 /// bytes of RAM available.  The file tier passes only the expert bytes it really reads from the file (the experts

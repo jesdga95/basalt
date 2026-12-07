@@ -72,7 +72,7 @@ the text model.
   and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot, 704 and 832 MiB with more. Each slot
   that takes a conversation beside another one counts its own window graphs (160 MiB) while it holds it, and drops them
   when its conversation leaves the card, so the start's placement does not depend on how many slots it made.
-  `--vram-reserve-mib N` sets both (at least that floor); with the flag they also leave 256 MiB for what loads after
+  `--vram-reserve-mib N` sets both (a smaller value is raised to that floor); with the flag they also leave 256 MiB for what loads after
   them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
   load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
   reserve after loading — the fit check refuses a `--max-context` that cannot leave it room, and a load that still
@@ -215,7 +215,8 @@ threshold stays 3.
 
 ## Parallel slots
 
-A served pack runs up to 64 slots on one card or two (`--max-running N` caps them), each with its own caches, rings and drafter context;
+A served pack runs one request at a time unless `--max-running N` asks for up to 64 slots, on one card or two, each with its own
+caches, rings and drafter context, its batch windows sized for N (16 rows a slot up to 320);
 outside `gpu-mode split`, the slots whose own buffers and the batch's shared ones do not fit beside one conversation of the whole `--max-context`
 (with every expert that must leave in RAM) are not made, and the start log says how many were;
 the forward's scratch, the prompt path and the drafter's tap are one for all of them. A slot's rings come from the KV pool

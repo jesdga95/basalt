@@ -7,6 +7,7 @@
 //   - every column of a T-column dense_tc call is bitwise equal to the same column of the widest call (T = 1..40:
 //     more columns than one mma takes, so the wide launches' column groups), and the widest call's columns to the
 //     one-column calls (the batch identity);
+//   - the int8-row form's columns of wide windows (41..256, one matrix and a pair) bitwise equal to each column alone;
 //   - the error against native_mmvq's single-column outputs (the current numerics): max |diff| / max |ref| and the
 //     RMS of the diff over the RMS of ref, per case; it fails above 1e-3 RMS.
 // --bench: native_mmvq and dense_tc timed per T as CUDA graphs over enough weight copies that the L2 holds none
@@ -69,6 +70,9 @@ const Case CASES[] = {
     {"kv Q8_0", 8, 2560, 512, 34, {0, -1}},
     {"tail Q8_0", 8, 1024, 1000, 34, {0, -1}},
     {"tail2 Q8_0", 8, 1536, 999, 34, {0, -1}},
+    {"out Q8_0 a3b", 8, 4096, 2048, 34, {0, -1}},
+    {"qkv Q8_0 a3b", 8, 2048, 8192, 34, {0, -1}},
+    {"out Q6_K a3b", 14, 4096, 2048, 210, {208, -1}},
     {"kv IQ3_S", 21, 6144, 512, 110, {0, -1}},
     // the int8-row form (codes, then a float scale a row): Qwen4-35B-A3B's attention q, k/v and output, GDN qkv / z
     {"q I8ROW", 1001, 2048, 8192, 32, {-1, -1}},
@@ -502,6 +506,57 @@ bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
     return diff == 0;
 }
 
+// The int8-row form past 40 columns (every tile shape the dispatch takes, one matrix and a pair): each column of a wide
+// window bitwise equal to the same column computed alone.
+bool i8_wide_identity(const Case& a, const Case* b, cudaStream_t s) {
+    constexpr int TM = 256;
+    const int widths[] = {41, 48, 63, 64, 65, 96, 128, 129, 192, 255, 256};
+    std::mt19937 rng(4242u + (unsigned) a.n_out + (b ? (unsigned) b->n_out * 7u : 0u));
+    const std::vector<uint8_t> wa = make_weights(a, rng), wb = b ? make_weights(*b, rng) : std::vector<uint8_t>();
+    std::vector<float> x((std::size_t) TM * a.n_in);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (auto& v : x) v = nd(rng);
+    const std::size_t qcol = basalt::kernels::native_q8_1_bytes(a.n_in, 1);
+    const int nb = b ? b->n_out : 0;
+    void *dwa = nullptr, *dwb = nullptr, *xq = nullptr;
+    float *dx = nullptr, *ya = nullptr, *yb = nullptr, *oa = nullptr, *ob = nullptr;
+    if (!ck(cudaMalloc(&dwa, wa.size()), "malloc") || (b && !ck(cudaMalloc(&dwb, wb.size()), "malloc")) ||
+        !ck(cudaMalloc(&xq, qcol * TM), "malloc") || !ck(cudaMalloc(&dx, x.size() * 4), "malloc") ||
+        !ck(cudaMalloc(&ya, (std::size_t) TM * a.n_out * 4), "malloc") || !ck(cudaMalloc(&oa, (std::size_t) TM * a.n_out * 4), "malloc") ||
+        !ck(cudaMalloc(&yb, (std::size_t) TM * (nb + 1) * 4), "malloc") || !ck(cudaMalloc(&ob, (std::size_t) TM * (nb + 1) * 4), "malloc"))
+        return false;
+    cudaMemcpy(dwa, wa.data(), wa.size(), cudaMemcpyHostToDevice);
+    if (b) cudaMemcpy(dwb, wb.data(), wb.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
+    basalt::kernels::native_quantize_q8_1(dx, xq, a.n_in, TM, s);
+    auto run = [&](const void* xc, float* y0, float* y1, int cols) {
+        if (b) basalt::kernels::dense_tc_pair(a.type, dwa, y0, a.n_out, b->type, dwb, y1, nb, xc, a.n_in, cols, s);
+        else basalt::kernels::dense_tc(a.type, dwa, xc, y0, a.n_in, a.n_out, cols, s);
+    };
+    for (int j = 0; j < TM; ++j)   // each column alone
+        run((const uint8_t*) xq + j * qcol, oa + (std::size_t) j * a.n_out, ob + (std::size_t) j * nb, 1);
+    std::vector<float> one_a((std::size_t) TM * a.n_out), one_b((std::size_t) TM * nb);
+    cudaMemcpyAsync(one_a.data(), oa, one_a.size() * 4, cudaMemcpyDeviceToHost, s);
+    if (b) cudaMemcpyAsync(one_b.data(), ob, one_b.size() * 4, cudaMemcpyDeviceToHost, s);
+    long long diff = 0;
+    std::vector<float> got_a(one_a.size()), got_b(one_b.size());
+    for (int T : widths) {
+        cudaMemsetAsync(ya, 0xff, (std::size_t) TM * a.n_out * 4, s);
+        cudaMemsetAsync(yb, 0xff, (std::size_t) TM * (nb + 1) * 4, s);
+        run(xq, ya, yb, T);
+        cudaMemcpyAsync(got_a.data(), ya, (std::size_t) T * a.n_out * 4, cudaMemcpyDeviceToHost, s);
+        if (b) cudaMemcpyAsync(got_b.data(), yb, (std::size_t) T * nb * 4, cudaMemcpyDeviceToHost, s);
+        if (!ck(cudaStreamSynchronize(s), "run")) return false;
+        diff += std::memcmp(got_a.data(), one_a.data(), (std::size_t) T * a.n_out * 4) != 0 ? 1 : 0;
+        if (b) diff += std::memcmp(got_b.data(), one_b.data(), (std::size_t) T * nb * 4) != 0 ? 1 : 0;
+    }
+    std::printf("%-10s%s%-10s T=41..256 columns vs alone: %lld widths differ  %s\n", a.name, b ? " + " : "", b ? b->name : "",
+                diff, diff == 0 ? "PASS" : "FAIL");
+    cudaFree(dwa); cudaFree(dwb); cudaFree(xq); cudaFree(dx); cudaFree(ya); cudaFree(yb); cudaFree(oa); cudaFree(ob);
+    return diff == 0;
+}
+
 int main(int argc, char** argv) {
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
@@ -538,6 +593,16 @@ int main(int argc, char** argv) {
         for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
         ok = swiglu_down_identity(512, 2048, s) && ok;
         ok = swiglu_down_identity(1024, 4096, s) && ok;
+        for (const Case& c : CASES)
+            if (c.type == 1001) ok = i8_wide_identity(c, nullptr, s) && ok;
+        const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
+        for (const Case& c : CASES) {
+            if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
+            if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
+            if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
+        }
+        ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
+        ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
     }
     if (run_bench) {
         if (bench_pair_on) bench_pair(s, warm);

@@ -9,10 +9,12 @@
 // through llama.cpp's MMQ on int8 tensor cores.  An NVFP4 matrix's fp32 tensor scale is applied after its product.
 #pragma once
 
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
 
 #include <cstdint>
@@ -22,9 +24,16 @@
 
 namespace basalt::dense {
 
-// rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so many sessions'
-// windows share one read of the weights
+// the most rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so
+// many sessions' windows share one read of the weights; a start holds window_rows(sessions) of them
 constexpr int kBatch = 128;
+constexpr int kWindow = 32;   // rows one session's decode window holds
+/// The rows a batch window of `sessions` sessions holds (model::batch_window_rows): every session's window side by side, at
+/// most kBatch, in whole groups of the window products.
+constexpr int window_rows(int sessions) {
+    return (model::batch_window_rows(sessions, kWindow, kBatch) + kernels::wgemm::kRows - 1) / kernels::wgemm::kRows *
+           kernels::wgemm::kRows;
+}
 
 enum class Mixer { Gdn, Attention };
 
@@ -208,8 +217,9 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv 
 uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int kv, int64_t kv_resident);
 /// Page-locked host bytes one session's streamed K/V takes (0 without streaming).
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
-/// Device bytes the model's shared scratch takes (with streaming, the VRAM copy a prompt chunk reads one layer's far cells from).
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv = 0, int64_t kv_resident = 0);
+/// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
+/// one layer's far cells from).
+uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
