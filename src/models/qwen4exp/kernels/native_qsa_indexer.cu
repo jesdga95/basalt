@@ -100,7 +100,7 @@ __global__ void indexer_spare_codes_kernel(const float* __restrict__ dead, uint8
 }  // namespace
 
 void native_qsa_indexer_spare_codes(const float* dead, uint8_t* pooled_fp8_row, int64_t idx_dim, void* stream) {
-    if (dead == nullptr || pooled_fp8_row == nullptr || idx_dim < 1 || idx_dim > 65535 * 256 || stream == nullptr) {
+    if (dead == nullptr || pooled_fp8_row == nullptr || idx_dim < 1 || idx_dim > 65535 * 256) {
         basalt::log::error("basalt", "native_qsa_indexer_spare_codes: bad arguments");
         std::exit(1);   // the kernels' own "unsupported geometry" convention
     }
