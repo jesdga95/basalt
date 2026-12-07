@@ -1,0 +1,35 @@
+{
+  "submitter": "Blueforcer",
+  "date": "2026-12-06",
+  "commit": "4f18dbfd53",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.7
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 54.4,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 24668.6,
+  "prefill_64k_tps": 29833.0,
+  "decode_tps": 788.1,
+  "decode_conv_tps": 449.2,
+  "decode_struct_tps": 1113.2,
+  "decode_prose_tps": 391.9,
+  "accept_conv_pct": 66.6,
+  "accept_struct_pct": 93.4,
+  "accept_prose_pct": 62.0,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

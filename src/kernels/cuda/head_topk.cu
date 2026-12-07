@@ -5,6 +5,7 @@
 // score/id order keys of src/ops/common/cuda/reduce.cuh. The head here is the pack's int8 rows with FP32 row scales in
 // place of FP8 rows with BF16 scales: a code widens to BF16 exactly.
 #include "basalt/kernels/head_topk.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
@@ -287,6 +288,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void reduce_kernel(const uint64_t
     const int tid = (int) threadIdx.x;
     __shared__ typename MergeSort::TempStorage sort_storage;
     uint64_t keys[kMergeItems];
+    pdl_wait();
 #pragma unroll
     for (int item = 0; item < kMergeItems; ++item) {
         const int p = tid * kMergeItems + item;
@@ -308,6 +310,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void final_merge_kernel(const uin
     __shared__ typename MergeSort::TempStorage storage;
     const int column = (int) blockIdx.x;
     uint64_t keys[kMergeItems];
+    pdl_wait();
 #pragma unroll
     for (int item = 0; item < kMergeItems; ++item) {
         const int rank = (int) threadIdx.x * kMergeItems + item;
@@ -391,7 +394,8 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
             }
         };
         float accumulators[kTokenMmas][4] = {};
-        stage_codes(0);
+        stage_codes(0);   // the codes and row ids are the head's (constant): staged before the producer's rows land (PDL)
+        if (row_tile == 0) pdl_wait();
         stage_activation(0);
         cp_commit();
         cp_wait_all();
@@ -505,9 +509,9 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
 template <int Capacity>
 void launch_sliced(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
                    int rows, uint64_t* partial, int producers, cudaStream_t s) {
-    topk_sliced_kernel<Capacity><<<(unsigned) producers, kSlicedWarps * 32, 0, s>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows, partial,
-        producers, columns);
+    launch_pdl(topk_sliced_kernel<Capacity>, dim3((unsigned) producers), dim3(kSlicedWarps * 32), 0, s,
+               reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows,
+               partial, producers, columns);
 }
 
 struct Groups {
@@ -570,17 +574,18 @@ void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes
         const uint64_t* final_input = partial;
         int final_groups = g.producer;
         if (g.producer > kMergeFanIn) {
-            reduce_kernel<<<dim3((unsigned) g.merge, (unsigned) n), kMergeThreads, 0, s>>>(partial, merged, g.producer, g.merge);
+            launch_pdl(reduce_kernel, dim3((unsigned) g.merge, (unsigned) n), dim3(kMergeThreads), 0, s, (const uint64_t*) partial,
+                       merged, g.producer, g.merge);
             final_input = merged;
             final_groups = g.merge;
             if (g.secondary != 0) {
-                reduce_kernel<<<dim3((unsigned) g.secondary, (unsigned) n), kMergeThreads, 0, s>>>(merged, secondary, g.merge,
-                                                                                                    g.secondary);
+                launch_pdl(reduce_kernel, dim3((unsigned) g.secondary, (unsigned) n), dim3(kMergeThreads), 0, s,
+                           (const uint64_t*) merged, secondary, g.merge, g.secondary);
                 final_input = secondary;
                 final_groups = g.secondary;
             }
         }
-        final_merge_kernel<<<(unsigned) n, kMergeThreads, 0, s>>>(final_input, final_groups, map, out, stride);
+        launch_pdl(final_merge_kernel, dim3((unsigned) n), dim3(kMergeThreads), 0, s, final_input, final_groups, map, out, stride);
     }
 }
 

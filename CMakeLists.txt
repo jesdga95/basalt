@@ -10,7 +10,7 @@ endif()
 if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 endif()
-project(basalt VERSION 0.7.0 LANGUAGES C CXX CUDA)
+project(basalt VERSION 0.7.1 LANGUAGES C CXX CUDA)
 include(cmake/target_arch.cmake)
 add_compile_definitions(BASALT_VERSION="${PROJECT_VERSION}")
 
@@ -760,7 +760,8 @@ if(BUILD_TESTING)
     if(BASALT_MODEL_QWEN4EXP)
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
                --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
-               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:model_qwen4exp_kernels> COMMAND_EXPAND_LISTS)
+               $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
+               COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order APPEND PROPERTY LABELS cpu)
     endif()
   endif()

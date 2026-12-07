@@ -455,6 +455,7 @@ class ProcessEngine:
         self.slot_held: list[int] = [0] * self.batch
         self.slot_used = [0.0] * self.batch
         self.slot_epoch = [0] * self.batch
+        self.slot_cancelled = [False] * self.batch
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
         # session identity (a load-balancer header) -> the slots its conversations run in, one owner per slot: a
@@ -1244,7 +1245,8 @@ class ProcessEngine:
                     return None
                 if fields is not None:
                     self._note_bdone(slot, fields)
-                self._hold(slot, tail[0] - 1 if stream and tail[0] else 0)
+                cancelled = bool(cancel is not None and cancel.is_set())
+                self._hold(slot, tail[0] - 1 if stream and tail[0] else 0, cancelled=cancelled)
                 self.slot_busy[slot] = False
                 self.slot_cv.notify_all()
                 return fields
@@ -1562,7 +1564,7 @@ class ProcessEngine:
                         slot, slot_gen, reserved, reserved_gen = reserved, reserved_gen, None, None
                     elif reserved is not None:              # did not give way: release the slot
                         if self.gen == reserved_gen:
-                            self._solo_kept(solo_slot, run_size, out[run0:])
+                            self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
                             if solo_slot is not None:
                                 note(solo_slot)
                             with self.slot_cv:
@@ -1795,7 +1797,8 @@ class ProcessEngine:
                         self._note_bdone(slot, f)
                         self._bdone_last(f)
                         # the slot holds the prompt and every token fed (all but the last)
-                        self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0)
+                        self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0,
+                                   cancelled=cancel.is_set())
                         note(slot)
                         again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                  and not (out and out[-1] in self.eos_ids())
@@ -1837,7 +1840,7 @@ class ProcessEngine:
                 self._release_control()
             if reserved is not None and self.gen == reserved_gen:
                 if reserved == solo_slot:
-                    self._solo_kept(solo_slot, run_size, out[run0:])
+                    self._solo_kept(solo_slot, run_size, out[run0:], cancelled=cancel.is_set())
                 with self.slot_cv:
                     self.slot_busy[reserved] = False
                     self.slot_cv.notify_all()
@@ -1861,17 +1864,20 @@ class ProcessEngine:
                         self.slot_busy[slot] = False
                         self.slot_cv.notify_all()
 
-    def _hold(self, slot: int, count: int) -> None:
+    def _hold(self, slot: int, count: int, *, cancelled: bool = False) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
         self.slot_held[slot] = max(0, int(count))
         self.slot_epoch[slot] += 1
+        sc = getattr(self, "slot_cancelled", None)
+        if sc is not None and slot < len(sc):
+            sc[slot] = bool(cancelled)
 
-    def _solo_kept(self, slot, run_size: int, gen: list[int]) -> None:
+    def _solo_kept(self, slot, run_size: int, gen: list[int], *, cancelled: bool = False) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt (`run_size` tokens) and every token it fed (all but
         the last) there."""
         if slot is None:
             return
-        self._hold(slot, run_size + len(gen) - 1 if gen else 0)
+        self._hold(slot, run_size + len(gen) - 1 if gen else 0, cancelled=cancelled)
         self.slot_used[slot] = time.time()
 
     def _hold_prompt(self, ids, embeddings):
@@ -1955,6 +1961,11 @@ class ProcessEngine:
         if not free:
             return None
 
+        cancelled = getattr(self, "slot_cancelled", None)
+
+        def is_cancelled(b):
+            return bool(cancelled and b < len(cancelled) and cancelled[b])
+
         def held_prefix(b):
             # all of what the slot holds, or nothing: a prompt that shares a head with a longer idle conversation would
             # read a few tokens less and cost that conversation its K/V, so the slot holding nothing goes first
@@ -1963,16 +1974,15 @@ class ProcessEngine:
 
         def shared_head(b):
             # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt
-            # both start with: the engine counts it up to the slot's checkpoint at its end); worth that conversation's
-            # last turn only when it saves a long read, else an empty slot keeps its K/V
+            # both start with, or a cancelled turn's checkpoint after the client drops the aborted reply)
             m = meet[b]
-            return m if SHARED_HEAD_MIN <= m < size else 0
+            return m if 0 < m < size and (m >= SHARED_HEAD_MIN or is_cancelled(b)) else 0
 
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)
             if held_prefix(top) > 0:
                 return top
-            head = max(pool, key=lambda b: (shared_head(b), -self.slot_used[b]))
+            head = max(pool, key=lambda b: (shared_head(b), is_cancelled(b), -self.slot_used[b]))
             if shared_head(head) > 0:
                 return head
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
@@ -1980,7 +1990,7 @@ class ProcessEngine:
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:
             top = best(mine)
-            if pin_session or held_prefix(top) > 0 or self.slot_held[top] == 0:
+            if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0:
                 return top
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:

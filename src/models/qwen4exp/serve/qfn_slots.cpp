@@ -86,6 +86,8 @@ int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t posit
 }
 
 Result QfnEngine::slot_kv_back(int b, int64_t positions) {
+    // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
+    if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
     if (kv_floor <= 0) return {};
     basalt::core::SessionState& u = slot_state(b);
     const int64_t need = cells_needed(u, positions);
@@ -370,6 +372,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         }
     }
     if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    if (!df_rings(b, e)) return 1;
     df_read_sess = b;
     reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };

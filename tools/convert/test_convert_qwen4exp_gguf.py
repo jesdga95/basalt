@@ -28,6 +28,7 @@ KV = {"qwen4exp.ssm.state_size": 8, "qwen4exp.ssm.group_count": 2, "qwen4exp.ssm
 class FakeModel:
     def __init__(self, tensors):
         self.where = {t.name: (None, t, Path("a.gguf")) for t in tensors}
+        self.files = []
 
 
 class SplitMergedTest(unittest.TestCase):
@@ -62,6 +63,67 @@ class SplitMergedTest(unittest.TestCase):
     def test_flash_nexts_unmerged_tensors_are_untouched(self):
         t = [TensorInfo("blk.0.attn_qkv.weight", [64, 48], 8, "Q8_0", 0), TensorInfo("blk.0.attn_gate.weight", [64, 32], 8, "Q8_0", 99)]
         self.assertEqual(set(self.split(t)), {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight"})
+
+
+class FakeFile:
+    def __init__(self, metadata):
+        self.metadata = dict(metadata)
+
+
+class NextnTest(unittest.TestCase):
+    """Unsloth's and bartowski's Qwen4 GGUFs carry the next-n draft layer as the last block (block_count 41); the pack leaves it
+    out and reads as llama.cpp's own 40-block split of the same model."""
+    MD = {**KV, "general.architecture": "qwen4exp", "qwen4exp.block_count": 3, "qwen4exp.nextn_predict_layers": 1,
+          "qwen4exp.attention.recurrent_layers": [True, False, True], "qwen4exp.attention.compress_ratios": [0, 4, 0],
+          "qwen4exp.ple.layers": [1], "qwen4exp.ple.head_offsets": [0, 7, 14]}
+
+    def tensors(self, last_has_nextn=True):
+        t = [TensorInfo(f"blk.{l}.ffn_gate_exps.weight", [64, 16, 4], 8, "Q8_0", 100 * l) for l in range(3)]
+        t += [TensorInfo("blk.2.hc_attn_down_inject.weight", [96, 10], 30, "BF16", 500), TensorInfo("output.weight", [64, 8], 8, "Q8_0", 900)]
+        if last_has_nextn:
+            t.append(TensorInfo("blk.2.nextn.eh_proj.weight", [128, 64], 8, "Q8_0", 700))
+        return t
+
+    def model(self, tensors, files=2):
+        m = FakeModel(tensors)
+        # the first shard holds the model's keys, the others their split keys only
+        m.files = [FakeFile(self.MD)] + [FakeFile({"split.no": i}) for i in range(1, files)]
+        return m
+
+    def test_the_last_block_leaves_and_the_metadata_reads_without_it(self):
+        m = self.model(self.tensors())
+        A.for_architecture("qwen4exp").split_source(m, dict(self.MD))
+        self.assertEqual(set(m.where), {"blk.0.ffn_gate_exps.weight", "blk.1.ffn_gate_exps.weight", "output.weight"})
+        md = m.files[0].metadata
+        self.assertEqual(md["qwen4exp.block_count"], 2)
+        self.assertNotIn("qwen4exp.nextn_predict_layers", md)
+        self.assertEqual(md["qwen4exp.attention.recurrent_layers"], [True, False])
+        self.assertEqual(md["qwen4exp.attention.compress_ratios"], [0, 4])
+        # lists that are not per layer keep their length, even one as long as the layer count
+        self.assertEqual(md["qwen4exp.ple.layers"], [1])
+        self.assertEqual(m.files[1].metadata, {"split.no": 1})
+
+    def test_the_kept_layers_still_split_their_merged_weights(self):
+        t = self.tensors() + [TensorInfo("blk.0.ssm_beta_alpha.weight", [64, 8], 30, "BF16", 5000)]
+        m = self.model(t)
+        A.for_architecture("qwen4exp").split_source(m, dict(self.MD))
+        self.assertLessEqual({"blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight"}, set(m.where))
+
+    def test_a_gguf_without_nextn_is_untouched(self):
+        md = {k: v for k, v in self.MD.items() if k != "qwen4exp.nextn_predict_layers"}
+        m = self.model(self.tensors(last_has_nextn=False))
+        m.files[0].metadata = dict(md)
+        A.for_architecture("qwen4exp").split_source(m, dict(md))
+        self.assertIn("blk.2.ffn_gate_exps.weight", m.where)
+        self.assertEqual(m.files[0].metadata, md)
+
+    def test_a_last_block_without_nextn_tensors_is_refused(self):
+        with self.assertRaises(S.ConvertError):
+            A.for_architecture("qwen4exp").split_source(self.model(self.tensors(last_has_nextn=False)), dict(self.MD))
+
+    def test_no_main_layer_left_is_refused(self):
+        with self.assertRaises(S.ConvertError):
+            A.for_architecture("qwen4exp").split_source(self.model(self.tensors()), {**self.MD, "qwen4exp.nextn_predict_layers": 3})
 
 
 @unittest.skipUnless(os.environ.get("BASALT_QWEN4_GGUF_DIR"), "set BASALT_QWEN4_GGUF_DIR to convert llama.cpp's tiny Qwen4 GGUFs")
