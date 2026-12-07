@@ -50,6 +50,7 @@ public:
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
+    std::string take_vram_line() override;
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
@@ -106,7 +107,7 @@ private:
     bool own_ = false;
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
-    basalt::core::DraftCumAdapt cum_;
+    basalt::core::DraftCumAdapt cum_{e_.draft_table()};
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};

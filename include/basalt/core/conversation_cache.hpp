@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -26,6 +27,11 @@ struct HostPin {
     bool (*pin)(void* p, size_t bytes);
     void (*unpin)(void* p);
 };
+
+/// Monotonic nanoseconds for the value policy's idle-time weight (SavedConversation's parked_at / last_hit).
+inline uint64_t conversation_monotonic_ns() {
+    return (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+}
 
 /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
 /// are handed out again without being zeroed: a fresh block of this size costs more in page faults and zero-fill
@@ -349,6 +355,9 @@ struct SavedConversation {
     bool cvec = true;
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
     bool from_slot = false;
+    // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
+    // monotonic nanoseconds it parked and was last taken (0: never stamped)
+    uint64_t hits = 0, parked_at = 0, last_hit = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
@@ -402,7 +411,8 @@ public:
         bool live = false;
     };
 
-    ConversationCache(size_t budget, size_t slots) : budget_(budget), slots_(slots) {}
+    ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
+        : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     size_t size() const { return entries_.size(); }
@@ -410,6 +420,13 @@ public:
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t evictions() const { return evictions_; }
+    /// the entry at `index` was just taken for a request: it paid for its RAM, so the value policy weighs its
+    /// reuse. Out-of-range indices are ignored.
+    void note_hit(size_t index) {
+        if (index >= entries_.size()) return;
+        entries_[index].hits += 1;
+        entries_[index].last_hit = conversation_monotonic_ns();
+    }
 
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
@@ -506,6 +523,7 @@ public:
             return;
         }
         image.from_slot = true;
+        image.parked_at = image.last_hit = conversation_monotonic_ns();
         entries_.push_back(std::move(image));
         bytes_ += n;
         slot_bytes_ += n;
@@ -597,6 +615,7 @@ public:
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
         image.from_slot = false;
+        image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
         entries_.push_back(std::move(image));
         bytes_ += n;
         return true;
@@ -610,22 +629,46 @@ private:
         bytes_ -= n;
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }
-    // the oldest entry of one kind (an idle slot's or a budgeted one) leaves; false when there is none
+    // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
+    // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
+    // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
+    // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
+    // that kind.
     bool evict_oldest(bool from_slot) {
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].from_slot != from_slot) continue;
-            SavedConversation gone = std::move(entries_[i]);
-            entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
-            forget(gone);
-            if (spill_) spilled_.push_back(std::move(gone));
-            ++evictions_;
-            return true;
+        size_t pick = entries_.size();
+        double best = 0;
+        if (value_eviction_) {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (entries_[i].from_slot != from_slot) continue;
+                const double score = eviction_score(entries_[i]);
+                if (pick == entries_.size() || score < best) { pick = i; best = score; }
+            }
+        } else {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (entries_[i].from_slot != from_slot) continue;
+                pick = i;
+                break;
+            }
         }
-        return false;
+        if (pick == entries_.size()) return false;
+        SavedConversation gone = std::move(entries_[pick]);
+        entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
+        forget(gone);
+        if (spill_) spilled_.push_back(std::move(gone));
+        ++evictions_;
+        return true;
+    }
+    /// the value policy's eviction score: expected prefill tokens saved per MiB of RAM kept, damped by idle time
+    static double eviction_score(const SavedConversation& e) {
+        const double hours = (double) (conversation_monotonic_ns() - e.last_hit) / 3600e9;
+        const double weight = (double) (1 + e.hits) / (1.0 + hours);
+        const double mib = (double) e.bytes() / (1024.0 * 1024.0);
+        return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
-    std::deque<SavedConversation> entries_; // least recently active first
+    bool value_eviction_ = false;
+    std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;
     ConversationKvReuse reuse_;

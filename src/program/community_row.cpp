@@ -86,6 +86,7 @@ std::string community_row_text(const CommunityRow& r) {
     t += "  \"submitter\": " + json_quote(r.submitter) + ",\n";
     t += "  \"date\": " + json_quote(r.date) + ",\n";
     t += "  \"commit\": " + json_quote(r.commit) + ",\n";
+    if (!r.engine_version.empty()) t += "  \"engine_version\": " + json_quote(r.engine_version) + ",\n";
     t += "  \"preset\": " + json_quote(r.preset) + ",\n";
     t += "  \"model\": " + json_quote(r.model) + ",\n";
     t += "  \"gpus\": [\n";
@@ -245,6 +246,7 @@ bool community_parse_row(const std::string& text, CommunityRow& row, std::string
             else if (key == "power_w") g.power_w = number;
         } else if (ind == 2) {
             if (key == "submitter") row.submitter = s;
+            else if (key == "engine_version") row.engine_version = s;
             else if (key == "model") row.model = s;
             else if (key == "quant") row.quant = s;
             else if (key == "os") row.os = s;

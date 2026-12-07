@@ -1,6 +1,8 @@
 // include/basalt/kernels/q8_mma.hpp - a Q8 projection (window_gemm.hpp's Q8 planes: int8 codes [rows][K], then FP16
 // scales [rows][K / 32]) over many BF16 rows: tiles of weight rows and tokens, the codes staged by cp.async and widened
 // to BF16 with their group's scale in shared memory, m16n8k16 BF16 tensor-core products in FP32. y[t][row] = W x_t.
+// Inside a PdlScope (pdl.hpp) both kernels start as programmatic dependents: the first weights stage before the wait,
+// the activations after it.
 //
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: its Q8G32 x BF16 GEMM (src/ops/linear/kernels/q8/
 // q8_a16_mma.cuh, q8_schedule.cuh) and its RTX 5090 tile tables for these shapes. See THIRD_PARTY_LICENSES.
@@ -27,7 +29,7 @@ struct Seg {
     float* y;
     int64_t ld_y;
 };
-constexpr int kMaxSegs = 3;
+constexpr int kMaxSegs = 10;   // a drafter's K and V for each of its five layers
 
 /// Up to kMaxSegs matrices of the same K over the same x (BF16 [T][K]) in one launch, each its own row tiles.
 void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, void* stream);

@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
@@ -214,6 +215,12 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
+        else if (a == "--conversation-cache-eviction") {
+            const std::string v = next("--conversation-cache-eviction");
+            if (v != "lru" && v != "value") { basalt::log::error("basalt", "--conversation-cache-eviction: lru or value"); return 2; }
+            o.conversation_cache_eviction = v == "lru" ? CommonOptions::ConversationEviction::Lru
+                                                       : CommonOptions::ConversationEviction::Value;
+        }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--stall-seconds") o.stall_seconds = std::atoi(next("--stall-seconds"));
         else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }
@@ -253,13 +260,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
-    // a model of several slots makes them from its KV pool (vLLM's max_num_seqs caps them); a model of one has no slot flags
-    const int pooled = adapter != nullptr ? adapter->pool_slots(o) : 0;
-    if (pooled == 0 && o.max_running > 1) {
-        basalt::log::error("basalt", "--max-running %d: %s runs one slot", o.max_running, adapter != nullptr ? adapter->arch() : "this model");
-        return 2;
-    }
-    if (pooled > 0) o.batch = o.max_running > 0 ? o.max_running : o.serve && pooled > 1 ? pooled : 0;
+    // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot
+    // over the KV pool, any other its solo session; a model of one slot has no slot flags
+    if (adapter != nullptr && adapter->max_slots() > 1)
+        o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {
