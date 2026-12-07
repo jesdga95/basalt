@@ -109,6 +109,29 @@ class Parsing(unittest.TestCase):
             {"type": "message", "role": "assistant", "content": "a"}]})
         self.assertEqual(msgs, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
 
+    def test_foreign_compaction_preserves_surrounding_messages(self):
+        for kind in ("compaction", "context_compaction"):
+            with self.subTest(kind=kind):
+                msgs = input_messages({"input": [
+                    {"type": "message", "role": "user", "content": "retained request"},
+                    {"type": kind, "id": "cmp_old", "encrypted_content": "opaque-provider-history"},
+                    {"type": "message", "role": "user", "content": "continue"},
+                ]})
+                self.assertEqual(msgs, [{"role": "user", "content": "retained request"},
+                                        {"role": "user", "content": "continue"}])
+
+    def test_foreign_compaction_separates_tool_call_turns(self):
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "Check the release"},
+            {"type": "message", "role": "assistant", "content": "I checked the changelog."},
+            {"type": "compaction", "encrypted_content": "opaque-provider-history"},
+            {"type": "function_call", "name": "read_note", "call_id": "note", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "note", "output": "release note"},
+        ]})
+        self.assertEqual(msgs[1], {"role": "assistant", "content": "I checked the changelog."})
+        self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "read_note")
+        self.assertEqual(msgs[3], {"role": "tool", "content": "release note"})
+
     def test_tools_namespaces_custom_and_hosted(self):
         tools, names, skipped = request_tools({"tools": [
             *TOOLS, {"type": "namespace", "name": "mcp_fs", "description": "Files.",
@@ -226,6 +249,23 @@ class Server(unittest.TestCase):
 
 
 class OverHttp(Server):
+    def test_foreign_compaction_requires_readable_conversation(self):
+        for kind in ("compaction", "context_compaction"):
+            item = {"type": kind, "encrypted_content": "opaque-provider-history"}
+            for instructions in ("", "Continue the previous task."):
+                with self.subTest(kind=kind, instructions=instructions):
+                    code, r = self.post({"model": "basalt", "instructions": instructions, "input": [item]})
+                    self.assertEqual(code, 400)
+                    self.assertEqual(r["error"]["param"], "input")
+                    self.assertIn("resend readable history or send a new message", r["error"]["message"])
+
+    def test_foreign_compaction_accepts_a_new_user_message(self):
+        code, r = self.post({"model": "basalt", "input": [
+            {"type": "compaction", "encrypted_content": "opaque-provider-history"},
+            {"type": "message", "role": "user", "content": "Read this release note"},
+        ]})
+        self.assertEqual((code, r["status"]), (200, "completed"))
+
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "basalt", "input": "hi", "store": False})
         self.assertEqual(code, 200)
