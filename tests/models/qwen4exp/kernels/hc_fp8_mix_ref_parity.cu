@@ -1,4 +1,4 @@
-// tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cu - the hyper-connection read at the 2048-wide shape (hc_fp8_mix.cu)
+// tests/models/qwen4exp/kernels/hc_fp8_mix_ref_parity.cu - the hyper-connection read at the 2048-wide shape (hc_fp8_mix.cu)
 // with its real geometry (4 streams of 2048, rank 256, E4M3 rows with a BF16 scale a row) and random inputs, in every
 // combine mode with and without the injection rows:
 //   - every width 1..8 (the stream route, then the encoded route) against a CPU double reference that rounds
@@ -21,7 +21,7 @@
 // build's outputs against such a file bit for bit, so one build's file is the reference for another.
 // The routes past the dispatch come from hc_fp8_mix_internal.hpp.  Exit 77 without an sm_120 GPU.
 //
-//     build/hc_fp8_mix_parity [--bench] [--reps N] [--dump FILE | --compare FILE]
+//     build/hc_fp8_mix_ref_parity [--bench] [--reps N] [--dump FILE | --compare FILE]
 #include "../../../../src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -523,7 +523,7 @@ int main_(int argc, char** argv) {
     int n = 0;
     cudaDeviceProp prop{};
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major != 12) {
-        std::printf("hc_fp8_mix_parity: no sm_120 device\n");
+        std::printf("hc_fp8_mix_ref_parity: no sm_120 device\n");
         return 77;
     }
     e4m3_init();
@@ -695,7 +695,7 @@ int main_(int argc, char** argv) {
         std::printf("compare with %s: %s (%zu of %zu values, %zu differ in bits)\n", compare.c_str(),
                     ok ? "IDENTICAL" : "DIFFERS", got, record.size(), diff);
     }
-    std::printf("hc_fp8_mix_parity: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
+    std::printf("hc_fp8_mix_ref_parity: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     if (do_bench) bench(d, reps);
     return fails ? 1 : 0;
 }

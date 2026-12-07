@@ -36,4 +36,4 @@ class Qwen(Dialect):
         return "".join(f"<{t:.1f} seconds><|vision_start|>{self.video_pad * rows}<|vision_end|>" for t in times)
 
     def forced_opening(self, name):
-        return frontend.CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
+        return frontend.CALL_START + (f"\n<function={name}>\n" if name else "\n")

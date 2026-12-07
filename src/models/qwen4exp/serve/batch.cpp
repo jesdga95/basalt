@@ -188,7 +188,6 @@ void QfnEngine::measure_link() {
     link_gbps_ = link_n_ == 0 ? rate : link_gbps_ + 0.05 * (rate - link_gbps_);
     ++link_n_;
     drive.d.bus_gbps = link_gbps_;
-    if (link_n_ % 64 == 0) ver.set_staged_link(link_gbps_);
 }
 
 // The last window's commit, when it ran beside the drafts, lands (once).
