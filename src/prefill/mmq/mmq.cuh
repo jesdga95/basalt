@@ -373,10 +373,13 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 }
 
 // `fixup`: the tile's sums go whole to this block's slot of the fixup buffer, not to dst.
+// y and dst come as a base and the tile's offset: these kernels use every register a thread can have, and a 64-bit
+// sum formed before the K loop is one more value held through it.  The offset into y is an int with the K step's
+// added (y holds fewer than 2^31 ints, 8 GiB of activations a launch).
 template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
-        const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
-        const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+        const char * __restrict__ x, const int offset_x, const int * __restrict__ y, const int offset_y,
+        const int * __restrict__ ids_dst, float * __restrict__ dst, const int offset_dst, float * __restrict__ tmp_fixup,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop, const bool fixup) {
 
@@ -404,7 +407,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
         {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+            const int * by0 = y + (offset_y + ncols_y * (kb0 * qk / ne_block) * sz);
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
@@ -420,7 +423,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         __syncthreads();
 
         {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+            const int * by0 = y + (offset_y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
 #pragma unroll
             for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
                 int l = l0 + threadIdx.y*warp_size + threadIdx.x;
@@ -436,7 +439,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         __syncthreads();
     }
 
-    write_back(sum, ids_dst, fixup ? tmp_fixup + blockIdx.x*(J*I) : dst, fixup ? I : stride_col_dst,
+    write_back(sum, ids_dst, fixup ? tmp_fixup + blockIdx.x*(J*I) : dst + offset_dst, fixup ? I : stride_col_dst,
                fixup ? I : tile_x_max_i, fixup ? J : tile_y_max_j);
 }
 
@@ -546,7 +549,7 @@ static __global__ void mul_mat_q(
         const int offset_x = it*I*stride_row_x + fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
 
         mul_mat_q_process_tile<type, J, fallback>
-            (xp, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup,
+            (xp, offset_x, y, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, false);
         return;
@@ -641,7 +644,7 @@ static __global__ void mul_mat_q(
         const int offset_x = it*I*stride_row_x + fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
 
         mul_mat_q_process_tile<type, J, fallback>
-            (xp, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup,
+            (xp, offset_x, y, offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, fixup);
 
