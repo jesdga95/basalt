@@ -108,6 +108,18 @@ inline const char* ggml_type_name(uint32_t t) {
         return "NVFP4_PLANES";
     case 46:
         return "MXFP8";
+    case 144:   // the APR trellis expert types (agention llama.cpp fork)
+        return "TQ2_T";
+    case 145:
+        return "TQK6";
+    case 146:
+        return "TQK7";
+    case 147:
+        return "TQP5";
+    case 148:
+        return "TQP6";
+    case 149:
+        return "TQP7";
     // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
     case 162:
         return "EXL3_1";
@@ -299,6 +311,19 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 132;
         return true;
+    // APR trellis types: 128 values = fp16 scale + 32 steps of K bits (K = 8 TQ2_T, 6 TQK6, 7 TQK7) or 64 steps
+    // of K bits (K = 5 TQP5, 6 TQP6, 7 TQP7)
+    case 144:
+    case 145:
+    case 146:
+    case 147:
+    case 148:
+    case 149: {
+        static constexpr int kStepBits[6] = { 32 * 8, 32 * 6, 32 * 7, 64 * 5, 64 * 6, 64 * 7 };
+        elems = 128;
+        bytes = 2 + kStepBits[t - 144] / 8;
+        return true;
+    }
     case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
         elems = 160;
         bytes = 2 + 20 * (int) (t - 180);
