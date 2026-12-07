@@ -574,6 +574,10 @@ private:
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;
+    basalt::kernels::SamplerParams solo_sp_{};
+    int64_t solo_drawn_pos_ = -1;
+    int32_t solo_drawn_anchor_ = -1;
+    int solo_drawn_n_ = 0;
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;

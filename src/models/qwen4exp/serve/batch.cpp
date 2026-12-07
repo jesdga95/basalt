@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/batch.cpp - the batch slots' rounds on Flash-Next: the shared rounds (batch_round.cpp) over
 // the slots' sessions (slot_session.cpp), with the elastic KV and the adaptive tier between rounds.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -142,6 +143,29 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             basalt::kernels::SamplerParams sp;
             sp.greedy = true;
             if (r.sampling != nullptr) sp = *r.sampling;
+            s.last_sp_ = sp;
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            const int drawn_idx = s.drawn_idx_;
+            s.drawn_idx_ = -1;   // single-use: never pair an older proposal with a later window
+            const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+            if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
+                r.n_tokens > 1 && drawn_idx >= 0 && s.drawn_pos_ == r.pos && s.drawn_anchor_ == r.tokens[0] &&
+                r.n_tokens - 1 <= s.n_dr_) {
+                bool match = true;
+                for (int j = 0; j < r.n_tokens - 1; ++j)
+                    if (r.tokens[j + 1] != s.dr_[j]) { match = false; break; }
+                if (match) {
+                    sp.n_drawn = r.n_tokens - 1;
+                    sp.drafts = dflash2.batch_ids_dev(drawn_idx);
+                    sp.q_ids = dflash2.batch_q_ids_dev(drawn_idx);
+                    sp.q_p = dflash2.batch_q_p_dev(drawn_idx);
+                    sp.q_n = dflash2.config().top_k;
+                }
+            }
             ver.set_slot_sampling(s.b_, sp);
         }
         lens[i] = r.n_tokens;

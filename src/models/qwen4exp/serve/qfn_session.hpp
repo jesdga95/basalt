@@ -126,6 +126,10 @@ private:
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
+    basalt::kernels::SamplerParams last_sp_{};
+    int64_t drawn_pos_ = -1;
+    int32_t drawn_anchor_ = -1;
+    int drawn_idx_ = -1;
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
