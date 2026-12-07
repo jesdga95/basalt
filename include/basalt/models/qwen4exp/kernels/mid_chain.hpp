@@ -48,7 +48,7 @@ bool mid_chain_supported(const MidChainArgs& a);
 // the pair ring's slot count for a type triple (always even)
 int mid_chain_ring_slots(int type_q, int type_z, int type_o);
 /// Whether the chain's output projection has dense_tc's bits for this output weight on the current device.
-bool mid_chain_out_exact(int type_o, const void* wo);
+bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out);
 /// Enqueue the layer's middle on `stream`.  Aborts on invalid arguments.
 void mid_chain(const MidChainArgs& a, void* stream);
 

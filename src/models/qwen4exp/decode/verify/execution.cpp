@@ -419,6 +419,10 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (!basalt::core::cuda_drain_error("the verify window's end")) {
+        err = "verify: an error latched at the window's end";
+        return false;
+    }
     if (!ar_plan_intact(err)) return false;
     if (fl_.do_ple && ple_dev_ != nullptr) {   // --exp ple_dev=2: the device's rows against the host's
         const size_t nf = (size_t) T * (size_t) g.n_embd;
@@ -492,6 +496,7 @@ void Verifier::set_plan_slot() {
     sink_.ptr = (unsigned long long*) (base + ptr_off);
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
+    sink_.ext_kind = nullptr;   // the host-planned sink carries no device kind table
     sink_.staging_cap = kStagingHost;
 }
 

@@ -7,9 +7,9 @@
 //
 // The matrices are the pack's hc_fp8 copies (E4M3 codes, one BF16 scale a row, rounded once from the checkpoint's BF16).
 // The chain at m tokens:
-//   m <= 4:   combine_stream_down (the encoded route's combine, codes, down product and SiLU in one kernel) +
+//   m <= 2:   combine_stream_down (the encoded route's combine, codes, down product and SiLU in one kernel) +
 //             grouped_up_kernel quantizing the rank vector itself: the same bits as the route below
-//   m > 4:    combine_stream_encode (R', the norms, E4M3 codes per K segment, injection dots) + down_small (TMA) +
+//   m > 2:    combine_stream_encode (R', the norms, E4M3 codes per K segment, injection dots) + down_small (TMA) +
 //             finish_small_down (silu, E4M3 rank vector) + the up product with the fused gate/mix epilogue:
 //             grouped_up_kernel in tiles of 16 columns
 // Every width takes the same K segments (16 a stream row) and the same up kernel: a token's bits do not depend on its
@@ -276,7 +276,7 @@ struct A8UpEpilogue {
     }
 };
 
-// ---- m > 4: the combine and the encoded down (fused_prefill.cuh, small.cuh) ---------------------------------------
+// ---- m > 2: the combine and the encoded down (fused_prefill.cuh, small.cuh) ---------------------------------------
 
 template <int Parts, int Rows>
 struct Segment : G {
@@ -408,6 +408,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
         const int stage = kt % Stages;
         cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
         fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
+        cta_fence_reads_before_refill();
         __syncwarp();
         if (lane == 0) cta_mbarrier_arrive(empty + stage);
     }
@@ -620,14 +621,14 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     A8UpEpilogue<>::template finish<S, true>(output, shared, sum, row_begin, 0, load);
 }
 
-// ---- m <= 4: the stream route ---------------------------------------------------------------------------------------
+// ---- m <= 2: the stream route ---------------------------------------------------------------------------------------
 //
 // The encoded route's arithmetic at a few tokens in two kernels, so a token's bits do not depend on its window's size:
 // its rows, E4M3 codes and segment scales are formed as combine_stream_encode forms them, its down partials are
 // down_small's MMA chains (16 k32 steps a K segment; the window's other rows are zero), finish_small_down's reduction
 // and SiLU follow in the same CTA, and grouped_up_kernel quantizes the rank vector and runs the up product.
 
-constexpr int kStreamColumns = 4;
+constexpr int kStreamColumns = 2;
 constexpr int kDownParts = 16, kDownSegmentK = G::kTotal / kDownParts, kDownSteps = kDownSegmentK / 32;
 constexpr int kDownRowsPerCta = 8, kDownWeightBytes = kDownRowsPerCta * G::kTotal;
 static_assert(kDownParts == Segment<16, 16>::kSegmentPartitions && G::kRank / kDownRowsPerCta == 32);
@@ -647,7 +648,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     extern __shared__ __align__(16) unsigned char storage[];
     std::uint8_t* weights = storage;                     // [part][k32 step][row][32], then the partials
     std::uint8_t* codes = storage + kDownWeightBytes;    // [Columns][K]
-    __shared__ float sums[4][8], inverse[4], maxima[32], dots[32], scales[Columns][Parts], inject_parts[Columns][Parts];
+    __shared__ float sums[Columns][4][8], inverse[Columns][4], maxima[Columns][32], dots[Columns][32], scales[Columns][Parts], inject_parts[Columns][Parts];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = tid / 256, i = tid % 256;
     const int row0 = blockIdx.x * Rows;
     // the CTA's down rows, before the wait
@@ -664,28 +665,38 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     if (tid == 0) trigger_dependents();
     wait_for_dependencies();
     const bool writer = lane == (int) blockIdx.x;
-#pragma unroll 1
+    // The window's tokens run each phase together (every token's loads in flight at once, three barriers for the whole
+    // window); a token's arithmetic is the same chain whatever the window's width.
+    float v[Columns][8], sum[Columns];
+#pragma unroll
+    for (int t = 0; t < Columns; ++t) {
+        sum[t] = 0;
+        combine8<M>(o, t, t * 4 + s, i * 8, v[t], sum[t], staged != nullptr && writer ? staged : nullptr);
+        // block_reduce_sum<256> over the stream's group
+        sum[t] = warp_reduce_sum(sum[t]);
+        if (lane == 0) sums[t][s][i / 32] = sum[t];
+    }
+    __syncthreads();
+    if (i < 32) {
+#pragma unroll
+        for (int t = 0; t < Columns; ++t) {
+            float x = i < 8 ? sums[t][s][i] : 0.0f;
+            x = warp_reduce_sum<8>(x);
+            if (i == 0) inverse[t][s] = rsqrtf(x * (1.F / H) + o.epsilon);
+        }
+    }
+    __syncthreads();
+    Bf16x8Pack xn[Columns];
+#pragma unroll
     for (int t = 0; t < Columns; ++t) {
         const int row = t * 4 + s;
-        float v[8], sum = 0;
-        combine8<M>(o, t, row, i * 8, v, sum, staged != nullptr && writer ? staged : nullptr);
-        // block_reduce_sum<256> over the stream's group
-        sum = warp_reduce_sum(sum);
-        if (lane == 0) sums[s][i / 32] = sum;
-        __syncthreads();
-        if (i < 32) {
-            float x = i < 8 ? sums[s][i] : 0.0f;
-            x = warp_reduce_sum<8>(x);
-            if (i == 0) inverse[s] = rsqrtf(x * (1.F / H) + o.epsilon);
-        }
-        __syncthreads();
-        const Bf16x8Pack xn = normalize8(v, o.w_norm + s * H + i * 8, inverse[s]);
-        if (writer) store_vec(normalized + (std::int64_t) row * H + i * 8, load_vec<uint4>(&xn));
+        xn[t] = normalize8(v[t], o.w_norm + s * H + i * 8, inverse[t][s]);
+        if (writer) store_vec(normalized + (std::int64_t) row * H + i * 8, load_vec<uint4>(&xn[t]));
         float2 x[4];
         float maximum = 0;
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            x[p] = __bfloat1622float2(xn.pair[p]);
+            x[p] = __bfloat1622float2(xn[t].pair[p]);
             maximum = fmaxf(maximum, fmaxf(fabsf(x[p].x), fabsf(x[p].y)));
         }
         if (injects) {
@@ -698,24 +709,28 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
                 a = fmaf(x[p].y, y.y, a);
             }
             a = warp_reduce_sum(a);
-            if (lane == 0) dots[warp] = a;
+            if (lane == 0) dots[t][warp] = a;
         }
         maximum = warp_max(maximum);
-        if (lane == 0) maxima[warp] = maximum;
-        __syncthreads();
-        const int part = warp / 2;   // the stream's segment (two warps a segment)
-        const float scale = fmaxf(maxima[2 * part], maxima[2 * part + 1]) / 448.F;
+        if (lane == 0) maxima[t][warp] = maximum;
+    }
+    __syncthreads();
+    const int part = warp / 2;   // the stream's segment (two warps a segment)
+#pragma unroll
+    for (int t = 0; t < Columns; ++t) {
+        const float scale = fmaxf(maxima[t][2 * part], maxima[t][2 * part + 1]) / 448.F;
         if (tid == part * 64) {
             scales[t][part] = scale;
-            if (injects) inject_parts[t][part] = dots[2 * part] + dots[2 * part + 1];
+            if (injects) inject_parts[t][part] = dots[t][2 * part] + dots[t][2 * part + 1];
         }
         const float inv = scale > 0 ? 1.F / scale : 0;
         alignas(8) std::uint16_t bits[4];
 #pragma unroll
-        for (int p = 0; p < 4; ++p)
-            bits[p] = __nv_cvt_float2_to_fp8x2(make_float2(x[p].x * inv, x[p].y * inv), __NV_SATFINITE, __NV_E4M3);
+        for (int p = 0; p < 4; ++p) {
+            const float2 x = __bfloat1622float2(xn[t].pair[p]);
+            bits[p] = __nv_cvt_float2_to_fp8x2(make_float2(x.x * inv, x.y * inv), __NV_SATFINITE, __NV_E4M3);
+        }
         store_vec(codes + t * K + s * H + i * 8, load_vec<uint2>(bits));
-        __syncthreads();   // the reductions' shared values are the next token's
     }
     if (injects && tid < Columns) {
         float dot = 0;
@@ -851,9 +866,7 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
         const auto columns = [&]<bool Inject>() {
             switch (m) {
             case 1: return submit.template operator()<1, Inject>();
-            case 2: return submit.template operator()<2, Inject>();
-            case 3: return submit.template operator()<3, Inject>();
-            default: return submit.template operator()<4, Inject>();
+            default: return submit.template operator()<2, Inject>();
             }
         };
         if (r.inject != nullptr)

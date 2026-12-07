@@ -68,6 +68,7 @@ class ConvertTest(unittest.TestCase):
         g.add_f32("blk.1.hc_attn_down.weight", self.hc_down)
         g.add_f32("output_hc_up.weight", self.hc_up)
         g.add_q2_0("blk.0.attn_gate.weight", self.q2, [64, 2])
+        self.writer = g                     # the same tiny model, for a test that rewrites it with one more key or tensor
         self.gguf = g.write(t / "m-00001-of-00001.gguf")
         self.tok = {"tokenizer.json": b"{}", "vocab.json": b'{"a":0}', "merges.txt": b"a b\n",
                     "token_type.json": b"[1]", "chat_template.jinja": b"{{ x }}"}
@@ -273,6 +274,22 @@ class ConvertTest(unittest.TestCase):
         self.assertIn("requires BF16", str(cm.exception))
         self.assertFalse((self.t / "out.basalt").exists())
         self.assertFalse((self.t / "out.basalt.partial").exists())
+
+    # Non-standard GGUFs carrying unrecognized metadata namespaces or expert sidecar tensors (e.g. rotated-basis
+    # formats like MACaQ) are refused rather than silently converted into a pack that serves wrong results (#333).
+    def assert_unsupported_refused(self, path, expected_fragment):
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf=[str(path)]))
+        self.assertIn(expected_fragment, str(cm.exception))
+        self.assertFalse((self.t / "out.basalt").exists())
+
+    def test_unsupported_metadata_namespace_is_refused(self):
+        self.writer.add("macaq.hadamard_block", 64, "u32")
+        self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported GGUF metadata")
+
+    def test_unsupported_expert_tensor_is_refused(self):
+        self.writer.add_f32("blk.0.ffn_gate_exps.pre_scale", np.ones((N_EXPERT, 8), dtype=np.float32))
+        self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported expert tensor")
 
     def test_draft_vocab_needs_the_drafter(self):
         (self.t / "dv.bin").write_bytes(np.array([0, 1], dtype="<i4").tobytes())

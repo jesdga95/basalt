@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include "basalt/core/decode_host_timing.hpp"
 #include <functional>
 #include <cstdio>
 
@@ -76,6 +77,7 @@ struct DecodeGaps {
     double hms[32] = {};
     std::chrono::steady_clock::time_point hlast{};
     void mark(int i) {
+        DecodeHostTiming::mark(i);
         if (!host_on) return;
         const auto n = std::chrono::steady_clock::now();
         if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
@@ -111,6 +113,8 @@ DecodeEvents& decode_events();
 
 class Verifier {
 public:
+    static constexpr uint64_t kBatchGraphBytes = 28ull << 20;   ///< room budget for one row count's window and commit graphs
+    uint64_t batch_graph_charge() const;
     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
     /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
@@ -130,6 +134,8 @@ public:
     /// the next layer's CPU experts (its router on this layer's FFN input) and read the likeliest into their caches.
     /// Before init; only with the device-planned MoE tail.
     void set_cpu_warm(basalt::kernels::cpu::ExpertPool* pool, ExpertSource* src) { warm_pool_ = pool; warm_src_ = src; }
+    /// Stops the warm-up batch if one is live.
+    void stop_cpu_warm() { if (warm_pool_ != nullptr) warm_pool_->idle_stop(); }
     /// Opt-in routing changes, each of which changes the output; before init, and only with the device-planned MoE
     /// tail (otherwise init switches them off).  Route tail skip: see `kernels::route_tail_skip` (0 = off).
     void set_route_tail_skip(int rank) { route_tail_skip_ = rank; }
@@ -800,9 +806,6 @@ private:
     void* hs_link_ = nullptr;         // pinned, both cards: the window number and each card's words
     void* hs_input_ = nullptr;        // pinned, both cards: CUDA0's q8_1 columns and list length
     void* hs_list_ = nullptr;         // pinned, both cards: the peer's listed entries
-    cudaStream_t hs_cs_ = nullptr;    // CUDA0: posts the input beside the head
-    cudaEvent_t hs_fork_ = nullptr;   // CUDA0: the head's input is quantized
-    cudaEvent_t hs_post_ = nullptr;   // CUDA0: the input is posted
     // GDN mixer split by key head: CUDA0 owns key heads [0, gs_nk0_), the peer the rest; gs_nk0_ 0 means no split
     struct GsLayer {   // peer: one GDN layer's weights for its heads (gdn_head_split.hpp layout)
         void *wqkv = nullptr, *wz = nullptr, *wo = nullptr;

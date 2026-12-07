@@ -1,5 +1,6 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture, reads its
 // pack into the shared dense stack and hands out its sessions.
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/qwen35/adapter.hpp"
 
@@ -30,6 +31,11 @@
 
 namespace basalt::models::qwen35 {
 namespace {
+
+// --vram-reserve-mib on this model: given as it is, none when unset (program/flag_rules.hpp)
+program::VramReserve vram_reserve(const model::LoadRequest& req) {
+    return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 0, 0);
+}
 
 // the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)
 bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
@@ -160,6 +166,7 @@ public:
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) override {
         std::string err;
         if (req.paths.empty()) return {model::Status::Error, "qwen35: no model path"};
+        program::log_vram_reserve("basalt qwen35", vram_reserve(req));
         if (!plan_load(req, reads, err)) return {model::Status::Error, err};
         return {};
     }
@@ -171,7 +178,7 @@ public:
             if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
             core::log_prompt_split("basalt qwen35", {stage_});
         }
-        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
+        const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
         for (int i = 0; i < std::max(req.sessions, 1); ++i) {
             std::string err;
             // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
@@ -392,7 +399,7 @@ private:
             basalt::log::info("basalt qwen35", "K/V streaming: %lld of %lld cells per attention layer in VRAM, %.2f GiB in page-locked "
                               "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                               (double) host_b / 1073741824.0);
-        const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
+        const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
         if (need_b + reserve + (512ull << 20) > free_b) {
             err = "qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " + std::to_string((long long) o.max_context) +
                   " cells need " + std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
@@ -457,7 +464,7 @@ private:
         std::vector<int> devices;
         devices.reserve(c.cards.size());
         for (const model::GpuCards::Card& card : c.cards) devices.push_back(card.device);
-        return plan_pack(*gg_, *geo_, *opt_, *bd_, devices, req_->vram_reserve_mib);
+        return plan_pack(*gg_, *geo_, *opt_, *bd_, devices, vram_reserve(*req_).mib);
     }
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override {
         if (devices.size() < 2 || devices[1] == devices[0]) {

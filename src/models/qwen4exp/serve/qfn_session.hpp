@@ -16,7 +16,7 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override { return 0; }
-    basalt::model::Result prepare() override { return {}; }
+    basalt::model::Result prepare() override;
     int batch_rows() const override;
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;
@@ -38,6 +38,7 @@ public:
     basalt::model::Result copy_logits(int row, float* out) override;
     basalt::model::Result resample_row(int row, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
+    basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
 

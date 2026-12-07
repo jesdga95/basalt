@@ -1,4 +1,4 @@
-// Registration ownership, independent mapped aliases and host endpoints on every visible card.
+// Registration ownership, independent mapped aliases, host endpoints on every visible card and the hold of a CPU-read range.
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/platform/memory.hpp"
@@ -109,6 +109,18 @@ int main() {
     RamPin none = pin_ram(host, 0, chunk, {}, false);
     require(none.registered_bytes == 0 && none.slices == 0, "zero-byte registration was attempted");
     unpin_ram(host, none);
+
+    // A filled range only the CPU reads is held whole with its bytes as they were, and let go: it registers again.
+    std::memset(host, 0x3c, 3 * chunk);
+    std::string held_note;
+    require(hold_ram(host, 3 * chunk, held_note), "a filled range was not held");
+    require(host[0] == 0x3c && host[chunk + 7] == 0x3c && host[3 * chunk - 1] == 0x3c, "the hold changed bytes");
+    std::printf("held: %s\n", held_note.c_str());
+    release_ram(host, 3 * chunk);
+    ck(cudaGetLastError());
+    ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
+    ck(cudaHostUnregister(host));             // the range hold_ram took was released
+    require(held_ram_bytes(0) == 0 && held_ram_bytes(chunk) >= chunk, "a held range takes at least its bytes");
     basalt::platform::free_aligned(host);
 
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.

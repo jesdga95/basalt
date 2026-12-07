@@ -215,6 +215,8 @@ class ImageMarkers(unittest.TestCase):
     """The text "<|image_pad|>" inside a message is text, not an image's place."""
 
     class FakeVision:
+        mode = "cpu"
+
         def __init__(self, d):
             self.dir = Path(d)
             self.rows = self.dir / "img.sve"
@@ -1982,9 +1984,84 @@ class LoadProgress(unittest.TestCase):
         bars = LoadBars(io.StringIO())
         bars.update("weights", 2 << 30, 4 << 30)
         bars.update("weights", 3 << 30, 8 << 30)                        # a stage's share was added
-        self.assertEqual(bars.progress(), {"percent": 37, "gib": 3.0})
+        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 37, "gib": 3.0})
         bars.update("weights", 4 << 30, 4 << 30)                        # a part was left on the file
         self.assertEqual(bars.progress()["gib"], 4.0)
+
+    def test_the_page_bar_is_the_table_while_it_goes_in_before_the_weights(self):
+        """A start that locks the table while it plans: the table's lines come before the total is announced."""
+        from serve.engine.progress import LoadBars
+        G = 1 << 30
+        bars = LoadBars(io.StringIO())
+        self.assertEqual(bars.progress(), {"kind": "weights", "percent": None, "gib": 0.0})   # no line yet
+        bars.update("ngram", 0, 20 * G)
+        self.assertEqual(bars.progress(), {"kind": "ngram", "percent": 0, "gib": 0.0})
+        seen = []
+        for k in range(1, 21):
+            bars.update("ngram", k * G, 20 * G)
+            seen.append(bars.progress())
+        self.assertEqual({p["kind"] for p in seen}, {"ngram"})
+        self.assertEqual([p["percent"] for p in seen], [min(99, 5 * k) for k in range(1, 21)])   # it moves, never 100
+        self.assertEqual(seen[9]["gib"], 10.0)
+        bars.set_total(40 * G)                                           # the plan is announced: the weights' turn
+        self.assertEqual(bars.progress()["kind"], "ngram")               # until the weights report
+        bars.update("weights", 0, 40 * G)
+        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 0, "gib": 0.0})
+        bars.update("weights", 10 * G, 40 * G)
+        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 25, "gib": 10.0})
+        bars.update("weights", 40 * G, 40 * G)
+        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 99, "gib": 40.0})
+
+    def test_the_page_bar_is_the_table_while_it_goes_in_after_the_weights(self):
+        """A start that locks the table once its weights are placed: the weights' last line may come short of the
+        total (the engine prints per 1% or 250 ms) and its closing line comes after the table's."""
+        from serve.engine.progress import LoadBars
+        G = 1 << 30
+        bars = LoadBars(io.StringIO())
+        bars.set_total(40 * G)
+        bars.update("weights", 0, 40 * G)
+        bars.update("weights", 40 * G - (G >> 2), 40 * G)
+        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 99, "gib": 39.8})
+        bars.update("ngram", 0, 8 * G)
+        self.assertEqual(bars.progress(), {"kind": "ngram", "percent": 0, "gib": 0.0})
+        bars.update("ngram", 2 * G, 8 * G)
+        self.assertEqual(bars.progress(), {"kind": "ngram", "percent": 25, "gib": 2.0})
+        bars.update("ngram", 8 * G, 8 * G)
+        self.assertEqual(bars.progress(), {"kind": "ngram", "percent": 99, "gib": 8.0})
+        bars.update("weights", 40 * G, 40 * G)                           # the start's closing line
+        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 99, "gib": 40.0})
+
+    def test_the_narrator_hands_the_page_the_table_then_the_weights(self):
+        """The statuses a start's log gives the page (on_progress), read as the engine writes it."""
+        from serve.engine.progress import narrate_start
+        G = 1 << 30
+        steps = (["basalt load: planning", f"basalt load: ngram 0 {20 * G}"],
+                 [f"basalt load: ngram {5 * G} {20 * G}"],
+                 [f"basalt load: ngram {15 * G} {20 * G}"],
+                 [f"basalt load: ngram {20 * G} {20 * G}", "basalt generate: PLE table locked in RAM (--ple-io ram) in 6.0 s"],
+                 [f"basalt load: total {40 * G}", f"basalt load: weights 0 {40 * G}", f"basalt load: share cuda0 0 {40 * G}",
+                  "basalt load: stages cuda0", "basalt load: into cuda0"],
+                 [f"basalt load: weights {20 * G} {40 * G}", f"basalt load: share cuda0 {20 * G} {40 * G}"],
+                 [f"basalt load: share cuda0 {40 * G} {40 * G}", f"basalt load: weights {40 * G} {40 * G}"])
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.touch()
+            got, done = [], threading.Event()
+            t = threading.Thread(target=narrate_start, args=(str(log), 0, done),
+                                 kwargs={"out": io.StringIO(), "on_progress": got.append}, daemon=True)
+            t.start()
+            with open(log, "a", encoding="utf-8") as f:
+                for n, lines in enumerate(steps, 1):
+                    f.write("".join(x + "\n" for x in lines))
+                    f.flush()
+                    deadline = time.time() + 5
+                    while len(got) < n and time.time() < deadline:
+                        time.sleep(0.01)
+            done.set()
+            t.join(5)
+        self.assertEqual([(p["kind"], p["percent"], p["gib"]) for p in got], [
+            ("ngram", 0, 0.0), ("ngram", 25, 5.0), ("ngram", 75, 15.0), ("ngram", 99, 20.0),
+            ("weights", 0, 0.0), ("weights", 50, 20.0), ("weights", 99, 40.0)])
 
     def test_the_ngram_table_lock_is_its_own_row_outside_the_total(self):
         from serve.engine.progress import LoadBars
@@ -2995,6 +3072,7 @@ class SharingTheGpu(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
 
         class CrashingSidecar:
+            mode = "cpu"
             running = True
             restarts = 0
             failed_once = False
@@ -4052,6 +4130,24 @@ class DebugTraceWords(unittest.TestCase):
         self.assertEqual(debug_trace_words(True, ["--trace-ring"], ["--trace-ring=5"]), [])
         self.assertEqual(debug_trace_words(True, ["--grammar"], []), [])      # the engine does not know the flag
         self.assertEqual(debug_trace_words(True, None, []), [])               # an engine we could not ask
+
+
+class MergeLines(unittest.TestCase):
+    """merges.txt of a model file written on Windows has CRLF line ends; the tokenizer must still accept it."""
+
+    def test_crlf_and_lf_read_the_same(self):
+        from serve.server import merge_lines
+        self.assertEqual(merge_lines(b"a b\r\nc d"), ["a b", "c d"])
+        self.assertEqual(merge_lines(b"a b\nc d"), ["a b", "c d"])
+
+    def test_the_tokenizer_accepts_a_crlf_merges_file(self):
+        import tokenizer as ST
+        from serve.server import merge_lines
+        tokens = ["a", "b", "ab", "\u0120"]
+        plain = ST.Tokenizer(tokens, merge_lines(b"a b"), [1] * len(tokens))
+        crlf = ST.Tokenizer(tokens, merge_lines(b"a b\r\n\xc4\xa0 a"), [1] * len(tokens))
+        self.assertEqual(plain.ranks, {("a", "b"): 0})
+        self.assertEqual(crlf.ranks, {("a", "b"): 0, ("\u0120", "a"): 1})
 
 
 if __name__ == "__main__":
