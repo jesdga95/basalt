@@ -365,7 +365,7 @@ int sessions(Context& context) {
                 // with the elastic KV a slot past the first costs nothing until it holds a position: its state and its
                 // first cells are ranges the first kv_back maps (and the last kv_trim gives back)
                 basalt::core::KvArena* lazy = nullptr;
-                if (kv_floor > 0 && k == 0) {
+                if (kv_floor > 0) {
                     lazy = new basalt::core::KvArena();
                     std::string ae;
                     if (!lazy->open({bytes}, 1, slot_cap[(size_t) b], ae)) { delete lazy; lazy = nullptr; }
