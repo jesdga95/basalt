@@ -21,7 +21,8 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // of the rest only the kSeedTop with the most prompt entries are (a peer-held one weighs kSeedPeerWeight, since it
 // costs less to leave where it is than a CPU one).
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer) {
+                            const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
+                            int64_t n_expert, const basalt::core::PeerExperts& peer) {
     constexpr double kSeedTokens = 64.0;
     constexpr float kSeedKeep = 0.3f, kSeedPeerWeight = 0.35f;
     constexpr size_t kSeedTop = 32;
@@ -29,7 +30,8 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
     std::vector<uint8_t> allow(hist.size(), 1);
     std::vector<std::pair<float, size_t>> rank;
     for (size_t i = 0; i < hist.size(); ++i) {
-        if (hist[i] == 0 || host_res[i] >= 0) continue;
+        // The return's slots already have owners. They do not compete for the prompt's seed for CPU experts.
+        if (hist[i] == 0 || host_res[i] >= 0 || (!loan_experts.empty() && loan_experts[i])) continue;
         allow[i] = 0;
         const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
         rank.emplace_back((float) hist[i] * (on_peer ? kSeedPeerWeight : 1.0f), i);
@@ -188,7 +190,9 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
             const float* u = drive.d.usage.data() + l * g.n_expert;
             const int32_t* r = host_res.data() + l * g.n_expert;
             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                const int32_t rk = prof_rank[(size_t) (l * g.n_expert + e)];
+                const size_t i = (size_t) (l * g.n_expert + e);
+                if (loan_return_.reserves(i)) continue;
+                const int32_t rk = prof_rank[i];
                 if (r[e] >= 0) vict.push_back({u[e], rk, (int32_t) l, e});
                 else if (u[e] >= 1.5f)
                     cand.push_back({peer.valid() && peer.has(l, e) ? u[e] - promote_margin : u[e], rk, (int32_t) l, e});
@@ -226,6 +230,7 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
             if (all > 0.0f && on * 10.0f > promote_load * all) margin = 0.0f;
         }
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+            if (loan_return_.reserves((size_t) (l * g.n_expert + e))) continue;
             if (r[e] < 0) {
                 const bool on_peer = peer.valid() && peer.has(l, e);
                 if (u[e] >= 2.0f)
@@ -258,6 +263,7 @@ void QfnEngine::rank_once(std::vector<Swap>& swaps, size_t room) {
         const int32_t* r = host_res.data() + l * g.n_expert;
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
             const size_t i = (size_t) (l * g.n_expert + e);
+            if (loan_return_.reserves(i)) continue;
             if (r[e] >= 0) {
                 if (!taken[i] && u[e] < 1.5f - once_bar) vict.push_back({u[e], prof_rank[i], (int32_t) l, e});
             } else if (u[e] >= once_bar && u[e] < 1.5f && !(peer.valid() && peer.has(l, e))) {

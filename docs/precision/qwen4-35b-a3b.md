@@ -6,7 +6,9 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 - **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
   the pack's draft vocabulary proposes only the listed and context-row tokens: their scores are the whole head's, so only
-  the drafts change, never what verify keeps.
+  the drafts change, never what verify keeps. When a request starts from another slot's checkpoint, DFlash 2 leaves out
+  the draft history that was not copied; a prompt chunk that commits only its tail moves that floor past the gap. One-slot
+  serving keeps the usual draft window for checkpoint resumes and conversation restores.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds

@@ -169,6 +169,11 @@ int QfnEngine::init_verify() {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
+    if (df_on && ver.max_t() > dflash2.tap_rows(0)) {
+        basalt::log::error("basalt serve", "dflash2: windows of %d rows, the drafter's taps hold %d", ver.max_t(),
+                           dflash2.tap_rows(0));
+        return 1;
+    }
     if (window_arena_planned != 0 && ver.arena_held() != window_arena_planned)
         basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
                           (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
