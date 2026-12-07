@@ -205,6 +205,25 @@ private:
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     bool batch_synced_ = true;
+
+    // graph capture: the solo draft's body as one captured graph per session (--exp dflash2_graph, default on;
+    // =0 runs the stock direct path).  The block's anchor and positions travel through h_meta_ (pinned; the
+    // captured memcpy node re-reads them at every replay) and pos3 (tok_ + 1, the device positions the same copy
+    // writes); the attention kernels read them through their device hooks - GqaWindowSeg::pos_dev and
+    // attn_qk_prepare's cell0_dev - as the dense forward's captured graphs do.  ctx_send stays host-side ahead of
+    // the launch: its ring logic and staging copies are not capturable, and the head reads map_ after them.
+    struct DraftGraph { cudaGraphExec_t exec = nullptr; bool broken = false; };
+    std::vector<DraftGraph> df_graphs_;   ///< [session], sized with rings_ at load
+    std::mutex df_graph_mu_;              ///< held across a session's capture and its launch
+    bool df_graph_broken_ = false;        ///< a capture failed: every session falls back to the direct path
+    /// The draft body's launches in the stock order (the setup copies in, the layers, the head, the selector, the
+    /// drafts out).  `pdl` starts the block's kernels as programmatic dependents (a failed capture is retried
+    /// plain).  `captured` routes pos and the cache's first cell through pos3 (the device hooks) instead of the
+    /// host values.  The caller has written h_meta_ and queued ctx_send's copies on `s` before this runs.
+    bool record_draft_body(int sess, int64_t pos, cudaStream_t s, bool pdl, bool captured, std::string& err);
+    /// The session's graph, captured on its first draft (the body recorded, not run; the launch that follows
+    /// produces the drafts), instantiated and uploaded once.  False leaves the session to the direct path.
+    bool capture_draft_graph(int sess, cudaStream_t s, std::string& err);
 };
 
 }  // namespace basalt::core
