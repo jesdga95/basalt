@@ -210,7 +210,7 @@ struct QsaState {
     uint16_t* v_scale = nullptr;
     /// Q4_0 / NVFP4 KV (qsa_set_kv_q4 / qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head. With the rotation
     /// (`kv_rot`) the codes hold Hadamard-transformed K/V; nvfp4-direct (`qsa_set_kv_fp4_rot(false)`) stores the
-    /// post-RoPE values as they are - the layout Qwen4's QAT trained the cache for.
+    /// post-RoPE values as they are - the unrotated domain the official engines' nvfp4 KV runs this model in.
     bool kv_q4 = false;
     bool kv_fp4 = false;
     uint8_t* k_q4 = nullptr;
