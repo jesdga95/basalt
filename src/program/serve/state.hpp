@@ -16,6 +16,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/trace_recorder.hpp"
+#include "basalt/core/transfer_window.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -312,6 +313,16 @@ public:
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
+    // Page-locked host slots a conversation moves through between the GPU and the disk tier while a streamed restore
+    // runs (TransferWindowPool): built at the first streamed restore, the rates sizing a slot then; the count is
+    // --conversation-cache-window-slots.  A slot the driver refuses to lock stays ordinary memory; the pool is fixed
+    // either way, so admission is deterministic.
+    std::unique_ptr<basalt::core::TransferWindowPool> window_pool;
+    /// Builds the window pool once, a slot sized from the rates (at the first streamed restore).  False when the
+    /// config disables it (zero window slots) or the rates size nothing.
+    bool ensure_window_pool(const std::vector<basalt::core::ConversationRate>& rates,
+                            const std::vector<basalt::core::ConversationKv>& kv);
+    bool window_pool_ready() const { return window_pool && window_pool->enabled(); }
     virtual int64_t disk_min_tokens() const = 0;
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const {

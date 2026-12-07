@@ -158,6 +158,10 @@ struct CommonOptions {
     int64_t checkpoint_pool_mib = 4096;
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
     int conversation_cache_slots = 4;
+    /// --serve: page-locked host slots a conversation is streamed through between the GPU and the disk tier
+    /// (default 2).  A streamed conversation moves in block-sized pieces, one slot at a time; acquiring a slot is
+    /// the backpressure that holds the GPU's cells until the disk has absorbed the piece already copied.
+    int conversation_cache_window_slots = 2;
     int64_t conversation_cache_min_free_mib = 2560;
     int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)
     /// --serve: the disk tier stores only conversations of at least N tokens (-1 = the model's own floor)
