@@ -178,6 +178,10 @@ void Runtime::start_guard() {
     guard_floor = basalt::platform::ram_reserve();
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
     disk_floor = guard_floor + (1ull << 30);
+    // A streamed transfer stages one block slot in host RAM, never the whole image, so it pays the guard's reserve and
+    // the parking floor but not the disk tier's GiB of staging room above it (#1559). Refusing it at the whole-image
+    // floor throws away an image already on disk: the conversation comes back as a cold re-prefill.
+    stream_floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, guard_floor);
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     ready_avail = basalt::platform::available_memory();
     ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;

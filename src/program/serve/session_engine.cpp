@@ -310,12 +310,13 @@ public:
     enum class StreamPark { streamed, refused, unsupported };
 
     // Streams an idle conversation to the disk tier in block-sized pieces: the whole image is never materialised
-    // in host RAM, only its small parts, its tail, and one block slot at a time.  The windowed gate admits it
-    // only while that footprint fits the free space above the floor; refused then, and the conversation is
-    // dropped (a cold re-prefill on its return) rather than force the engine under its own floor.  `unsupported`
-    // when the model cannot stream its cells, so the conversation stays in VRAM as before.
+    // in host RAM, only its small parts, its tail, and one block slot at a time.  The windowed gate admits it while
+    // that footprint fits the free space above `stream_floor` - the streamed floor, one block slot of staging rather
+    // than the whole image's GiB of it; refused even there, the conversation is dropped (a cold re-prefill on its
+    // return) rather than force the engine under its own floor.  `unsupported` when the model cannot stream its
+    // cells, so the conversation stays in VRAM as before.
     StreamPark stream_park_idle(int b, std::vector<int32_t>& ids, std::vector<ImgKey>& imgs,
-                                std::vector<ConvCheckpoint>& cks, bool cvec, int64_t positions, uint64_t floor,
+                                std::vector<ConvCheckpoint>& cks, bool cvec, int64_t positions,
                                 const std::string& who, uint64_t& bytes_out) {
         bytes_out = 0;
         basalt::core::SavedConversation image;
@@ -346,11 +347,11 @@ public:
                 });
         }
         // The windowed gate: the park's host RAM is the small parts and the tail in the image plus the one block
-        // slot a block is drawn through.  Admitted only while it fits the free space above the floor.
+        // slot a block is drawn through.  Admitted while that fits the free space above the streamed floor.
         const uint64_t slot = basalt::core::conversation_block_payload_bytes(rates, image.kv, session().disk_row_cells());
         const uint64_t footprint = image.bytes() + slot;
         bytes_out = image.bytes();
-        if (!admit_parking(footprint, floor, "stream park", (size_t) positions, footprint)) return StreamPark::refused;
+        if (!admit_parking(footprint, stream_floor, "stream park", (size_t) positions, footprint)) return StreamPark::refused;
         if (!disk.put_streaming(std::move(image), std::move(rates), std::move(blocks), kDiskQueueCap)) {
             basalt::log::warn("basalt serve", "%s's idle conversation was not streamed to disk: the disk queue is over "
                               "its cap", who.c_str());
@@ -397,7 +398,7 @@ public:
             // never lands in host RAM, only its small parts, its tail, and one block slot at a time.
             StreamPark sp = StreamPark::unsupported;
             if (disk.enabled() && positions >= disk_min_tokens())
-                sp = stream_park_idle(b, ids, imgs, cks, cvec, positions, floor, who, stream_bytes);
+                sp = stream_park_idle(b, ids, imgs, cks, cvec, positions, who, stream_bytes);
             if (sp == StreamPark::streamed) {
                 streamed = true;
                 ++stream_parked;

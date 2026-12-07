@@ -261,7 +261,11 @@ Basalt refuses settings that would leave the machine without memory, and never s
   or below the reserve under memory pressure). `--ram-reserve-mib 0` turns the guard off.
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
-- The disk tier keeps its floor a GiB above the reserve.
+- The disk tier keeps its floor a GiB above the reserve: a whole image is staged in host RAM before it is written or read, so
+  it needs its bytes plus that staging room. A conversation too big to stage is streamed instead, one 4096-cell K/V block at a
+  time, and a streamed park or read is admitted above `max(--ram-reserve-mib, --conversation-cache-min-free-mib)` - it stages
+  one block slot, not the image. Refusing a streamed transfer at the whole-image floor would leave an image that is already on
+  disk unread and re-prefill the conversation cold.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest

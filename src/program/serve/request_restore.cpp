@@ -259,10 +259,12 @@ Flow Request::restore() {
         const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
         basalt::core::Admission why;
         bool whole_admitted = runtime_.capture_admit(need, floor, &why);
-        // The whole-image read materialises the image in host RAM and RAM-gates on its full size.  An aligned
-        // continuation of a conversation that read cannot admit streams instead: SSD -> window slot -> device block
-        // by block, so the image never lands in host RAM (#1559).  A partial match - the prompt leaves the stored
-        // conversation before its end - keeps the whole-image read, which cuts the K/V at the match.
+        // The whole-image read materialises the image in host RAM and RAM-gates on its full size above the disk tier's
+        // floor.  An aligned continuation of a conversation that read cannot admit streams instead: SSD -> window slot
+        // -> device block by block, so the image never lands in host RAM (#1559), and it is admitted above the lower
+        // streamed floor - refusing it there is what left a stored image unread for a cold re-prefill.  A partial
+        // match - the prompt leaves the stored conversation before its end - keeps the whole-image read, which cuts
+        // the K/V at the match.
         bool streamed = false;
         if (on_disk.stored == on_disk.tokens && !whole_admitted && runtime_.o.conversation_cache_window_slots > 0 &&
             runtime_.slot_session(0).streams_cells_restore()) {
@@ -278,9 +280,10 @@ Flow Request::restore() {
                                   "window; reading it whole", (long long) on_disk.tokens);
             } else {
                 const uint64_t footprint = image.bytes() + runtime_.window_pool->slot_bytes();
-                if (!runtime_.admit_parking(footprint, floor, "stream restore", (size_t) on_disk.tokens, footprint)) {
+                if (!runtime_.admit_parking(footprint, runtime_.stream_floor, "stream restore",
+                                            (size_t) on_disk.tokens, footprint)) {
                     basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not streamed: the "
-                                      "windowed footprint does not fit above the floor; reading it whole",
+                                      "windowed footprint does not fit above the streamed floor; reading it whole",
                                       (long long) on_disk.tokens);
                 } else {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
