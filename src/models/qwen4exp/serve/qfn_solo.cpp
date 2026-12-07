@@ -129,12 +129,14 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head
     solo_early_ = false;
     solo_early_err_.clear();
-    if (df_on && ver.df_taps_event() != nullptr) {
+    if ((df_on || dm_on) && ver.df_taps_event() != nullptr) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
-            solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
-            if (!solo_early_ && solo_early_err_.empty()) solo_early_err_ = "dflash2: the early commit failed";
+            solo_early_ = df_on ? dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_)
+                                : dmtp.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
+            if (!solo_early_ && solo_early_err_.empty())
+                solo_early_err_ = df_on ? "dflash2: the early commit failed" : "dmtp: the early commit failed";
         });
     }
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
@@ -167,7 +169,7 @@ Result QfnEngine::solo_kept(int keep) {
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
         return {Status::Error, e};
-    if (dm_on && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }

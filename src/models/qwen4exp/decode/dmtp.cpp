@@ -11,6 +11,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
@@ -234,6 +235,8 @@ DmtpDrafter::~DmtpDrafter() {
     if (case_h_) cudaFreeHost(case_h_);
     if (case_tok_) cudaFreeHost(case_tok_);
     if (own_) cudaStreamDestroy(own_);
+    if (early_) cudaStreamDestroy(early_);
+    if (early_done_) cudaEventDestroy(early_done_);
 }
 
 void* DmtpDrafter::dev(size_t bytes, bool& ok) {
@@ -573,6 +576,7 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
     kb_ = lane_[0].kb;
     vb_ = lane_[0].vb;
     emb_ = (float*) dev((size_t) B * N * 4, ok);
+    mask_x_ = (float*) dev((size_t) (B - 2) * N * 4, ok);
     delta_ = (float*) dev((size_t) N * 4, ok);
     hn_ = (float*) dev((size_t) N * 4, ok);
     cd_ = (float*) dev((size_t) cr * 4, ok);    x_ = (float*) dev((size_t) B * wide * 4, ok);
@@ -619,6 +623,8 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
     std::memset(h_conf_, 0, 64 * 4);
     gexec_.assign((size_t) sessions, nullptr);
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+    if (ok && cudaStreamCreateWithFlags(&early_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+    if (ok && cudaEventCreateWithFlags(&early_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     size_t need_p = 0, need_t = 0;
     lane_workspace(N, lr, cr, wide, NT, KV, AQ, c_.ff, groups, c_.rank, hc, B, R, big_, small_, need_p, need_t);
     for (Lane& ln : lane_) {
@@ -685,9 +691,9 @@ void DmtpDrafter::gemm(wg::Format fmt, const Mat* w, const int64_t* rows, float*
     wg::gemm(cl, act, T, ws, s);
 }
 
-void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out) {
+void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out, int row0) {
     const int64_t N = n_embd_, wide = (int64_t) c_.hc * N, lr = c_.hc_lowrank;
-    dk::dmtp_hc_norm(x_, m.norm, c_.eps, T, c_.hc, N, xhat_, s);
+    dk::dmtp_hc_norm(x_ + (size_t) row0 * wide, m.norm, c_.eps, T, c_.hc, N, xhat_, s);
     wg::pack(xhat_, wide, wide, T, act_, s);
     {
         const Mat w[2] = {m.down, inject};
@@ -733,6 +739,7 @@ bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaS
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
+    const kernels::PdlScope pdl(true, true);
     wg::pack(ln.taps + (size_t) row0 * K, K, K, n, ln.act, s);
     {
         const Mat w[1] = {fc_};
@@ -756,6 +763,16 @@ bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaS
     }
     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dmtp: a prompt commit failed"; return false; }
     if (cudaGetLastError() != cudaSuccess) { err = "dmtp: commit failed on the device"; return false; }
+    return true;
+}
+
+bool DmtpDrafter::commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    if (cudaStreamWaitEvent(early_, after, 0) != cudaSuccess) { err = "dmtp: an early commit could not wait"; return false; }
+    if (!commit(0, sess, 0, n, pos, early_, err)) return false;
+    if (cudaEventRecord(early_done_, early_) != cudaSuccess || cudaStreamWaitEvent(s, early_done_, 0) != cudaSuccess) {
+        err = "dmtp: an early commit could not be joined";
+        return false;
+    }
     return true;
 }
 
@@ -783,6 +800,7 @@ bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, 
             h[0] = h[1] = h[2] = (int32_t) (pos[i] + t);
         }
     cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
+    const kernels::PdlScope pdl(true, true);
     wg::pack(ln.taps, K, K, T, ln.act, s);
     {
         const Mat w[1] = {fc_};
@@ -842,6 +860,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
     const int B = c_.block, Dn = drafts();
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim, cr = c_.cond_rank;
     const int groups = (int) (N / c_.conv_group);
+    const kernels::PdlScope pdl(true, true);
     // the T1 conditioner: delta = up (down (RMSNorm (h_mtp))), no activation
     dk::dmtp_conditioner_norm(h_mtp, cond_norm_, c_.cond_eps, N, hn_, s);
     wg::pack(hn_, N, N, 1, act_, s);
@@ -873,8 +892,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
             gemm(small_, w, r, y, 1, N, act_, B, lane_[0].ws, s);
-            kernels::dyn_conv2(mixed_, dyn_, 4LL * groups, base, bh_, B, N, c_.conv_group, s, &segs);
-            wg::pack(bh_, N, N, B, act_, s);
+            kernels::dyn_conv2_bf16(mixed_, dyn_, 4LL * groups, base, act_, B, N, c_.conv_group, s, &segs);
         };
         // attention, between the convolution's two halves; its inject products from the normed streams
         mix(D.mix_a, D.inject_a, B, s, mixed_);
@@ -946,8 +964,8 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, y_, B, N, c_.conv_group, s, &segs);
         dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, c_.clip, s);
     }
-    // the final mixer's rows are the hidden the head scores: no final norm
-    mix(final_, Mat{}, B, s, hidden_);
+    // the final mixer's rows are the hidden the head scores: only the scored rows
+    mix(final_, Mat{}, Dn, s, hidden_ + (size_t) c_.scored_first * N, c_.scored_first);
     if (head_ != nullptr) {
         const float* rows = debug_hidden();
         wg::pack(rows, N, N, Dn, act_, s);
@@ -984,6 +1002,14 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
 // and the round's outputs are nodes too; else the bare block (the test's entry).
 bool DmtpDrafter::capture(int sess, bool staged, const float* emb, const float* h_mtp, std::string& err) {
     const int B = c_.block, Dn = drafts();
+    if (staged && !mask_x_set_) {
+        std::vector<int32_t> mk((size_t) (B - 2));
+        for (int j = 2; j < B; ++j) mk[(size_t) (j - 2)] = c_.mask_id + j - 1;
+        cudaMemcpyAsync(tok_ + 2, mk.data(), (size_t) (B - 2) * 4, cudaMemcpyHostToDevice, own_);
+        native_embed()->gather_dev(tok_ + 2, B - 2, mask_x_, own_);
+        cudaStreamSynchronize(own_);
+        mask_x_set_ = true;
+    }
     bool ok = cudaStreamBeginCapture(own_, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
     if (ok) {
         // the staging is mapped memory the host writes per round: the copies read it at execution
@@ -992,7 +1018,8 @@ bool DmtpDrafter::capture(int sess, bool staged, const float* emb, const float* 
         if (staged) {
             dk::copy_i32_from_mapped(tok_ + c_.t1_slot, t1_tok_, 1, own_);   // T1 from the MTP's round
             dk::copy_i32_from_mapped((int32_t*) t1p_, (const int32_t*) t1_prob_, 1, own_);   // its chance
-            native_embed()->gather_dev(tok_, B, emb_, own_);
+            native_embed()->gather_dev(tok_, 2, emb_, own_);
+            cudaMemcpyAsync(emb_ + 2 * n_embd_, mask_x_, (size_t) (B - 2) * (size_t) n_embd_ * 4, cudaMemcpyDeviceToDevice, own_);
         }
         block_seq(sess, staged ? emb_ : emb, h_mtp, own_);
         if (staged && head_ != nullptr) {   // the round's outputs: T1 and its chance first, then the drafts'

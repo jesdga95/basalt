@@ -88,6 +88,8 @@ public:
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// Lane 0's commit on an auxiliary stream behind `after`, joined back onto `s`.
+    bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i] (one pass of the projections over the window's rows, then each slot's rows into its rings).
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
@@ -146,7 +148,7 @@ private:
     void gemm(kernels::wgemm::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K,
               const void* act, int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
     /// One read of the streams: the normed rows xhat_, the low-rank gate, the mixed rows mixed_.
-    void mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out);
+    void mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out, int row0 = 0);
     /// The block's launch sequence, conditioner to selector (the draft graph's body, capture or replay).
     void block_seq(int sess, const float* emb, const float* h_mtp, cudaStream_t s);
     /// Captures session `sess`'s draft graph on the drafter's own stream.  `staged`: the serving round (the tokens'
@@ -188,10 +190,13 @@ private:
     static constexpr int kCaseRows = 3000;   ///< the case dump's context cap (the harness runs the same rows)
     Lane lane_[2];
     cudaStream_t own_ = nullptr;   // lane 1's stream
+    cudaStream_t early_ = nullptr;   // commit_after's
+    cudaEvent_t early_done_ = nullptr;
     void* act_ = nullptr;
     void* act_h_ = nullptr;   // NVFP4: the SwiGLU pair's bf16 rows for down
     float *kb_ = nullptr, *vb_ = nullptr;
-    float *emb_ = nullptr, *delta_ = nullptr, *hn_ = nullptr, *cd_ = nullptr;
+    float *emb_ = nullptr, *mask_x_ = nullptr, *delta_ = nullptr, *hn_ = nullptr, *cd_ = nullptr;
+    bool mask_x_set_ = false;
     float *x_ = nullptr, *xhat_ = nullptr, *z_ = nullptr, *gate_ = nullptr, *mixw_ = nullptr, *mixed_ = nullptr;
     float* inject_ = nullptr;
     float *bh_ = nullptr, *dyn_ = nullptr, *qfull_ = nullptr, *qo_ = nullptr, *ao_ = nullptr;
