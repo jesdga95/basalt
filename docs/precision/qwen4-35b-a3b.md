@@ -93,3 +93,16 @@ conversations, 12,975 scored rows): KLD 0.0235 ± 0.0022 vs 0.0235 ± 0.0029, to
 These conversations are written text read teacher-forced, not the model's own greedy turns, so their KLD runs lower than the vLLM
 sets above, whose chat and multilingual turns weigh heavily; compare rows within one table, not across tables or with another
 model's page.
+
+## EXL3 packs
+
+The [EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack) at 6.08 bpw on an RTX 5080 16 GB, by BASE. KLD is the
+[wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, against Unsloth's Q8_0 GGUF, whose own n-gram table is the GGUF
+route's; the EXL3 rounding is the same in both, so the difference is the n-gram table.
+
+| BASE | Pack | n-gram table | KLD, drafting off / DFlash 2 |
+|---|---|---|---|
+| Published pack | 39.0 GiB | IQ4_NL, 10.7 GiB | 0.0352 / 0.0357 |
+| Q8_0 pack from the GGUF | 48.6 GiB | Q8_0, 20.3 GiB | 0.0312 / 0.0317 |
+
+Decode with DFlash 2 is the same within run-to-run noise (three interleaved runs of 800 tokens, short and after 126K tokens).
