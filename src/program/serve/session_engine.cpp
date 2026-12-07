@@ -528,12 +528,23 @@ public:
                      live_imgs.size() * sizeof(ImgKey);
         for (const ConvCheckpoint& c : checks) est += c.bytes();
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
-        if (!capture_admit_shedding(est, floor)) return true;
+        const bool dropped = conversations->drop_untiered_park();
+        if (dropped) basalt::platform::release_free_heap();
+        if (!capture_admit_shedding(est, floor)) {
+            if (dropped) report_conversations();
+            return true;
+        }
         basalt::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {
-            if (!state_refused) return false;
-            note_state_refused("parking a conversation", err);
+        bool captured = false;
+        try {
+            captured = capture(image, live, live_imgs, checks, cvec_cached, err);
+        } catch (const std::bad_alloc&) {
+            err = "out of memory";
+        }
+        if (!captured) {
+            note_state_refused("parking an untiered conversation", err);
             err.clear();
+            if (dropped) report_conversations();
             return true;
         }
         const size_t bytes = image.bytes();
