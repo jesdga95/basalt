@@ -1,5 +1,6 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/rope_flags.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "context.hpp"
@@ -149,6 +150,17 @@ int model(Context& context) {
     // in `profile` below).  Empty without --expert-profile-save.
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
+
+    // the looped adapter's checkpoint, read before the layer split: the split prices its extra passes and keeps its core
+    // whole on one card
+    basalt::model::loop::Checkpoint loop_ck;
+    if (o.loop.given()) {
+        if (!basalt::core::loop_checkpoint_read(o.loop.adapter, o.loop.passes, g, loop_ck, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 2;
+        }
+        context.loop_ck = &loop_ck;
+    }
 
     context.g = &g;
     context.K = &K;

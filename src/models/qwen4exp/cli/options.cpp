@@ -127,11 +127,10 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         return 2;
     }
     if (o.loop.given() && o.loop.passes != 1) {
-        // the loop runs in the verify windows and the batched prompt path of one whole-model stage
+        // the loop runs in the verify windows and the batched prompt path of the stage that holds its whole core (a layer
+        // split's cut inside the core is refused where the cut is made, LayerSplit::split_place)
         const char* why = nullptr;
-        if (o.gpus.mode == program::GpuMode::Split || o.gpus.mode == program::GpuMode::Tensor)
-            why = "--loop-adapter does not run with gpu-mode split; use gpu-mode peer or one card";
-        else if (o.batch > 1)
+        if (o.batch > 1)
             why = "--loop-adapter runs one slot; leave --max-running unset or 1";
         else if (!o.cvec_files.empty())
             why = "--loop-adapter and --control-vector cannot be combined";

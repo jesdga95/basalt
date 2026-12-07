@@ -2,8 +2,9 @@
 // the LoRA targets the checkpoint may carry, and the recurrent state each visit of the schedule reads and writes.
 //
 // An extra pass reuses the physical layer's weights and experts.  Its GDN/QSA states are extra session slots that
-// follow the base ones: GDN ordinals n_gdn + (p-1) core_gdn + k, QSA ordinals n_qsa + (p-1) core_qsa + k, with k the
-// layer's index among the core's GDN (QSA) layers.  Pass 0 is the layer's base ordinal.
+// follow the stage's base ones: for the stage [lb, le) holding the core, GDN ordinals gdn(le) + (p-1) core_gdn + k and
+// QSA ordinals qsa(le) + (p-1) core_qsa + k, with gdn(le)/qsa(le) the first ordinals past the stage and k the layer's
+// index among the core's GDN (QSA) layers (on the whole model, n_gdn and n_qsa).  Pass 0 is the layer's base ordinal.
 //
 // Without an adapter (a null `LoopAdapter*`) every helper is the stock model: no extra slot, one visit per layer.
 #pragma once
@@ -48,6 +49,8 @@ bool loop_runs(const LoopAdapter* a, int64_t lb, int64_t le);
 /// The extra GDN / QSA state slots the stage [lb, le) carries (0 where the loop does not run there).
 int64_t loop_extra_gdn(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le);
 int64_t loop_extra_qsa(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le);
+int64_t loop_extra_gdn(const ModelGeometry& g, const model::loop::Config& c, int64_t lb, int64_t le);
+int64_t loop_extra_qsa(const ModelGeometry& g, const model::loop::Config& c, int64_t lb, int64_t le);
 /// The stage's visits in order, with their state slots.
 std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le);
 
@@ -55,8 +58,11 @@ inline const kernels::LoopLora* loop_lora(const LoopAdapter* a, const LoopStep& 
     return a != nullptr ? a->lora(s, target) : nullptr;
 }
 
-/// Reads the checkpoint at `path` with `passes` (0: its num_passes) and uploads it into `a` on the current device.
-bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry& g, LoopAdapter& a, std::string& summary,
-                       std::string& err);
+/// Reads the checkpoint at `path` with `passes` (0: its num_passes) against the model (host only): before a layer split
+/// is planned, which prices the core's extra passes and must not cut the core.
+bool loop_checkpoint_read(const std::string& path, int passes, const ModelGeometry& g, model::loop::Checkpoint& ck,
+                          std::string& err);
+/// Uploads `ck` into `a` on the current device; `summary` describes it.
+bool loop_adapter_upload(const model::loop::Checkpoint& ck, LoopAdapter& a, std::string& summary, std::string& err);
 
 }  // namespace basalt::core

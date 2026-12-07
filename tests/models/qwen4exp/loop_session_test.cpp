@@ -6,8 +6,12 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 int failures = 0;
@@ -67,6 +71,42 @@ int main() {
         ss.gdn_alloc -= 1;
         ss.qsa_alloc += 1;
         check(!conversation_session_sizes(g, ss, z, err), "one QSA state beyond the extras is refused" + at);
+        // the extra slots follow the stage's own: on the whole model from n_gdn and n_qsa; under a layer split the stage
+        // that holds the core carves its range's slots then its extras, and its visits use every slot of that carve once
+        int64_t g_first = INT64_MAX, q_first = INT64_MAX;
+        for (const LoopStep& st : loop_steps(g, lp, 0, g.n_layers))
+            if (st.pass > 0) {
+                if (st.gdn_slot >= 0) g_first = std::min(g_first, st.gdn_slot);
+                if (st.qsa_slot >= 0) q_first = std::min(q_first, st.qsa_slot);
+            }
+        check(g_first == g.n_gdn_layers() && q_first == g.n_qsa_layers(), "the whole model's extra slots follow its own" + at);
+        const int64_t I = g.qsa_interval;
+        int stages = 0;
+        for (int64_t cut = 1; cut < g.n_layers; ++cut)
+            for (const auto& [lb, le] : {std::pair<int64_t, int64_t>{0, cut}, std::pair<int64_t, int64_t>{cut, g.n_layers}}) {
+                if (!loop_runs(lp, lb, le)) continue;
+                ++stages;
+                // the carve session_init makes of [lb, le)
+                const int64_t g0 = lb - lb / I, gn = (le - lb) - (le / I - lb / I) + loop_extra_gdn(g, lp, lb, le);
+                const int64_t q0 = lb / I, qn = std::max<int64_t>(le / I - lb / I, 1) + loop_extra_qsa(g, lp, lb, le);
+                std::vector<int> gu((size_t) gn, 0), qu((size_t) qn, 0);
+                bool inside = true;
+                for (const LoopStep& st : loop_steps(g, lp, lb, le)) {
+                    if (st.gdn_slot >= 0) {
+                        if (st.gdn_slot < g0 || st.gdn_slot >= g0 + gn) inside = false;
+                        else ++gu[(size_t) (st.gdn_slot - g0)];
+                    }
+                    if (st.qsa_slot >= 0) {
+                        if (st.qsa_slot < q0 || st.qsa_slot >= q0 + qn) inside = false;
+                        else ++qu[(size_t) (st.qsa_slot - q0)];
+                    }
+                }
+                const bool once = std::all_of(gu.begin(), gu.end(), [](int u) { return u == 1; }) &&
+                                  std::all_of(qu.begin(), qu.end(), [](int u) { return u == 1; });
+                check(inside && once, "stage [" + std::to_string((long long) lb) + ", " + std::to_string((long long) le) +
+                                          ") uses its own carve's slots, each once" + at);
+            }
+        check(stages == (int) (g.n_layers - c.core_le) + (int) c.core_lb, "every split stage that holds the core was checked" + at);
     }
     // without an adapter the enlarged carve is refused
     SessionState ss;

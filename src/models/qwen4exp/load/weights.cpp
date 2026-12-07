@@ -205,12 +205,13 @@ int weights(Context& context) {
     // the looped adapter, also before session_init: the sessions carry its extra passes' state slots.  This frame lives
     // as long as the engine (the phases after it run inside it), so its tables stay until the model goes.
     basalt::model::loop::Adapter loop_adapter;
-    if (o.loop.given()) {
+    if (context.loop_ck != nullptr) {
         std::string summary, le;
-        if (!basalt::core::loop_adapter_load(o.loop.adapter, o.loop.passes, g, loop_adapter, summary, le)) {
+        if (!basalt::core::loop_adapter_upload(*context.loop_ck, loop_adapter, summary, le)) {
             basalt::log::error("basalt generate", "%s", le.c_str());
             return 2;
         }
+        *context.loop_ck = {};   // the host tables are on the card now
         basalt::log::info("basalt generate", "loop adapter %s", summary.c_str());
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {

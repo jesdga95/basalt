@@ -30,6 +30,20 @@ bool check_stage(const Config& c, int64_t lb, int64_t le, std::string& err) {
     return false;
 }
 
+bool check_cuts(const Config& c, const std::vector<int>& first, int64_t n_layers, std::string& err) {
+    for (size_t i = 0; i < first.size(); ++i) {
+        const int64_t lb = first[i], le = i + 1 < first.size() ? first[i + 1] : n_layers;
+        std::string why;
+        if (check_stage(c, lb, le, why)) continue;
+        const auto n = [](int64_t v) { return std::to_string((long long) v); };
+        err = "layer split: the cut at layer " + n(lb > c.core_lb ? lb : le) + " lands inside the looped adapter's core (layers " +
+              n(c.core_lb) + "-" + n(c.core_le - 1) + "); set gpu-share so every cut falls at or before layer " + n(c.core_lb) +
+              " or at or after layer " + n(c.core_le);
+        return false;
+    }
+    return true;
+}
+
 std::vector<Visit> schedule(const Config& c, int64_t lb, int64_t le) {
     std::vector<Visit> v;
     const auto coda_lora = [&](Visit& s) {

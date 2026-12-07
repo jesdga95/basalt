@@ -86,6 +86,21 @@ void test_stages() {
     check(!lp::check_stage(c, 20, 40, err) && !err.empty(), "the stage after a cut inside the core too");
     check(lp::runs(c, 0, 28) && !lp::runs(c, 28, 40) && !lp::runs(c, 0, 12), "only the stage holding the core runs it");
     check(lp::runs(c, 4, 30), "the core need not reach the last layer");
+    // a split's cuts: every cut at or before the core's first layer or at or after its end runs; one inside is named
+    for (int cut = 1; cut < 40; ++cut) {
+        err.clear();
+        const bool outside = cut <= 12 || cut >= 28;
+        const bool ok = lp::check_cuts(c, {0, cut}, 40, err);
+        check(ok == outside, ("two stages cut at layer " + std::to_string(cut)).c_str());
+        if (!outside)
+            check(err.find("cut at layer " + std::to_string(cut) + " ") != std::string::npos,
+                  ("the refusal names cut " + std::to_string(cut)).c_str());
+    }
+    err.clear();
+    check(lp::check_cuts(c, {0, 6, 12, 28, 34}, 40, err), "five stages, the core whole in one");
+    check(!lp::check_cuts(c, {0, 6, 20, 30}, 40, err) && err.find("cut at layer 20 ") != std::string::npos,
+          "of several cuts, the one inside the core is named");
+    check(lp::check_cuts(config(1), {0, 20}, 40, err), "one pass: any cut");
 
     const std::vector<lp::Visit> tail = lp::schedule(c, 28, 40);
     bool ok = tail.size() == 12;

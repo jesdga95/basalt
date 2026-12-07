@@ -44,16 +44,20 @@ bool loop_runs(const LoopAdapter* a, int64_t lb, int64_t le) {
     return a != nullptr && model::loop::runs(a->config(), lb, le);
 }
 
+int64_t loop_extra_gdn(const ModelGeometry& g, const model::loop::Config& c, int64_t lb, int64_t le) {
+    return model::loop::runs(c, lb, le) ? (c.passes - 1) * (c.core_len() - core_qsa(g, c)) : 0;
+}
+
+int64_t loop_extra_qsa(const ModelGeometry& g, const model::loop::Config& c, int64_t lb, int64_t le) {
+    return model::loop::runs(c, lb, le) ? (c.passes - 1) * core_qsa(g, c) : 0;
+}
+
 int64_t loop_extra_gdn(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le) {
-    if (!loop_runs(a, lb, le)) return 0;
-    const model::loop::Config& c = a->config();
-    return (c.passes - 1) * (c.core_len() - core_qsa(g, c));
+    return a != nullptr ? loop_extra_gdn(g, a->config(), lb, le) : 0;
 }
 
 int64_t loop_extra_qsa(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le) {
-    if (!loop_runs(a, lb, le)) return 0;
-    const model::loop::Config& c = a->config();
-    return (c.passes - 1) * core_qsa(g, c);
+    return a != nullptr ? loop_extra_qsa(g, a->config(), lb, le) : 0;
 }
 
 std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, int64_t lb, int64_t le) {
@@ -61,6 +65,9 @@ std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, i
     const model::loop::Config& c = a != nullptr ? a->config() : off;
     const std::vector<model::loop::Visit> visits = model::loop::schedule(c, lb, le);
     const int64_t cq = c.on() ? core_qsa(g, c) : 0, cg = c.core_len() - cq;
+    // the extra slots follow the stage's own base ones (a stage's carve is its range's slots, then its extras)
+    const int64_t end = le < 0 || le > g.n_layers ? g.n_layers : le;
+    const int64_t g_end = gdn_ordinal(g, end), q_end = qsa_ordinal(g, end);
     std::vector<LoopStep> steps;
     steps.reserve(visits.size());
     for (const model::loop::Visit& v : visits) {
@@ -71,19 +78,21 @@ std::vector<LoopStep> loop_steps(const ModelGeometry& g, const LoopAdapter* a, i
             if (qsa) s.qsa_slot = qsa_ordinal(g, v.layer);
             else s.gdn_slot = gdn_ordinal(g, v.layer);
         } else if (qsa) {
-            s.qsa_slot = g.n_qsa_layers() + (v.pass - 1) * cq + (qsa_ordinal(g, v.layer) - qsa_ordinal(g, c.core_lb));
+            s.qsa_slot = q_end + (v.pass - 1) * cq + (qsa_ordinal(g, v.layer) - qsa_ordinal(g, c.core_lb));
         } else {
-            s.gdn_slot = g.n_gdn_layers() + (v.pass - 1) * cg + (gdn_ordinal(g, v.layer) - gdn_ordinal(g, c.core_lb));
+            s.gdn_slot = g_end + (v.pass - 1) * cg + (gdn_ordinal(g, v.layer) - gdn_ordinal(g, c.core_lb));
         }
         steps.push_back(s);
     }
     return steps;
 }
 
-bool loop_adapter_load(const std::string& path, int passes, const ModelGeometry& g, LoopAdapter& a, std::string& summary,
-                       std::string& err) {
-    model::loop::Checkpoint ck;
-    if (!model::loop::read_checkpoint(path, passes, loop_model_spec(g), ck, err)) return false;
+bool loop_checkpoint_read(const std::string& path, int passes, const ModelGeometry& g, model::loop::Checkpoint& ck,
+                          std::string& err) {
+    return model::loop::read_checkpoint(path, passes, loop_model_spec(g), ck, err);
+}
+
+bool loop_adapter_upload(const model::loop::Checkpoint& ck, LoopAdapter& a, std::string& summary, std::string& err) {
     if (!a.upload(ck, err)) return false;
     summary = ck.summary();
     if (a.on()) {
