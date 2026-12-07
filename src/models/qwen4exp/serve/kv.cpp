@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
@@ -103,6 +104,10 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
     }
     if (moved > 0 && cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
         e = std::string("moving experts out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (!basalt::core::cuda_checkpoint("moving experts out of the cache's tail")) {
+        e = "moving experts out of the cache's tail: the device reported an error";
         return false;
     }
     const std::string ram_note = from_ram > 0 ? std::to_string(from_ram) + " from RAM, " : std::string();
