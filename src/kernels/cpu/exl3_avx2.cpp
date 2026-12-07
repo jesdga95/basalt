@@ -20,135 +20,7 @@
 
 namespace basalt::kernels::cpu::exl3_detail {
 namespace {
-
-struct Chunk {
-    // The 16 states of steps 16 c .. 16 c + 15, per half h of the chunk (steps 16 c + 8 h .. + 7), from
-    // the tile in place: one 16-byte read at tile byte boff[h] (-1: the tile's last word, then its bytes 0 .. 11; only
-    // chunks 0 and 1 have it) goes to both 128-bit lanes, bctl[h] (vpshufb) puts each state's three stream bytes in its
-    // dword, and the dword is shifted right by bshr[h] and masked to 16 bits.  Every read lies inside the tile.  Halves
-    // that share a window (Tables::share) have the same boff.
-    alignas(32) uint8_t bctl[2][32];
-    alignas(32) uint32_t bshr[2][8];
-    int boff[2];
-};
-struct Tables {
-    Chunk c[16];
-    // Half chunks per window: 4 (a group's 32 steps in one read, K <= 3), 2 (a chunk, K <= 6) or 1.
-    int share;
-};
-
-Tables make_tables(int k2) {
-    Tables t{};
-    // the byte-granular form, read from the tile in place.  Stream byte j (negative: the tile's last word,
-    // which a tail-biting stream wraps to) is at 4 (floor(j / 4) + 1) + 3 - j mod 4 of [last word | words], i.e.
-    // tile byte 4 floor(j / 4) + 3 - j mod 4.  State t: the three stream bytes from floor((e - 16) / 8) as a
-    // big-endian 24-bit V, state = (V >> (8 - (e - 16) mod 8)) & 0xffff.
-    const int bytes = 16 * k2;   // a tile
-    int pos[32][8][3], lo[32], hi[32];   // per half chunk (2 c + h)
-    for (int u = 0; u < 32; ++u) {
-        lo[u] = 1 << 30;
-        hi[u] = -1;
-        for (int m = 0; m < 8; ++m) {
-            const int e = exl3_step_end(k2, 8 * u + m), s0 = e - 16;
-            const int sb = s0 >= 0 ? s0 / 8 : -((-s0 + 7) / 8), off = s0 - 8 * sb;
-            for (int j = 0; j < 3; ++j) {   // dword byte j holds stream byte sb + 2 - j; byte 0 is unused at off 0
-                const int sj = sb + 2 - j, fl = sj >= 0 ? sj / 4 : -((-sj + 3) / 4);
-                const int p = (j == 0 && off == 0) ? -1 : 4 * (fl + 1) + 3 - (sj - 4 * fl);   // in [last word | words]
-                pos[u][m][j] = p;
-                if (p >= 0) {
-                    lo[u] = p < lo[u] ? p : lo[u];
-                    hi[u] = p > hi[u] ? p : hi[u];
-                }
-            }
-            t.c[u / 2].bshr[u % 2][m] = (uint32_t) (8 - off);
-        }
-    }
-    // One 16-byte window per `share` consecutive half chunks (4: a group, 2: a chunk, 1: a half), the widest that
-    // every unit fits.  A window that reaches the last word reads [last word | tile bytes 0 .. 11] (boff -1, only in
-    // the first window: chunks 0 and 1 at share 4); the others read 16 tile bytes, moved back from the tile's end, so no
-    // read leaves the tile.
-    const auto place = [&](int u0, int n, bool set) {
-        int l = 1 << 30, h = -1;
-        for (int u = u0; u < u0 + n; ++u) {
-            l = lo[u] < l ? lo[u] : l;
-            h = hi[u] > h ? hi[u] : h;
-        }
-        const int boff = l < 4 ? -1 : (l - 4 + 16 <= bytes ? l - 4 : bytes - 16), at = boff < 0 ? 0 : boff + 4;
-        if ((l < 4 && u0 != 0) || l < at || h - at > 15) return false;
-        for (int u = u0; set && u < u0 + n; ++u) {
-            Chunk& ch = t.c[u / 2];
-            ch.boff[u % 2] = boff;
-            for (int m = 0; m < 8; ++m)
-                for (int j = 0; j < 4; ++j)
-                    ch.bctl[u % 2][4 * m + j] = (uint8_t) (j < 3 && pos[u][m][j] >= 0 ? pos[u][m][j] - at : 0x80);
-        }
-        return true;
-    };
-    t.share = 4;
-    for (;; t.share /= 2) {
-        bool ok = true;
-        for (int u = 0; u < 32; u += t.share) ok = ok && place(u, t.share, false);
-        if (ok) break;
-        if (t.share == 1) {   // 8 steps of at most 8 bits and a 16-byte window always fit
-            basalt::log::error("basalt", "exl3 tables: no window fits k2 %d", k2);
-            std::abort();
-        }
-    }
-    for (int u = 0; u < 32; u += t.share) place(u, t.share, true);
-    return t;
-}
-
-// built on first use, which is behind cpu_avx2_ok
-const Tables& tables(int k2) {
-    struct All {
-        Tables t[17];
-        All() {
-            for (int k = 2; k <= 16; ++k)
-                if (exl3_supported(kExl3TypeBase + k)) t[k] = make_tables(k);
-        }
-    };
-    static const All all;
-    return all.t[k2];
-}
-
-// states 8 h .. 8 h + 7 of a 16-step chunk from the 16 bytes v (both lanes): a vpshufb that puts each state's three
-// stream bytes in its dword, a variable shift and the 16-bit mask
-inline __m256i states8(__m256i v, const Chunk& c, int h) {
-    const __m256i s = _mm256_shuffle_epi8(v, _mm256_load_si256((const __m256i*) c.bctl[h]));
-    return _mm256_and_si256(_mm256_srlv_epi32(s, _mm256_load_si256((const __m256i*) c.bshr[h])), _mm256_set1_epi32(0xffff));
-}
-inline __m256i bcast16(const uint8_t* p) { return _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) p)); }
-// the 16 bytes of half h of chunk c: from the tile in place, or (boff -1) the stitched [last word | bytes 0 .. 11]
-inline __m256i window(const uint8_t* tile, __m256i first, const Chunk& c, int h) {
-    return c.boff[h] < 0 ? first : bcast16(tile + c.boff[h]);
-}
-// The four states8 vectors of group (lo, hi) of tile tp, (lo, 0) (hi, 0) (lo, 1) (hi, 1), from SH half chunks per
-// window (Tables::share); g0: group 0, whose windows may wrap to the tile's last word.
-template<int SH>
-inline void states32(const uint8_t* tp, size_t tile, bool g0, const Chunk& lo, const Chunk& hi, __m256i (&st)[4]) {
-    __m256i first = _mm256_setzero_si256();
-    if (g0) {
-        const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
-        first = _mm256_broadcastsi128_si256(_mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12));
-    }
-    const auto win = [&](const Chunk& c, int h) { return g0 ? window(tp, first, c, h) : bcast16(tp + c.boff[h]); };
-    __m256i v[4];
-    if constexpr (SH == 4) {
-        v[0] = v[1] = v[2] = v[3] = win(lo, 0);
-    } else if constexpr (SH == 2) {
-        v[0] = v[2] = win(lo, 0);
-        v[1] = v[3] = win(hi, 0);
-    } else {
-        v[0] = win(lo, 0);
-        v[1] = win(hi, 0);
-        v[2] = win(lo, 1);
-        v[3] = win(hi, 1);
-    }
-    st[0] = states8(v[0], lo, 0);
-    st[1] = states8(v[1], hi, 0);
-    st[2] = states8(v[2], lo, 1);
-    st[3] = states8(v[3], hi, 1);
-}
+#include "exl3_avx2_tables.hpp"
 
 // bytesum(state * mul1) of 8 states, as int32 (the - 510 of the weight is taken from the block's sums once)
 inline __m256i weights8(__m256i st) {
@@ -239,12 +111,36 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
             int16_t* qp = a.qp[8 * b + kt];
             _mm256_store_si256((__m256i*) qp, _mm256_permutevar8x32_epi32(q16, ix0));
             _mm256_store_si256((__m256i*) (qp + 16), _mm256_permutevar8x32_epi32(q16, ix1));
+            // the PAIR1 kernels read the tile's inputs in order: packs_epi32 leaves qwords [0..3, 8..11, 4..7, 12..15]
+            _mm256_storeu_si256((__m256i*) (a.qi + 16 * (8 * b + kt)), _mm256_permute4x64_epi64(q16, 0xD8));
         }
         const int32_t qsum = sum4(_mm_add_epi32(_mm256_castsi256_si128(qs), _mm256_extracti128_si256(qs, 1)));
         a.qs[b] = qsum;
         sum = std::fma((float) qsum, a.d[b], sum);
     }
     a.off = sum * kExl3Offset;
+}
+
+void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    for (int b = 0; b < n / kExl3Had; ++b) {
+        __m256 r[16];
+        for (int i = 0; i < 16; ++i)
+            r[i] = _mm256_mul_ps(_mm256_loadu_ps(x + b * kExl3Had + 8 * i), f16x8(suh_f16 + 2 * (b * kExl3Had + 8 * i)));
+        fwht128(r);
+        __m256 m = _mm256_andnot_ps(sign, r[0]);
+        for (int i = 1; i < 16; ++i) m = _mm256_max_ps(m, _mm256_andnot_ps(sign, r[i]));
+        const float amax = max8(m);
+        const bool live = amax >= kExl3MinAmax;
+        const __m256 inv = _mm256_set1_ps(live ? 32767.0f / amax : 0.0f);
+        a.d[b] = live ? amax / 32767.0f : 0.0f;
+        for (int kt = 0; kt < 8; ++kt) {
+            const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(r[2 * kt], inv));
+            const __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(r[2 * kt + 1], inv));
+            const __m256i q16 = _mm256_packs_epi32(q0, q1);
+            _mm256_storeu_si256((__m256i*) (a.qi + 16 * (8 * b + kt)), _mm256_permute4x64_epi64(q16, 0xD8));
+        }
+    }
 }
 
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1) {
