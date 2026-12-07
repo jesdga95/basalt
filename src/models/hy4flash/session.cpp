@@ -82,7 +82,7 @@ constexpr uint64_t kModuleRoom = 4ull << 27;   // kernel modules + graphs still 
 constexpr uint64_t kPromptRoom = 5ull << 29;   // the prompt path's workspaces beside the homes
 constexpr int kMaxUsed = 16;                   // routed experts of a row at most (checked at the session's start)
 constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own decode window (its rows times their experts)
-constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of a batch window
+constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of the widest batch window
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
 
 // One group's GPU plan for the grouped expert kernel, uploaded with a single copy: `G` experts at most over `N` entries.
@@ -392,10 +392,11 @@ public:
         sc.attw = alloc(attw, ok);
         if (ok) cudaMemset(sc.attw, 0, attw);
         sc.q8 = alloc(std::max<size_t>(bk::native_q8_1_bytes(16384, kMaxWindow), 1 << 16), ok);
-        sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, kBatchRows), ok);
-        sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, kBatchRows), ok);
-        sc.ex_scr = alloc(bk::native_expert_scratch_bytes(kLookupK, g_.n_ff_exp), ok);
-        sc.ex_rows = f((int64_t) kLookupK * g_.n_latent);
+        const int rows = m_.batch_rows();
+        sc.xq_n = alloc(bk::native_q8_1_bytes(g_.n_embd, rows), ok);
+        sc.ex_xq = alloc(bk::native_q8_1_bytes(g_.n_latent, rows), ok);
+        sc.ex_scr = alloc(bk::native_expert_scratch_bytes(rows * kMaxUsed, g_.n_ff_exp), ok);
+        sc.ex_rows = f((int64_t) rows * kMaxUsed * g_.n_latent);
         sc.ex_plan = alloc(sizeof(WidePut), ok);
         sc.ex_plan2 = alloc(sizeof(WidePlan), ok);
         // the doorbell: the router's ids reach the host through mapped memory behind a sequence word; the weighted sum waits
@@ -951,7 +952,7 @@ public:
     // rest over every row. The host places the experts between the layers' graphs, so the forward runs directly every window
     // (batch_captured false) and replays the card's graphs by row bucket. A window of more rows than a session's own runs on
     // the card's wide buffers, its experts asked of the tier once for all its rows.
-    int batch_rows() const override { return kBatchRows; }
+    int batch_rows() const override { return m_.batch_rows(); }
     bool split_pipeline_draft_on_stage1() const override { return true; }
 
 protected:
@@ -1986,14 +1987,15 @@ private:
     bool make_wide(int card, std::string& err) {
         Scratch& sc = *sc_;
         const int64_t E = g_.n_embd;
+        const int B = m_.batch_rows();
         bool lent = false;
         for (int attempt = 0;; ++attempt) {
             std::string e;
-            bool ok = make_bufs(sc.wide, kBatchRows, e);
+            bool ok = make_bufs(sc.wide, B, e);
             if (ok && card == m_.head_card()) {
                 void *f = nullptr, *lg = nullptr;
-                ok = cudaMalloc(&f, (size_t) kBatchRows * E * 4) == cudaSuccess &&
-                     cudaMalloc(&lg, (size_t) kBatchRows * g_.n_vocab * 4) == cudaSuccess;
+                ok = cudaMalloc(&f, (size_t) B * E * 4) == cudaSuccess &&
+                     cudaMalloc(&lg, (size_t) B * g_.n_vocab * 4) == cudaSuccess;
                 if (f) sc.wide.dev.push_back(f);
                 if (lg) sc.wide.dev.push_back(lg);
                 sc.wide_fin = (float*) f;
@@ -2006,10 +2008,10 @@ private:
             }
             if (ok) {
                 // the rows past a window's own run the graphs' row-wise kernels: they start as zeros, never as stray bits
-                cudaMemset(sc.wide.X, 0, (size_t) kBatchRows * 4 * E * 4);
-                cudaMemset(sc.wide.Xn, 0, (size_t) kBatchRows * 4 * E * 4);
-                cudaMemset(sc.wide.lat_out, 0, (size_t) kBatchRows * g_.n_latent * 4);
-                cudaMemset(sc.wide.olat, 0, (size_t) kBatchRows * max_heads_ * g_.kv_lora * 4);
+                cudaMemset(sc.wide.X, 0, (size_t) B * 4 * E * 4);
+                cudaMemset(sc.wide.Xn, 0, (size_t) B * 4 * E * 4);
+                cudaMemset(sc.wide.lat_out, 0, (size_t) B * g_.n_latent * 4);
+                cudaMemset(sc.wide.olat, 0, (size_t) B * max_heads_ * g_.kv_lora * 4);
                 cudaDeviceSynchronize();
                 if (lent && tier_) {
                     std::string r;
@@ -3216,13 +3218,14 @@ private:
         Hy4Model::SharedTier& shared = m_.shared_tier(card);
         constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
         if (!shared.tier) {
-            if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) kBatchRows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
-                (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) kLookupK * g_.n_latent * 4, kMapped) != cudaSuccess)) {
+            const int rows = m_.batch_rows();
+            if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_latent * 4, kMapped) != cudaSuccess) ||
+                (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) rows * kMaxUsed * g_.n_latent * 4, kMapped) != cudaSuccess)) {
                 cudaGetLastError();
                 err = "cannot allocate the pinned expert staging";
                 return false;
             }
-            core::PeerExperts::set_capacity((int64_t) kBatchRows * g_.n_used);   // a batch window's entries on a second card
+            core::PeerExperts::set_capacity((int64_t) rows * g_.n_used);   // a batch window's entries on a second card
             auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card));
             core::ExpertTier::Reserve r;
             r.copies = kModuleRoom;
@@ -3488,7 +3491,7 @@ private:
         }
         const int Rb = bucket(R);   // the graphs' rows; the cells, the attention and the experts take the window's own
         float *xa = X_, *xb = Xn_;
-        if (!replay_in(sc_->gbx, kBatchRows, l, Rb, 0, [&] {
+        if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 0, [&] {
                 bk::hc_mixes_plain(xa, F(l, "hc_attn_fn.weight"), F(l, "hc_attn_scale.weight"), F(l, "hc_attn_base.weight"), Rb, 8, hc, hcws_, coef_, stream_);
                 bk::hc_pre_rms_norm(xa, coef_, bk::kHcCoef, F(l, "attn_norm.weight"), Rb, E, g_.rms_eps, cur_, xn_, stream_);
                 std::string e;
@@ -3497,7 +3500,7 @@ private:
             return false;
         if (!attention_step(l, pos0, R, 0, err, kCells | kAttend)) return false;
         const uint32_t seq0 = sc_->seq_want;
-        if (!replay_in(sc_->gbx, kBatchRows, l, Rb, 1, [&] {
+        if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 1, [&] {
                 std::string e;
                 attention_step(l, pos0, Rb, 0, e, kOutput | kTail | kRaw);
                 add_norm_hc_post(attn_raw_, nullptr, F(l, "post_attention_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, Rb, E, xb, stream_);
@@ -3511,7 +3514,7 @@ private:
         if (!moe_group(l, tl, lay, 0, R, err)) return false;
         xa = X_;
         xb = Xn_;
-        if (!replay_in(sc_->gbx, kBatchRows, l, Rb, 2, [&] {
+        if (!replay_in(sc_->gbx, m_.batch_rows(), l, Rb, 2, [&] {
                 gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, Rb);
                 add_norm_hc_post(moe_out_, sh_, F(l, "post_ffw_norm.weight"), g_.rms_eps, xa, coef_, bk::kHcCoef, Rb, E, xb, stream_);
             }, err))

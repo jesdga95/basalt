@@ -147,6 +147,12 @@ bool Verifier::run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, co
     Verifier* const a1 = next_;
     Verifier* const b0 = &b;
     Verifier* const b1 = b.next_;
+    // Every exit of the pair stops the warm batches: a window's own exit stops its last one (serve_poll's end),
+    // but the r > 0 break, the error returns and the run_ends leave a batch live across the caller's work.
+    struct WarmStop {
+        Verifier* const vs[4];
+        ~WarmStop() { for (Verifier* v : vs) if (v != nullptr) v->stop_cpu_warm(); }
+    } warm_stop{{a0, a1, b0, b1}};
     tb = 0;
     if (a1 == nullptr || b1 == nullptr || a1->next_ != nullptr || b1->next_ != nullptr || pair_snap_ == nullptr ||
         b.pair_snap_ == nullptr) {

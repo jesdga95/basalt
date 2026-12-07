@@ -119,7 +119,7 @@ Command line `--name`; the Where column says which config block takes it.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `vram-reserve-mib` | engine | MiB, at least 256 (128 on Linux) | 700 (Flash-Next lowers to 300 on a card with too few slots; unset — 1 GiB — for Inkling-2-Mini) | VRAM kept free on the main card for graphs, scratch and the head. Raised to the floor the kernels need (four slots on Linux: at least 320). Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it. |
+| `vram-reserve-mib` | engine | MiB | unset: each model's own spare (700 on Flash-Next, which lowers it to 300 on a card with too few slots; 1 GiB on Gemma 4 and Inkling-2-Mini; 1536 on Hy4-flash with one card, 512 a card on a split) | VRAM kept free on the main card for graphs, scratch and the head. A value given means the same on every model and is kept, 0 included. The one exception is a floor the model needs (128 MiB on Linux, 256 on Windows and WSL2, which a driver pages below; GLM and Flash-Next's late-loading room can set it higher): a smaller value is raised to it, and the start log's `VRAM reserve` line says so. Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it. |
 | `resident-experts` | engine | switch | on with a profile | Flash-Next only. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
 | `resident-budget-gib` | engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
 | `mmap-experts` | engine | switch | off | Flash-Next only. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
@@ -130,7 +130,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `resident-cpu-experts` | engine | switch | off (implied by `resident-experts`) | Flash-Next only. With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
 | `vram-elastic` | engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
 | `vram-segment-mib` | engine | MiB, at least 64 | 512 | Flash-Next only. Segment size for `vram-elastic`. |
-| `ple-io` | engine | `direct`, `ram` | `direct` | Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. |
+| `ple-io` | engine | `direct`, `ram` | `direct` | Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it. |
 | `ple-row-cache` | engine | rows | 1048576 (`0` = off) | Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each. |
 | `ple-inflight` | engine | integer, at least 1 | 256 | Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`. |
 | `expert-cache` | engine | `auto` or a count | `auto` | Expert blobs kept in VRAM. `auto` takes what fits after weights, session and reserve. A count is honoured exactly or the start is refused with a one-line message (what fits, the free VRAM, the reserve); it is never trimmed. |
@@ -170,7 +170,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `max-running` | entry | 1..64 | the model's most | The most requests that run at once, vLLM's `max_num_seqs` (running.md). Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it. |
+| `max-running` | entry | 1..64 | 1 | The most requests that run at once, vLLM's `max_num_seqs` (running.md). 1 given is the same as leaving it out, on every model. The batch windows and the slots' shared buffers are sized for it at start, so more slots reserve more memory. Slots come from the model's KV pool, made beside one conversation of the whole `max-context`, on one card or several: a card that cannot hold them all beside it gets fewer (the start log says how many), never a smaller context. GLM and ERNIE run one slot and refuse it. |
 | `kv-pool` | entry | switch | on | A model with a KV pool backs every slot's cells from one pool as its conversation grows; off (`--no-kv-pool`): each of `max-running` slots holds its own KV for the whole `max-context`, fixed at start (the engine's `--kv-pool off`). Off takes `max-running` 2 or more (one slot's pool already grows with its conversation); DeepSeek refuses it. |
 
 ## Stalled requests
@@ -189,12 +189,16 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations. |
-| `conversation-cache-slots` | engine | integer | 4 | Most parked conversations. |
+| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below). |
+| `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
+| `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
+| `conversation-cache-disk-min-tokens` | engine | tokens | the model's floor (8192 for most) | Store on disk only conversations of at least this many tokens; RAM parking is unchanged. |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
+
+Each idle batch slot keeps its own conversation in RAM outside the `conversation-cache-mib` budget, one image per slot (and up to `conversation-cache-slots` images when the RAM is there), so a host sizing the cache needs the budget plus those images. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.
 
 ## Vision
 

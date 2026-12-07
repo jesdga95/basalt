@@ -141,6 +141,7 @@ Every mode writes a version 2 file; its `hc8` section is computed from the file'
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -324,6 +325,12 @@ def splice_dense_i8(a) -> None:
 
 
 def splice_head_i8(a) -> None:
+    """See _splice_head_i8; the drafter's staged section file is removed however it ends."""
+    with contextlib.ExitStack() as stack:
+        _splice_head_i8(a, stack)
+
+
+def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
     """--splice BASE --out PACK with any of --head-i8 --checkpoint DIR, --hc-fp8 --checkpoint DIR and
     --drafter DIR: BASE (a qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows
     rounded once from DIR's BF16 lm_head), the hc_fp8 section added (checkpoint.HcFp8) and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
@@ -365,10 +372,10 @@ def splice_head_i8(a) -> None:
             else int(kv.get("qwen4exp.vocab_size", 0))
         drafter = DF.dflash2_record(dsrc, json.loads(dcfg.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
                                     int(kv["qwen4exp.block_count"]))
-        dtmp = tempfile.NamedTemporaryFile(dir=out.parent, prefix=".dflash2-", suffix=".bin")
+        dtmp = stack.enter_context(DF.staged_file(out.parent, ".dflash2-"))
         DF.write_section(dsrc, drafter["tensors"], dtmp)
-        dtmp.flush()
         drafter["bytes"] = dtmp.tell()
+        dtmp.close()   # the job reads it by name
         meta["dflash2"] = drafter
     partial, w = S.stage_pack(out)
     job = Job(w)

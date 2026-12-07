@@ -127,4 +127,25 @@ void merge_prefix_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoi
     src.clear();
 }
 
+/// The root a conversation taken back from a batch slot keeps: of the slot's checkpoints, the shortest that the resumed
+/// tokens (`resumed`, `resumed_imgs`) extend, other than `from` (the checkpoint the resume starts at, which the caller
+/// keeps anyway; nullptr when it starts at the slot's last token).  In practice the end of the system prompt, which the
+/// evictors pin (conv_cache.hpp).  Without it the chain held only the point it resumed from: the root was gone from then
+/// on, and the next prompt that shared only the system prompt with the conversation - a client that rewrote its
+/// history, a new chat - was read from token 0.  Returns `checks.size()` for none.
+template <class Checkpoint, class ImgKey, class ImgsBelow, class IdsEqual>
+size_t slot_root_checkpoint(const std::vector<Checkpoint>& checks, const Checkpoint* from,
+                            const std::vector<int32_t>& resumed, const std::vector<ImgKey>& resumed_imgs,
+                            ImgsBelow imgs_below, IdsEqual ids_equal) {
+    size_t root = checks.size();
+    for (size_t i = 0; i < checks.size(); ++i) {
+        const Checkpoint& c = checks[i];
+        if (&c == from || c.ids.empty() || c.ids.size() >= resumed.size()) continue;
+        if (!ids_equal(c.ids.data(), c.ids.size(), resumed.data())) continue;
+        if (c.imgs != imgs_below(resumed_imgs, (int64_t) c.ids.size())) continue;
+        if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
+    }
+    return root;
+}
+
 }  // namespace basalt::program::serve

@@ -8,7 +8,7 @@ Test setup: RTX 5080 16 GB (PCIe 4.0 x16) at 396 W, Ryzen 9 5900X, 62 GB of syst
 
 EXL3 layers run the device-planned decode tail on the main card, as the other native formats do. A single-stream window
 has no PCIe share, so the experts the card does not hold run on the CPU; batch windows and the route flags
-(`--route-tail-skip`, `--route-prior`) apply. EXL3 packs have no staged share and no CPU warm-up.
+(`--route-tail-skip`, `--route-prior`) apply. EXL3 packs have no CPU warm-up.
 
 ## Routed experts
 
