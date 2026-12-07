@@ -540,6 +540,8 @@ public:
     /// last cublasSetStream, which resets a handle to the default pool. The start then shrinks the default pool each
     /// handle allocates at creation, which such a model never uses.
     virtual bool blas_own_workspaces() const { return false; }
+    /// Requested CUDA stack bytes per thread; zero leaves the driver default alone.
+    virtual size_t kernel_stack_limit_bytes() const { return 0; }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;
