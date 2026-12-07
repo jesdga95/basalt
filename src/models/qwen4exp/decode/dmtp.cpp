@@ -393,7 +393,7 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
     } free_q8d{q8d};
     auto rounded = [&](wg::Format f, const uint16_t* src, int64_t rows, int64_t K, const std::string& what) -> Mat {
         Mat m;
-        if (!dflash2_roundable(rows, K, wg::k_chunk(f), f == wg::Format::Nvfp4)) {
+        if (!dmtp_roundable(rows, K, wg::k_chunk(f), f == wg::Format::Nvfp4)) {
             err = "dmtp: " + what + " has a shape --dmtp-weights cannot round; use bf16";
             return m;
         }

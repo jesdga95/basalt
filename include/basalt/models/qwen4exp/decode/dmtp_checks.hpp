@@ -3,10 +3,17 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cstdint>
 
 namespace basalt::core {
+
+/// Whether a rows x K projection can be rounded for the window gemm: K a multiple of the format's chunk `chunk` (itself
+/// a multiple of Q8_0's 32), and for NVFP4 rows in whole 128-row tiles.
+inline bool dmtp_roundable(int64_t rows, int64_t K, int chunk, bool nvfp4) {
+    return rows > 0 && K > 0 && chunk > 0 && K % chunk == 0 && (!nvfp4 || kernels::nvfp4p::fits(rows, K));
+}
 
 constexpr int64_t kDmtpMaxRows = kDflash2MaxRows;
 constexpr int64_t kDmtpMaxK = kDflash2MaxK;
