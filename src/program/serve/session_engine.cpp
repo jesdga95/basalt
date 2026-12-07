@@ -1440,9 +1440,11 @@ Flow SessionRequest::admit_room() {
     const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     basalt::model::Result r;
+    mark_first_phase(FirstTokenTiming::Other);
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
     else r = rt_.pool_back(b, want, b != 0);
     if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want);
+    mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) return Flow::proceed;
     if (r.status != basalt::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
@@ -1574,7 +1576,9 @@ Flow SessionRequest::read_to(int64_t to) {
         basalt::model::Result r;
         if (image) {
             const Block& b = blocks_[next_block_++];
+            mark_first_phase(FirstTokenTiming::Other);
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
+            mark_first_phase(FirstTokenTiming::Batched);
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -1628,9 +1632,27 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.between = gs.between;
             pr.others = rt_.batch_running();
             bool failed = false;
+            basalt::model::PrefillTiming parts{};
+            if (first_token_timing) pr.timing = &parts;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                mark_first_phase(FirstTokenTiming::Other);
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
+                if (first_token_timing) {
+                    using F = FirstTokenTiming;
+                    auto& timing = *first_token_timing;
+                    const auto rest = parts.windows > 0 ? F::Other : F::Batched;
+                    timing.mark(rest, Clock::now());
+                    timing.ms[rest] -= parts.adapt_ms + parts.ple_ms + parts.windows_ms +
+                                       parts.commit_ms + parts.mtp_ms + parts.refill_ms;
+                    timing.ms[F::Adapt] += parts.adapt_ms;
+                    timing.ms[F::Ple] += parts.ple_ms;
+                    timing.ms[F::Windows] += parts.windows_ms;
+                    timing.ms[F::Commit] += parts.commit_ms;
+                    timing.ms[F::Mtp] += parts.mtp_ms;
+                    timing.ms[F::Refill] += parts.refill_ms;
+                    timing.prompt_windows += parts.windows;
+                }
             }
             if (failed) return Flow::error;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
@@ -1677,11 +1699,13 @@ Flow SessionRequest::read_to(int64_t to) {
         // The full projected block has landed. Keep the image and its state together.
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
+    mark_first_phase(FirstTokenTiming::Other);
     if (part_checkpoint(to) &&
         !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    mark_first_phase(FirstTokenTiming::Checkpoint);
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;
 }
@@ -1781,8 +1805,12 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         d.n_tokens = keep;
         d.pos = at;
         d.next_token = &pick;
+        mark_first_phase(FirstTokenTiming::Other);
         basalt::model::Result r = s->decode_window(d);
+        mark_first_phase(FirstTokenTiming::Windows);
+        if (first_token_timing) ++first_token_timing->prompt_windows;
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
+        mark_first_phase(FirstTokenTiming::Commit);
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());

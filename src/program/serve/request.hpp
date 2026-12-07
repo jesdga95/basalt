@@ -120,6 +120,10 @@ protected:
     int64_t draft_offered{};
     int64_t draft_accepted{};
     int64_t windows{};   ///< the decode windows this run took, for DONE (the server's tokens per window)
+    std::optional<FirstTokenTiming> first_token_timing;
+    void mark_first_phase(FirstTokenTiming::Phase phase) {
+        if (first_token_timing) first_token_timing->mark(phase, Clock::now());
+    }
     double decode_ms{};
     Clock::time_point d0{};
     int64_t fresh{};

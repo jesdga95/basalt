@@ -35,9 +35,16 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |
 | `--trace-gap-ms MS` | serve | A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute. |
-| `--decode-timing` | serve | One line per request on where decode time went. |
+| `--decode-timing` | serve | Qwen4: time to the first token by phase. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
 | `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `"reproducible": true` under `engine`. |
+
+With `--decode-timing`, `basalt serve: to the first token` covers the engine's current request pass, through
+the first token it writes (including when that token comes from a batch slot). It splits that time into
+prior-work waits, prefix matching, the RAM guard, disk reads, KV room, parking and restoring conversations,
+adaptive drain, PLE warm-up setup, prompt verify windows and their commits, MTP rows from those windows,
+checkpoints, batched prefill, prompt cleanup (including slot refills), decode setup, the first window, and other time. The count beside `windows` counts prompt-only
+windows. This does not include the server's queue or earlier engine attempts that yielded or waited for room.
 
 ## Dumps and speculation tests
 

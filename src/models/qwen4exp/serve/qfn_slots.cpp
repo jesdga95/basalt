@@ -331,6 +331,21 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 
 // ---- the prompt
 
+namespace {
+
+struct PrefillSpan {
+    using Clock = std::chrono::steady_clock;
+    double* ms;
+    Clock::time_point start;
+    PrefillSpan(basalt::model::PrefillTiming* timing, double basalt::model::PrefillTiming::*phase)
+        : ms(timing ? &(timing->*phase) : nullptr), start(ms ? Clock::now() : Clock::time_point{}) {}
+    ~PrefillSpan() {
+        if (ms) *ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    }
+};
+
+}  // namespace
+
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
@@ -342,8 +357,12 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     (void) cudaGetLastError();   // a non-sticky error an earlier call left (the encoder's) is its own, not this read's
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
-    apply_pending(true);
-    if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    using Timing = basalt::model::PrefillTiming;
+    {
+        const PrefillSpan span(r.timing, &Timing::adapt_ms);
+        apply_pending(true);
+        if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    }
     if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
         std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
         const size_t had = imgs.size();
@@ -376,7 +395,10 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     df_read_sess = b;
     reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };
-    sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
+    {
+        const PrefillSpan span(r.timing, &Timing::ple_ms);
+        sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
+    }
     struct Others {
         bool& f;
         ~Others() { f = false; }
@@ -390,7 +412,11 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
         // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
         QfnRead back(*this, nullptr, nullptr, 0);
-        return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
+        {
+            const PrefillSpan span(r.timing, &Timing::refill_ms);
+            if (!back.finish(e)) return false;
+        }
+        return read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
         QfnRead rd(*this, &view, ids, last);
@@ -420,6 +446,7 @@ bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {
 // of the cache and no stall of a window's worth of other slots): every token is committed and the picks are discarded, then the
 // draft layer takes the windows' residuals
 bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
+    using Timing = basalt::model::PrefillTiming;
     basalt::model::ModelSession* ms = &self;
     std::vector<int32_t> win((size_t) S), nxt((size_t) S);
     for (int64_t q = a; q < b;) {
@@ -436,11 +463,21 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         d.pos = q;
         d.next_token = &pick;
         int keep = T;
-        basalt::model::Result res = self.decode_window(d);
-        if (res.ok()) res = self.decode_kept(&ms, &keep, 1);
+        basalt::model::Result res;
+        {
+            const PrefillSpan span(r.timing, &Timing::windows_ms);
+            res = self.decode_window(d);
+        }
         if (!res.ok()) { e = res.message; return false; }
-        if (!commit_settle(e)) return false;
+        if (r.timing) ++r.timing->windows;
+        {
+            const PrefillSpan span(r.timing, &Timing::commit_ms);
+            res = self.decode_kept(&ms, &keep, 1);
+            if (!res.ok()) { e = res.message; return false; }
+            if (!commit_settle(e)) return false;
+        }
         if (mtp_on) {
+            const PrefillSpan span(r.timing, &Timing::mtp_ms);
             // the draft layer's PLE rows follow the slot's own state when the window ran in a batch
             if (!self.solo_now()) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
             const bool ok = mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
@@ -450,6 +487,7 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         q += T;
         if (r.progress) r.progress((int) (q - a));
     }
+    const PrefillSpan span(r.timing, &Timing::commit_ms);
     return ver.wait_commit(e);
 }
 

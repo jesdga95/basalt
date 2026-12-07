@@ -58,6 +58,7 @@ void Request::respell_prompt() {
 }
 
 Flow Request::restore() {
+    mark_first_phase(FirstTokenTiming::Other);
     runtime_.ckd_finish();   // a save that a request left behind (an error, a cancel) lands before anything moves
     runtime_.cur = ids;
     // The conversation cache's keys are int32: one narrow view per request, so a parked entry or a checkpoint
@@ -69,6 +70,7 @@ Flow Request::restore() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    mark_first_phase(FirstTokenTiming::Wait);
     // A request for a slot other than 0 reads its prompt in that slot: the request path works on a view of the
     // solo session that carries the slot's state, with the slot's own conversation bookkeeping swapped in
     // for the request (the solo one is put back after it)
@@ -203,6 +205,7 @@ Flow Request::restore() {
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
     }
+    mark_first_phase(FirstTokenTiming::Match);
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
@@ -264,6 +267,7 @@ Flow Request::restore() {
             basalt::core::progress_at("request");
         }
     }
+    mark_first_phase(FirstTokenTiming::Ram);
     if (from_disk) {
         const uint64_t need = runtime_.disk.load_bytes(on_disk);
         const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
@@ -309,6 +313,7 @@ Flow Request::restore() {
             }
         }
     }
+    mark_first_phase(FirstTokenTiming::Disk);
     if (incoming) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
     if (own_partial && from_live && !incoming && slot_source < 0) {
@@ -321,6 +326,7 @@ Flow Request::restore() {
     validate_incoming();
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
+    mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
     if ((!from_live || incoming || slot_source >= 0) &&
@@ -328,6 +334,7 @@ Flow Request::restore() {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    mark_first_phase(FirstTokenTiming::Park);
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
         if (!runtime_.copy_from_slot(slot_source, slot_ck, runtime_.err)) {
@@ -445,6 +452,7 @@ Flow Request::restore() {
         }
     }
     draft_begin();
+    mark_first_phase(FirstTokenTiming::Restore);
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
@@ -455,10 +463,12 @@ Flow Request::restore() {
     prompt_parts_reset();
     // the cells past this request's room hold nothing it reads (the outgoing conversation is parked by now):
     // a longer one before it gives them back to the expert cache
+    mark_first_phase(FirstTokenTiming::Other);
     if (!release_room()) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
+    mark_first_phase(FirstTokenTiming::Kv);
     std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
     basalt::core::progress_at("reading the prompt, from token", read_from);
     std::fflush(stdout);

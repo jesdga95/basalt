@@ -141,6 +141,12 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
+/// Disjoint host spans within a prompt read, collected only when requested by the server.
+struct PrefillTiming {
+    double adapt_ms{}, ple_ms{}, windows_ms{}, commit_ms{}, mtp_ms{}, refill_ms{};
+    int64_t windows{};
+};
+
 struct PrefillRequest {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
@@ -161,6 +167,7 @@ struct PrefillRequest {
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
+    PrefillTiming* timing = nullptr;      ///< optional timings, owned by the caller until this read returns
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
