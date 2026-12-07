@@ -347,6 +347,8 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
                 return false;
     }
     if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return false;
+    // the block drafter's rings are not copied: the source's may have moved past the checkpoint's window
+    if (df_on) dflash2.forget_before(to, positions);
     return cards_idle("copying cells", e);
 }
 

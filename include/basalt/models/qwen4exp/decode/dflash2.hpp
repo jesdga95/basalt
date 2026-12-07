@@ -76,6 +76,9 @@ public:
     /// caller makes room for it first (the server counts it against the expert cache); commit, commit_window, draft and
     /// draft_batch refuse a session without one.
     bool rings_for(int sess, std::string& err);
+    /// Session `sess`'s rings below `pos` are not its conversation's (its cells came from another slot): its drafts
+    /// attend from `pos` on, until a commit writes a lower position.
+    void forget_before(int sess, int64_t pos);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
@@ -156,6 +159,7 @@ private:
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
+    std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
