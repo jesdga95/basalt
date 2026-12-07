@@ -560,11 +560,19 @@ private:
         int idle_spins = 0;
         std::vector<KvSsdTier*> inflight;
         inflight.reserve(64);
+        // every 10 s with traffic: the VRAM misses served from RAM L2 and from the SSD, and the time the worker
+        // spent on SSD reads (the GPU spins on them), summed over every QSA layer's tier
+        using Clk = std::chrono::steady_clock;
+        Clk::time_point stat_at = Clk::now();
+        double io_ms = 0.0;
+        uint64_t io_rounds = 0;
+        KvSsdCounters last{};
         while (!stop_.load(std::memory_order_acquire)) {
             bool did_work = false;
             inflight.clear();
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                const Clk::time_point t0 = Clk::now();
                 for (KvSsdTier* t : tiers_) {
                     if (t->poll_promote()) did_work = true;
                     if (t->submit_pending_read()) {
@@ -574,6 +582,36 @@ private:
                 }
                 for (KvSsdTier* t : inflight) {
                     t->finish_pending_read();
+                }
+                if (!inflight.empty()) {
+                    io_ms += std::chrono::duration<double, std::milli>(Clk::now() - t0).count();
+                    ++io_rounds;
+                }
+                if (Clk::now() - stat_at >= std::chrono::seconds(10)) {
+                    KvSsdCounters now{};
+                    for (KvSsdTier* t : tiers_) {
+                        const KvSsdCounters c = t->counters();
+                        now.ram_hits += c.ram_hits;
+                        now.ssd_misses += c.ssd_misses;
+                        now.ssd_calls += c.ssd_calls;
+                    }
+                    const double secs = std::chrono::duration<double>(Clk::now() - stat_at).count();
+                    const uint64_t ram = now.ram_hits - std::min(now.ram_hits, last.ram_hits);
+                    const uint64_t ssd = now.ssd_misses - std::min(now.ssd_misses, last.ssd_misses);
+                    if (ram + ssd > 0) {
+                        const double mib = (double) ssd * kKvSsdCodeBytes / 1048576.0;
+                        basalt::log::info("basalt", "KV SSD %.0fs: VRAM misses %llu from RAM L2, %llu from SSD (%.0f%%, "
+                                          "%.1f MiB, %.1f MiB/s) in %llu reads; SSD wait %.0f ms (%.1f%% of the time, "
+                                          "%.2f ms a read)",
+                                          secs, (unsigned long long) ram, (unsigned long long) ssd,
+                                          100.0 * (double) ssd / (double) (ram + ssd), mib, mib / secs,
+                                          (unsigned long long) io_rounds, io_ms, 100.0 * io_ms / (secs * 1000.0),
+                                          io_rounds ? io_ms / (double) io_rounds : 0.0);
+                    }
+                    last = now;
+                    stat_at = Clk::now();
+                    io_ms = 0.0;
+                    io_rounds = 0;
                 }
             }
             if (did_work) {
