@@ -1,0 +1,34 @@
+{
+  "submitter": "J4nchu",
+  "date": "2026-12-07",
+  "commit": "bf55f01d0f",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 450,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 47,
+  "cpu": "Intel Core Ultra 7 265KF, 20 cores",
+  "ram_gbps": 113.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 18653.2,
+  "prefill_64k_tps": 20168.6,
+  "decode_tps": 607.2,
+  "decode_conv_tps": 375.2,
+  "decode_struct_tps": 825.6,
+  "decode_prose_tps": 300.1,
+  "accept_conv_pct": 66.6,
+  "accept_struct_pct": 94.2,
+  "accept_prose_pct": 61.1,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
