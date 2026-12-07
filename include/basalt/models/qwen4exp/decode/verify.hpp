@@ -800,9 +800,6 @@ private:
     void* hs_link_ = nullptr;         // pinned, both cards: the window number and each card's words
     void* hs_input_ = nullptr;        // pinned, both cards: CUDA0's q8_1 columns and list length
     void* hs_list_ = nullptr;         // pinned, both cards: the peer's listed entries
-    cudaStream_t hs_cs_ = nullptr;    // CUDA0: posts the input beside the head
-    cudaEvent_t hs_fork_ = nullptr;   // CUDA0: the head's input is quantized
-    cudaEvent_t hs_post_ = nullptr;   // CUDA0: the input is posted
     // GDN mixer split by key head: CUDA0 owns key heads [0, gs_nk0_), the peer the rest; gs_nk0_ 0 means no split
     struct GsLayer {   // peer: one GDN layer's weights for its heads (gdn_head_split.hpp layout)
         void *wqkv = nullptr, *wz = nullptr, *wo = nullptr;
