@@ -15,6 +15,12 @@
 
 namespace basalt::program::cli {
 
+namespace {
+// the largest per-thread stack of this build's kernels (cuobjdump -res-usage: STACK); a kernel that needs more still
+// runs, the driver raising the limit at its launch
+constexpr size_t kKernelStackBytes = 640;
+}  // namespace
+
 std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_cards, const model::ModelAdapter* adapter) {
     namespace bp = basalt::program;
     bp::GpuSpec spec;
@@ -109,14 +115,26 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
     }
     // Pre-allocate the 64-byte mapped wait-abort word on each chosen card before model loading claims VRAM/pinned RAM.
+    // The per-thread stack limit is reserved as local memory for every thread the card can hold, so it is set to the
+    // largest stack this build's kernels use before the load sizes anything; the driver raises it at the launch of a
+    // kernel that needs more.
     int prev = 0;
     const bool have_prev = cudaGetDevice(&prev) == cudaSuccess;
     if (!have_prev) (void) cudaGetLastError();
     for (const auto& c : gc.cards) {
-        if (cudaSetDevice(c.device) == cudaSuccess) (void) basalt::kernels::wait_abort_try_init();
-        else (void) cudaGetLastError();
+        if (cudaSetDevice(c.device) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        (void) basalt::kernels::wait_abort_try_init();
+        if (const cudaError_t e = cudaDeviceSetLimit(cudaLimitStackSize, kKernelStackBytes); e != cudaSuccess) {
+            basalt::log::warn("basalt", "gpu %d: stack limit %zu bytes refused: %s", c.device, kKernelStackBytes,
+                              cudaGetErrorString(e));
+            (void) cudaGetLastError();
+        }
     }
     if (have_prev) (void) cudaSetDevice(prev);
+    basalt::log::info("basalt", "gpu stack limit: %zu bytes a thread", kKernelStackBytes);
     return std::nullopt;
 }
 
