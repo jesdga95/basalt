@@ -15,8 +15,9 @@ struct BatchCheck {
     int compared = 0;     ///< windows compared, row by row and their last logits
     int differ = 0;       ///< of them, those whose bits are not the solo window's
     int unstable = 0;     ///< windows a session's two runs alone from a fresh start gave different bits (check_batch)
-    std::string report;   ///< one line per batch shape tried
-    bool failed() const { return differ > 0 || unstable > 0; }
+    int control_differ = 0;   ///< windows of the control pass (the company pass run again) not bitwise the company pass's
+    std::string report;   ///< one line per batch shape tried, and one per pass
+    bool failed() const { return differ > 0 || unstable > 0 || control_differ > 0; }
     std::string summary() const;   ///< the closing line: counts and PASSED or FAILED
 };
 
@@ -28,7 +29,8 @@ struct BatchCheck {
 /// `unstable` counts it), and then all sessions start fresh and the same windows run in company, in several compositions
 /// (all sessions in order, in reverse order: another leader and every segment elsewhere in the call, and each pair). Every
 /// row's pick and each window's logits must be bitwise the alone run's: a row's bits do not depend on the other rows of its
-/// call nor on its place among them. Each session keeps its first pick after a window. Error: a session failed.
+/// call nor on its place among them. Then the control: the company pass again from a fresh start, which must be bitwise the
+/// first. Each session keeps its first pick after a window. Error: a session failed.
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out);
 
 /// The mixed-step check: a prompt read and decode windows in the same step. Session ss[0] reads a prompt of several chunks of

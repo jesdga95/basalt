@@ -140,7 +140,7 @@ whose pool already grows with its conversation and lends the rest of the card to
    `batch_ready`, and the batch's windows run in turn. `batch_end` (optional) runs once on every exit after `batch_stage`,
    with the status of the stream's sync after every draw (none on an earlier exit); false withholds the window's results.
 4. Run the checks: `basalt --model FILE --max-running 4 --tokens-file PROMPT --diag-batch-check` (every row of every composition
-   bitwise its alone run from a fresh start), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
+   bitwise its alone run from a fresh start, and a control pass that repeats the company pass), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
    and together, equal to a one-slot engine's).
 
 ## Models on the driver
@@ -300,6 +300,7 @@ rows.
   batched in order, in reverse order and in pairs; every row's pick and each window's logits bitwise the alone run's. A
   window is compared only with one that followed the same windows: a session's state moves with each window it runs, so a
   solo window and a batch window run one after the other on the same state are not comparable.
+  The control pass reruns the company pass from a fresh start and must match it bitwise: it shows a late commit.
 - **CLI identity:** greedy tokens of the branch against main, plain and drafted (`--spec 1` and default), short and 16K
   prompts: one slot is unchanged.
 - **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine, then in an engine
