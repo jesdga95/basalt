@@ -66,7 +66,7 @@ void QfnEngine::warm_solo_graphs() {
 
 // The block drafter's commit kernels' first launch is taken here, at the start and on an idle device.  The engine
 // loads kernels lazily (CUDA_MODULE_LOADING=LAZY unless overridden, cli/startup.cpp) and the commit's kernels are
-// this engine's only uses of the window_gemm module, so under a turns/solo start — whose first prompt is read
+// the commit is this engine's first use of the window_gemm module on a turns/solo start — whose first prompt is read
 // through the verify windows, skipping the prompt-path warm — that first launch runs inside the first window's
 // begin (the taps hook) and loads the module, which synchronizes with the context behind the window just launched
 // (the hazard startup.cpp works around with EAGER for the batch reader, and the reason the MTP drafter's graphs
@@ -78,8 +78,10 @@ void QfnEngine::warm_solo_graphs() {
 void QfnEngine::warm_dflash2_commit() {
     if (!df_on) return;
     std::string e;
-    if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, ver.stream(), e))
+    if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e)) {
+        df_early_off = true;   // the warm failed: leave the taps hook unset, so commits take the post-window
         basalt::log::warn("basalt serve", "the block drafter's commit warm skipped: %s", e.c_str());
+    }
 }
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
@@ -156,7 +158,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     // not with rotated K/V, whose window then never gets past its first layer
     solo_early_ = false;
     solo_early_err_.clear();
-    if (df_on && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
+    if (df_on && !df_early_off && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {

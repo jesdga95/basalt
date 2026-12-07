@@ -498,11 +498,15 @@ private:
     void warm_solo_graphs();
     /// The block drafter's commit kernels' first launch inside a live window wedges a turns/solo start: under the
     /// default lazy module loading (cli/startup.cpp) that launch loads the window_gemm module — the commit's kernels
-    /// are this engine's only uses of it — which synchronizes with the context behind the window just launched (the
+    /// are the commit's — this engine's first use of the module on a turns/solo start — and a first launch synchronizes with the context behind the window just launched (the
     /// hazard startup.cpp works around with EAGER for the batch reader, mtp/graphs.cpp with explicit uploads at
     /// capture), while the window waits for this same host to serve it.  One throwaway commit at startup, on an idle
     /// device, makes the first in-window launch an ordinary one.
     void warm_dflash2_commit();
+    /// Set when the warm above failed: the taps early-commit would then be the commit kernels' first launch
+    /// beside a live window - the wedge this warm exists to prevent - so solo_window leaves it unset and every
+    /// commit takes the post-window fallback instead.
+    bool df_early_off = false;
     /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
     /// instead of shrinking the cache
     bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs",
