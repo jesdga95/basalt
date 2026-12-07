@@ -189,13 +189,15 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations. |
-| `conversation-cache-slots` | engine | integer | 4 | Most parked conversations. |
+| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below). |
+| `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
+
+Each idle batch slot keeps its own conversation in RAM outside the `conversation-cache-mib` budget, one image per slot (and up to `conversation-cache-slots` images when the RAM is there), so a host sizing the cache needs the budget plus those images. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.
 
 ## Vision
 
