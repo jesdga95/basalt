@@ -321,6 +321,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                                : make_float2(0.0f, 0.0f);
                         v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
                     }
+                    static_assert(C::MR % 4 == 0, "the BF16 runs store four row pairs at a time");
                     if (bf) {
 #pragma unroll
                         for (int j = 0; j < C::MR; j += 4) {
