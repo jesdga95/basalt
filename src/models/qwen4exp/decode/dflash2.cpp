@@ -123,6 +123,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
+    if (h_draws_) cudaFreeHost(h_draws_);
     if (h_stage_) cudaFreeHost(h_stage_);
     if (pred_host_) cudaFreeHost(pred_host_);
     if (succ_host_) cudaFreeHost(succ_host_);
@@ -453,9 +454,14 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     picks_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
     ids_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
     conf_ = (float*) dev((size_t) (RB + 64) * 4, ok);
+    q_ids_ = (int32_t*) dev((size_t) kBatchSlots * (size_t) (B - 1) * (size_t) c_.top_k * 4, ok);
+    q_p_ = (float*) dev((size_t) kBatchSlots * (size_t) (B - 1) * (size_t) c_.top_k * 4, ok);
+    d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess) {
+        cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_draws_, (size_t) kBatchSlots * sizeof(kernels::CandidateDraw), cudaHostAllocDefault) !=
+            cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
     }
@@ -836,7 +842,8 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     return true;
 }
 
-bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
+bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
+                           const kernels::CandidateDraw* draw_in) {
     if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
         err = "dflash2: a draft for a session the drafter does not hold";
         return false;
@@ -950,6 +957,11 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
     }
     kernels::CandidateDraw draw;
+    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
+        draw = *draw_in;
+        draw.q_ids = q_ids_;
+        draw.q_p = q_p_;
+    }
     kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s,
                             nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_});
     pdl.reset();
@@ -962,7 +974,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
 }
 
 bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s,
-                                 std::string& err) {
+                                 std::string& err, const kernels::CandidateDraw* draws) {
     if (count < 1 || count > kBatchSlots || head_ == nullptr) {
         err = "dflash2: a batch draft past the drafter's slots";
         return false;
@@ -976,7 +988,9 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
     if (map_ != nullptr && !ctx_send(anchor, count, s, err)) return false;   // every pass's anchors in one upload
     const int pass = pass_slots();
     for (int i0 = 0; i0 < count; i0 += pass)
-        if (!draft_pass(sess + i0, anchor + i0, pos + i0, std::min(pass, count - i0), i0, s, err)) return false;
+        if (!draft_pass(sess + i0, anchor + i0, pos + i0, std::min(pass, count - i0), i0, s, err,
+                        draws != nullptr ? draws + i0 : nullptr))
+            return false;
     batch_synced_ = false;
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     rounds += count;
@@ -987,7 +1001,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
 // positions in its own part of the pinned metadata and lands its drafts in its own part of the pinned drafts, so no pass
 // waits for the one before it on the host.
 bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
-                                std::string& err) {
+                                std::string& err, const kernels::CandidateDraw* draws) {
     const int B = c_.block, D1 = B - 1, RB = B * count;
     if (count < 1 || RB > rows_max_ || count > kernels::kWindowSegsMax || out0 + count > kBatchSlots) {
         err = "dflash2: a batch draft past the drafter's rows";
@@ -1104,12 +1118,30 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_ + r1 * kernels::kLogprobStride, lp_scr_, s);
         }
     }
+    const kernels::CandidateDraw* d_draws = nullptr;
+    if (draws != nullptr) {
+        kernels::CandidateDraw* hd = h_draws_ + out0;
+        for (int i = 0; i < count; ++i) {
+            hd[i] = draws[i];
+            if (hd[i].temperature > 0.0f) {
+                hd[i].q_ids = q_ids_ + (size_t) (out0 + i) * (size_t) D1 * (size_t) c_.top_k;
+                hd[i].q_p = q_p_ + (size_t) (out0 + i) * (size_t) D1 * (size_t) c_.top_k;
+            } else {
+                hd[i].q_ids = nullptr;
+                hd[i].q_p = nullptr;
+            }
+        }
+        cudaMemcpyAsync(d_draws_ + out0, hd, (size_t) count * sizeof(kernels::CandidateDraw), cudaMemcpyHostToDevice, s);
+        d_draws = d_draws_ + out0;
+    }
+    int32_t* pass_ids = ids_ + (size_t) out0 * (size_t) D1;
+    float* pass_conf = conf_ + (size_t) out0 * (size_t) D1;
     kernels::candidate_path_slots(lp_ + (size_t) kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + (size_t) c_.rank,
-                                  pred_, succ_, c_.rank, tok_, D1, ids_, conf_, count, (int64_t) B * kernels::kLogprobStride,
-                                  (int64_t) B * c_.rank, B, D1, s, {col_of_, pred_all_, succ_all_});
+                                  pred_, succ_, c_.rank, tok_, D1, pass_ids, pass_conf, count, (int64_t) B * kernels::kLogprobStride,
+                                  (int64_t) B * c_.rank, B, D1, s, {col_of_, pred_all_, succ_all_}, d_draws);
     pdl.reset();
-    cudaMemcpyAsync(h_ids_ + (size_t) out0 * D1, ids_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, conf_, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(h_ids_ + (size_t) out0 * D1, pass_ids, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, pass_conf, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: batch draft failed on the device"; return false; }
     return true;
 }

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
 // the window's rows, all behind the same session hooks as a slot.
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -104,6 +105,7 @@ void QfnEngine::solo_leave(std::string& e) {
     if (mtp_on) mtp.set_ple_session(&ss);
     solo_bound_ = nullptr;
     solo_b_ = -1;
+    solo_drawn_n_ = 0;
 }
 
 Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
@@ -124,6 +126,29 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     basalt::kernels::SamplerParams sp;
     sp.greedy = true;
     if (r.sampling != nullptr) sp = *r.sampling;
+    solo_sp_ = sp;
+    sp.n_drawn = 0;
+    sp.drafts = nullptr;
+    sp.q_ids = nullptr;
+    sp.q_p = nullptr;
+    sp.q_n = 0;
+    const int drawn_n = solo_drawn_n_;
+    solo_drawn_n_ = 0;   // single-use: never pair an older proposal with a later window
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+    if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
+        r.n_tokens > 1 && solo_drawn_pos_ == r.pos && solo_drawn_anchor_ == r.tokens[0] &&
+        r.n_tokens - 1 <= drawn_n) {
+        bool match = true;
+        for (int j = 0; j < r.n_tokens - 1; ++j)
+            if (r.tokens[j + 1] != solo_draft_[j]) { match = false; break; }
+        if (match) {
+            sp.n_drawn = r.n_tokens - 1;
+            sp.drafts = dflash2.last_ids_dev();
+            sp.q_ids = dflash2.last_q_ids_dev();
+            sp.q_p = dflash2.last_q_p_dev();
+            sp.q_n = dflash2.config().top_k;
+        }
+    }
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
@@ -270,7 +295,17 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
-    if (!dflash2.draft(sess, anchor, pos, s, e))
+    solo_drawn_n_ = 0;
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+    basalt::kernels::CandidateDraw draw{};
+    const basalt::kernels::CandidateDraw* draw_ptr = nullptr;
+    if (draw_scale > 0.0f && solo_sp_.draw_drafts && !solo_sp_.greedy && solo_sp_.temperature > 0.0f) {
+        draw.temperature = solo_sp_.temperature * draw_scale;
+        draw.seed = solo_sp_.seed;
+        draw.pos0 = pos;
+        draw_ptr = &draw;
+    }
+    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
         return {Status::Error, e};
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
@@ -279,6 +314,11 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (!flushed) return {Status::Error, ce};
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
     Host::mark(Host::kDraftWait);
+    if (draw_ptr != nullptr) {
+        solo_drawn_pos_ = pos;
+        solo_drawn_anchor_ = anchor;
+        solo_drawn_n_ = solo_n_;
+    }
     return {};
 }
 

@@ -30,6 +30,9 @@ void QfnSession::reset() {
     since_draft_ = 0;
     n_dr_ = 0;
     take_i_ = -1;
+    drawn_pos_ = -1;
+    drawn_anchor_ = -1;
+    drawn_idx_ = -1;
 }
 
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
@@ -205,7 +208,26 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             }
         }
         if (nd > 0) {
-            if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err)) return {Status::Error, err};
+            const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+            basalt::kernels::CandidateDraw dr_cfg[MR];
+            bool any_draw = false;
+            for (int ci = 0; ci < nd; ++ci) {
+                QfnSession& s = *ss[ord[ci]];
+                s.drawn_pos_ = -1;
+                s.drawn_anchor_ = -1;
+                s.drawn_idx_ = -1;
+                dr_cfg[ci] = {};
+                if (draw_scale > 0.0f && s.last_sp_.draw_drafts && !s.last_sp_.greedy && s.last_sp_.temperature > 0.0f) {
+                    dr_cfg[ci].temperature = s.last_sp_.temperature * draw_scale;
+                    dr_cfg[ci].seed = s.last_sp_.seed;
+                    dr_cfg[ci].pos0 = ps[ci];
+                    s.drawn_pos_ = ps[ci];
+                    s.drawn_anchor_ = an[ci];
+                    s.drawn_idx_ = ci;
+                    any_draw = true;
+                }
+            }
+            if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr)) return {Status::Error, err};
             // --exp dflash2_batch_check: each slot drafted again alone; the drafts that differ from the batch's, logged
             static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
@@ -220,9 +242,12 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                 static int64_t seen = 0, differ = 0, slots = 0, slots_differ = 0;
                 for (int ci = 0; ci < nd; ++ci) {
                     QfnSession& s = *ss[ord[ci]];
+                    s.drawn_idx_ = -1;   // solo check reuses device draft buffers
                     int32_t ids[MR];
                     float conf[MR];
-                    if (!rt.dflash2.draft(sb[ci], an[ci], ps[ci], st, err)) return {Status::Error, err};
+                    const basalt::kernels::CandidateDraw* solo_dr =
+                        (any_draw && dr_cfg[ci].temperature > 0.0f) ? &dr_cfg[ci] : nullptr;
+                    if (!rt.dflash2.draft(sb[ci], an[ci], ps[ci], st, err, solo_dr)) return {Status::Error, err};
                     const int n = rt.dflash2.take(st, ids, conf, MR);
                     int d = 0;
                     for (int k = 0; k < std::min(n, s.n_dr_); ++k) d += ids[k] != s.dr_[k];
