@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/weights.hpp"
+#include "basalt/model/loop/schedule.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "dense_i8.hpp"
@@ -30,6 +31,9 @@ public:
         std::function<uint64_t(size_t card)> room;      ///< per card: its free memory past its reserves
         std::vector<int64_t>* split_at = nullptr;       ///< out: each later stage's first layer
         std::vector<int>* split_devs = nullptr;         ///< out: each later stage's device
+        /// --loop-adapter's configuration (null: none): its core's extra passes are priced on the core's layers, and a
+        /// cut inside the core is refused
+        const basalt::model::loop::Config* loop = nullptr;
     };
     /// Set before split_open.
     void set_open(const Open& in) { in_ = in; }

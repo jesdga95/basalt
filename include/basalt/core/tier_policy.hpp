@@ -28,6 +28,20 @@ inline bool crosses(uint64_t token, uint64_t n, uint64_t period) {
     return period > 0 && token / period != (token + n) / period;
 }
 
+/// A layer run v times a token (a looped model's core) weighs its experts' lookup counts by v^-kVisitPower: every visit
+/// counts, and the weight is below one per visit, so a looped layer keeps part of the credit for serving each of them (its
+/// visits wait for its RAM experts too, and deep caches leave few copies).
+constexpr double kVisitPower = 0.75;
+
+/// Per layer, what one lookup adds to the counts a tier ranks experts by: 1 for a layer run once a token, `visits`^-kVisitPower
+/// for one run more often. `visits`: [layer] the times a token runs it.
+inline std::vector<float> visit_weights(const std::vector<int>& visits) {
+    std::vector<float> w(visits.size(), 1.0f);
+    for (size_t l = 0; l < visits.size(); ++l)
+        if (visits[l] > 1) w[l] = (float) std::pow((double) visits[l], -kVisitPower);
+    return w;
+}
+
 /// Whether the tokens from `token` to `token + n` cross a kUseHalfLife boundary.
 inline bool use_half_life(uint64_t token, uint64_t n) { return crosses(token, n, kUseHalfLife); }
 

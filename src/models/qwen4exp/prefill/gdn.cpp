@@ -16,8 +16,10 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                           *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                           *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-    float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+    float* state = ss.gdn_state + (size_t) (cur->gdn_slot - ss.gdn_ord0) * gdn_floats;
     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    // the BF16 product rows (qkv, z, out) take no LoRA here
+    if (!no_lora(core::kLoopQkv) || !no_lora(core::kLoopZ) || !no_lora(core::kLoopOut)) return false;
     // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native GGUF blocks, the FP16 product's)
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
                     err, i8::Epilogue::StoreBF16))
@@ -32,6 +34,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     }
+    if (!lora(core::kLoopA, m.mixed, N, m.ab, 2 * HV) || !lora(core::kLoopB, m.mixed, N, m.ab + HV, 2 * HV)) return false;
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
@@ -51,7 +54,6 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
             return false;
     }
-    ++gdn_index;
     return true;
 }
 

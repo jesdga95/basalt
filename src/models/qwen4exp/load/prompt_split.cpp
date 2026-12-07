@@ -26,7 +26,8 @@ int split_plan(Context& context) {
     std::vector<std::unique_ptr<PromptStage>> pstages;
     if (split_want) {
         const char* off = o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
-                        : !o.resident_cpu_experts ? "no RAM copy of the experts" : nullptr;
+                        : !o.resident_cpu_experts ? "no RAM copy of the experts"
+                        : o.loop.given() ? "the looped adapter" : nullptr;
         if (off == nullptr && main_link_gbps <= 0) main_link_gbps = link_gbps(o.reproducible);   // (a set --pcie-frac skips it)
         for (size_t j = o.peer_devices.size(); off == nullptr && j-- > 0;) {
             auto st = std::make_unique<PromptStage>();

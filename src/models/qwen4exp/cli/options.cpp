@@ -2,7 +2,9 @@
 #include "options.hpp"
 #include "../../../program/cli/help.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/model/loop/flags.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
@@ -118,6 +120,27 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
     if (o.peer_exclusive && o.peer_devices.size() > 1) {
         basalt::log::error("basalt generate", "--peer-exclusive runs with one peer card (--gpu 0,1 --gpu-mode peer)");
         return 2;
+    }
+
+    if (std::string le; !model::loop::check_loop_flags(o.loop, le)) {
+        basalt::log::error("basalt generate", "%s", le.c_str());
+        return 2;
+    }
+    if (o.loop.given() && o.loop.passes != 1) {
+        // the loop runs in the verify windows and the batched prompt path of the stage that holds its whole core (a layer
+        // split's cut inside the core is refused where the cut is made, LayerSplit::split_place)
+        const char* why = nullptr;
+        if (!o.cvec_files.empty())
+            why = "--loop-adapter and --control-vector cannot be combined";
+        else if (basalt::core::diagnostics().profile)
+            why = "--loop-adapter does not run with --profile";
+        else if ((!o.serve && (o.spec < 2 || !o.prefill_given)) || o.no_capture || o.graph_only || o.gpu_stages ||
+                 o.gpu_only_full || o.prefill_until > 0)
+            why = "--loop-adapter decodes through the verify windows: pass --spec N and --prefill, or --serve";
+        if (why != nullptr) {
+            basalt::log::error("basalt generate", "%s", why);
+            return 2;
+        }
     }
 
     // The whole-model graph measurements replay every layer through CUDA0's session, which a layer split carves to

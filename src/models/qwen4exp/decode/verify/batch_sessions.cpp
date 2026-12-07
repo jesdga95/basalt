@@ -3,6 +3,7 @@
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -32,14 +33,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
     for (SessionState* x : slots) {
         if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
-            x->max_cells > ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
+            x->max_cells > ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0 ||
+            x->gdn_alloc != ss_->gdn_alloc || x->qsa_alloc != ss_->qsa_alloc) {
             err = "verify: a slot's session is not carved like the stage's own (layer range, a context at most the stage's)";
             return false;
         }
     }
     const basalt::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
-    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim;
+    const int64_t nQ = g_->n_qsa_layers() + loop_extra_qsa(*g_, lp_, lb_, le_);
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
@@ -67,10 +70,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     batch_stream_ = false;
-    for (int64_t l = lb_; l < le_; ++l) {
-        if (!is_qsa_layer(*g_, l)) continue;
-        int64_t qi = 0;
-        for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
+    for (const auto& visit : steps_) {
+        if (visit.qsa_slot < 0) continue;
+        const int64_t qi = visit.qsa_slot;
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
             if (st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) {
@@ -116,10 +118,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         basalt::core::device_copy(d_ple_slots_, ph.data(), (size_t) S * sizeof(float*), cudaMemcpyHostToDevice);
         d_qslots_.assign((size_t) nQ, nullptr);
         QsaSegSlot* dev = (QsaSegSlot*) ((uint8_t*) d + b5);
-        for (int64_t l = lb_; l < le_; ++l) {
-            if (!is_qsa_layer(*g_, l)) continue;
-            int64_t qi = 0;
-            for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
+        for (const auto& visit : steps_) {
+            if (visit.qsa_slot < 0) continue;
+            const int64_t qi = visit.qsa_slot;
             std::vector<QsaSegSlot> hs((size_t) S);
             for (int64_t i = 0; i < S; ++i) {
                 const QsaState& st = slots[(size_t) i]->qsa_states[qi];

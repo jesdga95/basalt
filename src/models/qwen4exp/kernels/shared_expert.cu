@@ -113,25 +113,33 @@ void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* 
     native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
 }
+
+// h = silu(gate) * up in place over gate (the looped adapter's down LoRA reads h)
+__global__ void swiglu_rows_kernel(float* __restrict__ gate, const float* __restrict__ up, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * THREADS + threadIdx.x;
+    if (i >= n) return;
+    const float gv = gate[i];
+    gate[i] = gv / (1.0f + expf(-gv)) * up[i];
+}
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready) {
+                         int64_t n_ff, void* stream, void* g_ready, const LoopSharedLora* lora) {
     if (n_tok > kSharedMultiRows) {   // a wider window by calls of kSharedMultiRows rows: every row's arithmetic is its own
         for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
             NativeSharedWeights c = nw;
             c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
             shared_expert_multi(std::min(kSharedMultiRows, n_tok - t0), x + (size_t) t0 * n_embd, c, gate_inp_bf16,
                                 gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, g + t0, out + (size_t) t0 * n_embd, n_embd,
-                                n_ff, stream, g_ready);
+                                n_ff, stream, g_ready, lora);
         }
         return;
     }
     if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
-    if (n_tok == 1 && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff)) {
+    if (n_tok == 1 && lora == nullptr && native_shexp_q6k_ok(nw.gate_type, nw.up_type, nw.down_type, (int) n_embd, (int) n_ff)) {
         if (gate_inp_bf16 == nullptr) throw std::invalid_argument("shared_expert_multi: the fused one-token path dots its gate");
         native_shexp_q6k(x, nw.q8_1, nw.gate_data, nw.up_data, nw.down_data, gate_inp_bf16, gate, up, g, out, (int) n_embd,
                          (int) n_ff, stream);
@@ -146,7 +154,22 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
-    swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
+    if (lora == nullptr) {
+        swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
+    } else {
+        auto add = [&](const LoopLora* w, const float* in, int64_t ldx, float* y, int64_t ldy) {
+            std::string le;
+            if (w != nullptr && !loop_lora_rows(*w, in, ldx, y, ldy, n_tok, lora->tmp, stream, le))
+                throw std::runtime_error("shared_expert_multi: the looped adapter's LoRA: " + le);
+        };
+        add(lora->gate, x, n_embd, gate, n_ff);
+        add(lora->up, x, n_embd, up, n_ff);
+        const int64_t nh = (int64_t) n_tok * n_ff;
+        swiglu_rows_kernel<<<(unsigned) ((nh + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, nh);
+        native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        add(lora->down, gate, n_ff, out, n_embd);
+    }
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);

@@ -32,7 +32,13 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
     return true;
 }
 
-bool Prefill::Run::Chunk::layer(int64_t l) {
+bool Prefill::Run::Chunk::layer(size_t step) {
+    step_i = step;
+    cur = &steps[step];
+    const int64_t l = cur->layer;
+    bool lr = false;
+    for (int target = 0; target < core::kLoopTargets; ++target)
+        lr = lr || core::loop_lora(ss.loop, *cur, target) != nullptr;
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
@@ -50,6 +56,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    if (cur->save_anchor && !loop_keep(m.R_anchor)) return false;
+    if (!loop_in()) return false;
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -107,9 +115,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
-            if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
+            if (owner.df_layers_[k] + 1 == l && (!core::loop_runs(ss.loop, LB, LE) ||
+                (step > 0 && steps[step - 1].layer == owner.df_layers_[k] && steps[step - 1].final))) tap = (int) k;
+        // the FP32 rows: the taps and the looped adapter's LoRAs, and the BF16 path's FFN half; the int8 path's FFN half
+        // reads mixed_h (m.mixed32())
+        float* mixed32 = tap < 0 && !lr ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (bf)
@@ -138,10 +148,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!moe(l, v)) return false;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
-        // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
-        const int64_t nl = half == 0 ? l : l + 1;
+        // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector, not
+        // where the looped adapter keeps or rewrites R)
+        const int64_t nl = half == 0 ? l : step + 1 < steps.size() ? steps[step + 1].layer : LE;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+                          !(half == 1 && basalt::kernels::cvec().covers(l)) && !(half == 1 && cur->materialize);
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
@@ -173,6 +184,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
             r_narrow(m.Rb, T * D, m.cs);
         }
+        if (half == 1 && cur->save_mprev && !loop_keep(m.R_mprev)) return false;
     }
     return true;
 }

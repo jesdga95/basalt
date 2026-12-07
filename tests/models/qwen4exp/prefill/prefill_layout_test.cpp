@@ -5,11 +5,12 @@
 // chunk sizes around every threshold (the FP4 minimum, the streamed walk, the largest chunk), with and without an
 // expert source, a resident and a streamed KV, the ring depths, and BF16 or 8-bit hyper-connection matrices;
 // `layout_fits` also fails when the hc read that sums the MoE combine writes over the combine's inputs.  The expert
-// layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
-// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
-// CUDA device for the MMQ plan (exit 77 without).
+// layout is process-wide, so the layout is the argument (with and without a looped adapter's buffers): nvfp4 (every
+// layer NVFP4 with a tail: the FP4 path), mixed (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1) and q2 (no native
+// layout, as in the IQ and Q2_0 packs).  Needs a CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -62,10 +63,26 @@ int main(int argc, char** argv) {
     }
     int fails = 0, cases = 0;
     uint64_t worst_headroom = ~0ull;
+    for (int passes : {0, 4}) {   // a looped adapter adds its buffers to the carve (host-only configuration)
+    basalt::model::loop::Checkpoint ck;   // the configuration alone: the carve reads no table
+    if (passes > 0) {
+        basalt::model::loop::Config& lc = ck.cfg;
+        lc.passes = passes; lc.n_layers = g.n_layers; lc.core_lb = 16; lc.core_le = 32; lc.coda = 8; lc.n_slots = 7;
+        ck.gs.assign((size_t) passes - 1, {});
+        ck.gm.assign((size_t) passes - 1, {});
+    }
+    basalt::core::LoopAdapter loop;
+    if (!loop.upload(ck, err)) {
+        std::printf("loop adapter: %s\n", err.c_str());
+        return 1;
+    }
     for (int pass = 0; pass < 4; ++pass) {
         const int kv_mode = pass % 2;
         g.hc_bf16 = pass >= 2;   // BF16 hyper-connection matrices (a pack without int8 or FP8 hc rows)
         basalt::core::SessionState ss;
+        ss.layer_lo = 0;
+        ss.layer_hi = g.n_layers;
+        ss.loop = loop.on() ? &loop : nullptr;
         basalt::core::QsaState qs;
         qs.max_cells = 300000;
         qs.kv_mode = kv_mode;
@@ -93,8 +110,8 @@ int main(int argc, char** argv) {
                         if (cap >= used) worst_headroom = std::min<uint64_t>(worst_headroom, cap - used);
                         if (!ok) {
                             ++fails;
-                            std::printf("  FAIL layout=%s kv_mode=%d hc_bf16=%d stream_min=%lld ring=%d T=%lld src=%d: used %llu of %llu\n",
-                                        mode.c_str(), kv_mode, (int) g.hc_bf16, (long long) stream_min, ring, (long long) T, (int) src,
+                            std::printf("  FAIL layout=%s loop=%d kv_mode=%d hc_bf16=%d stream_min=%lld ring=%d T=%lld src=%d: used %llu of %llu\n",
+                                        mode.c_str(), passes, kv_mode, (int) g.hc_bf16, (long long) stream_min, ring, (long long) T, (int) src,
                                         (unsigned long long) used, (unsigned long long) cap);
                         }
                     }
@@ -115,6 +132,7 @@ int main(int argc, char** argv) {
             }
         }
         ss.qsa_states = nullptr;
+    }
     }
     std::printf("layout %s: %d cases, %d failed, least headroom %llu B\n", mode.c_str(), cases, fails,
                 (unsigned long long) (worst_headroom == ~0ull ? 0 : worst_headroom));

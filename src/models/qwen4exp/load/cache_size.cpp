@@ -4,9 +4,23 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
+
+int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
+                        bool one_card) {
+    const int64_t T = basalt::models::qwen4exp::window_rows(o);   // the verifier's rows, a batch window's with slots
+    const int64_t nG = basalt::core::loop_extra_gdn(g, c, 0, g.n_layers);
+    const int64_t nQ = basalt::core::loop_extra_qsa(g, c, 0, g.n_layers);
+    int64_t b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nQ * g.idx_key_dim + 4 * g.hc_dim() + g.hc +
+                     (1 + basalt::core::kLoopTargets) * rank) * (int64_t) sizeof(float);
+    if (o.prompt_cache > 0 && one_card)
+        b += nG * ((g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size) + g.ssm_conv_channels * (g.ssm_d_conv - 1)) *
+             (int64_t) sizeof(float);
+    return b;
+}
 
 int cache_size(Context& context) {
     auto& o = *context.o;
@@ -95,7 +109,9 @@ int cache_size(Context& context) {
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
-        const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        if (prefill_mib > 0 && basalt::core::loop_runs(context.loop, 0, g.n_layers))
+            prefill_mib += (2 * o.prefill_chunk * g.hc_dim() * (int64_t) sizeof(float) + (16 << 20) - 1) >> 20;
         // the draft layer's head and logits are allocated when it binds, after this, so they come out of the reserve
         const basalt::core::NativeHead& draft_head = multi_gpu ? mtp_head : native_head;
         const int64_t mtp_bind = (!o.mtp.empty() && draft_head.loaded())
@@ -103,6 +119,8 @@ int cache_size(Context& context) {
         // a server allocates its verify windows after the cache is sized: they come out of the reserve too, so the
         // free VRAM after loading is the reserve itself
         int64_t late_b = o.serve ? (kWindowMib << 20) : 0;
+        if (o.serve && basalt::core::loop_runs(context.loop, 0, g.n_layers))
+            late_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu);
         // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent
         // layers, the router and expert tables) grow with the rows, and are allocated after the cache like the solo ones
         constexpr int64_t kWindowRowMib = 6;

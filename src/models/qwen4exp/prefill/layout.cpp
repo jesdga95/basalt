@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -341,6 +342,14 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
     }
+    if (core::loop_runs(ss.loop, ss.layer_lo, ss.layer_hi)) {   // bytes_needed takes the same
+        const int rank = ss.loop->max_rank();
+        m.loop_rows = (int64_t) std::min<size_t>(T, kLoopRows);
+        m.R_anchor = o.take<float>(T * D, ok); m.R_mprev = o.take<float>(T * D, ok);
+        float* sc = o.take<float>(basalt::kernels::loop_scratch_floats(m.loop_rows, HC, N, rank).total(), ok);
+        if (sc != nullptr) m.loop_sc = basalt::kernels::loop_scratch_at(sc, m.loop_rows, HC, N, rank);
+        m.lora_tmp = o.take<float>(T * (size_t) rank, ok);
+    }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -511,6 +520,12 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
     if (g.native_dense) f(native_floats());
+    if (core::loop_runs(ss.loop, ss.layer_lo, ss.layer_hi)) {
+        const int rank = ss.loop->max_rank();
+        f(T * D); f(T * D);
+        f(basalt::kernels::loop_scratch_floats((int64_t) std::min<size_t>(T, kLoopRows), HC, N, rank).total());
+        f(T * (size_t) rank);
+    }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;

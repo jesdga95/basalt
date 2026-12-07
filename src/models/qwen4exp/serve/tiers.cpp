@@ -19,27 +19,33 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // of a request already move the experts the new topic uses toward the GPUs.  The earlier usage decays to kSeedKeep and
 // the prompt adds its routed-entry counts scaled to kSeedTokens tokens of usage.  Resident experts are always seeded;
 // of the rest only the kSeedTop with the most prompt entries are (a peer-held one weighs kSeedPeerWeight, since it
-// costs less to leave where it is than a CPU one).
+// costs less to leave where it is than a CPU one).  An entry weighs its layer's `layer_weight` (empty: 1), as in decode.
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer) {
+                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            const std::vector<float>& layer_weight) {
     constexpr double kSeedTokens = 64.0;
     constexpr float kSeedKeep = 0.3f, kSeedPeerWeight = 0.35f;
     constexpr size_t kSeedTop = 32;
     if (tokens <= 0 || usage.empty() || hist.size() != usage.size() || host_res.size() != usage.size()) return;
+    // a pair's prompt entries, weighed by its layer
+    const auto entries = [&](size_t i) {
+        const size_t l = i / (size_t) n_expert;
+        return (float) hist[i] * (l < layer_weight.size() ? layer_weight[l] : 1.0f);
+    };
     std::vector<uint8_t> allow(hist.size(), 1);
     std::vector<std::pair<float, size_t>> rank;
     for (size_t i = 0; i < hist.size(); ++i) {
         if (hist[i] == 0 || host_res[i] >= 0) continue;
         allow[i] = 0;
         const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
-        rank.emplace_back((float) hist[i] * (on_peer ? kSeedPeerWeight : 1.0f), i);
+        rank.emplace_back(entries(i) * (on_peer ? kSeedPeerWeight : 1.0f), i);
     }
     const size_t k = std::min(rank.size(), kSeedTop);
     std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t) k, rank.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
     for (size_t j = 0; j < k; ++j) allow[rank[j].second] = 1;
     const float scale = (float) (kSeedTokens / (double) tokens);
-    for (size_t i = 0; i < hist.size(); ++i) usage[i] = usage[i] * kSeedKeep + (allow[i] ? scale * (float) hist[i] : 0.0f);
+    for (size_t i = 0; i < hist.size(); ++i) usage[i] = usage[i] * kSeedKeep + (allow[i] ? scale * entries(i) : 0.0f);
 }
 
 // The same with free places of the RAM copy instead of exchange buffers (see FileExpertSource::set_spares): each

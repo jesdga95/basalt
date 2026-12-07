@@ -29,6 +29,7 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // ======================= QSA =======================
+    const int64_t qsa_index = cur->qsa_slot;
     const core::QsaState& st = ss.qsa_states[qsa_index];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -44,6 +45,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
+    // the BF16 product rows (qsa_bf16's K, V, q_full, and the o-projection's) take no LoRA here
+    if (!no_lora(core::kLoopO) || (m.qsa_bf16 && (!no_lora(core::kLoopK) || !no_lora(core::kLoopV) || !no_lora(core::kLoopQ))))
+        return false;
     if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled and stay FP32 (their rows are small)
@@ -66,6 +70,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                    !indexer_bf16()) {
             return false;
         }
+        if (!lora(core::kLoopK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim) ||
+            !lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim) ||
+            !lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim))
+            return false;
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -285,7 +293,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
-    ++qsa_index;
     return true;
 }
 

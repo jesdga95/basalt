@@ -56,6 +56,10 @@ int layer_plan(Context& context) {
         // LayerSplit (model::SplitHooks), which gives split_at and the stages' devices
         const size_t ns = o.gpus.cards.size();
         LayerSplit& split = *context.split;
+        // a later card may run the looped adapter's core: its verifier's loop scratch is made after its cache is sized
+        const int64_t loop_late_mib = context.loop_ck != nullptr && context.loop_ck->cfg.on() && o.serve
+            ? (loop_late_bytes(o, g, context.loop_ck->cfg, context.loop_ck->max_rank(), false) + (1 << 20) - 1) >> 20
+            : 0;
         LayerSplit::Open in;
         in.pack = &pack_files;
         in.native_shards = &o.native_shards;
@@ -65,10 +69,12 @@ int layer_plan(Context& context) {
         in.k = K;
         in.max_context = o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0,
+                                         (i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0) + (i > 0 ? loop_late_mib : 0));
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;
+        in.loop = context.loop_ck != nullptr ? &context.loop_ck->cfg : nullptr;
         split.set_open(in);
         if (!split.split_open(o.gpus, err)) return fatal_start_error(err);
         const basalt::model::SplitCut& cut = split.split_placement();

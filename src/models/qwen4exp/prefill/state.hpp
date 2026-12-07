@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/model/loop/kernels.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -57,6 +58,10 @@ struct Prefill::Impl {
     float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
     uint16_t* yn = nullptr;   // the GDN norm's BF16 rows for a native out projection
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
+    // the looped adapter (loop_hooks.hpp): the kept residuals, the entry/mixer scratch of loop_rows rows, the LoRA scratch
+    float *R_anchor = nullptr, *R_mprev = nullptr, *lora_tmp = nullptr;
+    basalt::kernels::LoopScratch loop_sc;
+    int64_t loop_rows = 0;
     // GDN
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
     float *ab = nullptr, *gate = nullptr, *beta = nullptr;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <vector>
@@ -609,6 +610,15 @@ int main() {
         const int cap_small = (int) (split_ram_share(small_whole, 20, 40) / one_small - 1);
         const Homes hs = plan_homes(384, 36, 0, 384, cap_small);
         CHECK(hs.main == 0 && hs.ram == 384 && hs.file == 0);
+    }
+
+    {   // visit_weights: a layer run once counts 1, one run v times v^-kVisitPower (3 visits: about 0.44 each), below one
+        // per visit but more in all
+        const std::vector<float> w = visit_weights({1, 3, 3, 2, 0});
+        CHECK(w.size() == 5 && w[0] == 1.0f && w[4] == 1.0f);
+        CHECK(w[1] == (float) std::pow(3.0, -kVisitPower) && w[1] == w[2]);
+        CHECK(w[1] > 0.43f && w[1] < 0.44f && 3.0f * w[1] > 1.0f && w[3] > w[1] && w[3] < 1.0f);
+        CHECK(visit_weights({}).empty() && visit_weights(std::vector<int>(40, 1)) == std::vector<float>(40, 1.0f));
     }
 
     if (g_fail) return 1;

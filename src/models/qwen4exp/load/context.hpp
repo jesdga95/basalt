@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/core/loader.hpp"
+#include "basalt/model/loop/checkpoint.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "dense_i8.hpp"
@@ -61,6 +62,10 @@ struct Context {
     std::vector<int32_t>* mrope_host = nullptr;
     std::string* cvec_summary = nullptr;
     basalt::core::SessionState* ss = nullptr;
+    const basalt::model::loop::Adapter* loop = nullptr;   ///< --loop-adapter (null: none), owned by `weights`
+    /// --loop-adapter's checkpoint read on the host before the layer split (null: none), owned by `model`; `weights`
+    /// uploads it and empties it
+    basalt::model::loop::Checkpoint* loop_ck = nullptr;
     void ** sbuf = nullptr;
     cudaStream_t* main_stream = nullptr;
     void *const* main_cs = nullptr;
@@ -161,6 +166,10 @@ int vision(Context& context);
 int sessions(Context& context);
 int sources(Context& context);
 int cache_size(Context& context);
+/// The looped adapter's buffers made after a card's expert cache is sized, out of its reserve: the verifier's loop scratch
+/// and, with the prompt cache on one card, the prompt cache's extra GDN rows.
+int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
+                        bool one_card);
 int cache_fill(Context& context);
 int token_path(Context& context);
 int resident_plan(Context& context);

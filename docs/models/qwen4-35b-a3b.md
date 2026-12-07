@@ -109,6 +109,33 @@ the pack's draft vocabulary its head scores the list's base tokens and 1,024 con
 that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
 
+## Looped adapter
+
+An opt-in adapter runs the trained core, layers 12 to 27, two or three times a token on the pack's own weights
+(`--loop-adapter`, `--loop-passes`: [settings](../configuration/index.md#looped-adapter),
+[precision](../precision/looped-adapter.md)). Each extra pass adds a GDN state or QSA cache per core layer to every slot,
+and the core's compute again; one pass is the plain model. It runs in the server's batch windows at any `--max-running`,
+on one card, with `gpu-mode peer`, and with `gpu-mode split` when no cut lands inside the core. Both drafters draft for
+it: DFlash 2 reads a core layer's tap from its last visit, MTP reads the output after the last pass, and verify keeps
+only the target's tokens.
+
+Off while it loops (two or more passes):
+
+| Feature | Why |
+| --- | --- |
+| Control vectors (`--control-vector`) | Refused: a vector is added per physical layer, with no per-visit form. |
+| `--profile` | Refused: its stamps are kept per physical layer, which the visits share. |
+| The CLI's token path (without `--spec N` and `--prefill`, `--no-capture`, `--graph-only`, GPU stages) | Refused: only the verify windows and the batched prompt path run the passes. |
+| A `gpu-mode split` cut inside the core | Refused, naming the cut: a token's passes run on one card. |
+| The peer's prompt split | Off: its stages' prompt sessions are carved without the extra visits' state. |
+| The peer's GDN head split | Off: the peer's head slices hold the base GDN states only. |
+| The lazy GDN commit | Off: it defers commits by physical layer, which the visits share. |
+| The prompt path's routing snapshot and next-layer routing guess | Off: both assume each layer runs once, in order. |
+
+The expert tiers place the pack's profile at start, which was measured without the adapter. The adaptive tier and
+`--expert-profile-save` count every visit's routing, a core layer's lookups weighing its visits^-0.75 each as Inkling's
+card copies do: more in all than a layer run once, less per visit.
+
 ## Speed
 
 Decode windows run the routed experts with 16-bit activations; prompt reads of 1,024 tokens or more run them as FP4 products.
