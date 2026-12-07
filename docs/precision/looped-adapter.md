@@ -48,6 +48,11 @@ targets, core bounds and state slots. Their tests run in `ctest`:
 - three passes with `--spec 0` against `--spec 8`: all tokens identical;
 - three passes against no adapter: they differ, so the passes reach the output.
 
+`tools/batch_identity.py` on the real pack at two and three passes: every slot's tokens, alone and together at 2 and 8
+slots, equal a one-slot engine's. A layer split is checked on the CPU only: `loop_schedule_test` holds every cut against
+the core and `qwen4exp_loop_session_test` checks that a split stage holding the core uses its own carve's state slots; it
+has not run on two cards.
+
 These are identity and smoke checks. Speed, memory at long context and the author-reported quality gains are not
 established here for this NVFP4 pack; full-length inference and parity against a BF16 looped reference need
 separate validation.
@@ -57,6 +62,8 @@ separate validation.
 The physical model remains 40 layers. One/two/three passes execute 40/56/72 visits, with 30/42/54 GDN states
 and 10/14/18 QSA caches. Weights and expert residency are shared across visits.
 Extra state and prompt/verifier buffers displace expert-cache capacity; they do not silently reduce context.
+Every slot of the batch windows holds its own extra states; their caches back from the KV pool beside the slot's other
+caches, and snapshots, checkpoints and parked conversations carry them.
 
 Pass counts are immutable for a running engine. Persisted conversations are keyed by the adapter's complete
 contents, metadata and effective pass count. DFlash uses the final core visit's taps; taps outside the core

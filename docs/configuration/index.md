@@ -240,10 +240,10 @@ Every extra pass adds state and compute, not another copy of the model's weights
 
 It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs at any
 `max-running`, every slot holding its own state for each extra visit (its caches backed from the KV pool as it grows),
-on one card, with `gpu-mode peer` (the peer's prompt split and GDN head split are then off; peer has not been measured)
-or with `gpu-mode split` when every cut falls outside the core, so the core's passes run on one card; a cut inside the
-core is refused, naming it (set `gpu-share` to move it; split has not been measured). It is refused with a control
-vector and `--profile`. Checkpoints with a nonzero LoRA B are refused until that path is checked against the reference.
+on one card, with `gpu-mode peer` (peer has not been measured) or with `gpu-mode split` when every cut falls outside
+the core, so the core's passes run on one card; a cut inside the core is refused, naming it (set `gpu-share` to move
+it; split has not been measured). What is off while it loops, and why: [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md#looped-adapter).
+Checkpoints with a nonzero LoRA B are refused until that path is checked against the reference.
 
 Change passes at startup, not in the middle of a conversation. State for different adapters or pass counts is not
 interchangeable. See [looped adapter precision](../precision/looped-adapter.md) for the arithmetic and validation limits.
