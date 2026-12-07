@@ -483,21 +483,26 @@ public:
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         if (!live_ok || live.empty()) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
-        int64_t deepest = 0;
-        for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        // A request continuing the latest checkpoint does not displace the conversation.
-        if (kept > 0 && kept >= deepest) return true;
+        if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
         const bool ram_on = conversations->enabled();
         if (!ram_on && !disk.enabled()) return park_untiered();
-        if (ram_on && conversations->covers_park(live, live_imgs, checks, cvec_cached)) return true;
+        const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
+        if (ram_on) {
+            const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
+            const size_t dropped = cover
+                ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
+                : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);
+            if (dropped)
+                basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
+                                  "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
+            if (cover) {
+                if (dropped) report_conversations();
+                return true;
+            }
+        }
         const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
         bool to_disk = !ram_on;
         if (to_disk && !disk_wants) return true;
-        const auto t0 = to_disk ? Clock::time_point{} : Clock::now();
-        if (!to_disk)
-            if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
-                basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
-                                  "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
         const int64_t positions = (int64_t) live.size();
         size_t estimate = session().running_bytes() + session().cells_bytes(positions) +
                           live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);

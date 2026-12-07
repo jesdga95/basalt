@@ -27,9 +27,10 @@ Each slot keeps three checkpoints (end of the system prompt, last two turns), so
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
 prefix moves the conversation it displaces to RAM, one at a time while RAM stays above `--ram-reserve-mib`, and the conversation's
-next turn resumes from it. With the RAM conversation cache enabled, resuming from the latest checkpoint does
-not park the same conversation on each turn. On displacement the cache keeps an existing image if it can
-restore the outgoing state and its checkpoints; otherwise it captures them.
+next turn resumes from it. With the RAM conversation cache enabled, continuing the latest turn does not
+park the same conversation again. On displacement the RAM cache can reuse an image that covers the outgoing tokens,
+images and checkpoints. It becomes the newest park; restoring it uses the older capture's running state, which need
+not be bitwise identical to the outgoing state.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
