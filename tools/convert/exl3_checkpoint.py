@@ -250,7 +250,7 @@ def check_vocabulary(d, kv: dict) -> None:
     """The checkpoint's tokenizer (vocab.json, merges.txt, the added tokens of tokenizer_config.json) must be the one in
     `kv`, the GGUF metadata of the base pack whose tokenizer, drafter and vision sections the pack takes: the same
     token at every id of either (an id the checkpoint leaves unassigned is `[PADn]` in the base), the same merges when
-    either has any, the same bos / eos / padding ids."""
+    either has any, the same eos and padding ids, and the same bos id unless the base has none and no BOS is added."""
     d = pathlib.Path(d)
     tokens, merges = kv.get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.merges")
     try:
@@ -288,6 +288,8 @@ def check_vocabulary(d, kv: dict) -> None:
         bos = gen.get("bos_token_id", text.get("bos_token_id"))
     want = {"tokenizer.ggml.eos_token_id": token_id("eos_token"), "tokenizer.ggml.padding_token_id": token_id("pad_token"),
             "tokenizer.ggml.bos_token_id": bos, "tokenizer.ggml.add_bos_token": bool(tcfg.get("add_bos_token", False))}
+    if kv.get("tokenizer.ggml.bos_token_id") is None and not want["tokenizer.ggml.add_bos_token"]:
+        del want["tokenizer.ggml.bos_token_id"]   # a GGUF may carry no BOS id; with no BOS added it is never read
     for k, v in want.items():
         if kv.get(k) != v:
             raise S.ConvertError(f"{k} is {v!r} in the checkpoint's tokenizer and {kv.get(k)!r} in the base pack; "

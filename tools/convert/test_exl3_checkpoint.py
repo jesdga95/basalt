@@ -307,7 +307,14 @@ class VocabularyTest(unittest.TestCase):
         kv = self.KV
         for key, v in (("eos_token_id", 2), ("padding_token_id", 0), ("bos_token_id", 3)):
             self.refused("tokenizer.ggml." + key, {**kv, "tokenizer.ggml." + key: v})
-        self.refused("tokenizer.ggml.bos_token_id", {k: v for k, v in kv.items() if k != "tokenizer.ggml.bos_token_id"})
+        no_bos = {k: v for k, v in kv.items() if k != "tokenizer.ggml.bos_token_id"}
+        with tempfile.TemporaryDirectory() as tmp:   # no BOS is added on either side: a base without the id passes
+            self.tokenizer(Path(tmp))
+            E.check_vocabulary(Path(tmp), no_bos)
+        self.refused("tokenizer.ggml.bos_token_id", no_bos, **{"tokenizer_config.json": json.dumps(
+            {"added_tokens_decoder": {"3": {"content": "<|x|>"}}, "eos_token": "<|x|>", "pad_token": "b",
+             "add_bos_token": True})})
+        self.refused("add_bos_token", {**no_bos, "tokenizer.ggml.add_bos_token": True})
         self.refused("add_bos_token", {**kv, "tokenizer.ggml.add_bos_token": True})
         self.refused("tokenizer.ggml.eos_token_id is 2", kv, **{"tokenizer_config.json": json.dumps(
             {"added_tokens_decoder": {"3": {"content": "<|x|>"}}, "eos_token": "ab", "pad_token": "b"})})
