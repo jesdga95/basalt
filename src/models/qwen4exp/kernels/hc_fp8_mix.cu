@@ -394,6 +394,8 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns>::kThreads, 1) void d
         cta_mbarrier_fence_init();
     }
     __syncthreads();
+    // The weights are loaded before the dependency wait: they are written once at load and never by a kernel this
+    // one can overlap.
     constexpr int Ahead = Stages < Steps ? Stages : Steps;
     if (threadIdx.x == 0) {
 #pragma unroll
