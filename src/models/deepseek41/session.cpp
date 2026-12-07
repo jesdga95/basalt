@@ -48,6 +48,7 @@ namespace basalt::models::deepseek41 {
 namespace {
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
+constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
 
 #define DS_CUDA(call)                                                                                   \
     do {                                                                                                \
@@ -524,9 +525,10 @@ public:
             // a read closed between chunks for the windows opens again as it was planned
             const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
             reopen_plan_ = 0;
-            // a final short tail (< kStepTailTokens) after a yield boundary runs decode windows on the whole tier
+            // a final short tail after a yield boundary runs decode windows on the whole tier
             // instead of lending the tier and reopening a wide prompt workspace just for a handful of tokens
-            if (!prefill_ && !r.more && r.n_tokens < kStepTailTokens && plan_tokens >= kLendTierTokens) {
+            const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
+            if (!prefill_ && !r.more && r.n_tokens < step_tail && plan_tokens >= kLendTierTokens) {
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
                 if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                     in_prompt_ = false;
@@ -541,9 +543,9 @@ public:
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
-                    // a long context's caches left no room: a short prompt/tail (< kStepTailTokens) runs decode windows
+                    // a long context's caches left no room: a short prompt/tail runs decode windows
                     // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                    if (r.n_tokens < kStepTailTokens) {
+                    if (r.n_tokens < step_tail) {
                         if (short_prompt_) {
                             short_prompt_ = false;
                             if (!r.more) in_prompt_ = false;
