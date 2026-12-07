@@ -16,6 +16,8 @@
 //   - every value of a row is written, and nothing beside the rows' w_rows values.
 // A line a format: its launches, the largest and the mean relative RMS, the worst row and value, a hash of every
 // output.  --list: a line a launch with its hash (two builds that print the same lines compute the same bits).
+// --bench (in place of the checks): per format, one product of 16 experts with 1280 x 2560 weights (a gate/up pair's
+// shape) at 256 rows an expert and at 100, addressed both ways: microseconds a launch, the best of five runs of 20.
 // Exit 77 without a CUDA device.
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -24,10 +26,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -117,21 +121,22 @@ uint64_t fnv(uint64_t h, const void* p, size_t n) {
     return h;
 }
 
-// One format's experts with weights of `W` rows: the blocks, as floats, and on the device both ways.
+// One format's experts with weights of `W` rows of `cols` values: the blocks, as floats (`floats`: for the reference),
+// and on the device both ways.
 struct Weights {
     ggml_type t;
     int W, n;
     size_t mb, slot;
-    std::vector<float> f;   // [n][W][C]
+    std::vector<float> f;   // [n][W][cols]
     Dev flat, apart, ptrs;
-    Weights(ggml_type t, int W, int n, std::mt19937& rng)
-        : t(t), W(W), n(n), mb(mmq::matrix_bytes((int) t, W, C)), slot((mb + 255) / 256 * 256 + 4096),
-          f((size_t) n * W * C), flat((size_t) n * mb), apart((size_t) n * slot), ptrs((size_t) n * sizeof(void*)) {
+    Weights(ggml_type t, int W, int n, std::mt19937& rng, int cols = C, bool floats = true)
+        : t(t), W(W), n(n), mb(mmq::matrix_bytes((int) t, W, cols)), slot((mb + 255) / 256 * 256 + 4096),
+          f(floats ? (size_t) n * W * cols : 0), flat((size_t) n * mb), apart((size_t) n * slot), ptrs((size_t) n * sizeof(void*)) {
         std::vector<uint8_t> h((size_t) n * mb);
-        fill_matrix(h.data(), t, (int64_t) n * W, C, rng);
+        fill_matrix(h.data(), t, (int64_t) n * W, cols, rng);
         const auto* tr = ggml_get_type_traits(t);
-        const size_t row = ggml_row_size(t, C);
-        parallel(n * W, [&](int r) { tr->to_float(h.data() + (size_t) r * row, f.data() + (size_t) r * C, C); });
+        const size_t row = ggml_row_size(t, cols);
+        if (floats) parallel(n * W, [&](int r) { tr->to_float(h.data() + (size_t) r * row, f.data() + (size_t) r * cols, cols); });
         for (float v : f)
             if (!std::isfinite(v)) throw std::runtime_error(std::string("a weight of ") + ggml_type_name(t) + " is not finite");
         ck(cudaMemcpy(flat.p, h.data(), h.size(), cudaMemcpyHostToDevice), "weights");
@@ -290,6 +295,48 @@ bool format(Rig& rig, ggml_type t, bool list) {
     return st.ok;
 }
 
+// --bench: one product of 16 experts at a gate/up pair's shape, timed both ways to address the weights
+void bench(cudaStream_t s) {
+    constexpr int W = 1280, COLS = 2560, N = 16, ROWS = N * 256, RUNS = 5, REPS = 20;
+    std::vector<float> x((size_t) ROWS * COLS);
+    std::mt19937 rng(99);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float& v : x) v = nd(rng);
+    Dev x_dev(x.size() * 4), xq(mmq::q8_bytes(ROWS, COLS)), dst((size_t) ROWS * W * 4), bounds((size_t) (N + 1) * 4), ident((size_t) ROWS * 4);
+    ck(cudaMemcpy(x_dev.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    mmq::iota(ident.as<int32_t>(), ROWS, s);
+    mmq::Context ctx;
+    for (ggml_type t : kFormats) {
+        const Weights w(t, W, N, rng, COLS, false);
+        mmq::load((int) t, W);
+        mmq::quantize(x_dev.as<float>(), nullptr, xq.p, (int) t, COLS, COLS, ROWS, s);
+        std::printf("%s 1280 x 2560, 16 experts:", ggml_type_name(t));
+        for (int per : {256, 100}) {
+            std::vector<int32_t> b((size_t) N + 1);
+            for (int e = 0; e <= N; ++e) b[(size_t) e] = e * per;
+            ck(cudaMemcpyAsync(bounds.p, b.data(), b.size() * 4, cudaMemcpyHostToDevice, s), "bounds");
+            for (int ptr = 0; ptr < 2; ++ptr) {
+                mmq::Product p;
+                p.w = ptr ? nullptr : w.flat.p; p.type = (int) t; p.w_rows = W; p.w_cols = COLS; p.expert_bytes = w.mb;
+                p.n = N; p.xq = xq.p; p.bounds = bounds.as<int32_t>(); p.ids = ident.as<int32_t>();
+                p.total_rows = ROWS; p.max_rows = per; p.dst = dst.as<float>(); p.ld_dst = W;
+                if (ptr) p.w_ptrs = w.ptrs.as<const void*>();
+                double best = 1e30;
+                for (int run = 0; run <= RUNS; ++run) {   // the first run warms up
+                    ck(cudaStreamSynchronize(s), "sync");
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < REPS; ++i) ctx.run(p, s);
+                    ck(cudaStreamSynchronize(s), "launches");
+                    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / REPS;
+                    if (run > 0) best = std::min(best, us);
+                }
+                std::printf("%s %d rows %s %.1f us", ptr || per != 256 ? "," : "", per, ptr ? "by pointers" : "in one buffer", best);
+            }
+        }
+        std::printf("\n");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -298,8 +345,11 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
-    bool list = false;
-    for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--list") == 0) list = true;
+    bool list = false, do_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--list") == 0) list = true;
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+    }
     try {
         int dev = 0, sms = 0;
         ck(cudaGetDevice(&dev), "device");
@@ -307,6 +357,11 @@ int main(int argc, char** argv) {
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         bool ok = true;
+        if (do_bench) {
+            bench(s);
+            cudaStreamDestroy(s);
+            return 0;
+        }
         {
             Rig rig(sms, s);
             for (ggml_type t : kFormats) ok = format(rig, t, list) && ok;
