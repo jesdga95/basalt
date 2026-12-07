@@ -391,8 +391,9 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const auto read_window = [&] {
         // The last batched part is done: hand its loan back before these forced verifier windows. The
         // CPU-backed path can use the cache a batch at a time as the returned slots become resident.
+        // The prompt's routes stay with the read for its usage seed, so this return goes in profile order.
         QfnRead back(*this, nullptr, nullptr, 0);
-        return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
+        return back.finish({}, e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
         QfnRead rd(*this, &view, ids, last);
