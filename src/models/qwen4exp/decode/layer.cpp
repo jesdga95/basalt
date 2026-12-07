@@ -823,7 +823,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // (or, with --kv-ssd on INT8 mode 1, a compact pinned write-ring + KvSsdTier RAM-L2/NVMe backing).
     st.host = basalt::kernels::KvHostPools{};
     if (p.mode == 1 && g_kv_ssd && st.kv_int8) {
-        const int64_t ring_blocks = std::min<int64_t>(pages, 4096);   // 16,384 cells = ~16.5 MiB/layer write-ring
+        const int64_t ring_blocks = std::min<int64_t>(pages, 1024);   // 4,096 cells = ~4.1 MiB/layer write-ring
         const uint64_t rrows = (uint64_t) ring_blocks * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) ring_blocks * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -853,8 +853,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             1024, (int64_t) ((uint64_t) g_kv_ram_mib * 1024ULL * 1024ULL / basalt::kernels::kKvSsdCodeBytes));
         const int64_t ram_slots = std::min<int64_t>(pages, std::max<int64_t>(1024, shared_total_slots / n_qsa));
         auto* tier = new basalt::kernels::KvSsdTier();
+        const int64_t max_miss = std::min<int64_t>(p.slots, 2048);
         std::string ssd_err;
-        if (!tier->init(g_kv_ssd_dir, pages, ram_slots, p.slots, &ssd_err, /*use_shared_ram=*/true, shared_total_slots)) {
+        if (!tier->init(g_kv_ssd_dir, pages, ram_slots, max_miss, &ssd_err, /*use_shared_ram=*/true, shared_total_slots)) {
             basalt::log::error("basalt", "KV SSD tier init failed: %s", ssd_err.c_str());
             delete tier;
             qsa_state_release(st);

@@ -239,9 +239,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (o.kv_ssd) {
         if (o.kv_resident <= 0) o.kv_resident = basalt::core::qsa_kv_resident_min();
-        // Keep prefill chunks <= 16,384 tokens (4,096 blocks = write-ring capacity) so a single chunk never wraps before flush.
-        if (o.prefill_auto_max > 16384) o.prefill_auto_max = 16384;
-        if (o.prefill_chunk > 16384) o.prefill_chunk = 16384;
+        // Keep prefill chunks <= 4,096 tokens (1,024 blocks = write-ring capacity) so a single chunk never wraps
+        // before flush while saving ~750 MiB of pinned RAM across 6 concurrent slots.
+        if (o.prefill_auto_max > 4096) o.prefill_auto_max = 4096;
+        if (o.prefill_chunk > 4096) o.prefill_chunk = 4096;
     }
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     basalt::core::qsa_set_kv_ssd(o.kv_ssd, o.kv_ssd_dir, o.kv_ram_mib);

@@ -150,7 +150,8 @@ __device__ void ssd_resolve_and_ring_body(const KvStreamMap& m, const KvSsdTierD
 
     // Phase B: CLOCK victim selection in VRAM
     const int raw_need = s_nmiss, n = (int) m.n_slots;
-    const int need = raw_need < n ? raw_need : n;
+    const int miss_cap = (int) (tier.max_miss < m.n_slots ? tier.max_miss : m.n_slots);
+    const int need = raw_need < miss_cap ? raw_need : miss_cap;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
