@@ -33,7 +33,10 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            fresh = (kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
+            // the first set is always tried: with --kv-resident the KV floor is 0 and the expert cache fills VRAM down to the
+            // reserve, and a lone slot without a set ran every window as a batch window of one (#1248)
+            fresh = (kv_floor > 0 || sets == 0 ||
+                     (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
                     graph_room(kSoloGraphBytes, e);
         }
         if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
