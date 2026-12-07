@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/platform/direct_file.hpp"
 
 #include <cuda_runtime.h>
 
@@ -23,16 +24,6 @@
 #include <random>
 #include <set>
 #include <vector>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace k = basalt::kernels;
 using Clock = std::chrono::steady_clock;
@@ -99,12 +90,7 @@ int main() {
     const size_t half_bytes_total = (size_t) n_blocks * k::kKvSsdHalfBytes;
     const size_t scale_elems_total = (size_t) n_blocks * 32;
 
-#ifdef _WIN32
-    uint8_t* packed_codes = static_cast<uint8_t*>(VirtualAlloc(nullptr, code_bytes_total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-#else
-    uint8_t* packed_codes = nullptr;
-    if (posix_memalign((void**) &packed_codes, 4096, code_bytes_total) != 0) packed_codes = nullptr;
-#endif
+    uint8_t* packed_codes = static_cast<uint8_t*>(basalt::platform::DirectFile::alloc_aligned(code_bytes_total));
     if (!packed_codes) {
         std::fprintf(stderr, "Failed to allocate packed_codes\n");
         return 1;
@@ -281,11 +267,7 @@ int main() {
     cudaGraphDestroy(graph);
     tier.shutdown();
     cudaStreamDestroy(stream);
-#ifdef _WIN32
-    VirtualFree(packed_codes, 0, MEM_RELEASE);
-#else
-    std::free(packed_codes);
-#endif
+    basalt::platform::DirectFile::free_aligned(packed_codes);
 
     if (mismatches != 0 || vc.overflow || sc.ssd_io_errors != 0) {
         std::fprintf(stderr, "FAIL\n");

@@ -1,6 +1,8 @@
 // src/models/qwen4exp/kernels/kv_ssd_tier.cu - 3-tier (VRAM -> RAM L2 -> NVMe SSD) QSA INT8 KV resolver.
 #include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/platform/direct_file.hpp"
 
 #include <cuda_runtime.h>
 
@@ -10,19 +12,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <immintrin.h>
-#else
-#include <stdlib.h>
-#endif
 
 namespace basalt::kernels {
 namespace {
@@ -37,22 +26,11 @@ void check_cuda(const char* what) {
 
 void* alloc_aligned_4k(size_t bytes) {
     const size_t rounded = (bytes + 4095u) & ~size_t(4095u);
-#ifdef _WIN32
-    return VirtualAlloc(nullptr, rounded, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-#else
-    void* p = nullptr;
-    if (posix_memalign(&p, 4096, rounded) != 0) return nullptr;
-    return p;
-#endif
+    return basalt::platform::DirectFile::alloc_aligned(rounded);
 }
 
 void free_aligned_4k(void* p) {
-    if (!p) return;
-#ifdef _WIN32
-    VirtualFree(p, 0, MEM_RELEASE);
-#else
-    std::free(p);
-#endif
+    basalt::platform::DirectFile::free_aligned(p);
 }
 
 template <typename T>
@@ -503,11 +481,7 @@ private:
             } else {
                 ++idle_spins;
                 if (idle_spins < 4000) {
-#if defined(_MSC_VER)
-                    _mm_pause();
-#elif defined(__x86_64__)
-                    __builtin_ia32_pause();
-#endif
+                    basalt::platform::cpu_relax();
                 } else {
                     std::this_thread::yield();
                 }
@@ -764,9 +738,7 @@ void KvSsdTier::reset() {
     if (!ready_) return;
     // Wait for any in-flight promotion before mutating ram_table
     while (h_ring_->promote_seq < h_ring_->gpu_seq && h_ring_->abort == 0) {
-#if defined(_MSC_VER)
-        _mm_pause();
-#endif
+        basalt::platform::cpu_relax();
     }
     clear_ram_cache();
     h_ring_->committed_blocks = 0;
@@ -796,9 +768,7 @@ bool KvSsdTier::flush_committed(int64_t new_committed_blocks, bool cache_in_ram,
 
     // Wait for any background promotion before modifying ram_table
     while (h_ring_->promote_seq < h_ring_->gpu_seq && h_ring_->abort == 0) {
-#if defined(_MSC_VER)
-        _mm_pause();
-#endif
+        basalt::platform::cpu_relax();
     }
 
     const int64_t rb = dev_.write_ring.ring_blocks;
@@ -962,11 +932,7 @@ bool KvSsdTier::poll_once() {
 
     // Wait for GPU to finish reading staging_codes (ack_seq == cur_seq), then promote into RAM L2
     while (h_ring_->ack_seq < cur_seq && h_ring_->abort == 0) {
-#if defined(_MSC_VER)
-        _mm_pause();
-#elif defined(__x86_64__)
-        __builtin_ia32_pause();
-#endif
+        basalt::platform::cpu_relax();
     }
     if (h_ring_->abort != 0) return true;
 
@@ -1170,11 +1136,7 @@ private:
             } else {
                 ++idle_spins;
                 if (idle_spins < 4000) {
-#if defined(_MSC_VER)
-                    _mm_pause();
-#elif defined(__x86_64__)
-                    __builtin_ia32_pause();
-#endif
+                    basalt::platform::cpu_relax();
                 } else {
                     std::this_thread::yield();
                 }
