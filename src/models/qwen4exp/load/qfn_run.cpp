@@ -237,7 +237,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
-    if (o.kv_ssd && o.kv_resident <= 0) o.kv_resident = basalt::core::qsa_kv_resident_min();
+    if (o.kv_ssd) {
+        if (o.kv_resident <= 0) o.kv_resident = basalt::core::qsa_kv_resident_min();
+        // Keep prefill chunks <= 16,384 tokens (4,096 blocks = write-ring capacity) so a single chunk never wraps before flush.
+        if (o.prefill_auto_max > 16384) o.prefill_auto_max = 16384;
+        if (o.prefill_chunk > 16384) o.prefill_chunk = 16384;
+    }
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     basalt::core::qsa_set_kv_ssd(o.kv_ssd, o.kv_ssd_dir, o.kv_ram_mib);
     const bool no_spec = cli::normalize_speculation_options(o);

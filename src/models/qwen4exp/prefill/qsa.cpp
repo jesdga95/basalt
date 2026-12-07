@@ -292,10 +292,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
-    // Flush completed blocks from the pinned write-ring to NVMe SSD before the next chunk can wrap it.
+    // Flush completed blocks from the pinned write-ring to NVMe SSD before the next chunk can wrap it
+    // (also warm RAM L2 with the flushed blocks so the first decode steps hit RAM instead of cold SSD).
     if (st.ssd_tier != nullptr) {
         if (cudaStreamSynchronize(m.cs) != cudaSuccess ||
-            !core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/false)) {
+            !core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/true)) {
             err = "prefill: KV SSD tier flush failed";
             return false;
         }
