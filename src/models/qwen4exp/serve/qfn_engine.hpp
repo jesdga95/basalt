@@ -397,11 +397,19 @@ private:
     int64_t kv_moves{};
     std::optional<int64_t> repro_kv_budget_;
     std::atomic<uint64_t> repro_prompt_bytes_{0};   // own scratch can be allocated by a prompt worker
+    // a layer split: each stage's card has its own plan (side k is index k - 1), set once by init_repro_stage_budgets
+    // before the first request
+    std::vector<std::optional<int64_t>> stage_repro_kv_budget_;
+    std::unique_ptr<std::atomic<uint64_t>[]> stage_repro_prompt_bytes_;
     mutable std::atomic<bool> repro_kv_pressure_noted_{false};
     void init_repro_kv_budget();
-    int64_t tracked_kv_vram() const;
-    int64_t kv_vram_room(int64_t live_free, int64_t reserve) const;
-    int64_t read_kv_vram_room(int64_t reserve) const;
+    void init_repro_stage_budgets();
+    /// side: 0 is CUDA0, k >= 1 is stages[k - 1] (KvSide::idx)
+    std::optional<int64_t> repro_budget(int side) const;
+    void repro_prompt_note(const basalt::core::ExpertCache* cache, uint64_t bytes);
+    int64_t tracked_kv_vram(int side = 0) const;
+    int64_t kv_vram_room(int side, int64_t live_free, int64_t reserve) const;
+    int64_t read_kv_vram_room(int side, int64_t reserve) const;
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     std::string kv_room_info;       // the elastic KV's ceiling as the start stated it (state_kv_ceiling), for the INFO facts
@@ -622,7 +630,7 @@ private:
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
     uint64_t read_room_wanted(int64_t tokens);   ///< qfn_read.cpp: what a read of `tokens` lacks for buffers of its own
-    int64_t room_above_reserve() const;   ///< free device memory past the reserve and the window graphs' room
+    int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     int64_t slot_kv_bytes(int b);
     std::string kv_line(int b);
     size_t running_bytes(int b);

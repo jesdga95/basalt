@@ -185,7 +185,31 @@ void QfnEngine::state_kv_ceiling() {
     kv_room_info = basalt::core::kv_room_word(basalt::core::LoadProgress::cuda(0), (uint64_t) c.grow_bytes, c.cells);
 }
 
+// A layer split: each stage's card gets its own plan, sampled on that card as CUDA0's is below.
+void QfnEngine::init_repro_stage_budgets() {
+    if (!o.reproducible || kv_floor <= 0 || stages.empty() || !stage_repro_kv_budget_.empty()) return;
+    stage_repro_prompt_bytes_ = std::make_unique<std::atomic<uint64_t>[]>(stages.size());
+    stage_repro_kv_budget_.assign(stages.size(), std::nullopt);
+    for (size_t k = 0; k < stages.size(); ++k) {
+        auto& st = *stages[k];
+        if (!st.cache.segmented()) continue;
+        const basalt::core::OnDevice on(st.dev);
+        size_t free_b = 0, total_b = 0;
+        if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt serve", "reproducible elastic KV: CUDA%d: startup free VRAM query failed (%s), using live room",
+                              st.dev, cudaGetErrorString(status));
+            continue;
+        }
+        const int64_t tracked = tracked_kv_vram((int) k + 1);
+        stage_repro_kv_budget_[k] = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
+        basalt::log::info("basalt serve", "reproducible elastic KV: CUDA%d: %lld MiB free in the startup budget", st.dev,
+                          (long long) ((*stage_repro_kv_budget_[k] - tracked) >> 20));
+    }
+}
+
 void QfnEngine::init_repro_kv_budget() {
+    init_repro_stage_budgets();
     if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
     const basalt::core::OnDevice on_main(0);
     size_t free_b = 0, total_b = 0;
