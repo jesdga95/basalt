@@ -19,7 +19,9 @@
 // only the listed tokens' rows and kCtxRows context rows, read from the target's head through an id map: the context
 // rows hold the tokens the list lacks that the conversations used (each draft's anchor, a prompt's latest ones), the
 // oldest replaced first.  The candidates are the best of those rows, each the value the whole head gives it, so a draft
-// changes only where a token outside the scored rows would have been among them.  One ring set per session (a batch slot
+// changes only where a token outside the scored rows would have been among them.  The selector's codebooks then keep the
+// listed tokens' rows on the device and the whole tables in mapped host memory, read for the other tokens (the same
+// values, so the same picks).  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
 #pragma once
 
@@ -155,7 +157,13 @@ private:
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
-    const uint16_t *pred_ = nullptr, *succ_ = nullptr;
+    const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
+    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
+    const int32_t* col_of_ = nullptr;
+    const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
+    void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
+    bool shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
+                            std::string& err);
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
