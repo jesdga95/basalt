@@ -290,7 +290,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
 /// 3-tier NVMe SSD backing for streamed INT8 QSA layers (`--kv-ssd`, `--kv-ssd-dir`, `--kv-ram-mib`).
-void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib);
+void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib, int64_t ring_blocks = 1024);
 bool qsa_kv_ssd_enabled();
 /// Flush committed complete blocks `[old .. committed_cells / 4)` from the write-ring to SSD (+ optional RAM L2).
 bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram = true, bool force = false);

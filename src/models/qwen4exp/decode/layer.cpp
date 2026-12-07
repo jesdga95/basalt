@@ -449,6 +449,7 @@ int64_t g_kv_resident = 0;
 bool g_kv_ssd = false;
 std::string g_kv_ssd_dir;
 int64_t g_kv_ram_mib = 2048;
+int64_t g_kv_ssd_ring_blocks = 1024;
 uint64_t g_kv_host_bytes = 0;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
@@ -519,10 +520,11 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
-void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib) {
+void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib, int64_t ring_blocks) {
     g_kv_ssd = enabled;
     g_kv_ssd_dir = dir;
     g_kv_ram_mib = ram_mib > 0 ? ram_mib : 2048;
+    g_kv_ssd_ring_blocks = ring_blocks > 0 ? ring_blocks : 1024;
 }
 bool qsa_kv_ssd_enabled() { return g_kv_ssd; }
 bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram, bool force) {
@@ -823,7 +825,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // (or, with --kv-ssd on INT8 mode 1, a compact pinned write-ring + KvSsdTier RAM-L2/NVMe backing).
     st.host = basalt::kernels::KvHostPools{};
     if (p.mode == 1 && g_kv_ssd && st.kv_int8) {
-        const int64_t ring_blocks = std::min<int64_t>(pages, 1024);   // 4,096 cells = ~4.1 MiB/layer write-ring
+        const int64_t ring_blocks = std::min<int64_t>(pages, g_kv_ssd_ring_blocks);
         const uint64_t rrows = (uint64_t) ring_blocks * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) ring_blocks * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
