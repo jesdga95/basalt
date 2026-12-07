@@ -18,11 +18,12 @@ struct Fixture {
     int layers, experts;
     std::vector<float> usage;
     std::vector<int32_t> res, profile, peer;
+    std::vector<uint8_t> protected_experts;
 
     Fixture(int l, int e)
         : layers(l), experts(e), usage((size_t) l * e), res(usage.size(), -1), profile(usage.size()) {}
 
-    SwapRankInput input() const { return {layers, experts, usage, res, profile, peer}; }
+    SwapRankInput input() const { return {layers, experts, usage, res, profile, peer, protected_experts}; }
 };
 
 struct LegacyEntry { float usage; int32_t rank, layer, expert; };
@@ -39,6 +40,7 @@ void legacy_global(const SwapRankInput& input, std::vector<Swap>& swaps, size_t 
     for (int64_t l = 0; l < input.layers; ++l) {
         for (int32_t e = 0; e < (int32_t) input.experts; ++e) {
             const size_t i = (size_t) (l * input.experts + e);
+            if (!input.protected_experts.empty() && input.protected_experts[i]) continue;
             const float u = input.usage[i];
             const bool on_peer = !input.peer.empty() && input.peer[i] >= 0;
             if (input.res[i] >= 0) {
@@ -85,6 +87,7 @@ void legacy_layer(const SwapRankInput& input, float promote_load, std::vector<Sw
         }
         for (int32_t e = 0; e < (int32_t) input.experts; ++e) {
             const size_t i = off + e;
+            if (!input.protected_experts.empty() && input.protected_experts[i]) continue;
             const float u = input.usage[i];
             if (input.res[i] < 0) {
                 if (u >= 2.0f) cand.emplace_back(!input.peer.empty() && input.peer[i] >= 0 ? u - margin : u, e);
@@ -220,6 +223,13 @@ int main() {
     once.usage[1] = 3.0f;
     for (size_t base : {1u, 3u, 96u})
         if (!compare.check(once, "once fill excludes main victims, peer misses and warm residents", base)) return 1;
+    Fixture returning(1, 8);
+    returning.res = {0, 1, 2, 3, -1, -1, -1, -1};
+    returning.usage = {0.0f, 0.125f, 0.25f, 0.375f, 40.0f, 6.0f, 1.49f, 1.375f};
+    returning.protected_experts = {1, 0, 0, 0, 1, 0, 1, 0};
+    for (size_t base : {1u, 3u})
+        if (!compare.check(returning, "returning experts excluded before pairing, saturation and once fill", base))
+            return 1;
     Fixture boundary(1, 8);
     boundary.res = {1, 1, 1, 1, -1, -1, -1, -1};
     boundary.usage = {0.0f, 1.0f, 1.0f, 2.0f, std::nextafter(2.5f, 0.0f), 2.5f, 1.5f, 1e20f};

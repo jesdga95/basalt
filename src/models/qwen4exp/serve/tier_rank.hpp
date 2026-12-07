@@ -18,8 +18,10 @@ struct SwapRankInput {
     int64_t layers, experts;
     std::span<const float> usage;
     std::span<const int32_t> res, profile, peer;
+    std::span<const uint8_t> protected_experts;
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
+    bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
 };
 
 class SwapRanker {
@@ -40,6 +42,7 @@ public:
             const size_t off = (size_t) l * input.experts;
             for (int32_t e = 0; e < input.experts; ++e) {
                 const size_t i = off + e;
+                if (input.reserved(i)) continue;
                 const float u = input.usage[i];
                 if (input.res[i] >= 0) vict_.push_back({u, input.profile[i], l, e});
                 else if (u >= 1.5f)
@@ -98,6 +101,7 @@ public:
             }
             for (int32_t e = 0; e < input.experts; ++e) {
                 const size_t i = off + e;
+                if (input.reserved(i)) continue;
                 const float u = input.usage[i];
                 if (input.res[i] >= 0) layer_vict_.emplace_back(u, e);
                 else if (u >= 2.0f) layer_cand_.emplace_back(input.on_peer(i) ? u - margin : u, e);

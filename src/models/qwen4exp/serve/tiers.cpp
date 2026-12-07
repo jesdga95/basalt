@@ -21,7 +21,8 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // of the rest only the kSeedTop with the most prompt entries are (a peer-held one weighs kSeedPeerWeight, since it
 // costs less to leave where it is than a CPU one).
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer) {
+                            const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
+                            int64_t n_expert, const basalt::core::PeerExperts& peer) {
     constexpr double kSeedTokens = 64.0;
     constexpr float kSeedKeep = 0.3f, kSeedPeerWeight = 0.35f;
     constexpr size_t kSeedTop = 32;
@@ -29,7 +30,8 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
     std::vector<uint8_t> allow(hist.size(), 1);
     std::vector<std::pair<float, size_t>> rank;
     for (size_t i = 0; i < hist.size(); ++i) {
-        if (hist[i] == 0 || host_res[i] >= 0) continue;
+        // The return's slots already have owners. They do not compete for the prompt's seed for CPU experts.
+        if (hist[i] == 0 || host_res[i] >= 0 || (!loan_experts.empty() && loan_experts[i])) continue;
         allow[i] = 0;
         const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
         rank.emplace_back((float) hist[i] * (on_peer ? kSeedPeerWeight : 1.0f), i);
@@ -176,7 +178,8 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
 
 bool QfnEngine::rank_swaps(bool across, size_t base, size_t cap, size_t saturation) {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    const SwapRankInput input{g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers};
+    const SwapRankInput input{g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers,
+                              loan_return_.state.protected_experts};
     if (across) return swap_ranker_.across(input, base, cap, saturation, ranked_swaps_);
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, ranked_swaps_);
 }

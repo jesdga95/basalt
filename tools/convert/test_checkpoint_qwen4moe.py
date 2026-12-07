@@ -661,6 +661,100 @@ class DenseInt8Test(unittest.TestCase):
         self.assertEqual((sz.tolist(), int(np.abs(z).max())), ([0.0], 0))
 
 
+class SpliceDraftLayerTest(unittest.TestCase):
+    """--splice PACK --mtp --checkpoint DIR: a --one-copy pack takes the draft layer of a checkpoint whose mtp.* tensors
+    changed and is then, byte for byte, the pack the whole recipe builds from that checkpoint."""
+
+    def setUp(self):
+        import copy
+        cfg = copy.deepcopy(FIXTURE["base"])
+        cfg["config"].get("text_config", cfg["config"])["shared_expert_intermediate_size"] = 128   # whole int8 blocks
+        FIXTURE["i8"] = cfg
+        self.addCleanup(FIXTURE.pop, "i8")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def checkpoint(self, where: str, seed: int, wide: bool = False) -> Path:
+        """The tiny checkpoint as `where`/ck with a draft layer in a shard of its own; `seed` picks the layer's values."""
+        d = self.tmp / where / "ck"
+        d.mkdir(parents=True)
+        spec, _ = build(d, "i8")
+        (d / "model-00001-of-00001.safetensors").rename(d / "model-00001-of-00002.safetensors")
+        tokenizer_files(d, spec.vocab)
+        h, ff, ne, r, hd = spec.hidden, spec.moe_ff, spec.experts, spec.hc_lowrank, spec.hc_dim
+        shapes = {"mtp.fc_embedding.weight": (2 * h if wide else h, h),                 # Q8_0
+                  "mtp.hyper_connection_mixer.hc_norm.weight": (hd,),                   # F32, +1
+                  "mtp.layers.0.mlp.gate.weight": (ne, h),                              # BF16 as it is
+                  "mtp.layers.0.self_attn.q_proj.weight": (h, h),
+                  "mtp.layers.0.mlp.experts.gate_up_proj": (ne, 2 * ff, h),
+                  "mtp.layers.0.mlp.experts.down_proj": (ne, h, ff)}
+        for n in ("hyper_connection_mixer", "layers.0.attn_hyper_connection", "layers.0.mlp_hyper_connection"):
+            shapes[f"mtp.{n}.input_mix_weight_down.weight"] = (r, hd)                   # hc_fp8 alone after --one-copy
+            shapes[f"mtp.{n}.input_mix_weight_up.weight"] = (hd, r)
+        rng = np.random.default_rng(seed)
+        write_safetensors(d / "model-00002-of-00002.safetensors",
+                          {n: ("BF16", shp, bf16((rng.integers(-64, 64, size=shp) / 64).astype(np.float32)).tobytes())
+                           for n, shp in shapes.items()})
+        return d
+
+    def convert(self, *args, ok: bool = True) -> str:
+        run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), *map(str, args),
+                              "--workers", "2"], capture_output=True, text=True)
+        self.assertEqual(run.returncode == 0, ok, run.stderr + run.stdout)
+        return run.stderr
+
+    def recipe(self, d: Path) -> dict:
+        """The published recipe's packs from `d`, by step."""
+        out = {k: d.parent / f"{k}.basalt" for k in ("base", "i8", "head", "one")}
+        self.convert("--checkpoint", d, "--out", out["base"])
+        self.convert("--checkpoint", d, "--dense-i8", "only", "--splice", out["base"], "--out", out["i8"])
+        self.convert("--checkpoint", d, "--splice", out["i8"], "--head-i8", "--hc-fp8", "--out", out["head"])
+        self.convert("--one-copy", "--splice", out["head"], "--out", out["one"])
+        return out
+
+    def test_the_spliced_pack_is_the_rebuilt_one(self):
+        old, new = self.recipe(self.checkpoint("a", 1)), self.recipe(self.checkpoint("b", 2))
+        a, b = ModelFile(str(old["one"])), ModelFile(str(new["one"]))
+        changed = {n for n in a.names() if a.sections[n] != b.sections[n]}
+        self.assertEqual(changed, {"mtp/dense", "mtp/experts", "hc_fp8", "meta"})
+        self.assertNotIn("input_mix_weight", a.read("mtp/dense.index").decode())       # the matrices are hc_fp8's alone
+        spliced = self.tmp / "spliced.basalt"
+        self.convert("--splice", old["one"], "--mtp", "--checkpoint", self.tmp / "b" / "ck", "--out", spliced)
+        self.assertEqual(spliced.read_bytes(), new["one"].read_bytes())
+        # the other tensors of hc_fp8 are the old pack's bytes
+        draft_at = min(e["codes"] for n, e in json.loads(a.read("meta"))["hc_fp8"]["tensors"].items() if n.startswith("mtp."))
+        self.assertGreater(draft_at, 0)
+        self.assertEqual(ModelFile(str(spliced)).read("hc_fp8")[:draft_at], a.read("hc_fp8")[:draft_at])
+        # the pack's own checkpoint gives the pack back
+        same = self.tmp / "same.basalt"
+        self.convert("--splice", old["one"], "--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", same)
+        self.assertEqual(same.read_bytes(), old["one"].read_bytes())
+        # the shard with the draft layer is all --mtp reads beside config.json
+        part = self.tmp / "part" / "ck"
+        part.mkdir(parents=True)
+        for f in ("config.json", "model-00002-of-00002.safetensors"):
+            shutil.copyfile(self.tmp / "b" / "ck" / f, part / f)
+        alone = self.tmp / "alone.basalt"
+        self.convert("--splice", old["one"], "--mtp", "--checkpoint", part, "--out", alone)
+        self.assertEqual(alone.read_bytes(), new["one"].read_bytes())
+
+    def test_refusals(self):
+        old = self.recipe(self.checkpoint("a", 1))
+        out = self.tmp / "out.basalt"
+        for step in ("base", "i8", "head"):          # the draft layer's matrices or rows are still in other sections
+            err = self.convert("--splice", old[step], "--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", out, ok=False)
+            self.assertIn("--one-copy pack", err, step)
+        err = self.convert("--splice", old["one"], "--mtp", "--checkpoint", self.checkpoint("w", 1, wide=True), "--out", out,
+                           ok=False)
+        self.assertIn("mtp/dense.index would change", err)
+        err = self.convert("--splice", old["one"], "--mtp", "--out", out, ok=False)
+        self.assertIn("--mtp takes --splice, --checkpoint and --out", err)
+        err = self.convert("--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", out, ok=False)
+        self.assertIn("--mtp takes --splice, --checkpoint and --out", err)
+        self.assertFalse(out.exists())
+
+
 class Qwen4TokenizerTest(unittest.TestCase):
     """Qwen4's tokenizer.json sets ignore_merges (tiktoken-encoded) and may sit in tokenizer-compat/: the pack names `qwen4`."""
 
