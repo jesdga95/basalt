@@ -36,6 +36,42 @@ FORM = {
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
 
 
+def quantize_float_attention(model) -> None:
+    """BF16 attn_k / attn_v rounded to Q8_0 into a side GGUF next to the first shard, which joins the model as one more
+    file: the pack's `gguf` section reads them from there like any other quantized tensor."""
+    import atexit
+    import shutil
+    import sys
+    import tempfile
+    import numpy as np
+    names = [n for n, (g, t, p) in model.where.items()
+             if re.fullmatch(r"blk\.\d+\.attn_[kv]\.weight", n) and t.type_name == "BF16" and len(t.shape) == 2
+             and t.shape[0] % 32 == 0]
+    if not names:
+        return
+    tools = str(Path(__file__).resolve().parents[2])
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from gguf_reader import GGUFFile
+    from gguf_writer import GGUFWriter
+    from model_sections import q8_0
+    w = GGUFWriter()
+    for n in names:
+        t = model.where[n][1]
+        f32 = (np.asarray(model.bytes(n)).view(np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+        w.add_raw(n, list(t.shape), "Q8_0", q8_0(f32))
+    side_dir = Path(tempfile.mkdtemp(prefix="basalt-attn-q8_0-"))
+    atexit.register(shutil.rmtree, side_dir, True)
+    side = w.write(side_dir / (model.paths[0].stem + ".attn-q8_0.gguf"))
+    g = GGUFFile(side)
+    model.paths.append(Path(side))
+    model.files.append(g)
+    model.sizes.append(Path(side).stat().st_size)
+    for t in g.tensors:
+        model.where[t.name] = (g, t, Path(side))
+    print(f"note: {len(names)} BF16 attention K/V projections rounded to Q8_0", flush=True)
+
+
 class Qwen4Exp(Arch):
     name = "qwen4exp"
     form_table = FORM
@@ -50,7 +86,10 @@ class Qwen4Exp(Arch):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the
         checkpoint is not pre-quantized: `attn_qkv_gate`, `ssm_beta_alpha`, `hc_attn_down_inject`, `hc_ffn_down_inject`. The pack
         keeps them apart as Flash-Next's GGUFs did: each half is the rows of the merged tensor, a view of the same bytes.
-        A GGUF that carries the model's next-n (MTP) layers as its last blocks has them left out first (drop_nextn)."""
+        A GGUF that carries the model's next-n (MTP) layers as its last blocks has them left out first (drop_nextn).
+
+        Attention K and V projections stored as BF16 (ISTA-DASLab's Qwen4 GGUFs keep them so) become Q8_0: decode reads every
+        attention matmul from its quantized copy, which a float tensor does not have."""
         kv = self.drop_nextn(model, kv)
         S = int(kv.get("qwen4exp.ssm.state_size", 0))
         k_heads, v_heads = int(kv.get("qwen4exp.ssm.group_count", 0)), int(kv.get("qwen4exp.ssm.time_step_rank", 0))
@@ -79,6 +118,7 @@ class Qwen4Exp(Arch):
                 at += n
         model.where.clear()
         model.where.update(where)
+        quantize_float_attention(model)
 
     @staticmethod
     def drop_nextn(model, kv):

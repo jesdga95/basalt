@@ -24,6 +24,10 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
 | KV cache | fp16 (default) or int8 |
 
+A pack converted from a GGUF (`--gguf`) keeps the GGUF's quantized tensors as stored. GGUFs that store attention K and V
+as BF16 (ISTA-DASLab's GSQ GGUFs) get them rounded to Q8_0 (ggml's reference rounding, amax / 127 per 32 values), since
+decode reads every attention projection from a quantized copy. Not measured against BF16.
+
 ## Quality against BF16
 
 ### Expert rounding
