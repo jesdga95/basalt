@@ -1272,7 +1272,7 @@ bool InklingModel::trim_copies() {
     return true;
 }
 
-uint64_t InklingModel::late_room() const { return spare_ ? kLateRoom : 0; }
+uint64_t InklingModel::late_room() const { return spare_ || platform::gpu_memory_pages() ? kLateRoom : 0; }
 
 model::Result InklingModel::settle_start() {
     if (!loaded_ || start_settled_ || wedged()) return {};
