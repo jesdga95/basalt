@@ -28,7 +28,6 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     // cache, as a batch window's does
     if (!ver.has_solo_set(view)) {
         constexpr int kSoloSets = 4;
-        constexpr uint64_t kSoloGraphBytes = 48ull << 20;
         const int sets = ver.solo_set_count();
         bool fresh = sets < kSoloSets;
         if (fresh) {

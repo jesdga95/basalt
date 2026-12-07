@@ -83,6 +83,44 @@ int main() {
         // no unbacked cells: no tail
         CHECK(kv_tail_bytes(0, 700 * mib, 112 * mib, gran) == 0);
     }
+    // Stable placements share a budget even when the driver reports slightly different room.
+    {
+        constexpr int64_t mib = 1 << 20, tracked = 10 * 1024 * mib, reserve = 812 * mib, gran = 2 * mib;
+        const int64_t budget = kv_startup_budget(603 * mib, tracked);
+        CHECK(budget == tracked + 576 * mib);
+        CHECK(kv_startup_budget(603 * mib + 1024, tracked) == budget);
+        CHECK(kv_startup_budget(608 * mib, tracked) == budget + 32 * mib);
+        const auto before = kv_budget_room(budget, tracked, reserve, 603 * mib);
+        CHECK(before.planned == -236 * mib && before.usable == before.planned);
+
+        // A 38 MiB KV grow followed by a 280 MiB cache give-back leaves room for a regrow.
+        const int64_t now = tracked + 38 * mib - 280 * mib;
+        const auto calm = kv_budget_room(budget, now, reserve, reserve + 8 * mib);
+        const auto jitter = kv_budget_room(budget, now, reserve, reserve + 9 * mib + 1024);
+        CHECK(calm.planned == 6 * mib && calm.usable == calm.planned && jitter.usable == calm.usable);
+        const auto cut = [&](int64_t room) { return (38 * mib - room + gran - 1) / gran; };
+        CHECK(cut(calm.usable) == cut(jitter.usable));
+        // A live room a few dozen MiB below the plan (an untracked transient) still gets the plan's cut.
+        const auto shy = kv_budget_room(budget, now, reserve, reserve - 40 * mib);
+        const auto shy2 = kv_budget_room(budget, now, reserve, reserve - 40 * mib + 3000);
+        CHECK(shy.usable == calm.planned && shy2.usable == shy.usable);
+        // Far below the plan the live room wins.
+        const auto pressure = kv_budget_room(budget, now, reserve, reserve - 300 * mib);
+        CHECK(pressure.planned == calm.planned && pressure.usable == -300 * mib);
+        CHECK(cut(pressure.usable) > cut(calm.usable));
+        CHECK(kv_budget_room(budget, now, reserve, 0).usable == -reserve);
+
+        const int64_t threshold = reserve + calm.planned - 256 * mib;
+        const auto at_threshold = kv_budget_room(budget, now, reserve, threshold);
+        const auto past_threshold = kv_budget_room(budget, now, reserve, threshold - 1);
+        CHECK(at_threshold.planned == calm.planned && at_threshold.usable == calm.planned);
+        CHECK(past_threshold.planned == calm.planned && past_threshold.usable == threshold - 1 - reserve);
+
+        const auto unset = kv_budget_room(std::nullopt, now, reserve, reserve + 8 * mib);
+        CHECK(unset.planned == 8 * mib && unset.usable == 8 * mib);
+        const auto unset_short = kv_budget_room(std::nullopt, now, reserve, reserve - 1);
+        CHECK(unset_short.planned == -1 && unset_short.usable == -1);
+    }
     // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context
     {
         const auto linear = [](const std::vector<int64_t>& backed) {
