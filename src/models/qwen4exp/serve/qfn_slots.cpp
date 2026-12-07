@@ -234,6 +234,9 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
 
 bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
+    // the block drafter's rings are never saved or copied with a conversation: below `pos` they may hold another
+    // conversation's rows, or this one's overwritten since, so its drafts attend only from `pos` on
+    if (df_on) dflash2.forget_before(b, pos);
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
@@ -347,8 +350,6 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
                 return false;
     }
     if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return false;
-    // the block drafter's rings are not copied: the source's may have moved past the checkpoint's window
-    if (df_on) dflash2.forget_before(to, positions);
     return cards_idle("copying cells", e);
 }
 
