@@ -361,6 +361,7 @@ public:
             slot_owner_.assign((size_t) want, nullptr);
             slot_block_.assign((size_t) want, -1);
             slot_ref_.assign((size_t) want, 0);
+            slot_dirty_.assign((size_t) want, 0);
             hand_ = 0;
         }
         ++ref_count_;
@@ -377,6 +378,7 @@ public:
                 slot_owner_[(size_t) i] = nullptr;
                 slot_block_[(size_t) i] = -1;
                 slot_ref_[(size_t) i] = 0;
+                slot_dirty_[(size_t) i] = 0;
             }
         }
         if (ref_count_ > 0 && --ref_count_ == 0) {
@@ -385,6 +387,7 @@ public:
             slot_owner_.clear();
             slot_block_.clear();
             slot_ref_.clear();
+            slot_dirty_.clear();
             hand_ = 0;
         }
     }
@@ -396,11 +399,12 @@ public:
                 slot_owner_[(size_t) i] = nullptr;
                 slot_block_[(size_t) i] = -1;
                 slot_ref_[(size_t) i] = 0;
+                slot_dirty_[(size_t) i] = 0;
             }
         }
     }
 
-    int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block) {
+    int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block, bool dirty) {
         std::lock_guard<std::mutex> lk(mu_);
         const int64_t n = n_slots_;
         for (;;) {
@@ -410,15 +414,18 @@ public:
                 slot_owner_[(size_t) idx] = owner;
                 slot_block_[(size_t) idx] = new_block;
                 slot_ref_[(size_t) idx] = 1;
+                slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
                 return (int32_t) idx;
             }
             if (slot_ref_[(size_t) idx] == 0) {
                 KvSsdTier* prev = slot_owner_[(size_t) idx];
                 const int32_t old = slot_block_[(size_t) idx];
-                if (prev != nullptr && old >= 0) prev->on_shared_evict(old);
+                const bool was_dirty = slot_dirty_[(size_t) idx] != 0;
+                if (prev != nullptr && old >= 0) prev->on_shared_evict(old, (int32_t) idx, was_dirty);
                 slot_owner_[(size_t) idx] = owner;
                 slot_block_[(size_t) idx] = new_block;
                 slot_ref_[(size_t) idx] = 1;
+                slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
                 return (int32_t) idx;
             }
             slot_ref_[(size_t) idx] = 0;
@@ -438,6 +445,7 @@ private:
     std::vector<KvSsdTier*> slot_owner_;
     std::vector<int32_t> slot_block_;
     std::vector<uint8_t> slot_ref_;
+    std::vector<uint8_t> slot_dirty_;
     int64_t hand_ = 0;
 };
 
@@ -571,6 +579,7 @@ bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram
     if (!use_shared_ram_) {
         ram_slot_block_.assign((size_t) n_ram_slots, -1);
         ram_slot_ref_.assign((size_t) n_ram_slots, 0);
+        ram_slot_dirty_.assign((size_t) n_ram_slots, 0);
         ram_clock_hand_ = 0;
     }
 
@@ -626,15 +635,20 @@ void KvSsdTier::shutdown() {
     ready_ = false;
 }
 
-void KvSsdTier::on_shared_evict(int32_t old_block) {
+void KvSsdTier::on_shared_evict(int32_t old_block, int32_t rsl, bool dirty) {
+    if (dirty && ready_ && old_block >= 0 && old_block < dev_.n_blocks && h_ram_codes_) {
+        if (!store_.write_blocks((uint64_t) old_block, h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes, 1)) {
+            io_errors_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (h_ram_table_ && old_block >= 0 && old_block < dev_.n_blocks) {
         h_ram_table_[old_block] = -1;
     }
 }
 
-int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block) {
+int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block, bool dirty) {
     if (use_shared_ram_) {
-        return KvSsdSharedRamPool::get().alloc_slot_and_evict(this, new_block);
+        return KvSsdSharedRamPool::get().alloc_slot_and_evict(this, new_block, dirty);
     }
     const int64_t n = dev_.n_ram_slots;
     for (;;) {
@@ -643,13 +657,22 @@ int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block) {
         if (ram_slot_block_[(size_t) idx] < 0) {
             ram_slot_block_[(size_t) idx] = new_block;
             ram_slot_ref_[(size_t) idx] = 1;
+            ram_slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
             return (int32_t) idx;
         }
         if (ram_slot_ref_[(size_t) idx] == 0) {
             const int32_t old = ram_slot_block_[(size_t) idx];
-            if (old >= 0) h_ram_table_[old] = -1;
+            if (old >= 0) {
+                if (ram_slot_dirty_[(size_t) idx] != 0) {
+                    if (!store_.write_blocks((uint64_t) old, h_ram_codes_ + (size_t) idx * kKvSsdCodeBytes, 1)) {
+                        io_errors_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                h_ram_table_[old] = -1;
+            }
             ram_slot_block_[(size_t) idx] = new_block;
             ram_slot_ref_[(size_t) idx] = 1;
+            ram_slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
             return (int32_t) idx;
         }
         ram_slot_ref_[(size_t) idx] = 0;
@@ -759,11 +782,17 @@ void KvSsdTier::attach_write_ring(const KvHostPools& dev_ring, const int8_t* h_k
     h_ring_v_scale_ = h_v_scale;
 }
 
-bool KvSsdTier::flush_committed(int64_t new_committed_blocks, bool cache_in_ram) {
+bool KvSsdTier::flush_committed(int64_t new_committed_blocks, bool cache_in_ram, bool force) {
     if (!ready_ || dev_.write_ring.ring_blocks <= 0 || !h_ring_k_q_) return false;
     const int64_t old_c = (int64_t) h_ring_->committed_blocks;
     const int64_t target = std::min(new_committed_blocks, dev_.n_blocks);
     if (target <= old_c) return true;
+
+    // Optimization A (batched decode flush): keep up to 16 committed blocks (64 tokens = 64 KiB) in the
+    // pinned write-ring so decode never issues tiny 4 KiB writes every 4 tokens (eliminates 4 KiB SSD WAF).
+    constexpr int64_t kDecodeFlushMinBlocks = 16;
+    const int64_t count = target - old_c;
+    if (!force && count < kDecodeFlushMinBlocks) return true;
 
     // Wait for any background promotion before modifying ram_table
     while (h_ring_->promote_seq < h_ring_->gpu_seq && h_ring_->abort == 0) {
@@ -773,46 +802,53 @@ bool KvSsdTier::flush_committed(int64_t new_committed_blocks, bool cache_in_ram)
     }
 
     const int64_t rb = dev_.write_ring.ring_blocks;
-    const int64_t count = target - old_c;
-    // For multi-block flushes (e.g. prefill chunks), batch sequential writes in chunks of up to 1024 blocks (4 MiB).
-    if (count > 1) {
-        const size_t chunk_cap = (size_t) std::min<int64_t>(count, 1024);
-        uint8_t* tmp = static_cast<uint8_t*>(alloc_aligned_4k(chunk_cap * kKvSsdCodeBytes));
-        if (!tmp) return false;
-        int64_t pos = old_c;
-        while (pos < target) {
-            const int64_t n = std::min<int64_t>(target - pos, (int64_t) chunk_cap);
-            for (int64_t i = 0; i < n; ++i) {
-                const int64_t b = pos + i;
-                const int64_t wr = b % rb;
-                std::memcpy(h_ram_k_scale_ + b * 32, h_ring_k_scale_ + wr * 32, kKvSsdScaleBytes);
-                std::memcpy(h_ram_v_scale_ + b * 32, h_ring_v_scale_ + wr * 32, kKvSsdScaleBytes);
-                uint8_t* dst = tmp + (size_t) i * kKvSsdCodeBytes;
-                std::memcpy(dst, h_ring_k_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
-                std::memcpy(dst + kKvSsdHalfBytes, h_ring_v_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
-                if (cache_in_ram) {
-                    int32_t rsl = h_ram_table_[b];
-                    if (rsl < 0) rsl = alloc_ram_slot_and_evict((int32_t) b);
-                    std::memcpy(h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes, dst, kKvSsdCodeBytes);
-                    h_ram_table_[b] = rsl;
-                }
-            }
-            if (!store_.write_blocks((uint64_t) pos, tmp, (uint64_t) n)) {
-                free_aligned_4k(tmp);
-                return false;
-            }
-            pos += n;
+
+    // Optimization B (Lazy Spill-Over): when cache_in_ram=true (decode path), insert blocks directly into
+    // RAM L2 marked dirty=1 — 0 bytes written to SSD unless/until evicted from RAM L2!
+    if (cache_in_ram) {
+        for (int64_t b = old_c; b < target; ++b) {
+            const int64_t wr = b % rb;
+            std::memcpy(h_ram_k_scale_ + b * 32, h_ring_k_scale_ + wr * 32, kKvSsdScaleBytes);
+            std::memcpy(h_ram_v_scale_ + b * 32, h_ring_v_scale_ + wr * 32, kKvSsdScaleBytes);
+            int32_t rsl = h_ram_table_[b];
+            if (rsl < 0) rsl = alloc_ram_slot_and_evict((int32_t) b, /*dirty=*/true);
+            uint8_t* dst = h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes;
+            std::memcpy(dst, h_ring_k_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+            std::memcpy(dst + kKvSsdHalfBytes, h_ring_v_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+            std::atomic_thread_fence(std::memory_order_release);
+            h_ram_table_[b] = rsl;
         }
-        free_aligned_4k(tmp);
         std::atomic_thread_fence(std::memory_order_release);
         h_ring_->committed_blocks = (int32_t) target;
         return true;
     }
 
-    // Single-block decode commit (1x every 4 tokens)
-    const int64_t wr = old_c % rb;
-    return put_block_host(old_c, h_ring_k_q_ + wr * kKvSsdHalfBytes, h_ring_v_q_ + wr * kKvSsdHalfBytes,
-                          h_ring_k_scale_ + wr * 32, h_ring_v_scale_ + wr * 32, cache_in_ram);
+    // Bulk sequential SSD write (prefill chunks: 4 MiB aligned chunks, WAF ~1.15x)
+    const size_t chunk_cap = (size_t) std::min<int64_t>(count, 1024);
+    uint8_t* tmp = static_cast<uint8_t*>(alloc_aligned_4k(chunk_cap * kKvSsdCodeBytes));
+    if (!tmp) return false;
+    int64_t pos = old_c;
+    while (pos < target) {
+        const int64_t n = std::min<int64_t>(target - pos, (int64_t) chunk_cap);
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t b = pos + i;
+            const int64_t wr = b % rb;
+            std::memcpy(h_ram_k_scale_ + b * 32, h_ring_k_scale_ + wr * 32, kKvSsdScaleBytes);
+            std::memcpy(h_ram_v_scale_ + b * 32, h_ring_v_scale_ + wr * 32, kKvSsdScaleBytes);
+            uint8_t* dst = tmp + (size_t) i * kKvSsdCodeBytes;
+            std::memcpy(dst, h_ring_k_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+            std::memcpy(dst + kKvSsdHalfBytes, h_ring_v_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+        }
+        if (!store_.write_blocks((uint64_t) pos, tmp, (uint64_t) n)) {
+            free_aligned_4k(tmp);
+            return false;
+        }
+        pos += n;
+    }
+    free_aligned_4k(tmp);
+    std::atomic_thread_fence(std::memory_order_release);
+    h_ring_->committed_blocks = (int32_t) target;
+    return true;
 }
 
 bool KvSsdTier::stage_to_device(const KvHostPools& stage, int64_t n_blocks, void* stream) const {
@@ -828,23 +864,32 @@ bool KvSsdTier::stage_to_device(const KvHostPools& stage, int64_t n_blocks, void
                             cudaMemcpyHostToDevice, cs) != cudaSuccess) {
             return false;
         }
-        // Stream K+V codes from SSD in sequential 1024-block (4 MiB) chunks -> unpack K/V into stage
+        // Stream K+V codes in 1024-block (4 MiB) chunks: read RAM-L2 hits (incl. lazy dirty blocks) from RAM,
+        // and read evicted blocks from SSD.
         constexpr int64_t kChunk = 1024;
         uint8_t* tmp_packed = static_cast<uint8_t*>(alloc_aligned_4k((size_t) kChunk * kKvSsdCodeBytes));
         std::vector<uint8_t> tmp_k((size_t) kChunk * kKvSsdHalfBytes), tmp_v((size_t) kChunk * kKvSsdHalfBytes);
         if (!tmp_packed) return false;
         for (int64_t b0 = 0; b0 < committed; b0 += kChunk) {
             const int64_t nb = std::min<int64_t>(kChunk, committed - b0);
-            basalt::platform::KvSsdStore::ReadReq req{(uint64_t) b0, tmp_packed, (uint32_t) nb};
-            if (!const_cast<basalt::platform::KvSsdStore&>(store_).read_blocks_batch(&req, 1)) {
-                free_aligned_4k(tmp_packed);
-                return false;
+            // Check if any block in [b0, b0+nb) is on SSD (ram_table == -1)
+            bool any_ssd = false;
+            for (int64_t i = 0; i < nb; ++i) {
+                if (h_ram_table_[b0 + i] < 0) { any_ssd = true; break; }
+            }
+            if (any_ssd) {
+                basalt::platform::KvSsdStore::ReadReq req{(uint64_t) b0, tmp_packed, (uint32_t) nb};
+                if (!const_cast<basalt::platform::KvSsdStore&>(store_).read_blocks_batch(&req, 1)) {
+                    free_aligned_4k(tmp_packed);
+                    return false;
+                }
             }
             for (int64_t i = 0; i < nb; ++i) {
-                std::memcpy(tmp_k.data() + (size_t) i * kKvSsdHalfBytes,
-                            tmp_packed + (size_t) i * kKvSsdCodeBytes, kKvSsdHalfBytes);
-                std::memcpy(tmp_v.data() + (size_t) i * kKvSsdHalfBytes,
-                            tmp_packed + (size_t) i * kKvSsdCodeBytes + kKvSsdHalfBytes, kKvSsdHalfBytes);
+                const int32_t rsl = h_ram_table_[b0 + i];
+                const uint8_t* src = (rsl >= 0) ? (h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes)
+                                                : (tmp_packed + (size_t) i * kKvSsdCodeBytes);
+                std::memcpy(tmp_k.data() + (size_t) i * kKvSsdHalfBytes, src, kKvSsdHalfBytes);
+                std::memcpy(tmp_v.data() + (size_t) i * kKvSsdHalfBytes, src + kKvSsdHalfBytes, kKvSsdHalfBytes);
             }
             if (cudaMemcpyAsync(reinterpret_cast<uint8_t*>(stage.k_q) + (size_t) b0 * kKvSsdHalfBytes,
                                 tmp_k.data(), (size_t) nb * kKvSsdHalfBytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
@@ -983,6 +1028,7 @@ public:
             slot_owner_.assign((size_t) want, nullptr);
             slot_block_.assign((size_t) want, -1);
             slot_ref_.assign((size_t) want, 0);
+            slot_dirty_.assign((size_t) want, 0);
             hand_ = 0;
         }
         ++ref_count_;
@@ -999,6 +1045,7 @@ public:
                 slot_owner_[(size_t) i] = nullptr;
                 slot_block_[(size_t) i] = -1;
                 slot_ref_[(size_t) i] = 0;
+                slot_dirty_[(size_t) i] = 0;
             }
         }
         if (ref_count_ > 0 && --ref_count_ == 0) {
@@ -1007,6 +1054,7 @@ public:
             slot_owner_.clear();
             slot_block_.clear();
             slot_ref_.clear();
+            slot_dirty_.clear();
             hand_ = 0;
         }
     }
@@ -1018,11 +1066,12 @@ public:
                 slot_owner_[(size_t) i] = nullptr;
                 slot_block_[(size_t) i] = -1;
                 slot_ref_[(size_t) i] = 0;
+                slot_dirty_[(size_t) i] = 0;
             }
         }
     }
 
-    int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block) {
+    int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block, bool dirty) {
         std::lock_guard<std::mutex> lk(mu_);
         const int64_t n = n_slots_;
         for (;;) {
@@ -1032,15 +1081,18 @@ public:
                 slot_owner_[(size_t) idx] = owner;
                 slot_block_[(size_t) idx] = new_block;
                 slot_ref_[(size_t) idx] = 1;
+                slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
                 return (int32_t) idx;
             }
             if (slot_ref_[(size_t) idx] == 0) {
                 KvSsdTier* prev = slot_owner_[(size_t) idx];
                 const int32_t old = slot_block_[(size_t) idx];
-                if (prev != nullptr && old >= 0) prev->on_shared_evict(old);
+                const bool was_dirty = slot_dirty_[(size_t) idx] != 0;
+                if (prev != nullptr && old >= 0) prev->on_shared_evict(old, (int32_t) idx, was_dirty);
                 slot_owner_[(size_t) idx] = owner;
                 slot_block_[(size_t) idx] = new_block;
                 slot_ref_[(size_t) idx] = 1;
+                slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
                 return (int32_t) idx;
             }
             slot_ref_[(size_t) idx] = 0;
@@ -1060,6 +1112,7 @@ private:
     std::vector<KvSsdTier*> slot_owner_;
     std::vector<int32_t> slot_block_;
     std::vector<uint8_t> slot_ref_;
+    std::vector<uint8_t> slot_dirty_;
     int64_t hand_ = 0;
 };
 

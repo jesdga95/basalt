@@ -117,8 +117,10 @@ public:
                            const uint16_t* h_k_scale, const uint16_t* h_v_scale);
 
     /// Flush newly committed complete blocks `[committed_blocks .. new_committed_blocks)` from the attached
-    /// write-ring to SSD (and optionally RAM L2), then advance `committed_blocks`.
-    bool flush_committed(int64_t new_committed_blocks, bool cache_in_ram = true);
+    /// write-ring into RAM L2 (lazy spill-over to SSD on eviction when `cache_in_ram=true`) or directly to SSD.
+    /// When `force=false` (decode path), batches writes until at least `kDecodeFlushMinBlocks` (16 blocks = 64 KiB)
+    /// accumulate in the write-ring to eliminate 4 KiB write amplification.
+    bool flush_committed(int64_t new_committed_blocks, bool cache_in_ram = true, bool force = false);
 
     /// Stage `[0 .. n_blocks)` from SSD/RAM L2 + write-ring into a device staging pool (for prefill chunks).
     bool stage_to_device(const KvHostPools& stage, int64_t n_blocks, void* stream) const;
@@ -135,11 +137,11 @@ public:
     /// Called by the shared I/O worker thread to service one pending SSD fetch batch (returns true if work was done).
     bool poll_once();
 
-    /// Called by the shared RAM L2 pool when evicting a block owned by this tier.
-    void on_shared_evict(int32_t old_block);
+    /// Called by the shared RAM L2 pool when evicting a block owned by this tier (persists to SSD if `dirty`).
+    void on_shared_evict(int32_t old_block, int32_t rsl, bool dirty);
 
 private:
-    int32_t alloc_ram_slot_and_evict(int32_t new_block);
+    int32_t alloc_ram_slot_and_evict(int32_t new_block, bool dirty = false);
 
     bool ready_ = false;
     basalt::platform::KvSsdStore store_;
@@ -162,6 +164,7 @@ private:
     bool use_shared_ram_ = false;
     std::vector<int32_t> ram_slot_block_;
     std::vector<uint8_t> ram_slot_ref_;
+    std::vector<uint8_t> ram_slot_dirty_;
     int64_t ram_clock_hand_ = 0;
     uint8_t* h_write_scratch_ = nullptr;  // 4 KiB aligned scratch for single-block put_block_host
     const int8_t* h_ring_k_q_ = nullptr;

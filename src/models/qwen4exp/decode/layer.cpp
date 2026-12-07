@@ -525,9 +525,9 @@ void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib) {
     g_kv_ram_mib = ram_mib > 0 ? ram_mib : 2048;
 }
 bool qsa_kv_ssd_enabled() { return g_kv_ssd; }
-bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram) {
+bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram, bool force) {
     if (st.ssd_tier == nullptr) return true;
-    return st.ssd_tier->flush_committed(committed_cells / 4, cache_in_ram);
+    return st.ssd_tier->flush_committed(committed_cells / 4, cache_in_ram, force);
 }
 bool qsa_ssd_stage_from_tier(const QsaState& st, const basalt::kernels::KvHostPools& stage, int64_t n_blocks, void* stream) {
     if (st.ssd_tier == nullptr) return true;

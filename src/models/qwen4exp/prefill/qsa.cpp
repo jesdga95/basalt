@@ -296,7 +296,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // then warm the shared RAM L2 pool with the exact blocks selected by the last ~512 prompt tokens (MFlashKV §6.3).
     if (st.ssd_tier != nullptr) {
         if (cudaStreamSynchronize(m.cs) != cudaSuccess ||
-            !core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/false)) {
+            !core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/false, /*force=*/true)) {
             err = "prefill: KV SSD tier flush failed";
             return false;
         }

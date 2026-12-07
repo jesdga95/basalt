@@ -293,7 +293,7 @@ void qsa_set_kv_resident(int64_t cells);
 void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib);
 bool qsa_kv_ssd_enabled();
 /// Flush committed complete blocks `[old .. committed_cells / 4)` from the write-ring to SSD (+ optional RAM L2).
-bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram = true);
+bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram = true, bool force = false);
 /// Stage `[0 .. n_blocks)` from SSD/RAM L2 + write-ring into a prefill staging pool.
 bool qsa_ssd_stage_from_tier(const QsaState& st, const basalt::kernels::KvHostPools& stage, int64_t n_blocks, void* stream);
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
