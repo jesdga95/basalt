@@ -28,6 +28,8 @@ public:
     void reset();
     /// Synchronize the history to `tokens[0..n)`: extends incrementally if the current history is a prefix, else resets.
     void sync(const int32_t* tokens, size_t n);
+    /// Sync then append the first pick. Returns true when a prepared index replaces a rebuild.
+    bool sync_and_append(const int32_t* tokens, size_t n, int32_t pick, const SuffixDrafter* prepared);
     /// Add tokens to the history (the prompt, then every accepted token).
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
@@ -53,6 +55,8 @@ private:
     uint64_t key_at(size_t end) const;
     uint64_t long_key_at(size_t end) const;
     void grow();   // both tables twice as wide, the keys in again
+    bool is_prefix_of(const int32_t* tokens, size_t n) const;
+    void sync_prefix(const int32_t* tokens, size_t n, bool extend);
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
