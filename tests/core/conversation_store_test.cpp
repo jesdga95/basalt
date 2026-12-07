@@ -258,6 +258,76 @@ void streamed_parity(const std::string& dir, uint64_t id) {
         CHECK(it != b.end());
         if (it != b.end()) CHECK(it->second == bytes);
     }
+    // read_block returns each block's file exactly as the source drew it: the round trip a streamed restore's
+    // block loop relies on, read back from the very store put_streaming wrote
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(dirB, id, 1ull << 30, err));
+        const auto match = st.best(ids.data(), ids.size(), src.live.imgs, src.cvec);
+        CHECK(match.tokens > 0);
+        const uint64_t slot_bytes = conversation_block_payload_bytes(rates, src.kv, ib);
+        const int64_t nb = tail_from / 4096;
+        CHECK(nb > 0);
+        std::vector<uint8_t> want(slot_bytes), got(slot_bytes);
+        for (int64_t blk = 0; blk < nb; ++blk) {
+            CHECK(source(blk, want.data(), slot_bytes, err));
+            CHECK(st.read_block(match, blk, got.data(), slot_bytes, err));
+            CHECK(want == got);
+        }
+    }
+
+    // load_streaming reads back what put_streaming wrote: the small parts cut at the match, the rates, and each
+    // layer's tail alone.  The prompt is the stored history plus one new token, so the match is the whole
+    // conversation - the aligned continuation a streamed restore is built for, and the only match with a state
+    // at it short of a checkpoint.
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(dirB, id, 1ull << 30, err));
+        std::vector<int32_t> prompt = ids;
+        prompt.push_back(-1);
+        const auto match = st.best(prompt.data(), prompt.size(), src.live.imgs, src.cvec);
+        CHECK(match.tokens == (int64_t) ids.size());
+        SavedConversation out;
+        std::vector<ConversationRate> got_rates;
+        CHECK(st.load_streaming(match, out, got_rates, err));
+        // the rates come back exactly as they were handed to put_streaming
+        CHECK(got_rates.size() == rates.size());
+        for (size_t i = 0; i < rates.size() && i < got_rates.size(); ++i) {
+            CHECK(got_rates[i].row == rates[i].row);
+            for (int b = 0; b < 4; ++b) CHECK(got_rates[i].cell[b] == rates[i].cell[b]);
+        }
+        // the small parts: the whole conversation's ids, the live state, the geometry, the root checkpoint
+        CHECK((int64_t) out.live.ids.size() == match.tokens);
+        CHECK(std::equal(out.live.ids.begin(), out.live.ids.end(), src.live.ids.begin()));
+        CHECK(same_state(out.live, src.live));
+        CHECK(out.geometry == src.geometry && out.layer_lo == src.layer_lo && out.layer_hi == src.layer_hi);
+        CHECK(!out.checkpoints.empty() && out.checkpoints.front().ids.size() == src.checkpoints.front().ids.size() &&
+              same_state(out.checkpoints.front(), src.checkpoints.front()));
+        // the K/V: each layer's tail alone - the bytes of src's buffers past the whole blocks, at the rates'
+        // units, under the full-extent metadata.  (streamed was moved into put_streaming; src is the reference.)
+        CHECK(out.kv.size() == src.kv.size());
+        for (size_t i = 0; i < out.kv.size() && i < src.kv.size(); ++i) {
+            const ConversationKv& got = out.kv[i];
+            const ConversationKv& want = src.kv[i];
+            CHECK(got.format == want.format && got.cells == want.cells && got.heads == want.heads &&
+                  got.head_dim == want.head_dim && got.page_size == want.page_size &&
+                  got.pooled_rows == want.pooled_rows && got.idx_dim == want.idx_dim);
+            const ConversationBuffer* gb[5] = {&got.k, &got.v, &got.k_scale, &got.v_scale, &got.pooled};
+            const ConversationBuffer* wb[5] = {&want.k, &want.v, &want.k_scale, &want.v_scale, &want.pooled};
+            for (int j = 0; j < 5; ++j) {
+                const uint64_t unit = j < 4 ? rates[i].cell[j] : rates[i].row;
+                const uint64_t base = j < 4 ? unit * (uint64_t) tail_from : unit * (uint64_t) (tail_from / ib);
+                const uint64_t n = wb[j]->size() > base ? wb[j]->size() - base : 0;
+                std::vector<uint8_t> a(n), b(n);
+                CHECK(gb[j]->size() == n &&
+                      (n == 0 || (gb[j]->read(a.data(), 0, n) && wb[j]->read(b.data(), base, n) && a == b)));
+            }
+        }
+    }
     remove_dir(dirA);
     remove_dir(dirB);
 }

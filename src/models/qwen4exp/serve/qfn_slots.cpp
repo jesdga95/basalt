@@ -403,6 +403,65 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
     return true;
 }
 
+bool QfnEngine::slot_restore_cells_streaming(int b, const std::vector<basalt::core::ConversationKv>& kv,
+                                             const std::vector<basalt::core::ConversationRate>& rates,
+                                             int64_t positions, int64_t block_cells,
+                                             std::function<bool(int64_t, uint8_t*, std::string&)>& blocks, std::string& e) {
+    solo_leave(e);
+    if (kv.size() != rates.size()) { e = "a rate per K/V layer is required"; return false; }
+    basalt::core::SessionState& u = slot_state(b);
+    if ((int64_t) kv.size() != u.qsa_alloc + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
+    if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
+        e = r.message;
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    const int64_t tail_from = positions / block_cells * block_cells;
+    std::vector<basalt::core::ConversationKvLayer> layers;
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        if (!basalt::core::conversation_kv_restore_tail(kv[(size_t) j], u.qsa_states[u.qsa_ord0 + j], g, tail_from,
+                                                        positions, true, e))
+            return false;
+        layers.push_back({&u.qsa_states[u.qsa_ord0 + j], true});
+    }
+    if (draft_cells()) {   // the draft layer's tail comes in through the main sequence
+        if (!mtp.use_main(e) ||
+            !basalt::core::conversation_kv_restore_tail(kv.back(), mtp.kv_state(), g, tail_from, positions, false, e))
+            return false;
+        layers.push_back({&mtp.kv_state(), false});
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    // serve draws each whole block through this: every layer's cells slot-to-device, laid out exactly as the rates say
+    const auto geo = g;
+    blocks = [geo, rates, layers, ib, positions, block_cells](int64_t block, uint8_t* src, std::string& error) {
+        return basalt::core::conversation_kv_block_restore(src, layers.data(), layers.size(), geo, rates, ib,
+                                                           block * block_cells, block_cells, positions, error);
+    };
+    return true;
+}
+
+bool QfnEngine::slot_settle_cells(int b, int64_t positions, std::string& e) {
+    solo_leave(e);
+    basalt::core::SessionState& u = slot_state(b);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("settling cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    for (int64_t j = 0; j < u.qsa_alloc; ++j)
+        if (!basalt::core::conversation_kv_settle(u.qsa_states[u.qsa_ord0 + j], g, positions, e)) return false;
+    if (draft_cells()) {   // the draft layer's resident refill rides the main sequence
+        if (!mtp.use_main(e) || !basalt::core::conversation_kv_settle(mtp.kv_state(), g, positions, e)) return false;
+    }
+    return true;
+}
+
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     { std::string e; solo_leave(e); }
     basalt::core::SessionState& u = slot_state(b);

@@ -257,36 +257,76 @@ Flow Request::restore() {
     if (from_disk) {
         const uint64_t need = runtime_.disk.load_bytes(on_disk);
         const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
-        const auto t0 = Clock::now();
-        basalt::core::SavedConversation image;
-        std::string de;
-        // Short of RAM for the image: give the mapped experts view back and read the RAM again before the request is
-        // sent back to a re-read. Windows keeps a mapped view's read pages in the process and does not count them as
-        // available, although the OS can reclaim them, and the RAM guard gives that view back only within 1 GiB of its
-        // floor, far below what a long conversation's image needs.
         basalt::core::Admission why;
-        bool admitted = runtime_.capture_admit(need, floor, &why);
-        if (!admitted) {
-            basalt::platform::ram_guard_reclaim_now();
-            basalt::platform::release_free_heap();
-            admitted = runtime_.capture_admit(need, floor, &why);
-            if (admitted)
-                basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
-                                  "experts view given back, and it fits", (long long) on_disk.tokens);
+        bool whole_admitted = runtime_.capture_admit(need, floor, &why);
+        // The whole-image read materialises the image in host RAM and RAM-gates on its full size.  An aligned
+        // continuation of a conversation that read cannot admit streams instead: SSD -> window slot -> device block
+        // by block, so the image never lands in host RAM (#1559).  A partial match - the prompt leaves the stored
+        // conversation before its end - keeps the whole-image read, which cuts the K/V at the match.
+        bool streamed = false;
+        if (on_disk.stored == on_disk.tokens && !whole_admitted && runtime_.o.conversation_cache_window_slots > 0 &&
+            runtime_.slot_session(0).streams_cells_restore()) {
+            basalt::core::SavedConversation image;
+            std::vector<basalt::core::ConversationRate> rates;
+            std::string de;
+            const auto t0 = Clock::now();
+            if (!runtime_.disk.load_streaming(on_disk, image, rates, de)) {
+                basalt::log::warn("basalt serve", "conversation cache: streaming read of %lld tokens failed (%s); "
+                                  "reading it whole", (long long) on_disk.tokens, de.c_str());
+            } else if (!runtime_.ensure_window_pool(rates, image.kv)) {
+                basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not streamed: no transfer "
+                                  "window; reading it whole", (long long) on_disk.tokens);
+            } else {
+                const uint64_t footprint = image.bytes() + runtime_.window_pool->slot_bytes();
+                if (!runtime_.admit_parking(footprint, floor, "stream restore", (size_t) on_disk.tokens, footprint)) {
+                    basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not streamed: the "
+                                      "windowed footprint does not fit above the floor; reading it whole",
+                                      (long long) on_disk.tokens);
+                } else {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    basalt::log::info("basalt serve", "conversation cache: streaming %lld tokens from disk (small parts "
+                                  "and tail read in %.1f ms, %.2f GB; %llu MiB windowed)", (long long) on_disk.tokens,
+                                  ms, (double) image.bytes() / 1e9, (unsigned long long) (footprint >> 20));
+                    stream_restore = true;
+                    stream_rates = std::move(rates);
+                    incoming.emplace(std::move(image));
+                    in_tokens = on_disk.tokens;
+                    in_live = true;
+                    streamed = true;
+                }
+            }
         }
-        if (!admitted) {
-            basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
-                              (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de)) {
-            basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
-                              "dropped", de.c_str());
-        } else {
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
-                              "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
-            incoming.emplace(std::move(image));
-            in_tokens = on_disk.tokens;
-            in_live = true;
+        if (!streamed) {
+            const auto t0 = Clock::now();
+            basalt::core::SavedConversation image;
+            std::string de;
+            if (!whole_admitted) {
+                // Still short of RAM for the whole image, and it cannot stream: give the mapped experts view back and
+                // read the RAM again before the request is sent back to a re-read. Windows keeps a mapped view's read
+                // pages in the process and does not count them as available, although the OS can reclaim them, and the
+                // RAM guard gives that view back only within 1 GiB of its floor, far below what a long conversation's
+                // image needs. A streamed read needs neither: it stages one block slot, not the image.
+                basalt::platform::ram_guard_reclaim_now();
+                basalt::platform::release_free_heap();
+                whole_admitted = runtime_.capture_admit(need, floor, &why);
+                if (whole_admitted)
+                    basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
+                                      "experts view given back, and it fits", (long long) on_disk.tokens);
+            }
+            if (!whole_admitted) {
+                basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
+                                  (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
+            } else if (!runtime_.disk.load(on_disk, image, de)) {
+                basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
+                                  "dropped", de.c_str());
+            } else {
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
+                                  "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
+                incoming.emplace(std::move(image));
+                in_tokens = on_disk.tokens;
+                in_live = true;
+            }
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);

@@ -1395,8 +1395,38 @@ private:
         bool sized = incoming->live.state_a.size() == rt_.running_bytes_at(positions);
         for (const ConvCheckpoint& c : incoming->checkpoints)
             sized = sized && c.state_a.size() == rt_.running_bytes_at((int64_t) c.ids.size());
-        basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
-                                        : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
+        basalt::model::Result r{basalt::model::Status::Error, "its running state has another size"};
+        if (sized) {
+            if (stream_restore) {
+                // The K/V arrives block by block through the window pool: the tail with the seam, each whole block
+                // SSD -> slot -> device, then the resident refill once every write has landed (#1559).
+                std::function<bool(int64_t, uint8_t*, std::string&)> blocks;
+                r = rt_.session().restore_cells_streaming(incoming->kv, stream_rates, positions,
+                                                          basalt::core::kConversationBlockCells, blocks);
+                if (r.ok()) {
+                    const int64_t n_blocks = positions / basalt::core::kConversationBlockCells;
+                    for (int64_t b = 0; b < n_blocks && r.ok(); ++b) {
+                        basalt::core::TransferWindowPool::Slot slot;
+                        if (!rt_.window_pool->acquire(slot)) {
+                            r = basalt::model::Result{basalt::model::Status::Error, "the transfer window pool gave no slot"};
+                            break;
+                        }
+                        std::string be;
+                        const bool ok = rt_.disk.read_block(on_disk, b, slot.data, rt_.window_pool->slot_bytes(), be) &&
+                                        blocks(b, slot.data, be);
+                        rt_.window_pool->release(slot);
+                        if (!ok) {
+                            r = basalt::model::Result{basalt::model::Status::Error,
+                                                      be.empty() ? "streaming a K/V block failed" : be};
+                            break;
+                        }
+                    }
+                }
+                if (r.ok()) r = rt_.session().settle_cells(positions);
+            } else {
+                r = rt_.session().restore_cells(incoming->kv, positions);
+            }
+        }
         if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
         if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
         if (!r.ok()) {
@@ -2114,6 +2144,21 @@ void SessionRuntime::enc_command(const std::string& cmd) {
 }
 
 }  // namespace
+
+bool Runtime::ensure_window_pool(const std::vector<basalt::core::ConversationRate>& rates,
+                                 const std::vector<basalt::core::ConversationKv>& kv) {
+    if (window_pool) return window_pool->enabled();
+    if (o.conversation_cache_window_slots <= 0) return false;
+    const uint64_t slot = basalt::core::conversation_block_payload_bytes(rates, kv, disk.row_cells());
+    if (slot == 0) return false;
+    window_pool = std::make_unique<basalt::core::TransferWindowPool>((size_t) slot,
+                                                                    (size_t) o.conversation_cache_window_slots,
+                                                                    &basalt::core::kCheckpointPin);
+    basalt::log::info("basalt serve", "conversation cache: %zu page-locked transfer windows of %zu MiB for streamed "
+                      "restores (%zu MiB locked)", window_pool->count(), (size_t) (window_pool->slot_bytes() >> 20),
+                      (size_t) (window_pool->locked_bytes() >> 20));
+    return window_pool->enabled();
+}
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {

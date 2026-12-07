@@ -417,6 +417,21 @@ Result QfnSession::copy_cells_from(basalt::model::ModelSession& from, int64_t po
     return {};
 }
 
+Result QfnSession::restore_cells_streaming(const std::vector<basalt::core::ConversationKv>& kv,
+                                           const std::vector<basalt::core::ConversationRate>& rates, int64_t positions,
+                                           int64_t block_cells,
+                                           std::function<bool(int64_t, uint8_t*, std::string&)>& blocks) {
+    std::string err;
+    if (!e_.slot_restore_cells_streaming(b_, kv, rates, positions, block_cells, blocks, err)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::settle_cells(int64_t positions) {
+    std::string err;
+    if (!e_.slot_settle_cells(b_, positions, err)) return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
     e_.slot_set_history(b_, tokens, n);
     return {};

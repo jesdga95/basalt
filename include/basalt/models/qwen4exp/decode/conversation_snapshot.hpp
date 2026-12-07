@@ -25,10 +25,20 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& state, const Mo
 // the image's buffers; the blocks themselves stream device-to-slot-to-disk.  The metadata describes the whole extent.
 bool conversation_kv_save_tail(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                int64_t tail_from, int64_t upto, bool include_index, std::string& error);
+// The restore side's mirror: writes the cells [tail_from, upto) - the small remainder that rode in the conversation
+// file - back into the device from the image's buffers; the caller streams the blocks themselves slot-to-device.
+// Write-only, like the block seam: the resident refill a restored conversation needs is the caller's, once every
+// write - tail and blocks - has landed.
+bool conversation_kv_restore_tail(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                                  int64_t tail_from, int64_t upto, bool include_index, std::string& error);
 // One K/V layer's bytes per cell and per pooled row - the rates a streamed park's block seam and the store's
 // put_streaming are given.  Pure geometry: the layout's byte counts over its cells and rows.
 bool conversation_kv_rates(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
                            ConversationRate& rates, std::string& error);
+// The resident refill a streamed restore needs once every write - its tail and every block - has landed: the
+// authoritative pools back the resident copies before any attention reads.  The streaming seams are write-only, so
+// the caller runs this after the last block.  `upto` is the restored conversation's length.
+bool conversation_kv_settle(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
 
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);

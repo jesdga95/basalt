@@ -69,6 +69,12 @@ public:
     bool copies_cells() const override;
     bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;
     basalt::model::Result copy_cells_from(basalt::model::ModelSession& from, int64_t positions) override;
+    basalt::model::Result restore_cells_streaming(const std::vector<basalt::core::ConversationKv>& kv,
+                                                  const std::vector<basalt::core::ConversationRate>& rates,
+                                                  int64_t positions, int64_t block_cells,
+                                                  std::function<bool(int64_t, uint8_t*, std::string&)>& blocks) override;
+    bool streams_cells_restore() const override { return true; }
+    basalt::model::Result settle_cells(int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 

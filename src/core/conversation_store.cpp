@@ -702,7 +702,7 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
         };
         auto consider = [&](int64_t len) {
             if (usable(len) && (len > best.tokens || (len == best.tokens && e.used > best_used))) {
-                best = {i, len, e.id};
+                best = {i, len, e.id, (int64_t) e.ids.size()};
                 best_used = e.used;
             }
         };
@@ -1145,6 +1145,338 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
     if (!read_parts(sources, parts, read, error, bad, read_bufs_)) return fail(error, bad);
+    auto source_of = [&](int j) {
+        return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
+                                                      : ConversationCheckpoint::kTurnEnd;
+    };
+    root.source = source_of(cut.root);
+    at.source = source_of(cut.live);
+    if (cut.root >= 0) img.checkpoints.push_back(std::move(root));
+    if (cut.live >= 0) {
+        at.ids = img.live.ids;
+        at.imgs = img.live.imgs;
+        at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
+        at.state_e = img.live.state_e;
+        img.checkpoints.push_back(std::move(at));
+    }
+    out = std::move(img);
+    for (auto& f : opened) {
+        f.rf->close();
+        basalt::platform::touch_file(dir_ + "/" + f.name);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    ++stats_.restored;
+    stats_.read_bytes += read;
+    return true;
+}
+
+bool ConversationStore::read_block(const Match& m, int64_t block, uint8_t* buf, uint64_t buf_bytes, std::string& error) {
+    std::vector<uint64_t> blocks;
+    std::vector<int32_t> all_ids;
+    std::vector<ConversationImageKey> all_imgs;
+    bool cvec = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        Entry* ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
+        if (ep == nullptr) { error = "conversation store: no such entry"; return false; }
+        Entry& e = *ep;
+        e.used = ++clock_;
+        blocks = e.blocks;
+        all_ids = e.ids;
+        all_imgs = e.imgs;
+        cvec = e.cvec != 0;
+    }
+    if (block < 0 || (uint64_t) block >= blocks.size()) { error = "conversation store: no such block"; return false; }
+    const uint64_t key = blocks[(size_t) block];
+    const std::string fname = part_name(identity_, 'b', key);
+    const std::string path = dir_ + "/" + fname;
+    ReadFd rf(path);
+    uint64_t file_bytes = 0;
+    Header h{};
+    std::vector<Section> tab;
+    std::vector<uint64_t> hashes;
+    if (rf.fd < 0 || !basalt::platform::file_size(path, file_bytes)) {
+        error = "conversation store: cannot open " + fname;
+        return false;
+    }
+    if (!read_index(rf.fd, file_bytes, h, tab, hashes, error)) return false;
+    if (h.identity != identity_ || h.file_kind != kBlockFile || h.key != key) {
+        error = "conversation store: a block file does not check out";
+        return false;
+    }
+    // the block checks out against the token prefix it belongs to as well as its bytes, as in a whole load
+    const uint64_t prefix = key_of(all_ids.data(), (size_t) ((block + 1) * kBlockCells), all_imgs, cvec);
+    if (h.prefix_key != prefix || h.position != block || content_key(tab, hashes, prefix) != key) {
+        error = "conversation store: a block's bytes or its tokens do not match its key";
+        return false;
+    }
+    // the slot: the sections back-to-back in the table's order - the writer's add_slot order, which is the layout
+    // the model's block seam reads - each section's bytes into the slot at a running offset
+    std::vector<Part> parts;
+    uint64_t off = 0;
+    for (const Section& s : tab) {
+        if (s.kind < kK || s.kind > kPooled) { error = "conversation store: a block section is out of range"; return false; }
+        if (s.bytes > buf_bytes - off) { error = "conversation store: the block is larger than the slot"; return false; }
+        const uint64_t at = off;
+        parts.push_back({0, &s, s.bytes, [buf, at](uint64_t o, const uint8_t* p, uint64_t n) {
+            std::memcpy(buf + at + o, p, n);
+        }});
+        off += s.bytes;
+    }
+    uint64_t read = 0;
+    size_t bad = SIZE_MAX;
+    std::vector<std::unique_ptr<Aligned>> bufs;
+    if (!read_parts({Source{rf.fd, &hashes}}, parts, read, error, bad, bufs)) {
+        error = "conversation store: reading a block failed: " + error;
+        return false;
+    }
+    basalt::platform::touch_file(path);
+    return true;
+}
+
+// The streaming restore's read: the small parts, the rates and the K/V tail of `m`'s conversation, cut at
+// m.tokens exactly as `load` cuts them - but the blocks stay out.  The serve loop draws each block through
+// `read_block` into a window-pool slot beside this call, so the whole image never lands in host RAM.  `out.kv`
+// carries each layer's tail alone: the metadata describes the whole extent (as the park's save_tail wrote it),
+// while the buffers hold the cells [tail_from, extent) and nothing else - the sizes conversation_kv_restore_tail
+// validates.  `rates` comes back so the caller can size the block slot (conversation_block_payload_bytes).
+bool ConversationStore::load_streaming(const Match& m, SavedConversation& out,
+                                       std::vector<ConversationRate>& rates, std::string& error) {
+    std::string name;
+    Header head{};
+    std::vector<int32_t> all_ids, ids;
+    std::vector<ConversationImageKey> all_imgs, imgs;
+    std::vector<int64_t> checks;
+    std::vector<uint64_t> check_keys, blocks;
+    std::vector<uint8_t> kinds;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        Entry* ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
+        if (ep == nullptr) { error = "conversation store: no such entry"; return false; }
+        Entry& e = *ep;
+        e.used = ++clock_;
+        if (e.job) { error = "conversation store: the conversation is queued, not on disk"; return false; }
+        name = e.name;
+        head = e.head;
+        all_ids = e.ids;
+        all_imgs = e.imgs;
+        checks = e.checks;
+        check_keys = e.check_keys;
+        kinds = e.sources;
+        blocks = e.blocks;
+    }
+    ids.assign(all_ids.begin(), all_ids.begin() + std::min<size_t>(all_ids.size(), (size_t) m.tokens));
+    imgs = imgs_below(all_imgs, m.tokens);
+    const int64_t P = m.tokens;
+    if ((size_t) P != ids.size()) { error = "conversation store: the match is longer than the image"; return false; }
+    SavedConversation img;
+    img.live.ids = ids;
+    img.live.imgs = imgs;
+    // the files of the read: the conversation's, then the checkpoint states it needs.  No block files - the caller
+    // streams those through read_block - so the whole image never lands here.
+    struct Opened {
+        std::string name;
+        std::unique_ptr<ReadFd> rf;
+        Header h{};
+        std::vector<Section> tab;
+        std::vector<uint64_t> hashes;
+    };
+    std::vector<Opened> opened;
+    auto fail = [&](const std::string& why, size_t bad) {
+        for (auto& f : opened) f.rf->close();
+        error = "conversation store: " + name + ": " + why;
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string bad_part;
+        if (bad != SIZE_MAX && bad > 0 && bad < opened.size()) {
+            bad_part = opened[bad].name;
+            basalt::platform::remove_file(dir_ + "/" + bad_part);
+            parts_.erase(bad_part);
+            error += " (" + bad_part + ")";
+        }
+        bool dropped_self = false;
+        for (size_t i = 0; i < entries_.size();) {
+            const Entry& e = *entries_[i];
+            const bool is_self = e.name == name && !e.job;
+            const bool uses_bad = !bad_part.empty() && !e.job &&
+                                  std::find(e.refs.begin(), e.refs.end(), bad_part) != e.refs.end();
+            if (is_self || uses_bad) {
+                if (is_self) dropped_self = true;
+                drop_locked(i);
+                ++stats_.dropped;
+                continue;
+            }
+            ++i;
+        }
+        if (!dropped_self) ++stats_.dropped;
+        gc_locked(0);
+        return false;
+    };
+    auto open_file = [&](const std::string& fname, uint32_t kind, uint64_t key) -> bool {
+        Opened f;
+        f.name = fname;
+        const std::string path = dir_ + "/" + fname;
+        f.rf = std::make_unique<ReadFd>(path);
+        uint64_t file_bytes = 0;
+        std::string why;
+        const bool ok = f.rf->fd >= 0 && basalt::platform::file_size(path, file_bytes) &&
+                        read_index(f.rf->fd, file_bytes, f.h, f.tab, f.hashes, why) && f.h.identity == identity_ &&
+                        f.h.file_kind == kind && f.h.key == key;
+        opened.push_back(std::move(f));
+        if (!ok) error = why.empty() ? "a file of the read does not check out" : why;
+        return ok;
+    };
+    if (!open_file(name, kConversationFile, head.key)) return fail(error, SIZE_MAX);
+    const Header h = opened[0].h;
+    if (std::memcmp(&h, &head, sizeof h) != 0) return fail("changed on disk", SIZE_MAX);
+    const Cut cut = plan_cut(checks, P);
+    if (P != h.n_ids && cut.live < 0) return fail("no state at the match", SIZE_MAX);
+    std::copy(std::begin(h.geometry), std::end(h.geometry), img.geometry.begin());
+    img.layer_lo = h.layer_lo;
+    img.layer_hi = h.layer_hi;
+    img.cvec = h.cvec != 0;
+    const bool cvec = h.cvec != 0;
+    auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
+        if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
+        const Opened& f = opened.back();
+        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec);
+        if (f.h.prefix_key != prefix || f.h.position != position || content_key(f.tab, f.hashes, prefix) != key) {
+            error = "its bytes or its tokens do not match its key";
+            return false;
+        }
+        return true;
+    };
+    // the root, and the state at the match: the live one, and a checkpoint of the chain too
+    ConversationCheckpoint root, at;
+    if (cut.root >= 0) {
+        root.ids.assign(ids.begin(), ids.begin() + checks[(size_t) cut.root]);
+        root.imgs = imgs_below(imgs, checks[(size_t) cut.root]);
+    }
+    std::vector<Part> parts;
+    auto state_field = [](ConversationCheckpoint& c, uint32_t kind) -> CheckpointBytes& {
+        switch (kind) {
+            case kGdn: return c.state_a;
+            case kPle: return c.state_b;
+            case kTails: return c.state_c;
+            case kDead: return c.state_d;
+            default: return c.state_e;
+        }
+    };
+    auto read_state = [&](size_t file, uint32_t index, ConversationCheckpoint& c) -> bool {
+        uint8_t seen = 0;
+        for (const Section& s : opened[file].tab) {
+            if (s.kind < kGdn || s.kind > kBlockPos || s.index != index) continue;
+            const uint8_t bit = (uint8_t) (1u << (s.kind - kGdn));
+            if (seen & bit) return false;
+            seen |= bit;
+            CheckpointBytes& d = state_field(c, s.kind);
+            d.resize(s.bytes);
+            parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) { std::memcpy(d.data() + o, p, n); }});
+        }
+        return true;
+    };
+    if (cut.live < 0) {
+        bool live = false;
+        for (const Section& s : opened[0].tab) live = live || (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive);
+        if (!live) return fail("no state at the match", SIZE_MAX);
+        if (!read_state(0, kLive, img.live)) return fail("duplicate state section", SIZE_MAX);
+    }
+    else {
+        if (!open_part('s', check_keys[(size_t) cut.live], checks[(size_t) cut.live], checks[(size_t) cut.live]))
+            return fail(error, opened.size() - 1);
+        if (!read_state(opened.size() - 1, 0, img.live)) return fail("duplicate state section", opened.size() - 1);
+    }
+    if (cut.root >= 0) {
+        if (!open_part('s', check_keys[(size_t) cut.root], checks[(size_t) cut.root], checks[(size_t) cut.root]))
+            return fail(error, opened.size() - 1);
+        if (!read_state(opened.size() - 1, 0, root)) return fail("duplicate state section", opened.size() - 1);
+    }
+    // the K/V: each layer's shapes and rates, then its tail.  The blocks below the tail are the caller's to stream.
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t B = h.block_cells;
+    if (h.n_blocks > 0) {
+        if (B <= 0) return fail("blocks of no size", SIZE_MAX);
+        if (B % ib != 0 || (int64_t) blocks.size() != h.n_blocks) return fail("inconsistent blocks", SIZE_MAX);
+        if (h.n_blocks > std::numeric_limits<int64_t>::max() / B) return fail("inconsistent blocks", SIZE_MAX);
+    }
+    const int64_t tail_from = h.n_blocks > 0 ? h.n_blocks * B : 0;
+    if (tail_from > h.n_ids || (size_t) h.n_ids != all_ids.size()) return fail("inconsistent blocks", SIZE_MAX);
+    img.kv.resize((size_t) h.n_kv);
+    std::vector<int64_t> kv_cells((size_t) h.n_kv, -1);
+    rates.assign((size_t) h.n_kv, ConversationRate{});
+    std::vector<uint8_t> rated((size_t) h.n_kv, 0);
+    for (const Section& s : opened[0].tab) {
+        if (s.kind == kKvHead) {
+            if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
+            ConversationKv& k = img.kv[s.index];
+            k.format = (int) s.meta[0];
+            k.heads = s.meta[2]; k.head_dim = s.meta[3]; k.page_size = s.meta[4]; k.idx_dim = s.meta[6];
+            kv_cells[s.index] = s.meta[1];
+            if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0)
+                return fail("bad K/V extents", SIZE_MAX);
+            k.cells = s.meta[1];        // the whole extent the metadata describes, as save_tail wrote it
+            k.pooled_rows = s.meta[5];
+        } else if (s.kind == kKvRate) {
+            if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
+            if (s.meta[0] < 0 || s.meta[1] < 0 || s.meta[2] < 0 || s.meta[3] < 0 || s.meta[4] < 0)
+                return fail("bad K/V rates", SIZE_MAX);
+            Rate& r = rates[s.index];
+            for (int b = 0; b < 4; ++b) r.cell[b] = (uint64_t) s.meta[b];
+            r.row = (uint64_t) s.meta[4];
+            rated[s.index] = 1;
+        }
+    }
+    for (int64_t i = 0; i < h.n_kv; ++i)
+        if (kv_cells[(size_t) i] < 0 || !rated[(size_t) i]) return fail("a K/V layer without its shapes", SIZE_MAX);
+    // the tail: each layer's sections in the conversation file hold the cells [tail_from, extent) and nothing else.
+    // Size every buffer from the rates, check each section against it, then copy the sections in at offset 0 - the
+    // tail-alone layout conversation_kv_restore_tail reads back into the device.
+    std::vector<std::array<ConversationBuffer*, 5>> dsts((size_t) h.n_kv);
+    std::vector<std::array<uint64_t, 5>> want((size_t) h.n_kv);
+    for (int64_t i = 0; i < h.n_kv; ++i) {
+        ConversationKv& k = img.kv[(size_t) i];
+        const Rate& r = rates[(size_t) i];
+        dsts[(size_t) i] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        want[(size_t) i].fill(0);
+        const int64_t tail_cells = k.cells - tail_from;
+        for (int b = 0; b < 4; ++b)
+            if (tail_cells > 0 && !mul_u64(r.cell[b], (uint64_t) tail_cells, want[(size_t) i][(size_t) b]))
+                return fail("K/V size overflows", SIZE_MAX);
+        const int64_t tail_rows = k.pooled_rows - tail_from / ib;
+        if (tail_rows > 0 && !mul_u64(r.row, (uint64_t) tail_rows, want[(size_t) i][4]))
+            return fail("K/V size overflows", SIZE_MAX);
+    }
+    std::vector<uint8_t> seen_tail((size_t) h.n_kv, 0);
+    for (const Section& s : opened[0].tab) {
+        if (s.kind < kK || s.kind > kPooled) continue;
+        if (s.index >= (uint32_t) h.n_kv) return fail("K/V data before its layer", SIZE_MAX);
+        const int64_t i = s.index;
+        const int kind = (int) (s.kind - kK);
+        const uint8_t bit = (uint8_t) (1u << kind);
+        if (seen_tail[(size_t) i] & bit) return fail("K/V sizes do not line up", SIZE_MAX);
+        seen_tail[(size_t) i] |= bit;
+        if (s.bytes != want[(size_t) i][(size_t) kind]) return fail("K/V sizes do not line up", SIZE_MAX);
+        ConversationBuffer* d = dsts[(size_t) i][(size_t) kind];
+        parts.push_back({0, &s, s.bytes, [d](uint64_t o, const uint8_t* p, uint64_t c) {
+            d->visit(o, c, [&](uint8_t* q, size_t m2, size_t at) {
+                std::memcpy(q, p + (at - o), m2);
+                return true;
+            });
+        }});
+    }
+    for (int64_t i = 0; i < h.n_kv; ++i)
+        for (int kind = 0; kind < 5; ++kind)
+            if (want[(size_t) i][(size_t) kind] != 0 && !(seen_tail[(size_t) i] & (uint8_t) (1u << kind)))
+                return fail("the tail is missing a K/V section", SIZE_MAX);
+    for (int64_t i = 0; i < h.n_kv; ++i)
+        for (int kind = 0; kind < 5; ++kind)
+            if (want[(size_t) i][(size_t) kind])
+                dsts[(size_t) i][(size_t) kind]->resize_for_overwrite(want[(size_t) i][(size_t) kind]);
+    uint64_t read = 0;
+    size_t bad = SIZE_MAX;
+    std::vector<Source> sources;
+    for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
+    std::vector<std::unique_ptr<Aligned>> bufs;   // local, as read_block's: a streamed restore must not race a load
+    if (!read_parts(sources, parts, read, error, bad, bufs)) return fail(error, bad);
     auto source_of = [&](int j) {
         return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
                                                       : ConversationCheckpoint::kTurnEnd;
