@@ -111,13 +111,11 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   `vram-reserve-mib` for reproducible output.
 - Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
 - CI has no card, so it never runs a `gpu`-labelled test and sees none of the ones that fail everywhere. On the Windows-on-Arm machine
-  the archive is built for, the CPU suite passes 134 of 134 and the GPU suite 195 of 202. Five of the seven are the tests' own
+  the archive is built for, the CPU suite passes 137 of 137 and the GPU suite 201 of 207. Five of the six are the tests' own
   instruments rather than the engine: four weigh output against hashes recorded on another machine from inputs drawn with
   `std::normal_distribution`, whose numbers belong to the standard library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and
-  IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is re-recorded or retuned from one machine. Of the other two,
-  `ds41_vision_reserve_test` fills the card to a free-memory target, so on an integrated part its result depends on what the tests
-  before it left behind - it passes on its own and moved between two full runs - and `dense_tc_parity`'s one real check, the shared
-  expert's swiglu-down at 1024 columns: all twenty-two of its narrow-window comparisons differ from the same rows of the 32-wide
+  IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is re-recorded or retuned from one machine. The sixth is
+  `dense_tc_parity`'s check of the shared expert's swiglu-down at 1024 columns: all twenty-two of its narrow-window comparisons differ from the same rows of the 32-wide
   window, fused (T=1,2,3) and unfused (T=1,3,4,8) alike, while at 512 columns every one of them is bitwise equal. Up to three columns
   the int8-row form runs its own gemv kernel and beyond that a chain whose tile is picked by how its blocks fill the card
   (`src/kernels/cuda/native_mmvq.cu:2983`, `:2835`). The wide run is the wrong side of it: at 1024 columns its 32-wide window leaves
