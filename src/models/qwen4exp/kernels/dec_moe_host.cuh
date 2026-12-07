@@ -15,18 +15,6 @@ void dec_moe_route(const DmRouteArgs& a, void* stream) {
     check("dec_moe_route");
 }
 
-void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64_t blob_bytes, int blocks, void* stream) {
-    if (a.n_tok * a.k > kDmCap || a.stage_src == nullptr || a.stage_k == nullptr || blob_bytes % 16 != 0 ||
-        stride % 128 != 0 || stride < dec_moe_stage_stride(blob_bytes) || blocks < 1) {
-        basalt::log::error("basalt", "dec_moe_stage: %d entries, blob %lld, stride %lld", a.n_tok * a.k,
-                           (long long) blob_bytes, (long long) stride);
-        std::exit(1);
-    }
-    dm_stage_kernel<<<(unsigned) blocks, kDmThreads, 0, (cudaStream_t) stream>>>(a, staging, (long long) stride,
-                                                                                (long long) blob_bytes);
-    check("dec_moe_stage");
-}
-
 bool dec_moe_glue_ok(const NativeExpertLayout& L) {
     bool tg = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
               L.gu_type == 23 || L.gu_type == 42;
