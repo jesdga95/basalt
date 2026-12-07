@@ -224,7 +224,11 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
 Gemma4Model::~Gemma4Model() {
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
-    if (clear_stream_) cudaStreamDestroy(clear_stream_);
+    for (int card = 0; card < (split() ? 2 : 1); ++card)
+        if (clear_stream_[(size_t) card]) {
+            core::OnDevice here(card_device(card));
+            cudaStreamDestroy(clear_stream_[(size_t) card]);
+        }
     if (tier_rows_) cudaFreeHost(tier_rows_);
     for (auto [device, p] : dev_) {
         core::OnDevice here(device);
@@ -566,9 +570,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     if (split()) {
         ctx_ = want;
-        pooled_ = false;
+        pooled_ = req.kv_pool;
         const uint64_t reserve = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
         card_spare_ = reserve > vision_modules ? reserve - vision_modules : 0;
+        pool_spare_ = {reserve + vision_room, reserve};
         const uint64_t scratch = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, false, 1);
         for (int card = 0; card < 2; ++card) {
             core::OnDevice here(card_device(card));
@@ -576,7 +581,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             basalt::core::gpu_mem_info(&free_b, &total_b);
             uint64_t need = scratch + kSessionFixed + reserve;
             if (card == 0) need += vision_room;
-            if (card == 0) need += (uint64_t) kRows * g.n_vocab * 4;
+            if (card == 0) need += (uint64_t) kRows * g.n_vocab * 4;                    // the output head's logits
+            if (card == 1 && drafter()) need += (uint64_t) kRows * g.n_embd * 4;         // the assistant drafter's tap
             for (int l = 0; l < g.n_layers; ++l)
                 if (card_of(l) == card) need += layer_cache_bytes(g, l, want, kv_);
             if (free_b < need)
@@ -603,7 +609,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // with the KV pool a session costs nothing idle: the pool holds one of the whole context (the experts' tier takes what
     // that leaves)
     pooled_ = req.kv_pool;
-    pool_spare_ = spare;
+    pool_spare_[0] = spare;
     // (slots past the first are made in attach while the card has room for them)
     const uint64_t need = pooled_ ? shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare + kSessionOwn +
                                         (session_bytes(g, want, kv_) - kSessionFixed)
@@ -651,15 +657,18 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
             return {model::Status::Error, "gemma4: " + err};
     }
     if (pooled_) {
-        int lo = 0, hi = 0;
-        cudaDeviceGetStreamPriorityRange(&lo, &hi);
-        if (cudaStreamCreateWithPriority(&clear_stream_, cudaStreamNonBlocking, hi) != cudaSuccess)
-            return {model::Status::Error, "gemma4: cannot create a stream"};
+        for (int card = 0; card < (split() ? 2 : 1); ++card) {
+            core::OnDevice here(card_device(card));
+            int lo = 0, hi = 0;
+            cudaDeviceGetStreamPriorityRange(&lo, &hi);
+            if (cudaStreamCreateWithPriority(&clear_stream_[(size_t) card], cudaStreamNonBlocking, hi) != cudaSuccess)
+                return {model::Status::Error, "gemma4: cannot create a pool stream"};
+        }
     }
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
         // with the KV pool a slot costs only its own small buffers idle: slots past the first are made while the pool keeps
         // one conversation of the whole context (running slots share it; a long conversation preempts the newest)
-        if (i > 0 && pooled_ && pool_room() < least_ + position_bytes() * (uint64_t) ctx_ + rings_bytes() + kSessionOwn) {
+        if (i > 0 && pooled_ && pool_room() < least_[0] + position_bytes() * (uint64_t) ctx_ + rings_bytes() + kSessionOwn) {
             basalt::log::info("basalt gemma4", "%d slots of %d: the next would leave the KV pool short of one conversation of the "
                               "whole context", i, req.sessions);
             break;
@@ -672,34 +681,37 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     if (pooled_) {
-        const uint64_t budget = pool_room(), full = least_ + position_bytes() * (uint64_t) ctx_ + rings_bytes();
-        if (budget < full)
-            return {model::Status::Error, "gemma4: the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of " +
-                                              "the whole context (" + std::to_string(full >> 20) + " MiB); lower --max-context"};
-        kv_pool_.pool.set_budget(budget);
-        basalt::log::info("basalt gemma4", "KV pool: %.2f GiB for the running slots' logits (%.0f MiB each at least), rings and cells, "
-                          "%lld positions in all (%.1f KiB each)", (double) budget / (double) kGiB, (double) least_ / (double) kMiB,
-                          (long long) (budget / std::max<uint64_t>(position_bytes(), 1)), (double) position_bytes() / 1024.0);
+        for (int card = 0; card < (split() ? 2 : 1); ++card) {
+            const uint64_t budget = pool_room(card);
+            const uint64_t full = least_[(size_t) card] + position_bytes(card) * (uint64_t) ctx_ + rings_bytes(card);
+            if (budget < full)
+                return {model::Status::Error, "gemma4: card " + std::to_string(card) + " KV pool has " +
+                                                  std::to_string(budget >> 20) + " MiB, one full conversation needs " +
+                                                  std::to_string(full >> 20) + " MiB; lower --max-context"};
+            kv_pool_[(size_t) card].pool.set_budget(budget);
+            basalt::log::info("basalt gemma4", "card %d KV pool: %.2f GiB, one full conversation %.2f GiB", card,
+                              (double) budget / (double) kGiB, (double) full / (double) kGiB);
+        }
     }
     return {};
 }
 
-uint64_t Gemma4Model::position_bytes() const {
+uint64_t Gemma4Model::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) {
+        if (card_of(l) == card && !g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
             n += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
         }
     return n;
 }
 
-uint64_t Gemma4Model::rings_bytes() const {
+uint64_t Gemma4Model::rings_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (g.swa[(size_t) l]) {
+        if (card_of(l) == card && g.swa[(size_t) l]) {
             const LayerShape s = g.shape(l);
             n += ((uint64_t) s.window + kChunk) * s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
         }
@@ -712,10 +724,11 @@ int Gemma4Model::window_rows() const {
     return gemma4::window_rows(sessions(), (pooled_ || !pack_.geo.moe()) && !experts_off());
 }
 
-uint64_t Gemma4Model::pool_room() const {
+uint64_t Gemma4Model::pool_room(int card) const {
+    core::OnDevice here(card_device(card));
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    return free_b > pool_spare_ ? free_b - pool_spare_ : 0;
+    return free_b > pool_spare_[(size_t) card] ? free_b - pool_spare_[(size_t) card] : 0;
 }
 
 // [vision] ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until refill.

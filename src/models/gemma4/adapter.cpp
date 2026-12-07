@@ -94,6 +94,11 @@ public:
                 return 2;
             }
             o.batch = 0;
+            if (!o.kv_pool) {
+                // each card's caches always come from that card's KV pool: a split has no fixed per-slot caches
+                basalt::log::error("basalt gemma4", "--kv-pool off: a layer split backs each card's caches from that card's KV pool");
+                return 2;
+            }
         }
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8") {
             basalt::log::error("basalt gemma4", "--kv %s: the attention caches are fp16 (the default) or fp8", o.kv.c_str());

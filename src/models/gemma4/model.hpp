@@ -14,6 +14,7 @@
 #include "models/gemma4/vision_encoder.hpp"   // [vision]
 
 #include <cstdint>
+#include <array>
 #include <memory>
 #include <string>
 #include <utility>
@@ -138,14 +139,14 @@ public:
     /// The rows of a batch window (model::batch_window_rows): the sessions' windows of kRows each, at most kBatchRows (kRows
     /// for a pack with experts without the KV pool or with experts off the card).
     int window_rows() const;
-    core::SharedKvPool& kv_pool() { return kv_pool_; }
-    cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
+    core::SharedKvPool& kv_pool(int card = 0) { return kv_pool_[(size_t) card]; }
+    cudaStream_t clear_stream(int card = 0) const { return clear_stream_[(size_t) card]; }
     /// What a running session takes from the pool at least (set by each session made).
-    void set_least(uint64_t bytes) { least_ = bytes; }
+    void set_least(uint64_t bytes, int card = 0) { least_[(size_t) card] = bytes; }
     /// The full layers' bytes of one position.
-    uint64_t position_bytes() const;
+    uint64_t position_bytes(int card = 0) const;
     /// One conversation's window rings, whole (the KV pool maps them as far as the conversation reaches).
-    uint64_t rings_bytes() const;
+    uint64_t rings_bytes(int card = 0) const;
 
 private:
     model::SplitSpec split_spec(const model::GpuCards& cards) const override;
@@ -162,10 +163,10 @@ private:
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
     std::unique_ptr<core::ExpertTier> tier_;
     bool pooled_ = false;
-    core::SharedKvPool kv_pool_;
-    cudaStream_t clear_stream_ = nullptr;
-    uint64_t least_ = 0, pool_spare_ = 0;
-    uint64_t pool_room() const;   ///< the device memory the pool may take now
+    std::array<core::SharedKvPool, 2> kv_pool_;
+    std::array<cudaStream_t, 2> clear_stream_{};
+    std::array<uint64_t, 2> least_{}, pool_spare_{};
+    uint64_t pool_room(int card = 0) const;   ///< the device memory the card's pool may take now
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
     int stage_experts_ = 0;

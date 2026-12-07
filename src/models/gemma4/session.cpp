@@ -31,6 +31,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -216,40 +217,46 @@ public:
         bool ok = true;
         caches_.assign((size_t) g_.n_layers, SegKv{});
         const int eb = kv_elem_bytes(m_.kv_type());
-        // with the KV pool the caches come from it as the conversation grows: the full layers' cells side by side in one
-        // range of the context, the window layers' rings side by side in one range of the ring (mapped as far as the
-        // conversation reaches, like vLLM's sliding-window blocks); the logits are a fixed region, mapped while the session
-        // holds a conversation
+        // Each card's pool interleaves its full-layer cells and window rings in separate ranges. The logits and drafter tap
+        // are fixed regions on their respective cards, mapped while the session holds a conversation.
         const bool pooled = m_.pooled();
         const size_t logit_bytes = (size_t) kRows * g_.n_vocab * 4, tap_bytes = m_.drafter() ? (size_t) kRows * g_.n_embd * 4 : 0;
-        uint8_t* fixed = nullptr;
-        std::vector<void*> full_at, ring_at;
-        int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
-        size_t full_next = 0, ring_next = 0;
+        std::array<uint8_t*, 2> fixed{};
+        std::array<std::vector<void*>, 2> full_at, ring_at;
+        std::array<int64_t, 2> full_cs{}, ring_cs{};
+        int64_t ring_cap = 0;
+        std::array<size_t, 2> full_next{}, ring_next{};
         if (pooled) {
-            fixed = (uint8_t*) pooled_.add_fixed(logit_bytes + tap_bytes + 1024, err);
-            if (!fixed) return false;
-            std::vector<uint64_t> full, ring;
-            for (int l = 0; l < g_.n_layers; ++l) {
-                const LayerShape s = g_.shape(l);
-                const uint64_t cell = (uint64_t) s.n_kv * s.hd * eb;
-                std::vector<uint64_t>& to = s.window > 0 ? ring : full;
-                to.push_back(cell);
-                if (!s.one) to.push_back(cell);
-                if (s.window > 0) {
-                    if (ring_cap != 0 && ring_cap != (int64_t) s.window + kChunk) {
-                        err = "gemma4: window layers of different windows";
-                        return false;
-                    }
-                    ring_cap = (int64_t) s.window + kChunk;
+            for (int card = 0; card < (m_.split() ? 2 : 1); ++card) {
+                core::OnDevice here(m_.card_device(card));
+                const size_t fixed_bytes = (card == 0 ? logit_bytes : 0) + (card == (m_.split() ? 1 : 0) ? tap_bytes : 0);
+                if (fixed_bytes) {
+                    fixed[(size_t) card] = (uint8_t*) pooled_[(size_t) card].add_fixed(fixed_bytes + 1024, err);
+                    if (!fixed[(size_t) card]) return false;
                 }
+                std::vector<uint64_t> full, ring;
+                for (int l = 0; l < g_.n_layers; ++l) {
+                    if (m_.card_of(l) != card) continue;
+                    const LayerShape s = g_.shape(l);
+                    const uint64_t cell = (uint64_t) s.n_kv * s.hd * eb;
+                    std::vector<uint64_t>& to = s.window > 0 ? ring : full;
+                    to.push_back(cell);
+                    if (!s.one) to.push_back(cell);
+                    if (s.window > 0) {
+                        if (ring_cap != 0 && ring_cap != (int64_t) s.window + kChunk) {
+                            err = "gemma4: window layers of different windows";
+                            return false;
+                        }
+                        ring_cap = (int64_t) s.window + kChunk;
+                    }
+                }
+                if (!full.empty() && (full_cs[(size_t) card] = pooled_[(size_t) card].add_cells(full, m_.context(), full_at[(size_t) card], err)) == 0) return false;
+                if (!ring.empty() && (ring_cs[(size_t) card] = pooled_[(size_t) card].add_cells(ring, ring_cap, ring_at[(size_t) card], err)) == 0) return false;
             }
-            if (!full.empty() && (full_cs = pooled_.add_cells(full, m_.context(), full_at, err)) == 0) return false;
-            if (!ring.empty() && (ring_cs = pooled_.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
-        const auto carve = [&](size_t bytes) {
-            void* p = fixed;
-            fixed += (bytes + 255) & ~(size_t) 255;
+        const auto carve = [&](int card, size_t bytes) {
+            void* p = fixed[(size_t) card];
+            fixed[(size_t) card] += (bytes + 255) & ~(size_t) 255;
             return p;
         };
         for (int l = 0; l < g_.n_layers; ++l) {
@@ -262,24 +269,28 @@ public:
                 c.k = alloc(bytes, ok);
                 if (!s.one) c.v = alloc(bytes, ok);
             } else if (s.window > 0) {
-                c.k = ring_at[ring_next++];
-                if (!s.one) c.v = ring_at[ring_next++];
-                c.cs = c.vcs = ring_cs;
+                const size_t card = (size_t) m_.card_of(l);
+                c.k = ring_at[card][ring_next[card]++];
+                if (!s.one) c.v = ring_at[card][ring_next[card]++];
+                c.cs = c.vcs = ring_cs[card];
             } else {
-                c.k = full_at[full_next++];
-                if (!s.one) c.v = full_at[full_next++];
-                c.cs = c.vcs = full_cs;
+                const size_t card = (size_t) m_.card_of(l);
+                c.k = full_at[card][full_next[card]++];
+                if (!s.one) c.v = full_at[card][full_next[card]++];
+                c.cs = c.vcs = full_cs[card];
             }
         }
-        logits_ = (float*) (pooled ? carve(logit_bytes) : alloc(logit_bytes, ok));
+        logits_ = (float*) (pooled ? carve(0, logit_bytes) : alloc(logit_bytes, ok));
         if (pooled) {   // what a running slot takes from the pool at least, its window graphs counted in it
-            pooled_.set_unmapped(kSessionGraphs);
-            m_.set_least(pooled_.least_backing());
+            for (int card = 0; card < (m_.split() ? 2 : 1); ++card) {
+                pooled_[(size_t) card].set_unmapped(!m_.split() && card == 0 ? kSessionGraphs : 0);
+                m_.set_least(pooled_[(size_t) card].least_backing(), card);
+            }
         }
         if (const DrafterWeights* dw = m_.drafter()) {
             std::optional<core::OnDevice> here;
             if (m_.split()) here.emplace(m_.card_device(1));
-            tap_ = (float*) (pooled ? carve(tap_bytes) : alloc(tap_bytes, ok));
+            tap_ = (float*) (pooled ? carve(m_.split() ? 1 : 0, tap_bytes) : alloc(tap_bytes, ok));
             const int64_t E = g_.n_embd, DE = dw->n_embd, F = dw->n_ff_pad;
             int64_t qmax = 0;
             for (const DrafterLayer& l : dw->layers) qmax = std::max<int64_t>(qmax, (int64_t) l.sh.n_head * l.sh.hd);
@@ -729,10 +740,16 @@ public:
     size_t ring_bytes(int l) const { return (size_t) caches_[(size_t) l].cap * cell_bytes(l); }
     size_t running_bytes() const override {
         size_t n = 0;
+        std::array<bool, 2> rings_done{};
         for (int l = 0; l < g_.n_layers; ++l)
             if (g_.swa[(size_t) l]) {
                 const SegKv c = (size_t) l < caches_.size() ? caches_[(size_t) l] : SegKv{};
-                if (c.cs != 0) return (size_t) g_.shape(l).window * (size_t) c.cs;   // every ring in one range (running_state)
+                if (c.cs != 0) {
+                    const size_t card = (size_t) m_.card_of(l);
+                    if (!rings_done[card]) n += (size_t) g_.shape(l).window * (size_t) c.cs;
+                    rings_done[card] = true;
+                    continue;
+                }
                 n += 2 * (size_t) g_.shape(l).window * cell_bytes(l);
             }
         return n;
@@ -742,7 +759,7 @@ public:
         if (save && (int64_t) hist_.size() - pos > kChunk)
             return {model::Status::Error, "gemma4: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
         if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "gemma4: a checkpoint past the session's position"};
-        bool rings_done = false;
+        std::array<bool, 2> rings_done{};
         for (int l = 0; l < g_.n_layers; ++l)
             if (g_.swa[(size_t) l]) {
                 // cells pos - window .. pos - 1 in ring order: a run to the ring's end, then its start (two pieces at every
@@ -751,8 +768,9 @@ public:
                 // KV pool): the same two runs hold every window layer's cells.
                 const SegKv& c = caches_[(size_t) l];
                 if (c.cs != 0) {
-                    if (rings_done) continue;
-                    rings_done = true;
+                    const size_t card = (size_t) m_.card_of(l);
+                    if (rings_done[card]) continue;
+                    rings_done[card] = true;
                     uint8_t* base = static_cast<uint8_t*>(c.k);   // the range's first cache
                     if (pos < g_.shape(l).window) {   // (the ring maps only the positions held: cells 0 .. pos - 1)
                         (m_.card_of(l) == 0 ? st.regions : st.peer_regions).push_back({base, (size_t) pos * c.cs});
@@ -804,6 +822,10 @@ public:
         if (stale_) return stale();
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
         cudaStreamSynchronize(stream_);
+        if (second_stream_) {
+            core::OnDevice here(m_.card_device(1));
+            cudaStreamSynchronize(second_stream_);
+        }
         kv.clear();
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
@@ -835,6 +857,10 @@ public:
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "gemma4: positions past the context"};
         if (model::Result b = kv_back(positions); !b.ok()) return b;
         cudaStreamSynchronize(stream_);
+        if (second_stream_) {
+            core::OnDevice here(m_.card_device(1));
+            cudaStreamSynchronize(second_stream_);
+        }
         size_t i = 0;
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
@@ -860,39 +886,70 @@ public:
 
     // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
     model::Result kv_back(int64_t positions) override {
-        if (pooled_.empty()) return {};
+        if (pooled_[0].empty()) return {};
+        positions = std::min<int64_t>(positions, m_.context());
+        const int cards = m_.split() ? 2 : 1;
+        std::array<int64_t, 2> before{};
+        for (int card = 0; card < cards; ++card) {
+            before[(size_t) card] = pooled_[(size_t) card].backed();
+            if (pooled_[(size_t) card].growth(positions) > m_.kv_pool(card).pool.free())
+                return {model::Status::Refused, "gemma4: card " + std::to_string(card) + " KV pool has no room for " +
+                                                    std::to_string((long long) positions) + " positions"};
+        }
         bool refused = false;
         std::string err;
-        if (pooled_.back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), m_.clear_stream(), refused, err)) return {};
-        return {refused ? model::Status::Refused : model::Status::Error, "gemma4: " + err};
+        for (int card = 0; card < cards; ++card) {
+            core::OnDevice here(m_.card_device(card));
+            if (pooled_[(size_t) card].back(positions, m_.kv_pool(card), m_.clear_stream(card), refused, err)) continue;
+            for (int previous = 0; previous < card; ++previous) {
+                core::OnDevice rollback(m_.card_device(previous));
+                pooled_[(size_t) previous].trim(before[(size_t) previous], m_.kv_pool(previous));
+            }
+            return {refused ? model::Status::Refused : model::Status::Error, "gemma4: card " + std::to_string(card) + ": " + err};
+        }
+        return {};
     }
     // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
     void kv_trim(int64_t positions) override {
-        if (pooled_.empty()) return;
+        if (pooled_[0].empty()) return;
         if (positions <= 0) {
-            cudaStreamSynchronize(stream_);
+            cudaStreamSynchronize(main_stream_);
+            if (second_stream_) {
+                core::OnDevice here(m_.card_device(1));
+                cudaStreamSynchronize(second_stream_);
+            }
             graphs_.clear();
             direct_.clear();
             ds_.graphs.clear();
             ds_.direct.clear();
         }
-        pooled_.trim(positions, m_.kv_pool());
+        for (int card = 0; card < (m_.split() ? 2 : 1); ++card) {
+            core::OnDevice here(m_.card_device(card));
+            pooled_[(size_t) card].trim(positions, m_.kv_pool(card));
+        }
     }
     std::string kv_pool_line() const override {
-        if (pooled_.empty()) return {};
-        char line[200];
-        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
-                      (double) m_.kv_pool().pool.free() / 1048576.0, (double) m_.kv_pool().pool.budget() / 1048576.0,
-                      (long long) pooled_.backed(), (double) pooled_.backing() / 1048576.0);
+        if (pooled_[0].empty()) return {};
+        char line[300];
+        if (m_.split())
+            std::snprintf(line, sizeof line, "KV pool card 0 %.0f/%.0f MiB free, card 1 %.0f/%.0f MiB free; this slot backs %lld positions (%.0f + %.0f MiB)",
+                          (double) m_.kv_pool(0).pool.free() / 1048576.0, (double) m_.kv_pool(0).pool.budget() / 1048576.0,
+                          (double) m_.kv_pool(1).pool.free() / 1048576.0, (double) m_.kv_pool(1).pool.budget() / 1048576.0,
+                          (long long) pooled_[0].backed(), (double) pooled_[0].backing() / 1048576.0,
+                          (double) pooled_[1].backing() / 1048576.0);
+        else
+            std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                          (double) m_.kv_pool().pool.free() / 1048576.0, (double) m_.kv_pool().pool.budget() / 1048576.0,
+                          (long long) pooled_[0].backed(), (double) pooled_[0].backing() / 1048576.0);
         return line;
     }
-    int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return pooled_[0].empty() ? 0 : kChunk; }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
     // it): its chunks read between the windows, which run on the whole tier
     int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
 
     int64_t kv_bytes() const override {
-        if (!pooled_.empty()) return (int64_t) pooled_.backing();
+        if (!pooled_[0].empty()) return (int64_t) (pooled_[0].backing() + pooled_[1].backing());
         int64_t n = 0;
         for (int l = 0; l < g_.n_layers; ++l) n += (int64_t) (g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l));
         return n;
@@ -1345,7 +1402,7 @@ private:
     std::vector<std::pair<int, void*>> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
-    core::PooledKv pooled_;                  // with the KV pool: the full layers' cells, the rings and the logits
+    std::array<core::PooledKv, 2> pooled_;   // each card's full cells, rings, and fixed logits or drafter tap
     std::shared_ptr<Shared> sh_;
     std::shared_ptr<Shared> split_sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
