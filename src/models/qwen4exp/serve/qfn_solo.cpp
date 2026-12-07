@@ -144,6 +144,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
+    if (!loan_return_.entries.empty()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;

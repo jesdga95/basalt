@@ -143,7 +143,8 @@ bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, co
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
+                            const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
+                            int64_t n_expert, const basalt::core::PeerExperts& peer);
 
 
 class QfnSession;
@@ -213,11 +214,15 @@ private:
     // advances published and updates residency. The entries and cache layout stay fixed until the worker joins.
     struct LoanReturn {
         std::vector<serve_loans::LentEntry> entries;
+        std::vector<uint8_t> protected_experts;   // the serving thread reserves both the slots and their RAM sources
         std::atomic<size_t> landed{0};
         size_t published = 0;
+        size_t windows = 0;
         std::string copy_error, publish_error;
         cudaStream_t stream = nullptr;
         JobRunner worker;
+
+        bool reserves(size_t expert) const { return !protected_experts.empty() && protected_experts[expert]; }
     } loan_return_;
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained

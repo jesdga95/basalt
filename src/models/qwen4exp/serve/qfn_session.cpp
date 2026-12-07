@@ -413,7 +413,8 @@ void QfnSession::end_prompt() {
         std::vector<uint32_t> hist;
         int64_t hist_tokens = 0;
         if (e_.sp.route_hist_take(hist, hist_tokens) && e_.slots_running_ <= 1)
-            seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert, e_.peer);
+            seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.protected_experts,
+                                   e_.g.n_expert, e_.peer);
     }
 }
 

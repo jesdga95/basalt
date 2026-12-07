@@ -116,7 +116,10 @@ bool QfnEngine::begin_loan_return(PfPart& p) {
         }
     }
     job.entries = std::move(entries);
+    job.protected_experts.assign(host_res.size(), 0);
+    for (const auto& entry : job.entries) job.protected_experts[(size_t) entry.first] = 1;
     job.published = 0;
+    job.windows = 0;
     job.landed.store(0, std::memory_order_relaxed);
     job.copy_error.clear();
     job.publish_error.clear();
@@ -146,6 +149,7 @@ bool QfnEngine::begin_loan_return(PfPart& p) {
         job.worker.run(std::move(copy));
     } catch (const std::system_error&) {
         job.entries.clear();
+        job.protected_experts.clear();
         return false;
     }
     p.lent.clear();
@@ -180,8 +184,10 @@ bool QfnEngine::finish_loan_return(bool wait, std::string& e) {
     }
     if (job.published == job.entries.size()) {
         job.worker.join();
-        basalt::log::info("basalt batch", "async loan return: restored %zu slots", job.entries.size());
+        basalt::log::info("basalt batch", "async loan return: restored %zu slots, %zu windows before full publication",
+                          job.entries.size(), job.windows);
         job.entries.clear();
+        job.protected_experts.clear();
     }
     return true;
 }
