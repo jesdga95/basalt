@@ -588,10 +588,7 @@ private:
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     std::set<int> reading_{};          ///< the slots whose prompt read is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
-<<<<<<< upstream/main
-=======
     basalt::program::serve::VramArbiter arbiter{};   // the reserve in force and the targets of every shrink and grow of the cache
->>>>>>> fork/pr/vram-elastic
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
