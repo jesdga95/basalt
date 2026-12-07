@@ -353,6 +353,12 @@ public:
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
+        struct DecodeTiming {
+            basalt::core::DecodeHostTiming::AdaptStats adapt0;
+            int64_t rows{}, first_tokens{};
+            double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+        };
+        std::optional<DecodeTiming> decode_timing;
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
