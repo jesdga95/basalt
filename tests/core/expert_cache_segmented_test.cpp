@@ -1,6 +1,7 @@
 // The segmented expert cache (--vram-elastic).  A shrink gives the last segments' VRAM back to the driver and
 // keeps every slot left exactly as it was (same address, same bytes); a grow maps them again at the same addresses.
-// Uniform and sized slots.  Needs a CUDA device with virtual memory management (exits 77 without one).
+// A slot at or past the live count rejects (null) until a grow maps it again.  Uniform and sized slots.
+// Needs a CUDA device with virtual memory management (exits 77 without one).
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 
@@ -80,12 +81,16 @@ int main() {
             return fail("VRAM not given back");
         }
         if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("slots kept after the shrink");
+        // the live bound: the shrunk tail's slots reject instead of handing an unmapped address to the caller
+        if (c.device_slot(31) == nullptr || c.device_slot(32) != nullptr || c.device_slot(95) != nullptr)
+            return fail("live bound after the shrink");
         // grow to 70 MiB: whole segments only, 64 MiB = 64 slots
         if (!c.grow(70ll << 20, err) || c.slots() != 64) return fail("grow part", err);
         if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob)
             return fail("grow all", err);
         if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("slots kept after the grow");
         if (!fill(c, 32, kSlots, kBlob) || !check(c, kSlots, kBlob)) return fail("the grown slots");
+        if (c.device_slot(95) == nullptr) return fail("live bound after the grow");
         if (c.slots_within(0) != 0 || c.slots_within(kBlob * 3 + 5) != 3 || c.bytes_of(5) != 5 * kBlob)
             return fail("slots_within / bytes_of");
         c.close();
@@ -106,6 +111,7 @@ int main() {
         if (!c.shrink(keep, err) || c.mapped_bytes() > keep + (2ll << 20) || c.mapped_bytes() < keep)
             return fail("tail shrink", err);
         if (c.slots() != c.slots_within(c.mapped_bytes()) || !check(c, c.slots(), kBlob)) return fail("tail kept");
+        if (c.device_slot((int32_t) c.slots()) != nullptr) return fail("live bound after the tail shrink");
         if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("tail grow", err);
         if (!check(c, keep / kBlob, kBlob)) return fail("tail head after grow");
     }

@@ -120,8 +120,8 @@ public:
     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
     /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
     bool experts_off() const;
-    /// The rows of a batch window: kBatchRows (kRows for a pack with experts without the KV pool or with experts off the
-    /// card).
+    /// The rows of a batch window (model::batch_window_rows): the sessions' windows of kRows each, at most kBatchRows (kRows
+    /// for a pack with experts without the KV pool or with experts off the card).
     int window_rows() const;
     core::SharedKvPool& kv_pool() { return kv_pool_; }
     cudaStream_t clear_stream() const { return clear_stream_; }   ///< new pool pages are cleared here (the greatest priority)
@@ -187,7 +187,8 @@ std::unique_ptr<model::ModelSession> make_session(Gemma4Model& model, std::strin
 /// chunk's rows, a full layer's cells), its logits and graphs.
 uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool pooled);
+uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool pooled,
+                      int sessions);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets);
 

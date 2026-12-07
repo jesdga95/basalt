@@ -96,7 +96,13 @@ int resident_plan(Context& context) {
     // but never below 8192.  A bare `auto` is cut back once the RAM complement is built (below) to what the lend can
     // fund, and again to the fewest-equal-chunks cap when a prompt is read; without the resident RAM mode there is no
     // complement to size it from, so it stays at 8192.
-    const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
+    // On one card that holds every expert in VRAM a chunk past 16384 tokens costs more than it saves: the loan it needs
+    // refills after the prompt, and the refill is the PCIe link's.  When experts stream from RAM, every chunk streams
+    // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
+    // own (gpu-mode peer, layer split).
+    const bool experts_in_vram = cache_fill_bytes >= expert_total_bytes;
+    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
+                                  : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
@@ -142,7 +148,8 @@ int resident_plan(Context& context) {
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
     // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, and
-    // the checkpoint pool every chain shares (--checkpoint-pool-mib)
+    // the solo chain's checkpoints (--prompt-cache, within --checkpoint-pool-mib); the serve start adds the slots'
+    // checkpoints to that pool from the RAM the copy leaves
     {
         const int64_t chunk_max = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
         bool ok = true;
@@ -156,7 +163,7 @@ int resident_plan(Context& context) {
             size_t bytes = basalt::core::conversation_checkpoint_bytes(ss, g);   // a checkpoint: every stage's part
             for (size_t i = 0; i < stages.size(); ++i) bytes += basalt::core::conversation_checkpoint_bytes(stages[i]->ss, g);
             const size_t pool = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
-                                                                              o.prompt_cache, o.batch);
+                                                                              o.prompt_cache, 0);
             if (pool == 0)
                 return fatal_start_error("--checkpoint-pool-mib " + std::to_string(o.checkpoint_pool_mib) +
                                          " fits fewer than two checkpoints of this model (" +

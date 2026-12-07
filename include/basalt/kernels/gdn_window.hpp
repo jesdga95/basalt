@@ -94,9 +94,10 @@ struct SegDst {
 /// dst[k] + {off_c, off_c, off_hv, off_hv} instead of a.h / a.gate / a.beta at its window rows.
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
                      const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0);
-/// dec_gdn_rec_seg in two launches, the same bits: dec_gdn_rec_split's kernel per segment (no clusters, so two segments
-/// run in one wave) on the gates dec_gdn_gates wrote for the window's n_tok rows (`gates`), then dec_gdn_rec_norm over
-/// those rows.  a.o: the raw output, laid out as y (it may be a.y: each value is read and then written by one thread).
+/// dec_gdn_rec_seg in three launches, the same bits, on the gates dec_gdn_gates wrote for the window's n_tok rows
+/// (`gates`): every segment's conv, q/k L2 norm and h (once per channel), its recurrence (dec_gdn_rec_split's sums, no
+/// clusters, so several segments run in one wave), then dec_gdn_rec_norm over those rows.  a.o: the raw output, laid out
+/// as y (it may be a.y: each value is read and then written by one thread).
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                            void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
@@ -125,6 +126,9 @@ struct GdnCommitLayers {
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
     int conv_only = 0;   // the conv history alone (the state was written in place by its window)
+    // gdn_commit_layers_dyn / gdn_commit_lazy: layer l's word at in_place[l], nonzero when its window wrote the state and
+    // conv history after its rows in place (mid_chain's one-row window), its items then passing; null: none did
+    const int32_t* in_place = nullptr;
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);

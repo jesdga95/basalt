@@ -55,7 +55,6 @@ constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs d
     } while (0)
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
-constexpr int kBatchRows = kMaxRows;   // rows of a batch window: the sessions' windows side by side
 
 // The window rows every session's windows share on one card (DsModel::window_rows): windows run one at a time, each to
 // its end, so the layers' rows, the router's and the head's live once a card, sized for a batch window, and a session
@@ -215,8 +214,8 @@ public:
             return false;
         }
         if (split_ && !wr.h_handoff &&
-            (!wr.host(wr.h_handoff, (size_t) kBatchRows * kHcMult * g_.n_embd) || !wr.host(wr.h_coef, (size_t) kBatchRows * kHcCoef) ||
-             (drafter_ && !wr.host(wr.h_feat, feat_layers_.size() * kBatchRows * g_.n_embd)))) {
+            (!wr.host(wr.h_handoff, (size_t) m_.batch_rows() * kHcMult * g_.n_embd) || !wr.host(wr.h_coef, (size_t) m_.batch_rows() * kHcCoef) ||
+             (drafter_ && !wr.host(wr.h_feat, feat_layers_.size() * m_.batch_rows() * g_.n_embd)))) {
             err = "out of pinned memory for the split hand-off";
             return false;
         }
@@ -263,7 +262,7 @@ public:
         if (!shared) {
             auto w = std::make_shared<WindowRows>();
             w->dev = cs_[(size_t) card].dev;
-            constexpr int B = kBatchRows;
+            const int B = m_.batch_rows();
             bool ok = w->buf(w->x, 4 * n * B) && w->buf(w->x2, 4 * n * B) && w->buf(w->cur, n * B) && w->buf(w->normed, n * B) &&
                       w->buf(w->attn_out, n * B) && w->buf(w->moe_out, n * B) && w->buf(w->sh_out, n * B) &&
                       w->buf(w->ffn_sum, n * B) && w->buf(w->coef_a, kHcCoef * B) && w->buf(w->coef_f[0], kHcCoef * B) &&
@@ -1043,8 +1042,8 @@ public:
     // its Engram reads and history, its drafter rows, logits and draws; the attention (with the compressor and the
     // indexer) and the Engram run per segment over its own state, as its solo window of that many rows would, the rest
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
-    // (batch_captured false). A batch window holds kBatchRows rows, a segment at most a session's own window (kMaxT).
-    int batch_rows() const override { return kBatchRows; }
+    // (batch_captured false). A batch window holds DsModel::batch_rows() rows, a segment at most a session's own window (kMaxT).
+    int batch_rows() const override { return m_.batch_rows(); }
     // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: the engine shapes
     // the rounds by what they measured (groups, and drafts only where they pay)
     bool measured_rounds() const override { return true; }
@@ -1987,14 +1986,14 @@ private:
                      coef_a_, mix_st_);
             DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
             if (!wpos[card]) {   // the rows' positions on this card, once a window
-                int32_t p[kBatchRows];
+                int32_t p[kMaxRows];
                 for (int i = 0; i < v.n; ++i)
                     for (int t = 0; t < rows(i); ++t) p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t);
                 wpos[card] = op_[card]->window_positions(p, R, st);
             }
             {
-                LayerOps* segs[kBatchRows];
-                int r0[kBatchRows], nr[kBatchRows];
+                LayerOps* segs[kMaxRows];
+                int r0[kMaxRows], nr[kMaxRows];
                 for (int i = 0; i < v.n; ++i) {
                     segs[i] = seg(i)->op_[card].get();
                     r0[i] = (int) row0(i);

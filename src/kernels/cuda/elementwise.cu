@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -310,9 +311,9 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-    if ((int) threadIdx.x < k) {
-        ids_out[threadIdx.x] = ids[threadIdx.x];
-        if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        ids_out[i] = ids[i];
+        if (w_out != nullptr) w_out[i] = w[i];
     }
     __threadfence_system();
     __syncthreads();
@@ -325,9 +326,9 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
                                             const int32_t* __restrict__ d_res, int n_expert, int n, int k,
                                             float* x_out, int32_t* ids_out, uint32_t* seq) {
     int any_miss = 0;
-    if ((int) threadIdx.x < k) {
-        const int32_t id = ids[threadIdx.x];
-        ids_out[threadIdx.x] = id;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        const int32_t id = ids[i];
+        ids_out[i] = id;
         if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
@@ -348,7 +349,7 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
                                               const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                               float* w_out, uint32_t* seq, uint32_t value) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-    if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
+    for (int i = threadIdx.x; i < k; i += blockDim.x) { ids_out[i] = ids[i]; w_out[i] = w[i]; }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -360,7 +361,6 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
-    if (k > 1024) { basalt::log::error("basalt", "doorbell_publish: k too large"); std::exit(1); }
     doorbell_publish_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out, ids_out,
                                                                     weights_out, d_seq);
     check_launch("doorbell_publish");
@@ -368,7 +368,6 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
-    if (k > 1024) { basalt::log::error("basalt", "doorbell_publish_res: k too large"); std::exit(1); }
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
                                                                         x_out, ids_out, d_seq);
     check_launch("doorbell_publish_res");
@@ -402,6 +401,26 @@ void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t*
         d0, (const volatile int32_t*) s0, (int) n0, d1, (const volatile int32_t*) s1, (int) n1, d2,
         (const volatile int32_t*) s2, (int) n2);
     check_launch("copy_i32x3_from_mapped");
+}
+
+__global__ void copy_i32_segs_from_mapped_kernel(MappedSegs s) {
+    int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    for (int k = 0; k < s.count; ++k) {
+        if (i < s.n[k]) {
+            s.dst[k][i] = ((const volatile int32_t*) s.src[k])[i];
+            return;
+        }
+        i -= s.n[k];
+    }
+}
+
+void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream) {
+    if (s.count < 1 || s.count > kMappedSegs) throw std::invalid_argument("copy_i32_segs_from_mapped: 1 to 6 segments");
+    int64_t n = 0;
+    for (int k = 0; k < s.count; ++k) n += s.n[k];
+    if (n <= 0) return;
+    copy_i32_segs_from_mapped_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(s);
+    check_launch("copy_i32_segs_from_mapped");
 }
 
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {

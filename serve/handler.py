@@ -1158,6 +1158,11 @@ def make_handler(target: Service | Router):
         def _responses_prepare(self, req):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
+            items = req.get("input")
+            if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
+                    and any(item.get("type") in responses_api.COMPACTION_ITEMS for item in items)):
+                self.svc.foreign_compaction_noted = True
+                print("[server] warning: /v1/responses skipped compaction history it cannot decode", flush=True)
             tools, names, skipped = responses_api.request_tools(req)
             try:
                 tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
@@ -1493,7 +1498,7 @@ def make_handler(target: Service | Router):
             `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
             messages, tools, kw = openai_to_messages(req)
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
-            prompt, _ = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))
+            prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
             self._json(200, {"prompt": prompt})
 
         def _count_tokens(self, req):

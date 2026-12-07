@@ -25,8 +25,8 @@ public:
 
     /// Reserves one range per array, `page_bytes[i] * pages + tail_bytes[i]` bytes each (rounded up to the
     /// granularity).  The tail is a few rows past the last page that an array keeps once it has any page (the
-    /// indexer's spare rows).  Nothing is backed yet.  False with `err` when the driver offers no virtual memory
-    /// management.
+    /// indexer's spare rows).  Nothing is backed yet.  Without the driver's virtual memory management each range is
+    /// allocated whole instead (flat): `map` then only zeroes, `unmap` gives nothing back, and `grow_bytes` is 0.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
               const std::vector<uint64_t>& tail_bytes = {});
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
@@ -42,6 +42,8 @@ public:
     void set_ring(int64_t margin_cells) { ring_ = true; margin_ = std::max<int64_t>(margin_cells, 0); }
     void close();
     bool valid() const { return !arrays_.empty(); }
+    /// The ranges are allocated whole (no virtual memory management): `unmap` gives nothing back.
+    bool flat() const { return flat_; }
 
     uint8_t* array(size_t i) const { return i < arrays_.size() ? arrays_[i].base : nullptr; }
     int64_t page_cells() const { return page_cells_; }
@@ -83,6 +85,7 @@ private:
     bool ring_ = false;
     int64_t margin_ = 0;
     uint64_t gran_ = 0;
+    bool flat_ = false;   // no virtual memory management: every range is one cudaMalloc, backed from the start
 };
 
 }  // namespace basalt::core

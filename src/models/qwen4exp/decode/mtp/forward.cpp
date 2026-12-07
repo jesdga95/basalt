@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 
 namespace basalt::core {
 
@@ -122,8 +123,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 for (int t = 0; t < T; ++t) {
                     fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                     fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
-                    fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-                    fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                    fa[t].w_down = hc("attn_hyper_connection.input_mix_weight_down.weight");
+                    fa[t].w_up = hc("attn_hyper_connection.input_mix_weight_up.weight");
                     fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                     fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                     fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -226,8 +227,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
                 fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
                 fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+                fa[t].w_down = hc("mlp_hyper_connection.input_mix_weight_down.weight");
+                fa[t].w_up = hc("mlp_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
@@ -304,8 +305,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             FusedGrArgs fa[1];
             fa[0].R = R_; fa[0].R_out = R_; fa[0].apply = true; fa[0].bo_prev = y_; fa[0].inj_prev = inj2_;
             fa[0].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-            fa[0].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-            fa[0].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+            fa[0].w_down = hc("hyper_connection_mixer.input_mix_weight_down.weight");
+            fa[0].w_up = hc("hyper_connection_mixer.input_mix_weight_up.weight");
             fa[0].w_inject = nullptr; fa[0].eps = EPS; fa[0].lo = lo_; fa[0].rs = rs_; fa[0].mixed = sample_;
             if (T != 1) { err = "mtp: the one-kernel mixer read runs one row"; return false; }
             HcFusedArgs h = hcf_args(fa, 1, xn_, (int) g_->n_embd);
@@ -316,8 +317,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         } else {
             for (int t = 0; t < T; ++t)
                 gr_read(R_ + (size_t) t * HC * N, f32("hyper_connection_mixer.hc_norm.weight"),
-                        bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
-                        bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, ss.block.gr,
+                        hc("hyper_connection_mixer.input_mix_weight_down.weight"),
+                        hc("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, ss.block.gr,
                         sample_ + t * N, dummy_inj_, cs);
         }
         if (fold_write) fork_next_hidden();
@@ -329,6 +330,11 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         const bool sub = dvocab_ != nullptr;
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
+        if (T == 1 && screen_ != nullptr && diag_ == nullptr) {   // the screened whole vocabulary
+            basalt::kernels::q80_screen_top1(screen_, head_->weights(), xq_, (int) N, n_vocab_, screen_scr_, out_ids_, cs,
+                                             nullptr, probs_, head_->planes());
+            return true;
+        }
         // The head, its argmax and the argmax's probability in one launch (the probability's sum in
         // another order: last bits)
         if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
@@ -346,13 +352,21 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             q5k_head_top1(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, sub ? dvocab_ : nullptr,
                           out_ids_, probs_, top_scratch_, cs))
             return true;
-        if (rows_mapped_ && head_->type() == GGML_Q8_0)   // the subset's rows of the main head: the bits of a copy's rows
+        if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
+            w8a8_quantize(sample_, xq_, (int) N, T, cs);
+            if (sub)
+                w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
+            else
+                w8a8_head(head_->i8(), (int) N, (int) n_vocab_, xq_, T, head_logits_, cs);
+        } else if (q4_ != nullptr) {   // the Q4 proposal head (the subset's rows, or the whole vocabulary)
+            native_mmvq(2, q4_, xq_, head_logits_, (int) N, (int) nv, T, cs);
+        } else if (rows_mapped_ && head_->type() == GGML_Q8_0)   // the subset's rows of the main head: the bits of a copy's rows
             q80_mmvq_rows(head_->weights(), dvocab_, xq_, head_logits_, (int) N, (int) nv, cs);
         else if (rows_mapped_)
             native_q6_k_mmvq_rows(head_->weights(), dvocab_, xq_, head_logits_, (int) N, (int) nv, cs);
         else if (head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits
             q5k_head_mmvq(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
-        else if (head_->planes())   // the whole head, in bit planes (a Q8_0 head's rows are always read by the map)
+        else if (head_->planes() && !sub)   // the whole head, in bit planes (a subset's rows are a Q8_0 copy or the map)
             q80p_mmvq(head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);
         else
             native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, T, cs);

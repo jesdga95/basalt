@@ -8,7 +8,17 @@ import unittest
 from serve import frontend
 from serve.models import dialect_for
 from serve.models.qwen import Qwen
-from serve.models.qwen4 import Qwen4, is_qwen4_template
+from serve.models.qwen4 import MARK, Qwen4, is_qwen4_template
+
+
+class TestQwen4ForcedOpening(unittest.TestCase):
+    def test_required_tool_choice(self):
+        for dialect in (Qwen(), Qwen4()):
+            self.assertEqual(dialect.forced_opening(None), "<tool_call>\n")
+
+    def test_named_tool_choice_unchanged(self):
+        for dialect in (Qwen(), Qwen4()):
+            self.assertEqual(dialect.forced_opening("search"), "<tool_call>\n<function=search>\n")
 
 # the shape of the Qwen4-35B-A3B template, reduced to what the dialect depends on
 QWEN4 = """\
@@ -38,7 +48,15 @@ QWEN35 = ("{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}"
           "{%- else -%}{{- '<think>\\n' -}}{%- endif -%}{%- endif -%}")
 
 
+def controls(text):
+    """`text` as the parser reads it when the model writes its tags as control tokens (the Detokenizer's marks)."""
+    for tag, mark in MARK.items():
+        text = text.replace(tag, mark)
+    return text
+
+
 def events(text, thinking=True, tools=None, cuts=()):
+    text = controls(text)
     p = Qwen4().parser(thinking, tools)
     out, last = [], 0
     for c in list(cuts) + [len(text)]:

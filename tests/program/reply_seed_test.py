@@ -19,7 +19,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from batch_stop_test import Engine, default_fixtures, slot_flag
+from batch_stop_test import Engine, default_fixtures
 
 N, CUT = 48, 24
 
@@ -72,7 +72,7 @@ def main() -> int:
 
     failures = 0
     with tempfile.TemporaryDirectory(prefix="basalt_reply_seed_") as tmp:
-        eng = Engine([args.engine, "--model", args.model, "--serve", slot_flag(args.engine, args.model), "2",
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2",
                       "--prompt-cache", "1", "--max-context", "4096", *extra], Path(tmp) / "engine.log")
         try:
             h = hold(eng, prompt)

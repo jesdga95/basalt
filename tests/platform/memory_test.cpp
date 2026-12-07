@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -627,6 +628,43 @@ uint64_t lock_test_bytes(bool& reduced) {
     return half >= 16 * page ? half : 0;
 #endif
 }
+#if !defined(_WIN32)
+// A child process with the given locked-memory limits locks 64 MiB: a soft limit below a hard one that holds the
+// region is raised and the lock completes; a hard limit below the region stops it with the limit and the fix named.
+int memlock_limit_cases() {
+    int fail = 0;
+    struct Case { const char* name; uint64_t soft, hard; bool want_ok; };
+    const uint64_t MiB = 1ull << 20;
+    const Case cases[] = {{"soft 8 MiB, hard unlimited", 8 * MiB, ~0ull, true},
+                          {"soft and hard 8 MiB", 8 * MiB, 8 * MiB, false}};
+    for (const Case& c : cases) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            struct rlimit rl {};
+            rl.rlim_cur = c.soft == ~0ull ? RLIM_INFINITY : (rlim_t) c.soft;
+            rl.rlim_max = c.hard == ~0ull ? RLIM_INFINITY : (rlim_t) c.hard;
+            if (setrlimit(RLIMIT_MEMLOCK, &rl) != 0) _exit(3);   // the parent's own hard limit is below the case
+            const uint64_t bytes = 64 * MiB;
+            void* p = std::malloc(bytes);
+            std::memset(p, 1, bytes);
+            const basalt::platform::LockResult r = basalt::platform::lock_resident(p, bytes);
+            std::printf("memlock %-28s -> ok=%d locked=%llu MiB (%s)\n", c.name, (int) r.ok,
+                        (unsigned long long) (r.locked_bytes >> 20), r.note.c_str());
+            std::fflush(stdout);
+            const bool good = c.want_ok ? (r.ok && r.locked_bytes == bytes)
+                                        : (r.locked_bytes < bytes && r.note.find("ulimit -l") != std::string::npos &&
+                                           r.note.find("LimitMEMLOCK") != std::string::npos);
+            _exit(good ? 0 : 1);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        if (code == 3) { std::printf("memlock %-28s -> SKIPPED (this process's hard limit is lower)\n", c.name); continue; }
+        if (code != 0) { std::printf("memlock %-28s -> WRONG\n", c.name); fail = 1; }
+    }
+    return fail;
+}
+#endif
 // The transparent-hugepage hint on aligned, small, unaligned and null ranges. Whether the OS actually promotes pages
 // depends on kernel policy and is not what the seam promises, so this asserts every shape returns without faulting
 // and leaves bytes intact.
@@ -856,13 +894,62 @@ int thp_budget_cases() {
 
     return fail;
 }
+// Collapsing a region filled on base pages into huge pages: the bytes survive, ranges without a whole 2 MiB part are
+// left alone, and where the kernel collapses (MADV_COLLAPSE) the range's pages are huge afterwards.
+int collapse_cases() {
+    using namespace basalt::platform;
+    constexpr uint64_t kHuge = 2ull << 20, kBytes = 8ull << 20;
+    int fail = 0;
+    const bool null_ok = collapse_hugepages(nullptr, kBytes) == Collapse::Unavailable;
+    std::printf("collapse %-50s -> %s%s\n", "null pointer", null_ok ? "unavailable" : "WRONG", null_ok ? "" : "   <-- WRONG");
+    fail |= !null_ok;
+    std::vector<uint8_t> small(4096, 0x5a);
+    const bool small_ok = collapse_hugepages(small.data(), small.size()) == Collapse::Unavailable;
+    std::printf("collapse %-50s -> %s%s\n", "range under 2 MiB", small_ok ? "unavailable" : "WRONG", small_ok ? "" : "   <-- WRONG");
+    fail |= !small_ok;
+    auto* buf = (uint8_t*) alloc_aligned((size_t) kBytes, (size_t) kHuge);
+    if (buf == nullptr) {
+        std::printf("collapse %-50s   <-- alloc_aligned failed\n", "8 MiB aligned allocation");
+        return fail | 1;
+    }
+    for (uint64_t i = 0; i < kBytes; i += 4096) buf[i] = (uint8_t) ((i >> 12) * 29u + 7u);   // base pages: no hint was given
+    const Collapse c = collapse_hugepages(buf + 123, kBytes - 123);   // the aligned interior only
+    bool intact = true;
+    for (uint64_t i = 0; i < kBytes; i += 4096) intact &= buf[i] == (uint8_t) ((i >> 12) * 29u + 7u);
+    std::printf("collapse %-50s -> %s, bytes %s%s\n", "8 MiB filled range, unaligned start",
+                c == Collapse::Done ? "collapsed" : c == Collapse::Deferred ? "deferred" : "unavailable",
+                intact ? "intact" : "CHANGED", intact ? "" : "   <-- WRONG");
+    fail |= !intact;
+#if !defined(_WIN32)
+    if (c == Collapse::Done) {   // the kernel says it collapsed: AnonHugePages of the range's mapping is non-zero
+        std::ifstream sm("/proc/self/smaps");
+        std::string line;
+        uint64_t huge_kb = 0;
+        bool in_range = false;
+        while (std::getline(sm, line)) {
+            unsigned long long lo = 0, hi = 0;
+            if (std::sscanf(line.c_str(), "%llx-%llx ", &lo, &hi) == 2) in_range = (uintptr_t) buf >= lo && (uintptr_t) buf < hi;
+            else if (in_range && line.rfind("AnonHugePages:", 0) == 0) huge_kb = std::strtoull(line.c_str() + 14, nullptr, 10);
+        }
+        const bool huge = huge_kb >= (kBytes - 2 * kHuge) / 1024;
+        std::printf("collapse %-50s -> %llu kB huge%s\n", "AnonHugePages after a collapse", (unsigned long long) huge_kb,
+                    huge ? "" : "   <-- WRONG");
+        fail |= !huge;
+    }
+#endif
+    free_aligned(buf);
+    return fail;
+}
 }  // namespace
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases();
+#if !defined(_WIN32)
+                    memlock_limit_cases() |
+#endif
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {

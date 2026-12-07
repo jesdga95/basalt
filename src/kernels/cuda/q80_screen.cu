@@ -5,6 +5,8 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/head_proxy.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q80p.cuh"
+#include "basalt/kernels/q80p_dot.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_fp16.h>
@@ -41,8 +43,9 @@ __device__ __forceinline__ int q80_word(const int8_t* qs, int i32) {
     return (int) x[2 * i32] | ((int) x[2 * i32 + 1] << 16);
 }
 
-// One thread per 32-weight group: the group's Q8_0 values fitted into the copy.
-template <int N_IN>
+// One thread per 32-weight group: the group's Q8_0 values fitted into the copy.  PL: the head's rows are in bit planes
+// (q80p.cuh), read back to the same codes.
+template <int N_IN, bool PL>
 __global__ void q80_screen_pack_kernel(const Q80B* __restrict__ head, int64_t n_rows, uint4* __restrict__ wq,
                                        uint16_t* __restrict__ sc) {
     constexpr int NB = N_IN / 32;
@@ -50,10 +53,17 @@ __global__ void q80_screen_pack_kernel(const Q80B* __restrict__ head, int64_t n_
     if (i >= n_rows * NB) return;
     const int64_t row = i / NB;
     const int g = (int) (i % NB);
-    const Q80B* b = head + (size_t) row * NB + g;
-    const float d = __half2float(b->d);
     float w[32];
-    for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
+    if constexpr (PL) {
+        int8_t q[32];
+        float d;
+        q80p::block_codes<NB>(reinterpret_cast<const uint8_t*>(head + (size_t) row * NB), g, q, d);
+        for (int l = 0; l < 32; ++l) w[l] = d * (float) q[l];
+    } else {
+        const Q80B* b = head + (size_t) row * NB + g;
+        const float d = __half2float(b->d);
+        for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
+    }
     px::pack_group<N_IN, true>(w, row, g, wq, sc);
 }
 
@@ -78,7 +88,7 @@ struct Q80Row {
     float d[4][NP];
 };
 
-template <int NB>
+template <int NB, bool PL>
 __device__ __forceinline__ void q80_row_load(const Q80B* __restrict__ w, int lane, Q80Row<NB>& r) {
     const int kqs = 2 * (lane % 4);
 #pragma unroll
@@ -87,9 +97,16 @@ __device__ __forceinline__ void q80_row_load(const Q80B* __restrict__ w, int lan
         for (int p = 0; p < Q80Row<NB>::NP; ++p) {
             const int kbx = 8 * v + lane / 4 + 32 * p;
             if (kbx < NB) {
-                r.v0[v][p] = q80_word(w[kbx].qs, kqs);
-                r.v1[v][p] = q80_word(w[kbx].qs, kqs + 1);
-                r.d[v][p] = __half2float(w[kbx].d);
+                if constexpr (PL) {   // words kqs, kqs + 1 of the block: quarter lane % 4 of the planes
+                    const q80p::Quarter q =
+                        q80p::load_quarter<false, NB>(reinterpret_cast<const uint8_t*>(w), kbx, lane % 4);
+                    q80p::codes(q.nib, q.top, q.low, lane % 4, r.v0[v][p], r.v1[v][p]);
+                    r.d[v][p] = q.d;
+                } else {
+                    r.v0[v][p] = q80_word(w[kbx].qs, kqs);
+                    r.v1[v][p] = q80_word(w[kbx].qs, kqs + 1);
+                    r.d[v][p] = __half2float(w[kbx].d);
+                }
             }
         }
 }
@@ -119,13 +136,39 @@ __device__ __forceinline__ float q80_row_dot(const Q80Row<NB>& r, const int4* __
     return warp_sum(t);
 }
 
+
+// The rescoring of one row: a plane head's logit is q80p_dot.cuh's block chain (the head's own exact pass); a Q8_0 head's
+// is native_mmvq's order.
+template <int NB, bool PL>
+struct RescoreRow {
+    using Row = Q80Row<NB>;
+    static __device__ __forceinline__ void load(const Q80B* head, int row, int lane, Row& r) {
+        q80_row_load<NB, false>(head + (size_t) row * NB, lane, r);
+    }
+    static __device__ __forceinline__ float dot(const Row& r, const int4* xe, int lane) { return q80_row_dot<NB>(r, xe, lane); }
+};
+template <int NB>
+struct RescoreRow<NB, true> {
+    using Row = q80p::BlockRow<NB>;
+    static __device__ __forceinline__ void load(const Q80B* head, int row, int lane, Row& r) {
+        q80p::row_load<false, NB>(reinterpret_cast<const uint8_t*>(head) + (size_t) row * q80p::row_bytes(NB), lane, r);
+    }
+    static __device__ __forceinline__ float dot(const Row& r, const int4* xe, int lane) {
+        float o[1];
+        q80p::row_dot<NB, 1>(r, xe, lane, o);
+        return o[0];
+    }
+};
+
 // One block: the rows near the best approximate score are scored exactly (a warp per row, two rows in flight), the
 // exact best is the pick.
-template <int N_IN>
+template <int N_IN, bool PROB, bool PL>
 __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __restrict__ head,
                                                                const Q81B* __restrict__ x, int n_tiles,
                                                                const float2* __restrict__ cand,
-                                                               int32_t* __restrict__ out_id, float* __restrict__ out_logit) {
+                                                               const float2* __restrict__ part,
+                                                               int32_t* __restrict__ out_id, float* __restrict__ out_logit,
+                                                               float* __restrict__ out_prob) {
     constexpr int NB = N_IN / 32;
     static_assert(NB >= 32, "the one-column layout of rows of 32 blocks or more");
     __shared__ __align__(16) int4 xe[NB * 4];
@@ -139,22 +182,22 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
         xe[i] = make_int4(__ldg(q8), __ldg(q8 + 1), __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))), 0);
     }
-    const int n = px::collect<false, false>(f, n_tiles, nullptr, cand, out_id, nullptr);
+    const int n = px::collect<false, PROB>(f, n_tiles, nullptr, cand, out_id, out_prob);
     if (n == 0) {
         if (out_logit && tid == 0) *out_logit = __int_as_float(0xff800000);
         return;
     }
-    Q80Row<NB> cur, nxt;
-    if (warp < n) q80_row_load<NB>(head + (size_t) f.list[warp] * NB, lane, cur);
+    typename RescoreRow<NB, PL>::Row cur, nxt;
+    if (warp < n) RescoreRow<NB, PL>::load(head, f.list[warp], lane, cur);
     for (int c = warp; c < n; c += 16) {
-        if (c + 16 < n) q80_row_load<NB>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
-        const float y = q80_row_dot<NB>(cur, xe, lane);
+        if (c + 16 < n) RescoreRow<NB, PL>::load(head, f.list[c + 16], lane, nxt);
+        const float y = RescoreRow<NB, PL>::dot(cur, xe, lane);
         if (lane == 0) f.ex[c] = y;
         cur = nxt;
     }
     __syncthreads();
     if (warp != 0) return;
-    px::pick<false, false>(f, n, n_tiles, nullptr, nullptr, out_id, nullptr);
+    px::pick<false, PROB>(f, n, n_tiles, nullptr, part, out_id, out_prob);
     if (out_logit && lane == 0) {
         float best = __int_as_float(0xff800000);
         const int32_t picked = *out_id;
@@ -166,13 +209,18 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
 
 // ---- the k likeliest rows of several columns
 
-constexpr int kTopCols = 8;        // columns one score launch takes
+constexpr int kTopGroups = 4;      // groups of 8 columns one score launch takes (a weight fragment serves them all)
+constexpr int kTopCols = 8 * kTopGroups;   // columns one score launch takes
 constexpr int kTopPer = 8;         // candidates kept per tile of 32 rows and column
 constexpr int kTopCand = 128;      // rows rescored exactly per column
 constexpr float kTopWide = 12.0f;  // a row is a candidate when its approximate score is within this of the column's best
 
-// Tile `blockIdx.x` (32 rows) against columns 0..nc-1 of x: four warps split the row length (lane = row), one read of
-// the copy for every column; per column the tile's best kTopPer approximate scores (the lower row on a tie).
+// Tile `blockIdx.x` (32 rows) against columns 0..nc-1 of x: four warps split the row length, one read of the copy for
+// every column; per column the tile's best kTopPer approximate scores (the lower row on a tie).  A group's integer
+// P (the 2-bit codes against the column's int8 values) is an int8 MMA, exact; the float chain per (row, column) takes
+// the groups in order, as the DP4A form did.  A fragments: row = lane / 4 (+8, +16, +24 for the tile's four row groups),
+// k = 4 * (lane % 4) + 0..3 and + 16 of the group: plane (lane % 4) of the row's two words.  B: column lane / 4.
+// D: rows as A, columns 2 * (lane % 4) + 0..1.
 template <int N_IN>
 __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4* __restrict__ wq,
                                                                     const uint32_t* __restrict__ sc,
@@ -180,23 +228,23 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
                                                                     int64_t n_tiles, float2* __restrict__ cand) {
     constexpr int kNw4 = px::nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
     static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters");
-    __shared__ __align__(16) int xi[kTopCols][N_IN / 4];
-    __shared__ float xs[kTopCols][NB], xdd[kTopCols][NB];
+    __shared__ __align__(16) float xs[NB][kTopCols], xdd[NB][kTopCols];
     __shared__ float red[4][kTopCols][32];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = (int) blockIdx.x;
-    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    // the block walks tiles blockIdx.x, + gridDim.x, ...: the columns' staging below is done once for all of them, and the next
+    // tile's weights are read while this one is scored
+    int tile = (int) blockIdx.x;
     uint4 w[NW];
     uint32_t s[NW];
+    if (tile < n_tiles) {
+        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
 #pragma unroll
-    for (int j = 0; j < NW; ++j) {   // constant data: read before the wait
-        w[j] = __ldcs(wq + base + (size_t) j * 32);
-        s[j] = __ldcs(sc + base + (size_t) j * 32);
+        for (int j = 0; j < NW; ++j) {   // constant data: read before the wait
+            w[j] = __ldcs(wq + base + (size_t) j * 32);
+            s[j] = __ldcs(sc + base + (size_t) j * 32);
+        }
     }
     pdl_wait();
-    for (int i = tid; i < nc * (N_IN / 4); i += 128) {
-        const int c = i / (N_IN / 4), e = i % (N_IN / 4);
-        xi[c][e] = reinterpret_cast<const int*>(x[c * NB + e / 8].qs)[e % 8];
-    }
     for (int i = tid; i < nc * NB; i += 128) {
         const int c = i / NB, b = i % NB;
         const int* q = reinterpret_cast<const int*>(x[c * NB + b].qs);
@@ -204,58 +252,111 @@ __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4*
 #pragma unroll
         for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
         const float d8 = __low2float(x[c * NB + b].ds);
-        xdd[c][b] = d8;
-        xs[c][b] = d8 * (float) sum;
+        xdd[b][c] = d8;
+        xs[b][c] = d8 * (float) sum;
+    }
+    for (int i = tid + nc * NB; i < kTopCols * NB; i += 128) {   // (the columns past nc: zero, never read by a column that is kept)
+        const int c = i / NB, b = i % NB;
+        xdd[b][c] = 0.0f;
+        xs[b][c] = 0.0f;
     }
     __syncthreads();
-    float acc[kTopCols];
+    const int r = lane >> 2, t = lane & 3;
+    for (; tile < n_tiles; tile += (int) gridDim.x) {
+        uint4 wn[NW];
+        uint32_t sn[NW];
+        const bool more = tile + (int) gridDim.x < n_tiles;
+        if (more) {
+            const size_t base = ((size_t) (tile + (int) gridDim.x) * kNw4 + warp * NW) * 32 + lane;
 #pragma unroll
-    for (int c = 0; c < kTopCols; ++c) acc[c] = 0.0f;
-#pragma unroll
-    for (int j = 0; j < NW; ++j) {
-        const int w4 = warp * NW + j;
-        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int g = 2 * w4 + h;
-            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
-#pragma unroll
-            for (int c = 0; c < kTopCols; ++c) {
-                if (c >= nc) break;
-                int P = 0;
-#pragma unroll
-                for (int q = 0; q < 2; ++q) {
-                    const uint32_t v = ww[2 * h + q];
-                    const int4 x0 = *reinterpret_cast<const int4*>(&xi[c][g * 8 + q * 4]);
-                    P = DP4A((int) (v & 0x03030303u), x0.x, P);
-                    P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
-                    P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
-                    P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+            for (int j = 0; j < NW; ++j) {
+                wn[j] = __ldcs(wq + base + (size_t) j * 32);
+                sn[j] = __ldcs(sc + base + (size_t) j * 32);
+            }
+        }
+            float acc[kTopGroups][4][2][2];   // column group, row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
+    #pragma unroll
+        for (int cg = 0; cg < kTopGroups; ++cg)
+    #pragma unroll
+            for (int a4 = 0; a4 < 4; ++a4)
+                for (int i = 0; i < 2; ++i) acc[cg][a4][i][0] = acc[cg][a4][i][1] = 0.0f;
+    #pragma unroll
+        for (int j = 0; j < NW; ++j) {
+            const int w4 = warp * NW + j;
+    #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int g = 2 * w4 + h;
+                const uint32_t wa = h ? w[j].z : w[j].x, wb = h ? w[j].w : w[j].y;
+                uint32_t a[2][4];
+                float sg[2][2];
+    #pragma unroll
+                for (int mi = 0; mi < 2; ++mi)
+    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int src = 16 * mi + 8 * i + r;
+                        const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
+                        a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
+                        a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
+                        const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
+                        sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
+                    }
+    #pragma unroll
+                for (int cg = 0; cg < kTopGroups; ++cg) {
+                    const int col = cg * 8 + r;
+                    int bw0 = 0, bw1 = 0;
+                    if (col < nc) {
+                        const int* q = reinterpret_cast<const int*>(x[col * NB + g].qs);
+                        bw0 = __ldg(q + t);
+                        bw1 = __ldg(q + 4 + t);
+                    }
+                    const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][cg * 8 + 2 * t]);
+                    const float2 xx = *reinterpret_cast<const float2*>(&xs[g][cg * 8 + 2 * t]);
+    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                     : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                                     : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
+                        acc[cg][mi * 2][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
+                        acc[cg][mi * 2][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
+                        acc[cg][mi * 2][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);
+                        acc[cg][mi * 2][1][1] += sg[mi][1] * (dd.y * (float) d3 - 1.5f * xx.y);
+                    }
                 }
-                acc[c] += sg * (xdd[c][g] * (float) P - 1.5f * xs[c][g]);
             }
         }
-    }
+        // acc[mi * 2][i][cc] holds row 16 * mi + 8 * i + r, column 2t + cc
+    #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+    #pragma unroll
+            for (int i = 0; i < 2; ++i)
+    #pragma unroll
+                for (int cc = 0; cc < 2; ++cc)
+    #pragma unroll
+                    for (int cg = 0; cg < kTopGroups; ++cg) red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi * 2][i][cc];
+        __syncthreads();
+        const int row = tile * 32 + lane;
+        for (int c = warp; c < nc; c += 4) {
+            float v = red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane];
+            if (row >= n_rows) v = __int_as_float(0xff800000);
+            float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
+            // the tile's kTopPer best (value, then the lower row): a lane's rank is the number of rows before it in that order
+            // (the passes of a max-and-remove reduction that picked the same rows, with a shuffle a row each instead of ten a
+            // pick); the rows past the finite ones read as (-inf, row 0) as the passes gave them
+            const float ninf = __int_as_float(0xff800000);
+            int rank = 0;
 #pragma unroll
-    for (int c = 0; c < kTopCols; ++c) red[warp][c][lane] = acc[c];
-    __syncthreads();
-    const int row = tile * 32 + lane;
-    for (int c = warp; c < nc; c += 4) {
-        float v = red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane];
-        if (row >= n_rows) v = __int_as_float(0xff800000);
-        float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
-        for (int k = 0; k < kTopPer; ++k) {
-            float bv = v;
-            int bi = lane;
-#pragma unroll
-            for (int o = 16; o; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            for (int j = 0; j < 32; ++j) {
+                const float vj = __shfl_sync(0xffffffffu, v, j);
+                rank += (vj > v) || (vj == v && j < lane);
             }
-            if (lane == 0) out[k] = make_float2(bv, __int_as_float(tile * 32 + bi));
-            if (lane == bi) v = __int_as_float(0xff800000);
+            const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
+            if (v > ninf && rank < kTopPer) out[rank] = make_float2(v, __int_as_float(tile * 32 + lane));
+            if (lane < kTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
         }
+        __syncthreads();   // the next tile's red[] writes follow this tile's reads
+#pragma unroll
+        for (int j = 0; j < NW; ++j) { w[j] = more ? wn[j] : w[j]; s[j] = more ? sn[j] : s[j]; }
     }
 }
 
@@ -272,7 +373,7 @@ struct TopShared {
 // Column blockIdx.x: the candidates within kTopWide of its best approximate score (the kTopCand best of them when more
 // qualify, by px::cand_key), each scored exactly with native_mmvq's one-column arithmetic, then the k best exact rows
 // (the lower row on a tie) at out + c * stride in row_logprobs' layout, their raw logits as the scores.
-template <int N_IN>
+template <int N_IN, bool PL>
 __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __restrict__ head, const Q81B* __restrict__ x,
                                                               int64_t n_tiles, const float2* __restrict__ cand_all,
                                                               int k, float* __restrict__ out_all, int stride) {
@@ -363,11 +464,11 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
     }
     const int n = total < kTopCand ? total : kTopCand;
     if (n > 0) {
-        Q80Row<NB> cur, nxt;
-        if (warp < n) q80_row_load<NB>(head + (size_t) f.list[warp] * NB, lane, cur);
+        typename RescoreRow<NB, PL>::Row cur, nxt;
+        if (warp < n) RescoreRow<NB, PL>::load(head, f.list[warp], lane, cur);
         for (int c = warp; c < n; c += 16) {
-            if (c + 16 < n) q80_row_load<NB>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
-            const float y = q80_row_dot<NB>(cur, xe, lane);
+            if (c + 16 < n) RescoreRow<NB, PL>::load(head, f.list[c + 16], lane, nxt);
+            const float y = RescoreRow<NB, PL>::dot(cur, xe, lane);
             if (lane == 0) f.ex[c] = y;
             cur = nxt;
         }
@@ -398,6 +499,13 @@ void check(const char* what) {
     }
 }
 
+void check_planes(int n_in, bool planes, const char* what) {
+    if (planes && n_in != 2048) {
+        basalt::log::error("basalt", "%s: no planes for rows of %d values", what, n_in);
+        std::exit(1);
+    }
+}
+
 void check_width(int n_in, const char* what) {
     if (!q80_screen_supported(n_in)) {
         basalt::log::error("basalt", "%s: no screen for rows of %d values", what, n_in);
@@ -413,43 +521,55 @@ size_t q80_screen_bytes(int n_in, int64_t n_rows) { return px::bytes(n_rows, n_i
 
 size_t q80_screen_scratch_bytes(int64_t n_rows) { return px::scratch_bytes(n_rows); }
 
-void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream) {
+void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* screen, void* stream, bool planes) {
     check_width(n_in, "q80_screen_pack");
+    check_planes(n_in, planes, "q80_screen_pack");
     const cudaStream_t s = (cudaStream_t) stream;
     cudaMemsetAsync(screen, 0, px::bytes(n_rows, n_in), s);   // the last tile's rows past n_rows score as zeros
     const int64_t total = n_rows * (n_in / 32);
     const unsigned blocks = (unsigned) ((total + 127) / 128);
-    if (n_in == 2048)
-        q80_screen_pack_kernel<2048><<<blocks, 128, 0, s>>>((const Q80B*) head_q8_0, n_rows, (uint4*) screen,
-                                                            px::scales(screen, n_rows, n_in));
+    const Q80B* h = (const Q80B*) head_q8_0;
+    uint16_t* sc = px::scales(screen, n_rows, n_in);
+    if (n_in == 2048 && planes)
+        q80_screen_pack_kernel<2048, true><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
+    else if (n_in == 2048)
+        q80_screen_pack_kernel<2048, false><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
     else
-        q80_screen_pack_kernel<3072><<<blocks, 128, 0, s>>>((const Q80B*) head_q8_0, n_rows, (uint4*) screen,
-                                                            px::scales(screen, n_rows, n_in));
+        q80_screen_pack_kernel<3072, false><<<blocks, 128, 0, s>>>(h, n_rows, (uint4*) screen, sc);
     check("q80_screen_pack");
 }
 
 namespace {
-template <int N_IN>
+template <int N_IN, bool PL>
 void launch_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int64_t n_rows, void* scratch,
-                 int32_t* out_id, cudaStream_t s, float* out_logit) {
+                 int32_t* out_id, cudaStream_t s, float* out_logit, float* out_prob) {
     const int tiles = (int) px::tiles(n_rows);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) tiles * px::kPer;
     launch_pdl(q80_screen_score_kernel<N_IN>, dim3((unsigned) tiles), dim3(128), 0, s, (const uint4*) screen,
                (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, N_IN), (const px::X81*) x_q8_1,
                (int) n_rows, cand, part);
-    launch_pdl(q80_screen_final_kernel<N_IN>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0, (const Q81B*) x_q8_1,
-               tiles, (const float2*) cand, out_id, out_logit);
+    if (out_prob != nullptr)
+        launch_pdl(q80_screen_final_kernel<N_IN, true, PL>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0,
+                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, (const float2*) part, out_id, out_logit, out_prob);
+    else
+        launch_pdl(q80_screen_final_kernel<N_IN, false, PL>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0,
+                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, (const float2*) part, out_id, out_logit, out_prob);
 }
 
 }  // namespace
 
 void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
-                     void* scratch, int32_t* out_id, void* stream, float* out_logit) {
+                     void* scratch, int32_t* out_id, void* stream, float* out_logit, float* out_prob, bool planes) {
     check_width(n_in, "q80_screen_top1");
+    check_planes(n_in, planes, "q80_screen_top1");
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_in == 2048) launch_top1<2048>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit);
-    else launch_top1<3072>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit);
+    if (n_in == 2048 && planes)
+        launch_top1<2048, true>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
+    else if (n_in == 2048)
+        launch_top1<2048, false>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
+    else
+        launch_top1<3072, false>(screen, head_q8_0, x_q8_1, n_rows, scratch, out_id, s, out_logit, out_prob);
     check("q80_screen_top1");
 }
 
@@ -457,9 +577,21 @@ size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols) {
     return (size_t) px::tiles(n_rows) * kTopPer * (size_t) ncols * sizeof(float2);
 }
 
+// The grid of a score launch: as many blocks as the card holds at once (each walks tiles), or one a tile when fewer.
+template <class K>
+dim3 score_grid(K kernel, int64_t tiles) {
+    int dev = 0, sms = 0, occ = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 128, 0);
+    const int64_t fit = (int64_t) std::max(1, sms) * std::max(1, occ);
+    return dim3((unsigned) std::min<int64_t>(tiles, fit));
+}
+
 void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows, int ncols,
-                     int k, void* scratch, float* out, int stride, void* stream) {
+                     int k, void* scratch, float* out, int stride, void* stream, bool planes) {
     check_width(n_in, "q80_screen_topk");
+    check_planes(n_in, planes, "q80_screen_topk");
     if (ncols <= 0) return;
     if (k < 1 || k > kTopCand || stride < 2 + 2 * k) {
         basalt::log::error("basalt", "q80_screen_topk: %d candidates in rows of %d floats", k, stride);
@@ -476,17 +608,20 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
         const px::X81* xc = (const px::X81*) ((const char*) x_q8_1 + (size_t) c0 * xb);
         float2* cc = cand + (size_t) c0 * tiles * kTopPer;
         if (n_in == 2048)
-            launch_pdl(q80_screen_score_cols_kernel<2048>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, xc, nc,
-                       (int) n_rows, tiles, cc);
+            launch_pdl(q80_screen_score_cols_kernel<2048>, score_grid(q80_screen_score_cols_kernel<2048>, tiles), dim3(128), 0, s,
+                       wq, sc, xc, nc, (int) n_rows, tiles, cc);
         else
-            launch_pdl(q80_screen_score_cols_kernel<3072>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, xc, nc,
-                       (int) n_rows, tiles, cc);
+            launch_pdl(q80_screen_score_cols_kernel<3072>, score_grid(q80_screen_score_cols_kernel<3072>, tiles), dim3(128), 0, s,
+                       wq, sc, xc, nc, (int) n_rows, tiles, cc);
     }
-    if (n_in == 2048)
-        launch_pdl(q80_screen_topk_kernel<2048>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
+    if (n_in == 2048 && planes)
+        launch_pdl(q80_screen_topk_kernel<2048, true>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
+                   (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
+    else if (n_in == 2048)
+        launch_pdl(q80_screen_topk_kernel<2048, false>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
                    (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
     else
-        launch_pdl(q80_screen_topk_kernel<3072>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
+        launch_pdl(q80_screen_topk_kernel<3072, false>, dim3((unsigned) ncols), dim3(512), 0, s, (const Q80B*) head_q8_0,
                    (const Q81B*) x_q8_1, tiles, (const float2*) cand, k, out, stride);
     check("q80_screen_topk");
 }

@@ -48,6 +48,7 @@ struct QsaCommitLayer {
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     int32_t* block_pos = nullptr;
     int max_cells = 0;
+    int pooled_stride = 0;   ///< floats from a pooled row to the next
 };
 struct QsaCommitLayers {
     QsaCommitLayer layer[kQsaCommitMaxLayers];
@@ -67,4 +68,6 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
                                int64_t max_cells, const RopeScaling& scaling, void* stream,
                                const int32_t* rope_pos_device = nullptr);
 
+/// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
+void native_qsa_indexer_warm();
 } // namespace basalt::kernels

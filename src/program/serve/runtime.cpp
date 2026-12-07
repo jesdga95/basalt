@@ -219,12 +219,17 @@ bool Runtime::slot_turn_checkpoint(int b) {
         return true;
     }
     c.used = ++check_clock;
-    // the slot's shortest checkpoint stays (a system prompt other requests may share); its longest gives way to this one
-    if (sl.checks.size() > 1) {
-        size_t longest = 0;
+    // the slot's shortest checkpoint stays (a system prompt other requests may share), and so do its latest turn ends
+    // (conv_cache::kSlotCheckpoints in all, as an admission leaves them: select_slot_checkpoints); its oldest turn end
+    // gives way to this one
+    while (sl.checks.size() >= basalt::program::conv_cache::kSlotCheckpoints) {
+        size_t root = 0;
         for (size_t i = 1; i < sl.checks.size(); ++i)
-            if (sl.checks[i].ids.size() > sl.checks[longest].ids.size()) longest = i;
-        sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) longest);
+            if (sl.checks[i].ids.size() < sl.checks[root].ids.size()) root = i;
+        size_t oldest = root == 0 ? 1 : 0;
+        for (size_t i = 0; i < sl.checks.size(); ++i)
+            if (i != root && sl.checks[i].ids.size() < sl.checks[oldest].ids.size()) oldest = i;
+        sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
     sl.checks.push_back(std::move(c));
     trim_check_pool();
@@ -318,12 +323,13 @@ int Runtime::run_requests() {
     }
 }
 
-// Whether the disk tier needs no new copy of a conversation: it is short (below the disk's minimum, or below
-// --conversation-cache-min-tokens when that is higher), or a stored prefix of it reaches within
+// Whether the disk tier needs no new copy of a conversation: it is short (below the disk's minimum, which
+// --conversation-cache-disk-min-tokens sets, or below --conversation-cache-min-tokens when that is higher),
+// or a stored prefix of it reaches within
 // kDiskStaleTokens of the chain's deepest checkpoint (the point its next turn goes on from; a restore
 // from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
 bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
-    if ((int64_t) ids.size() < std::max<int64_t>(disk_min_tokens(), o.conversation_cache_min_tokens)) return true;
+    if ((int64_t) ids.size() < std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens)) return true;
     int64_t deepest = 0;
     for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
     if (deepest <= 0) deepest = (int64_t) ids.size();

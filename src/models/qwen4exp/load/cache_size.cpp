@@ -68,7 +68,7 @@ int cache_size(Context& context) {
             (void) cudaSetDevice(d0);
         }
         (void) cudaGetLastError();
-        const int max_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+        const int max_t = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
@@ -106,8 +106,10 @@ int cache_size(Context& context) {
         // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent
         // layers, the router and expert tables) grow with the rows, and are allocated after the cache like the solo ones
         constexpr int64_t kWindowRowMib = 6;
-        if (o.serve && o.batch >= 2 && slot0_is_solo)
-            late_b += ((int64_t) (basalt::kernels::kVerifyMaxT - basalt::kernels::kVerifySegMaxT) * kWindowRowMib) << 20;
+        const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
+        const auto window_b = [&](int rows) -> int64_t {
+            return batch_windows ? ((int64_t) std::max(0, rows - basalt::kernels::kVerifySegMaxT) * kWindowRowMib) << 20 : 0;
+        };
         // the kernels that first run after the cache is sized (the prompt path's, the verify windows') load into the
         // reserve when modules load lazily.  A server loading every kernel up front still loads cuBLAS's GEMM kernels on
         // their first use and captures its window graphs after the cache, so the same room stays back for those, and
@@ -136,6 +138,30 @@ int cache_size(Context& context) {
             basalt::core::ConversationStateSizes zc;
             std::string ce;
             if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
+        }
+        // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
+        // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows
+        {
+            const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
+            const int floor_rows = std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
+            const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
+            int rows = floor_rows;
+            for (int r = want; r > floor_rows; r -= basalt::kernels::kVerifySegMaxT)
+                if ((int64_t) free_b - fixed - window_b(r) >= (int64_t) expert_total_bytes) {
+                    rows = r;
+                    break;
+                }
+            o.window_rows = rows;
+            late_b += window_b(rows);
+            // the start's graphs of the batch windows' row counts (every count to 64, then multiples of 16): what is left
+            // beside every expert, up to about 8 MiB a count; never a slot of the expert cache
+            constexpr int64_t kGraphBytesPerCount = 8ll << 20;
+            const int64_t counts = rows <= 64 ? rows : 64 + (rows - 64) / 16;
+            const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
+            o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
+            late_b += o.window_graph_bytes;
+            if (rows < want)
+                basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
         // the RAM copy of the experts the cache does not hold is page-locked and mapped, which takes device memory per
@@ -179,7 +205,7 @@ int cache_size(Context& context) {
             if (without > 0 && (swaps || o.expert_cache * 2 < without))
                 basalt::log::warn("basalt", "the %d batch slots' sessions (the first is the solo one) take %.1f GiB of CUDA0 beyond it, leaving an "
                                      "expert cache of %d slots (%.1f GiB) where %lld would fit without them%s. Lower "
-                                     "--max-context or drop --slot-full-context (or use fewer --parallel slots)",
+                                     "--max-context or --max-running",
                              o.batch, (double) slot_kv_cuda0 / 1073741824.0, o.expert_cache,
                              (double) o.expert_cache * (double) blob / 1073741824.0, (long long) without,
                              swaps ? "; the configured expert set no longer fits, so experts swap per token" : "");
@@ -232,7 +258,7 @@ int cache_size(Context& context) {
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (mtp_bind >> 20),
                          reserve_tip.c_str(),
-                         slot_kv_cuda0 == 0 ? "" : (", or fewer --parallel slots / no --slot-full-context (the slot sessions take " +
+                         slot_kv_cuda0 == 0 ? "" : (", or a lower --max-running (the slot sessions take " +
                                                     std::to_string(slot_kv_cuda0 >> 20) + " MiB)").c_str());
         }
     } else if (multi_gpu && o.expert_cache > 0) {

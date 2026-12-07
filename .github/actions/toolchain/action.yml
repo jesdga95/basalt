@@ -6,7 +6,7 @@ inputs:
     description: The CUDA toolkit version to install on Windows (Linux installs the 13.0 packages).
     required: true
   cache-key:
-    description: The ccache cache key prefix (the CMakeLists hash is appended).
+    description: The job's ccache cache key (the runner's architecture is appended).
     required: true
 
 runs:
@@ -25,7 +25,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: /usr/local/cuda-13.0
-        key: cuda-linux-${{ runner.arch }}-${{ inputs.cuda-version }}-v1
+        key: cuda-linux-${{ runner.arch }}-${{ inputs.cuda-version }}-v2
 
     - name: CUDA toolkit (Linux)
       if: runner.os == 'Linux' && steps.cuda-linux-cache.outputs.cache-hit != 'true'
@@ -37,7 +37,7 @@ runs:
         sudo dpkg -i cuda-keyring_1.1-1_all.deb
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends ninja-build \
-          cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-cccl-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0
+          cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-cccl-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0
 
     - name: Configure CUDA environment (Linux)
       if: runner.os == 'Linux'
@@ -88,9 +88,14 @@ runs:
 
     - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
       with:
-        key: ${{ inputs.cache-key }}-${{ hashFiles('CMakeLists.txt') }}
-        restore-keys: ${{ inputs.cache-key }}-
+        # One key a job. The action saves under <key>-<timestamp> and restores the newest cache whose name starts with
+        # <key>-, so a build starts from the last saved build's objects whatever has changed since. The key ends in
+        # the architecture so that no job's key is the start of another's (ubuntu-24.04, ubuntu-24.04-arm).
+        key: ${{ inputs.cache-key }}-${{ runner.arch }}
         max-size: 2G
+        # objects no build has used for three days leave the cache before it is saved: a cache holds what the current
+        # builds compile, and the twelve caches a push saves stay far below the repository's cache quota
+        evict-old-files: 3d
         # only main, the nightly run and releases save: a pull request restores main's cache and saves none, so pull
         # requests can't fill the repository's cache quota and evict the caches every build restores from
         save: ${{ github.event_name != 'pull_request' }}
