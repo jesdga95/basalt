@@ -268,6 +268,9 @@ struct ConversationCheckpoint {
 struct ConversationKv {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
+    /// A draft layer whose pages may hold another sequence's cells below some cell: the first cell they hold as
+    /// written (-1: not known; such an image proves no draft window)
+    int64_t held_from = -1;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();

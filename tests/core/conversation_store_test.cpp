@@ -111,6 +111,7 @@ void check_cut(const SavedConversation& got, const SavedConversation& src, int64
     for (size_t i = 0; i < got.kv.size() && i < src.kv.size(); ++i) {
         const ConversationKv& k = got.kv[i];
         CHECK(k.cells == (at + kPage - 1) / kPage * kPage);
+        CHECK(k.held_from == src.kv[i].held_from);   // a draft layer's held cells, or not known (-1)
         CHECK(k.k.size() == (size_t) (k.cells * kHeads * kDim) && prefix_of(k.k, src.kv[i].k));
         CHECK(k.v.size() == (size_t) (k.cells * kHeads * kDim) && prefix_of(k.v, src.kv[i].v));
         CHECK(prefix_of(k.k_scale, src.kv[i].k_scale) && prefix_of(k.v_scale, src.kv[i].v_scale));
@@ -311,6 +312,7 @@ int main() {
     const SavedConversation src = [&] {   // its live end far past the last checkpoint
         SavedConversation c = image(ids, {2048, 4096, 5000});
         c.checkpoints[0].source = ConversationCheckpoint::kRoot;
+        c.kv.back().held_from = 1234;   // the draft layer's pages hold its own cells from there
         return c;
     }();
     const uint64_t id = 42;
@@ -389,6 +391,7 @@ int main() {
         for (size_t i = 0; i < next.kv.size(); ++i) {   // the old cells' bytes, then new ones
             ConversationKv k = longer.kv[i];
             const ConversationKv& old = src.kv[i];
+            k.held_from = old.held_from;   // a turn on, its draft pages hold its own cells from the same cell
             ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
             const ConversationBuffer* from[5] = {&old.k, &old.v, &old.k_scale, &old.v_scale, &old.pooled};
             for (int b = 0; b < 5; ++b) {

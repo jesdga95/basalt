@@ -200,6 +200,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         } else {
             store_arena_.assign((size_t) n_stores_ + 1, nullptr);
             store_hi_.assign((size_t) n_stores_ + 1, 0);
+            store_lo_.assign((size_t) n_stores_ + 1, 0);
             store_pages_.assign((size_t) n_stores_ + 1, st_.n_pages);
             const int64_t ps0 = shapes_of(g).page_size;
             for (size_t id = 0; id < store_cells_.size() && (int) id < n_stores_; ++id)

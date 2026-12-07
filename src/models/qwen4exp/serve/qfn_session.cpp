@@ -380,6 +380,24 @@ Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>
     return {};
 }
 
+bool QfnSession::copies_cells() const {
+    return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec);
+}
+
+bool QfnSession::can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const QfnSession*>(&from);
+    return f != nullptr && &f->e_ == &e_ && f->b_ != b_ && copies_cells() &&
+           (!e_.draft_cells() || e_.mtp.can_copy_store(f->b_, positions));
+}
+
+Result QfnSession::copy_cells_from(basalt::model::ModelSession& from, int64_t positions) {
+    const QfnSession* f = dynamic_cast<const QfnSession*>(&from);
+    if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
+    std::string err;
+    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
     e_.slot_set_history(b_, tokens, n);
     return {};
