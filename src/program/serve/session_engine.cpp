@@ -483,9 +483,10 @@ public:
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         if (!live_ok || live.empty()) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
-        if (!conversations->enabled() && !disk.enabled()) return park_untiered();
         int64_t deepest = 0;
         for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
+        // a request that resumes from this conversation's latest checkpoint continues it: nothing is displaced
+        if (!conversations->enabled() && !disk.enabled()) return (kept > 0 && kept >= deepest) || park_untiered();
         const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
         bool to_disk = !conversations->enabled();
         if (to_disk && !disk_wants) return true;
