@@ -241,12 +241,23 @@ void streamed_parity(const std::string& dir, uint64_t id) {
         st.flush();
         CHECK(st.stats().written == 1);
     }
+    // What the streamed write puts in the folder: the block cells of every layer - which is exactly the whole image's
+    // K/V payload minus the tails the conversation file itself carries (the buffers' bytes() is RAM capacity, so the
+    // identity is read off their sizes) - plus the streamed image's own parts.
+    auto payload = [](const ConversationKv& f) {
+        return f.k.size() + f.v.size() + f.k_scale.size() + f.v_scale.size() + f.pooled.size();
+    };
+    uint64_t whole_kv = 0, tail_kv = 0;
+    for (size_t i = 0; i < src.kv.size(); ++i) { whole_kv += payload(src.kv[i]); tail_kv += payload(streamed.kv[i]); }
+    const uint64_t block_bytes = conversation_kv_range_bytes(rates, ib, tail_from);
+    CHECK(block_bytes == whole_kv - tail_kv);
+    const uint64_t write_bytes = streamed.bytes() + block_bytes;
     {
         ConversationStore st;
         st.set_row_cells(ib);
         std::string err;
         CHECK(st.open(dirB, id, 1ull << 30, err));
-        CHECK(st.put_streaming(std::move(streamed), rates, source, 1ull << 30));
+        CHECK(st.put_streaming(std::move(streamed), rates, source, 1ull << 30, write_bytes));
         st.flush();
         CHECK(st.stats().written == 1);
     }
@@ -398,7 +409,8 @@ void streamed_read_cuts_to_match(const std::string& dir, uint64_t id) {
         st.set_row_cells(ib);
         std::string err;
         CHECK(st.open(d, id, 1ull << 30, err));
-        CHECK(st.put_streaming(std::move(parked), rates, block_source(&whole.kv, rates, ib), 1ull << 30));
+        CHECK(st.put_streaming(std::move(parked), rates, block_source(&whole.kv, rates, ib), 1ull << 30,
+                               parked.bytes() + conversation_kv_range_bytes(rates, ib, tail_from)));
         st.flush();
         CHECK(st.stats().written == 1);
     }

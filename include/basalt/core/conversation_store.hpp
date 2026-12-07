@@ -68,6 +68,11 @@ using StreamBlockSource = std::function<bool(int64_t block, uint8_t* dst, uint64
 uint64_t conversation_block_payload_bytes(const std::vector<ConversationRate>& rates,
                                           const std::vector<ConversationKv>& kv, int64_t ib);
 
+/// The K/V bytes of the cells [0, cells) of every layer: what a streamed park writes in block files for that range
+/// (`conversation_block_payload_bytes` is one block of it).  A streamed park's image holds only the tails, so this,
+/// not the image's size, is the figure the folder grows by.
+uint64_t conversation_kv_range_bytes(const std::vector<ConversationRate>& rates, int64_t ib, int64_t cells);
+
 class ConversationStore {
 public:
     /// Cells behind one pooled row of a K/V layer's index (before open).
@@ -135,9 +140,12 @@ public:
     /// Writes `image` to disk without holding its whole K/V in host memory: the tokens, pictures, checkpoints and
     /// their states and each layer's K/V tail are in `image`, the block cells are drawn one slot at a time through
     /// `blocks`, and `rates` gives each layer's bytes per cell and per pooled row.  Produces the same files as `put`
-    /// for the same conversation.  False when the queue is over its byte cap or the image is not valid.
+    /// for the same conversation.  `write_bytes` is what the write puts in the folder (conversation_kv_range_bytes
+    /// over the block cells plus the image's own parts): the queue is capped by the RAM the job holds, the volume's
+    /// free-space floor by `write_bytes`, which is the larger.  False when the queue is over its byte cap or the
+    /// image is not valid.
     bool put_streaming(SavedConversation&& image, std::vector<ConversationRate> rates, StreamBlockSource blocks,
-                       uint64_t queue_cap);
+                       uint64_t queue_cap, uint64_t write_bytes);
 
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
