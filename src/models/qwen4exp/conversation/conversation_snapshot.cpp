@@ -189,7 +189,8 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
 void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size_t& page, size_t& stride) {
     if (i == 4) {
         page = l.pooled_rows > 0 && bytes ? bytes / (size_t) l.pooled_rows : 0;
-        stride = page != 0 ? (size_t) st.idx_pooled_stride * sizeof(float) : 0;
+        // the pooled rows sit idx_pooled_stride storage units apart: bytes under --indexer-fp8, floats without it
+        stride = page != 0 ? (size_t) st.idx_pooled_stride * (st.idx_fp8 ? 1u : sizeof(float)) : 0;
         return;
     }
     page = l.cells > 0 && bytes ? bytes / (size_t) (l.cells / l.page_size) : 0;

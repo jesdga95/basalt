@@ -936,8 +936,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const KvArena* pooled_in = st.idx_pooled_stride != s.idx_dim ? st.kv_group : st.kv_arena;   // the range backing them
     const int64_t pooled_rows =
         pooled_in != nullptr ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : st.idx_pooled_rows;
-    // E4M3 code 0 is +0.0: a zeroed FP8 row is the zeroed FP32 row's image, as a fresh sequence's zeros() wants
-    if (st.idx_fp8) cudaMemsetAsync(st.idx_pooled_fp8, 0, (size_t) pooled_rows * s.idx_dim, cs);
+    // E4M3 code 0 is +0.0: a zeroed FP8 row is the zeroed FP32 row's image, as a fresh sequence's zeros() wants.
+    // Both stores stride: the grouped range interleaves the sessions' rows (idx_pooled_stride = idx_dim * layers),
+    // so a flat memset would take the neighbours' rows and skip this state's own past its first window.
+    if (st.idx_fp8) cudaMemset2DAsync(st.idx_pooled_fp8, (size_t) st.idx_pooled_stride, 0, (size_t) s.idx_dim, (size_t) pooled_rows, cs);
     else cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
 }
 
