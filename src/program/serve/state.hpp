@@ -336,7 +336,13 @@ public:
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
+    // The disk tier's floor: a whole image is staged in host RAM before it is written or read, so it needs its bytes
+    // plus a GiB of staging room above the RAM guard's reserve.
     uint64_t disk_floor{};
+    // What a streamed transfer pays instead: it stages one block slot at a time, so it keeps the reserve and
+    // `--conversation-cache-min-free-mib` but not the staging GiB. It is the floor that decides whether a big
+    // conversation is kept (or read back) at all on a RAM-tight machine.
+    uint64_t stream_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
     int64_t pp_from{};
