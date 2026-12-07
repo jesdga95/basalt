@@ -135,6 +135,14 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
+    // a merges.txt saved with CRLF line ends reads like the LF one
+    Tokenizer crlf;
+    crlf.set_pretokenize(kQwen35);
+    CHECK(crlf.load(vocab, "b c\r\na b\r\nab c\r\na a\r\naa a\r\n", types, err));
+    CHECK(crlf.encode("abc", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'a', 258}));
+    CHECK(crlf.encode("aaa", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{260}));
 
     // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
     auto pieces = [](std::string_view s) {

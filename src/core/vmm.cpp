@@ -186,7 +186,9 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
         return 0;
     }
-    if (v.map(p, (size_t) bytes, 0, h, 0) != CUDA_SUCCESS) {
+    if (const CUresult r = v.map(p, (size_t) bytes, 0, h, 0); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "cuMemMap failed (%d) for %llu B", (int) r, (unsigned long long) bytes);
         v.release(h);
         return 0;
     }
@@ -194,7 +196,9 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = dev;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (v.set_access(p, (size_t) bytes, &access, 1) != CUDA_SUCCESS) {
+    if (const CUresult r = v.set_access(p, (size_t) bytes, &access, 1); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "cuMemSetAccess failed (%d) for %llu B", (int) r, (unsigned long long) bytes);
         v.unmap(p, (size_t) bytes);
         v.release(h);
         return 0;
