@@ -208,7 +208,7 @@ int cache_size(Context& context) {
             if (without > 0 && (swaps || o.expert_cache * 2 < without))
                 basalt::log::warn("basalt", "the %d batch slots' sessions (the first is the solo one) take %.1f GiB of CUDA0 beyond it, leaving an "
                                      "expert cache of %d slots (%.1f GiB) where %lld would fit without them%s. Lower "
-                                     "--max-context or drop --slot-full-context (or use fewer --parallel slots)",
+                                     "--max-context or --max-running",
                              o.batch, (double) slot_kv_cuda0 / 1073741824.0, o.expert_cache,
                              (double) o.expert_cache * (double) blob / 1073741824.0, (long long) without,
                              swaps ? "; the configured expert set no longer fits, so experts swap per token" : "");
@@ -261,7 +261,7 @@ int cache_size(Context& context) {
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (mtp_bind >> 20),
                          reserve_tip.c_str(),
-                         slot_kv_cuda0 == 0 ? "" : (", or fewer --parallel slots / no --slot-full-context (the slot sessions take " +
+                         slot_kv_cuda0 == 0 ? "" : (", or a lower --max-running (the slot sessions take " +
                                                     std::to_string(slot_kv_cuda0 >> 20) + " MiB)").c_str());
         }
     } else if (multi_gpu && o.expert_cache > 0) {

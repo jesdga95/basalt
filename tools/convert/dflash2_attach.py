@@ -28,6 +28,18 @@ def die(msg: str):
     raise SystemExit(f"convert: {msg}")
 
 
+def rope_theta(cfg: dict) -> float:
+    """The drafter's RoPE base. transformers 5 writes rope_theta and rope_type under rope_parameters; older configs
+    keep rope_theta at the top level and rope_type under rope_scaling."""
+    rope = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
+    if float(cfg.get("partial_rotary_factor", 1.0)) != 1.0 or rope.get("rope_type", "default") != "default":
+        die("the engine runs plain RoPE over the whole head")
+    theta = cfg.get("rope_theta") or rope.get("rope_theta")
+    if not theta:
+        die("config.json gives no rope_theta")
+    return float(theta)
+
+
 def wanted(layers: int) -> set[str]:
     """The tensor names the engine reads."""
     names = {"fc.weight", "hidden_norm.weight", "norm.weight", "candidate_selector.hidden_projection.weight",
@@ -106,8 +118,7 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
     types = cfg.get("layer_types") or []
     if len(types) != layers or any(t != "sliding_attention" for t in types):
         die("the engine runs sliding-window layers only")
-    if float(cfg.get("partial_rotary_factor", 1.0)) != 1.0 or (cfg.get("rope_scaling") or {}).get("rope_type", "default") != "default":
-        die("the engine runs plain RoPE over the whole head")
+    theta = rope_theta(cfg)
     targets = [int(x) for x in dc["target_layer_ids"]]
     if not targets or any(not 0 <= t < n_layers - 1 for t in targets):
         die(f"target layers {targets} do not fit the target's {n_layers} layers")
@@ -131,7 +142,7 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         "target_layers": targets, "window": int(cfg["sliding_window"]), "causal": bool(cfg.get("is_causal", False)),
         "heads": int(cfg["num_attention_heads"]), "kv_heads": int(cfg["num_key_value_heads"]),
         "head_dim": int(cfg["head_dim"]), "ff": int(cfg["intermediate_size"]),
-        "rope_theta": float(cfg["rope_theta"]), "eps": float(cfg.get("rms_norm_eps", 1e-6)),
+        "rope_theta": theta, "eps": float(cfg.get("rms_norm_eps", 1e-6)),
         "conv_group": int(dc["conv_group_size"]), "rank": int(dc["selector_rank"]), "top_k": int(dc["selector_top_k"]),
         "tensors": {k: v for k, v in tensors.items() if k in want},
     }

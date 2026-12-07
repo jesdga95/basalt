@@ -84,9 +84,7 @@ constexpr int kOutRows = 3072;           // the attention output's width (heads 
 constexpr int kStage = 64;               // windows whose tokens and positions are in flight from the pinned ring at once
 constexpr int kSegWords = (sizeof(bk::WindowSegs) + 15) / 4;   // device WindowSegs words staged alongside tokens & positions
 
-int call_rows_of(const InklingModel& m) {
-    return m.sessions() > 1 ? std::min(kMaxRows, m.sessions() * kWindowRows) : kWindowRows;
-}
+int call_rows_of(const InklingModel& m) { return plan_batch_rows(m.sessions()); }
 
 // The forward scratch: the rows of one call through the layers and the head. Every session of the model runs on the same
 // buffers (Shared below), one call at a time: each call syncs its stream before it returns, and a batch window syncs every

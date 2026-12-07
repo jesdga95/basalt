@@ -11,7 +11,7 @@ architecture is Blackwell-only.
 | | Linux | Windows | Linux Arm64 |
 | --- | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU |
-| Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+ |
+| Compiler, build | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+, Ninja |
 | CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ |
 
 ## Release archives
@@ -75,6 +75,24 @@ on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat
 GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
 frames decode on the CPU.
 
+## WSL2
+
+The Linux archive runs under WSL2 on the Windows driver's CUDA libraries (`/usr/lib/wsl/lib`, which forwards to the driver store
+under `/usr/lib/wsl/drivers/`).
+
+- A Linux NVIDIA driver package inside the distribution (Ubuntu's `libnvidia-compute-*`, which a CUDA meta-package or unattended
+  upgrades can pull in) puts its own `libnvidia-ptxjitcompiler.so.1` in `/usr/lib/x86_64-linux-gnu`. `/usr/lib/wsl/lib` has none,
+  so the Windows driver's `libcuda` loads that copy, whose version does not match it, and the engine dies at start with `SIGSEGV`
+  inside `cudaGetDeviceCount` (`__cuda_CallJitEntryPoint` in the stack). Remove the package (NVIDIA's WSL guide says not to install
+  a Linux driver inside WSL), or put the driver store folder, which holds the matching library, first on the library path:
+
+```sh
+export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_*/libnvidia-ptxjitcompiler.so.1 | head -1)"):$LD_LIBRARY_PATH"
+```
+
+- WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
+  table is on a rotational disk appears there whatever the drive is.
+
 ## Windows limitations
 
 - Portable host registrations stay within the visible adapters' DXGI non-local allowances, leaving driver headroom.
@@ -95,7 +113,7 @@ From a Developer command prompt (or after `vcvarsall.bat x64`):
 
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
-cmake --build build -j
+cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
 

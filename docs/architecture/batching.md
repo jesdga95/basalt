@@ -50,7 +50,9 @@ row counts. A model captures one graph per composition and keeps the most recent
 ### Scheduling slots x draft rows
 
 The shared engine schedules; a model only states its cap and its most slots (`ModelAdapter::max_slots`, the segments of one
-window): a start asking for more slots (`--max-running`) is refused, naming the model and the limit. Each round, every busy slot drafts its next window. With no more
+window): a start asking for more slots (`--max-running`) is refused, naming the model and the limit. A start's windows hold
+`model::batch_window_rows(slots, a slot's window, cap)` rows, the cap only at enough slots to fill it, so the buffers a window's
+rows take are paid for the slots the start runs. Each round, every busy slot drafts its next window. With no more
 slots than rows one pass serves every slot (`batch_confident_shares`, after ingine-batch): each slot verifies its leading drafts
 while the joint of their calibrated chances stays above half the busy share of the slots, at least 2 and at most 4; past the cap
 the least likely drafts beyond each slot's first 2 come off first. A lone slot takes the policy's window (`batch_shares`). A
@@ -156,8 +158,8 @@ Every model batches through the shared driver and the shared rounds: no separate
   `batch_draw` runs its sampler. The window scratch is the model's, shared by every session. A layer split runs its two cards'
   graphs itself (`batch_captured` false: `forward_batch` keeps each card's shape-keyed graphs in its model's `BatchShared`).
   The block drafter's batched pass (`draft_batch`) stays the model's.
-- **Gemma 4** (`src/models/gemma4`) is on the driver. A dense pack's window holds up to 64 rows (`kBatchRows`), a pack with
-  experts 16 (`kRows`); the attention runs a window's rows in groups of 16 (its split scratch), each group with its rows'
+- **Gemma 4** (`src/models/gemma4`) is on the driver. A window holds 16 rows a slot (`kRows`) up to 64 (`kBatchRows`); a pack with
+  experts keeps 16 without the KV pool or with experts off the card; the attention runs a window's rows in groups of 16 (its split scratch), each group with its rows'
   segments (`KvSegs`).
 - **Qwen3.8-Flash-Next** (`src/models/qwen4exp`) keeps its own serving runtime (prompt split, elastic KV arena, peer
   expert tier, conversation cache); its slots batch through the shared rounds and driver (see Retrofits).
@@ -178,7 +180,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   without one (n = 0) the call is one conversation's.
 - **The fused small-window attention** (1 to 3 rows, one cluster kernel) stays solo-only; a batch takes the prepare, split
   and combine kernels, which give the same bits.
-- **Cap:** 128 rows (`kBatchRows`) and 64 slots, the segments one window holds (`kWindowSegsMax`).
+- **Cap:** 320 rows (`kBatchRows`; 16 a slot below 20 slots) and 64 slots, the segments one window holds (`kWindowSegsMax`).
 - **On the driver:** `batch_stage` stages every row's token and position, `batch_forward` runs the visits with each
   segment's caches, then the head over every row into the shared batch logits, and commits each session's drafter context
   from its rows of the shared tap; `batch_take` copies a segment's head rows into its session's logits; `batch_draw` samples
@@ -198,7 +200,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
 - **On the driver:** `batch_captured` is false: the host waits for the router's ids and places each layer's experts between
   three graphs a layer. The graphs hold no session state (the per-segment launches run between them), so they are the card's,
   keyed by a row bucket. `batch_ready` is false for a session holding a picture's rotary table.
-- **Cap:** 64 rows; a window wider than a session's own (8) asks the tier once for all its rows. With frozen tiers every row's
+- **Cap:** 64 rows (8 a slot below 8 slots); a window wider than a session's own (8) asks the tier once for all its rows. With frozen tiers every row's
   pick and logits equal its solo window's.
 - **Checks:** both with the tier frozen and its size pinned (`--diag-tier-frozen --expert-cache N`): each running slot costs
   VRAM, so an unpinned tier holds fewer experts at more slots; a frozen tier never gives its slots to growing caches (a slot
@@ -215,14 +217,14 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   Hy4.
 - **Kernels:** the compressor and the indexer take segments the way GDN does (`dec_gdn_rec_seg`: each segment from its own
   state); the window and compressed attention take per-segment caches.
-- **On the driver:** the session derives `BatchSession`, `batch_rows` 8 (a decode window's `kMaxT`), `batch_captured` false
+- **On the driver:** the session derives `BatchSession`, `batch_rows` 8 a slot (a decode window's `kMaxT`) up to 64 (`kMaxRows`), `batch_captured` false
   (the host places experts layer by layer, so the forward runs directly every window). Per segment: the attention through
   that session's own ops (caches, ring, compressor state: the same call as its solo window of that many rows), the Engram
   reads and projection, the DSpark feature rows. Every row: the mixes, norms, router, shared and routed experts and the
   head. `draft_batch` runs each session's DSpark block in turn (one shared drafter) and holds its drafts for `draft_end`.
 - **Experts:** mostly in RAM and in the file on most machines. Batching is slower than the windows in turn when most
-  experts are in RAM (the MoE caveat below): a batch's rows reach a wider union of RAM experts, and the 8-row cap trims
-  each slot's drafts. That is a limit of the hardware, accepted for one batching path. One slot runs its solo window, the
+  experts are in RAM (the MoE caveat below): a batch's rows reach a wider union of RAM experts, and past 8 slots the 64-row cap
+  trims each slot's drafts. That is a limit of the hardware, accepted for one batching path. One slot runs its solo window, the
   same code, so it is unchanged.
 
 ### Qwen3.8-Flash-Next
@@ -241,7 +243,8 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   them and the others only advance their draft K/V. Between rounds the runtime backs each slot's next cells (a slot whose
   cells wait for a prompt read beside it sits the round out, `slot_ready`) and steps the adaptive tier. The runtime's own
   serving (prompt split, peer tier, conversation cache, the solo loop) stays its own.
-- **Cap:** 8 rows, the verifier's window (`kVerifyMaxT`). `--max-running 1` with `--kv int8` is one slot (the batch identity
+- **Cap:** 8 rows a slot (`kVerifySegMaxT`), up to 64 where the host plans a window's experts (`kVerifyHostMaxT`) and 256 with
+  every expert resident (`kVerifyMaxT`). `--max-running 1` with `--kv int8` is one slot (the batch identity
   tool's reference).
 - **Checks:** `--diag-batch-check` runs in the serving engine, where the slots exist; a slot reads the check's prompt
   through its own windows.
@@ -271,6 +274,12 @@ rows.
   call, where it sits among them, or which conversations the others belong to. Products take a fixed reduction order per row
   whatever the column count; experts compute per (row, expert) entry; attention splits a row's keys by its own key count,
   never by the launch's bound; convolutions read only their own segment.
+- **Scope:** batch identity holds when every routed expert of a token is computed on one side: all on the GPU (Qwen4-35B-A3B
+  resident, any fully resident pack) or all on the CPU. A routed expert's bits depend on the kernel that computes it, and the
+  GPU's and the CPU's differ in activation rounding and summation order. With experts split between VRAM and RAM (an expert
+  cache, the CPU pool, the PCIe share of a wide window) a token's bits can depend on where its experts ran, which follows the
+  cache's contents and history: outputs can then differ in the last bits between two runs and between a request alone and
+  the same request batched. The kernels' row invariance above still holds on each side.
 - **A request alone in its slot** runs the solo path: one busy slot is a group of one, which runs `decode_window`, the same
   code as one slot. Its tokens are bitwise those of one slot.
 - **Concurrent requests** each give the tokens they give alone, greedy: their rows' logits are bitwise the same, and verify

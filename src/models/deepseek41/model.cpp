@@ -1,4 +1,5 @@
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -642,6 +643,11 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     set_diag_dump(req.diag_dump);
     set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
     set_tiers(req);
+    {
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 0, 0);
+        program::log_vram_reserve("basalt deepseek41", reserve);
+        tiers_.vram_reserve_mib = reserve.mib;
+    }
     gpus_ = req.gpus;
     drafter_card_ = 0;
     split_dsp_head_ = split_dsp_card0_ = 0;
@@ -682,7 +688,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) std::max<int64_t>(tiers_.vram_reserve_mib, 0) << 20) +
+        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
                               prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }

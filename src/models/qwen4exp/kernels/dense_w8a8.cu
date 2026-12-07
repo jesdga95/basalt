@@ -1,9 +1,9 @@
-// src/models/qwen4exp/kernels/dense_w8a8.cu - W8A8 dense projections of a wide verify window (see dense_tc.hpp).
+// src/models/qwen4exp/kernels/dense_w8a8.cu - the W8A8 head of a verify window (see dense_tc.hpp).
 //
-// The decode window's activations are quantized once, from the float rows, to one int8 scale per token: the dot of a
-// weight row with a token is one int32 sum over the whole K on the tensor cores and the weight row's fp32 scale and
-// the token's scale meet once, in the epilogue.  The design follows NInfer's row-scaled W8A8 projection (Apache-2.0):
-// per-row weight scales, per-token activation scales, the scales applied to the accumulator at the end.
+// The window's head input is quantized once, from the float rows, to one int8 scale per token: the dot of a head row
+// with a token is one int32 sum over the whole K on the tensor cores and the row's fp32 scale and the token's scale
+// meet once, in the epilogue.  The design follows NInfer's row-scaled W8A8 projection (Apache-2.0): per-row weight
+// scales, per-token activation scales, the scales applied to the accumulator at the end.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -58,7 +58,6 @@ __global__ void __launch_bounds__(256) w8a8_quantize_kernel(const float* x, int8
 // one plane a (device, activation buffer): a plane follows its buffer's stream order
 struct Plane {
     uint8_t* p = nullptr;
-    float* f = nullptr;   // float rows a producer may write beside
     int n_in = 0, ncols = 0;
 };
 Plane& scratch_of(const void* key) {
@@ -71,69 +70,16 @@ Plane& scratch_of(const void* key) {
     uint8_t*& p = pl.p;
     cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;   // the first call may come inside a graph capture
     cudaThreadExchangeStreamCaptureMode(&mode);
-    const bool fail = (!p && cudaMalloc(&p, basalt::prefill::i8::plane_bytes(kMaxTok, kMaxIn)) != cudaSuccess) ||
-                      (!pl.f && cudaMalloc(&pl.f, (size_t) kMaxTok * kMaxIn * sizeof(float)) != cudaSuccess);
+    const bool fail = (!p && cudaMalloc(&p, basalt::prefill::i8::plane_bytes(kMaxTok, kMaxIn)) != cudaSuccess);
     cudaThreadExchangeStreamCaptureMode(&mode);
     if (fail) {
-        basalt::log::error("basalt", "dense_w8a8: scratch allocation failed (%s)", cudaGetErrorString(cudaGetLastError()));
+        basalt::log::error("basalt", "w8a8: scratch allocation failed (%s)", cudaGetErrorString(cudaGetLastError()));
         std::exit(1);
     }
     return pl;
 }
 
-// a split-K product's int32 sums (exact, so the bits are one CTA's over the whole K): one scratch a (device, stream), as
-// products on different streams may read one activation plane at once
-constexpr size_t kWsBytes = (size_t) 16 << 20;
-int* split_ws(void* stream) {
-    static std::mutex mu;
-    static std::map<std::pair<int, void*>, int*> all;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lk(mu);
-    int*& ws = all[{dev, stream}];
-    if (ws == nullptr) {
-        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;   // the first call may come inside a graph capture
-        cudaThreadExchangeStreamCaptureMode(&mode);
-        const bool fail = cudaMalloc(&ws, kWsBytes) != cudaSuccess;
-        cudaThreadExchangeStreamCaptureMode(&mode);
-        if (fail) {
-            basalt::log::error("basalt", "dense_w8a8: split scratch allocation failed (%s)", cudaGetErrorString(cudaGetLastError()));
-            std::exit(1);
-        }
-    }
-    return ws;
-}
-
 }  // namespace
-
-bool dense_w8a8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1, const void* x) noexcept {
-    return n_in > 0 && n_in % 128 == 0 && n_in <= kMaxIn && ncols >= 1 && ncols <= kMaxTok && n_out0 % 128 == 0 &&
-           (w1 == nullptr || n_out1 % 128 == 0) && ((uintptr_t) w0 & 15) == 0 && (w1 == nullptr || ((uintptr_t) w1 & 15) == 0) &&
-           ((uintptr_t) x & 3) == 0;
-}
-
-void dense_w8a8(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
-                int ncols, void* stream) {
-    namespace i8 = basalt::prefill::i8;
-    Plane& pl = scratch_of(x_q8_1);
-    if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
-        basalt::log::error("basalt", "dense_w8a8: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)", n_in, ncols);
-        std::exit(1);
-    }
-    uint8_t* plane = pl.p;
-    i8::Segment seg[2];
-    seg[0] = {w0, n_out0, y0, n_out0, nullptr};
-    int nseg = 1;
-    if (w1) seg[nseg++] = {w1, n_out1, y1, n_out1, nullptr};
-    i8::gemm_segmented(seg, nseg, n_in, plane, ncols, i8::Epilogue::Store, stream, split_ws(stream), kWsBytes);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dense_w8a8: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
-}
-
-float* w8a8_rows(const void* key) { return scratch_of(key).f; }
 
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream) {
     namespace i8 = basalt::prefill::i8;

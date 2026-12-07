@@ -49,8 +49,11 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Long prompts
 
-- `--prefill auto` reads up to 16,384 tokens per chunk (32,768 for NVFP4). The CPU computes 0.6 of the prompt experts that stream
-  (`--prefill-cpu-share`).
+- `--prefill auto` reads a long prompt in the fewest equal chunks under a cap. On one card that holds every expert in VRAM the
+  cap is 16,384 tokens: a longer chunk's expert-cache loan costs more to refill over PCIe than it saves. When experts stream
+  from RAM, or the cards run in `gpu-mode peer` or a layer split, it is 65,536 (16,384 for experts under 1.5 MiB), since every
+  chunk streams the experts again. What the expert cache can lend a chunk can lower it. The CPU computes 0.6 of the prompt
+  experts that stream (`--prefill-cpu-share`).
 - A fresh part of 64 tokens or fewer goes through decode windows (`--short-read`).
 - With `gpu-mode peer`, a long prompt is read as a pipeline over the cards ([GPUs](../configuration/gpus.md#peer-mode)).
 - Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots).
@@ -64,10 +67,10 @@ and prose least.
 
 ## Parallel slots
 
-Slots come from the elastic KV: it serves several requests at once with no setting, up to its most slots, and `--max-running N` caps them
-([running](../running.md#concurrent-requests)). A start whose KV is not elastic (a layer split,
-`--kv-resident`, `--vram-elastic`, a context the elastic base covers) runs one slot, and `--max-running N` gives it N, each holding
-the whole context. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
+Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64
+([running](../running.md#concurrent-requests)), and the batch windows are sized for N slots, so more slots leave a smaller
+expert cache. A start whose KV is not elastic (a layer split, `--kv-resident`, `--vram-elastic`, a context the elastic base
+covers) gives each of its N slots the whole context. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
 formats (`q4_0`, `nvfp4`) and `k8v4`/`k8v5` have no shared-window attention kernel yet, so their slots take turns on the single-stream
 window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
 holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when

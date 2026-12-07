@@ -6,7 +6,7 @@ inputs:
     description: The CUDA toolkit version to install on Windows (Linux installs the 13.0 packages).
     required: true
   cache-key:
-    description: The ccache cache key prefix (the CMakeLists hash is appended).
+    description: The job's ccache cache key (the runner's architecture is appended).
     required: true
 
 runs:
@@ -88,9 +88,14 @@ runs:
 
     - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
       with:
-        key: ${{ inputs.cache-key }}-${{ hashFiles('CMakeLists.txt') }}
-        restore-keys: ${{ inputs.cache-key }}-
+        # One key a job. The action saves under <key>-<timestamp> and restores the newest cache whose name starts with
+        # <key>-, so a build starts from the last saved build's objects whatever has changed since. The key ends in
+        # the architecture so that no job's key is the start of another's (ubuntu-24.04, ubuntu-24.04-arm).
+        key: ${{ inputs.cache-key }}-${{ runner.arch }}
         max-size: 2G
+        # objects no build has used for three days leave the cache before it is saved: a cache holds what the current
+        # builds compile, and the twelve caches a push saves stay far below the repository's cache quota
+        evict-old-files: 3d
         # only main, the nightly run and releases save: a pull request restores main's cache and saves none, so pull
         # requests can't fill the repository's cache quota and evict the caches every build restores from
         save: ${{ github.event_name != 'pull_request' }}

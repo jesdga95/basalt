@@ -107,7 +107,7 @@ private:
     bool own_ = false;
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
-    basalt::core::DraftCumAdapt cum_;
+    basalt::core::DraftCumAdapt cum_{e_.draft_table()};
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
