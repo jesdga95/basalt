@@ -172,6 +172,28 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
                       std::chrono::duration<double>(Clock::now() - t0).count());
 }
 
+void QfnEngine::init_repro_kv_budget() {
+    if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
+    const basalt::core::OnDevice on_main(0);
+    size_t free_b = 0, total_b = 0;
+    if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt serve", "reproducible elastic KV: startup free VRAM query failed (%s), using live room",
+                          cudaGetErrorString(status));
+        return;
+    }
+    const int64_t tracked = tracked_kv_vram();
+    repro_kv_budget_ = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
+    basalt::log::info("basalt serve", "reproducible elastic KV: %lld MiB free in the startup budget",
+                      (long long) ((*repro_kv_budget_ - tracked) >> 20));
+}
+
+basalt::model::Result QfnSession::prepare() {
+    // Take the shared snapshot once, after the server has reserved its checkpoint buffers.
+    if (b_ == 0) e_.init_repro_kv_budget();
+    return {};
+}
+
 int QfnEngine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
@@ -186,20 +208,8 @@ int QfnEngine::serve() {
     warm_solo_graphs();
     warm_batch_graphs();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
-    if (o.reproducible && kv_floor > 0 && xcache.segmented()) {
-        const basalt::core::OnDevice on_main(0);
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            (void) cudaGetLastError();
-            free_b = 0;
-            basalt::log::warn("basalt serve", "reproducible elastic KV: startup free VRAM query failed, budgeting zero free bytes");
-        }
-        const int64_t tracked = tracked_kv_vram();
-        repro_kv_budget_ = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
-        basalt::log::info("basalt serve", "reproducible elastic KV: %lld MiB free in the startup budget",
-                          (long long) ((*repro_kv_budget_ - tracked) >> 20));
-    }
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
+        init_repro_kv_budget();
         const int rc = batch_check(started);
         at_exit();
         return rc;

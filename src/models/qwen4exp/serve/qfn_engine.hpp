@@ -373,7 +373,8 @@ private:
     int64_t kv_moves{};
     std::optional<int64_t> repro_kv_budget_;
     std::atomic<uint64_t> repro_prompt_bytes_{0};   // own scratch can be allocated by a prompt worker
-    mutable bool repro_kv_pressure_noted_ = false;
+    mutable std::atomic<bool> repro_kv_pressure_noted_{false};
+    void init_repro_kv_budget();
     int64_t tracked_kv_vram() const;
     int64_t kv_vram_room(int64_t live_free, int64_t reserve) const;
     int64_t read_kv_vram_room(int64_t reserve) const;

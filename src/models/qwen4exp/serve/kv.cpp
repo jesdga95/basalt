@@ -22,11 +22,11 @@ int64_t QfnEngine::tracked_kv_vram() const {
 }
 
 int64_t QfnEngine::kv_vram_room(int64_t live_free, int64_t reserve) const {
-    if (!repro_kv_budget_) return live_free - reserve;
-    const auto room = basalt::program::kv_budget_room(*repro_kv_budget_, tracked_kv_vram(), reserve, live_free);
-    if (room.usable < room.planned && !repro_kv_pressure_noted_) {   // the live room overrode the plan
-        repro_kv_pressure_noted_ = true;
-        basalt::log::warn("basalt serve", "reproducible elastic KV: live room %lld bytes below plan (live %lld bytes)",
+    if (!o.reproducible) return live_free - reserve;
+    const int64_t tracked = repro_kv_budget_ ? tracked_kv_vram() : 0;
+    const auto room = basalt::program::kv_budget_room(repro_kv_budget_, tracked, reserve, live_free);
+    if (room.usable < room.planned && !repro_kv_pressure_noted_.exchange(true, std::memory_order_relaxed)) {
+        basalt::log::warn("basalt serve", "reproducible elastic KV: live room %lld bytes below plan (usable %lld bytes after reserve)",
                           (long long) (room.planned - room.usable), (long long) room.usable);
     }
     return room.usable;
@@ -168,8 +168,11 @@ bool QfnEngine::cache_regrow(std::string& e) {
     const int64_t room = read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
     if (room <= 0) return true;
     std::string gerr;
-    if (!xcache.grow(xcache.mapped_bytes() + room, gerr) && repro_kv_budget_)
-        basalt::log::warn("basalt serve", "reproducible elastic KV: expert-cache regrow limited by driver: %s", gerr.c_str());
+    if (!xcache.grow(xcache.mapped_bytes() + room, gerr) && repro_kv_budget_) {
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true, std::memory_order_relaxed))
+            basalt::log::warn("basalt serve", "reproducible elastic KV: expert-cache regrow limited by driver: %s", gerr.c_str());
+    }
     const int64_t live = xcache.slots();
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;

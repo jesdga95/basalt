@@ -109,6 +109,17 @@ int main() {
         CHECK(pressure.planned == calm.planned && pressure.usable == -300 * mib);
         CHECK(cut(pressure.usable) > cut(calm.usable));
         CHECK(kv_budget_room(budget, now, reserve, 0).usable == -reserve);
+
+        const int64_t threshold = reserve + calm.planned - 256 * mib;
+        const auto at_threshold = kv_budget_room(budget, now, reserve, threshold);
+        const auto past_threshold = kv_budget_room(budget, now, reserve, threshold - 1);
+        CHECK(at_threshold.planned == calm.planned && at_threshold.usable == calm.planned);
+        CHECK(past_threshold.planned == calm.planned && past_threshold.usable == threshold - 1 - reserve);
+
+        const auto unset = kv_budget_room(std::nullopt, now, reserve, reserve + 8 * mib);
+        CHECK(unset.planned == 8 * mib && unset.usable == 8 * mib);
+        const auto unset_short = kv_budget_room(std::nullopt, now, reserve, reserve - 1);
+        CHECK(unset_short.planned == -1 && unset_short.usable == -1);
     }
     // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context
     {
