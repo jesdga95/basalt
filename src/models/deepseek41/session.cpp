@@ -2099,11 +2099,22 @@ private:
         head_screened_ = false;
     }
 
+    bool needs_exact_head() const {
+        if (bias_on_ || !dump_dir_.empty()) return true;
+        if (!draw_kernel_) return false;
+        if (sampling_.logit_bias != nullptr) return true;
+        if (history_len_ > 0 && sampling_.penalty_last_n > 0 &&
+            (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
+            return true;
+        if (sampling_.greedy || sampling_.temperature <= 0.0f) return false;
+        return kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) > kernels::kSamplerNarrowMax;
+    }
+
     bool batch_want_exact(const model::BatchView& v) const {
         if (!dump_dir_.empty()) return true;
         for (int i = 0; i < v.n; ++i) {
             if (v.reqs[i].logits != nullptr) return true;
-            if (static_cast<const Session*>(v.ss[i])->bias_on_) return true;
+            if (static_cast<const Session*>(v.ss[i])->needs_exact_head()) return true;
         }
         return false;
     }
@@ -2306,6 +2317,8 @@ private:
         }
         if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
         if (!want_out && !next && !logits_out) {
+            head_screened_ = false;
+            head_screened_t_ = 0;
             for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
             for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
             return true;
@@ -2316,7 +2329,7 @@ private:
         dump("hc_out", -1, pos, cur_, n * sizeof(float));
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
-        const bool want_exact = logits_out != nullptr || bias_on_ || !dump_dir_.empty();
+        const bool want_exact = logits_out != nullptr || needs_exact_head();
         head_screened_ = run_head_logits(normed_, head_q8_, logits_, T, want_exact, st);
         head_screened_t_ = T;
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }

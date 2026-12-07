@@ -35,10 +35,4 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
                     bool rows_by_map = false);
 
-/// 2560-width convenience forwards to the shared q6k_vhead API (basalt/kernels/q6k_vhead.hpp).
-inline size_t q6k_vproxy_bytes(int64_t n) { return q6k_vproxy_bytes(2560, n); }
-inline void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream) {
-    q6k_vproxy_pack(q6k_rows, 2560, n, proxy, stream);
-}
-
 }  // namespace basalt::kernels
