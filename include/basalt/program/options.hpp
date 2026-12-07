@@ -58,6 +58,10 @@ struct CommonOptions {
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = 0;
+    /// --kv-ssd: 3-tier KV cache (VRAM -> pinned RAM L2 -> NVMe SSD via IoRing) for INT8 QSA streaming.
+    bool kv_ssd = false;
+    std::string kv_ssd_dir;
+    int64_t kv_ram_mib = 2048;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = "direct";

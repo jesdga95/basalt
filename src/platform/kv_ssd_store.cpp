@@ -1,0 +1,390 @@
+// src/platform/kv_ssd_store.cpp - 4 KiB-aligned NVMe backing store (Win11 IoRing + IOCP fallback / POSIX).
+#include "basalt/platform/kv_ssd_store.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <ioringapi.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace basalt::platform {
+
+namespace {
+
+constexpr uint64_t kAlign = 4096;
+std::atomic<uint64_t> g_file_seq{1};
+
+bool is_aligned_ptr(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & (kAlign - 1)) == 0;
+}
+
+#ifdef _WIN32
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t) n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), w.data(), n);
+    return w;
+}
+
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int) w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s((size_t) n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int) w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Dynamically resolved Win11 IoRing API from kernelbase.dll so binaries still load on older Windows
+// and do not require linking OneCore.lib into every target.
+struct IoRingApi {
+    using FnCreate = HRESULT(WINAPI*)(IORING_VERSION, IORING_CREATE_FLAGS, UINT32, UINT32, HIORING*);
+    using FnClose = HRESULT(WINAPI*)(HIORING);
+    using FnBuildRead = HRESULT(WINAPI*)(HIORING, IORING_HANDLE_REF, IORING_BUFFER_REF, UINT32, UINT64, UINT_PTR, IORING_SQE_FLAGS);
+    using FnSubmit = HRESULT(WINAPI*)(HIORING, UINT32, UINT32, UINT32*);
+    using FnPop = HRESULT(WINAPI*)(HIORING, IORING_CQE*);
+
+    FnCreate create = nullptr;
+    FnClose close = nullptr;
+    FnBuildRead build_read = nullptr;
+    FnSubmit submit = nullptr;
+    FnPop pop = nullptr;
+    bool loaded = false;
+
+    static const IoRingApi& get() {
+        static IoRingApi api = []() {
+            IoRingApi a;
+            HMODULE mod = GetModuleHandleW(L"kernelbase.dll");
+            if (mod) {
+                a.create = reinterpret_cast<FnCreate>(GetProcAddress(mod, "CreateIoRing"));
+                a.close = reinterpret_cast<FnClose>(GetProcAddress(mod, "CloseIoRing"));
+                a.build_read = reinterpret_cast<FnBuildRead>(GetProcAddress(mod, "BuildIoRingReadFile"));
+                a.submit = reinterpret_cast<FnSubmit>(GetProcAddress(mod, "SubmitIoRing"));
+                a.pop = reinterpret_cast<FnPop>(GetProcAddress(mod, "PopIoRingCompletion"));
+                a.loaded = a.create && a.close && a.build_read && a.submit && a.pop;
+            }
+            return a;
+        }();
+        return api;
+    }
+};
+#endif
+
+}  // namespace
+
+struct KvSsdStore::Impl {
+#ifdef _WIN32
+    HANDLE h_rw = INVALID_HANDLE_VALUE;    // overlapped read+write (bound to IOCP if no IoRing, else used for writes + IoRing)
+    HANDLE h_iocp = nullptr;
+    HIORING ring = nullptr;
+    UINT32 ring_depth = 256;
+    std::vector<OVERLAPPED> ovs;
+    std::vector<OVERLAPPED_ENTRY> entries;
+#else
+    int fd = -1;
+#endif
+};
+
+KvSsdStore::~KvSsdStore() {
+    close();
+}
+
+bool KvSsdStore::is_open() const {
+#ifdef _WIN32
+    return impl_ != nullptr && impl_->h_rw != INVALID_HANDLE_VALUE;
+#else
+    return impl_ != nullptr && impl_->fd >= 0;
+#endif
+}
+
+bool KvSsdStore::using_ioring() const {
+#ifdef _WIN32
+    return impl_ != nullptr && impl_->ring != nullptr;
+#else
+    return false;
+#endif
+}
+
+bool KvSsdStore::open(const std::string& dir, uint64_t block_bytes, uint64_t max_blocks, std::string* err) {
+    close();
+    if (block_bytes == 0 || (block_bytes % kAlign) != 0 || max_blocks == 0) {
+        if (err) *err = "kv_ssd_store: block_bytes must be a non-zero multiple of 4096 and max_blocks > 0";
+        return false;
+    }
+
+    auto* im = new Impl();
+#ifdef _WIN32
+    std::wstring wdir;
+    if (dir.empty()) {
+        wchar_t tmp[MAX_PATH + 1]{};
+        const DWORD n = GetTempPathW(MAX_PATH, tmp);
+        if (n == 0 || n > MAX_PATH) {
+            if (err) *err = "kv_ssd_store: GetTempPathW failed";
+            delete im;
+            return false;
+        }
+        wdir.assign(tmp, n);
+    } else {
+        wdir = utf8_to_wide(dir);
+        if (!wdir.empty() && wdir.back() != L'\\' && wdir.back() != L'/') wdir.push_back(L'\\');
+    }
+
+    const uint64_t seq = g_file_seq.fetch_add(1, std::memory_order_relaxed);
+    wchar_t name[128];
+    swprintf(name, 128, L"basalt_kv_%lu_%llu.tmp", (unsigned long) GetCurrentProcessId(), (unsigned long long) seq);
+    const std::wstring full = wdir + name;
+
+    const DWORD flags = FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED |
+                        FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_DELETE_ON_CLOSE;
+    im->h_rw = CreateFileW(full.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, CREATE_ALWAYS, flags, nullptr);
+    if (im->h_rw == INVALID_HANDLE_VALUE) {
+        if (err) *err = "kv_ssd_store: CreateFileW failed (error " + std::to_string(GetLastError()) + ")";
+        delete im;
+        return false;
+    }
+
+    // Try Win11 IoRing first (3-5x lower latency on small batches than IOCP).
+    const IoRingApi& api = IoRingApi::get();
+    if (api.loaded) {
+        IORING_CREATE_FLAGS cf{};
+        cf.Required = IORING_CREATE_REQUIRED_FLAGS_NONE;
+        cf.Advisory = IORING_CREATE_ADVISORY_FLAGS_NONE;
+        HRESULT hr = api.create(IORING_VERSION_3, cf, im->ring_depth, im->ring_depth, &im->ring);
+        if (FAILED(hr)) hr = api.create(IORING_VERSION_2, cf, im->ring_depth, im->ring_depth, &im->ring);
+        if (FAILED(hr)) im->ring = nullptr;
+    }
+
+    if (im->ring == nullptr) {
+        im->h_iocp = CreateIoCompletionPort(im->h_rw, nullptr, 1, 1);
+        if (!im->h_iocp) {
+            if (err) *err = "kv_ssd_store: CreateIoCompletionPort failed";
+            CloseHandle(im->h_rw);
+            delete im;
+            return false;
+        }
+    }
+
+    path_ = wide_to_utf8(full);
+#else
+    std::string base = dir.empty() ? "/tmp" : dir;
+    if (!base.empty() && base.back() != '/') base.push_back('/');
+    const uint64_t seq = g_file_seq.fetch_add(1, std::memory_order_relaxed);
+    path_ = base + "basalt_kv_" + std::to_string((unsigned long) getpid()) + "_" + std::to_string((unsigned long long) seq) + ".tmp";
+    im->fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (im->fd < 0) {
+        if (err) *err = "kv_ssd_store: open failed (errno " + std::to_string(errno) + ")";
+        delete im;
+        return false;
+    }
+    ::unlink(path_.c_str());   // auto-delete on close or crash
+#endif
+
+    impl_ = im;
+    block_bytes_ = block_bytes;
+    max_blocks_ = max_blocks;
+    return true;
+}
+
+void KvSsdStore::close() {
+    if (!impl_) return;
+#ifdef _WIN32
+    if (impl_->ring) {
+        IoRingApi::get().close(impl_->ring);
+        impl_->ring = nullptr;
+    }
+    if (impl_->h_iocp) {
+        CloseHandle(impl_->h_iocp);
+        impl_->h_iocp = nullptr;
+    }
+    if (impl_->h_rw != INVALID_HANDLE_VALUE) {
+        CloseHandle(impl_->h_rw);
+        impl_->h_rw = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (impl_->fd >= 0) {
+        ::close(impl_->fd);
+        impl_->fd = -1;
+    }
+#endif
+    delete impl_;
+    impl_ = nullptr;
+    block_bytes_ = 0;
+    max_blocks_ = 0;
+    path_.clear();
+}
+
+bool KvSsdStore::write_blocks(uint64_t first_block, const void* src_aligned, uint64_t n_blocks) {
+    if (!is_open() || n_blocks == 0) return n_blocks == 0 && is_open();
+    if (first_block + n_blocks > max_blocks_ || !is_aligned_ptr(src_aligned)) return false;
+
+    const uint64_t total_bytes = n_blocks * block_bytes_;
+    const uint64_t base_off = first_block * block_bytes_;
+    const uint8_t* ptr = static_cast<const uint8_t*>(src_aligned);
+
+#ifdef _WIN32
+    // Chunk writes to <= 16 MiB per WriteFile to stay well within DWORD limits.
+    constexpr uint64_t kMaxChunk = 16ULL * 1024ULL * 1024ULL;
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return false;
+
+    uint64_t done = 0;
+    while (done < total_bytes) {
+        const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(kMaxChunk, total_bytes - done));
+        const uint64_t off = base_off + done;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+        // Low bit set prevents IOCP notification if h_rw is bound to an IOCP.
+        ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(ev) | 1ULL);
+        ResetEvent(ev);
+
+        DWORD written = 0;
+        BOOL ok = WriteFile(impl_->h_rw, ptr + done, chunk, &written, &ov);
+        if (!ok) {
+            const DWORD gle = GetLastError();
+            if (gle != ERROR_IO_PENDING) {
+                CloseHandle(ev);
+                return false;
+            }
+            if (!GetOverlappedResult(impl_->h_rw, &ov, &written, TRUE)) {
+                CloseHandle(ev);
+                return false;
+            }
+        }
+        if (written != chunk) {
+            CloseHandle(ev);
+            return false;
+        }
+        done += chunk;
+    }
+    CloseHandle(ev);
+    return true;
+#else
+    uint64_t done = 0;
+    while (done < total_bytes) {
+        const ssize_t w = ::pwrite(impl_->fd, ptr + done, (size_t) (total_bytes - done), (off_t) (base_off + done));
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += (uint64_t) w;
+    }
+    return true;
+#endif
+}
+
+bool KvSsdStore::read_blocks_batch(const ReadReq* reqs, size_t count) {
+    if (!is_open()) return false;
+    if (count == 0) return true;
+
+    for (size_t i = 0; i < count; ++i) {
+        if (reqs[i].n_blocks == 0 || reqs[i].block_id + reqs[i].n_blocks > max_blocks_ ||
+            !is_aligned_ptr(reqs[i].dst_aligned)) {
+            return false;
+        }
+    }
+
+#ifdef _WIN32
+    if (impl_->ring != nullptr) {
+        const IoRingApi& api = IoRingApi::get();
+        const IORING_HANDLE_REF file_ref = IoRingHandleRefFromHandle(impl_->h_rw);
+        size_t pos = 0;
+        while (pos < count) {
+            const size_t chunk = std::min<size_t>(count - pos, impl_->ring_depth);
+            for (size_t i = 0; i < chunk; ++i) {
+                const ReadReq& r = reqs[pos + i];
+                const uint64_t off = r.block_id * block_bytes_;
+                const uint32_t len = static_cast<uint32_t>(r.n_blocks * block_bytes_);
+                const IORING_BUFFER_REF buf_ref = IoRingBufferRefFromPointer(r.dst_aligned);
+                if (FAILED(api.build_read(impl_->ring, file_ref, buf_ref, len, off, pos + i, IOSQE_FLAGS_NONE))) {
+                    return false;
+                }
+            }
+            UINT32 submitted = 0;
+            if (FAILED(api.submit(impl_->ring, static_cast<UINT32>(chunk), INFINITE, &submitted))) {
+                return false;
+            }
+            for (size_t i = 0; i < chunk; ++i) {
+                IORING_CQE cqe{};
+                if (FAILED(api.pop(impl_->ring, &cqe)) || FAILED(cqe.ResultCode)) {
+                    return false;
+                }
+            }
+            pos += chunk;
+        }
+        return true;
+    }
+
+    // IOCP fallback
+    if (impl_->ovs.size() < count) impl_->ovs.resize(count);
+    if (impl_->entries.size() < count) impl_->entries.resize(count);
+
+    for (size_t i = 0; i < count; ++i) {
+        const ReadReq& r = reqs[i];
+        const uint64_t off = r.block_id * block_bytes_;
+        const DWORD len = static_cast<DWORD>(r.n_blocks * block_bytes_);
+        OVERLAPPED& ov = impl_->ovs[i];
+        ZeroMemory(&ov, sizeof(OVERLAPPED));
+        ov.Offset = static_cast<DWORD>(off & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(off >> 32);
+        const BOOL ok = ReadFile(impl_->h_rw, r.dst_aligned, len, nullptr, &ov);
+        if (!ok && GetLastError() != ERROR_IO_PENDING) {
+            return false;
+        }
+    }
+
+    size_t done = 0;
+    while (done < count) {
+        ULONG removed = 0;
+        if (!GetQueuedCompletionStatusEx(impl_->h_iocp, impl_->entries.data(),
+                                         static_cast<ULONG>(count - done), &removed, INFINITE, FALSE)) {
+            return false;
+        }
+        for (ULONG i = 0; i < removed; ++i) {
+            if (impl_->entries[i].Internal != 0) {
+                // NTSTATUS error
+                if (static_cast<LONG>(impl_->entries[i].Internal) < 0) return false;
+            }
+        }
+        done += removed;
+    }
+    return true;
+#else
+    for (size_t i = 0; i < count; ++i) {
+        const ReadReq& r = reqs[i];
+        const uint64_t total = r.n_blocks * block_bytes_;
+        const uint64_t off = r.block_id * block_bytes_;
+        uint8_t* dst = static_cast<uint8_t*>(r.dst_aligned);
+        uint64_t done = 0;
+        while (done < total) {
+            const ssize_t n = ::pread(impl_->fd, dst + done, (size_t) (total - done), (off_t) (off + done));
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                return false;
+            }
+            done += (uint64_t) n;
+        }
+    }
+    return true;
+#endif
+}
+
+}  // namespace basalt::platform

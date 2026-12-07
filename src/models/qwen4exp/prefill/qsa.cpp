@@ -73,9 +73,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
     const bool staged = st.kv_mode == 1;
     if (staged) {
-        basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                            core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        if (st.ssd_tier != nullptr) {
+            if (!core::qsa_ssd_stage_from_tier(st, m.stage, (p0 + s.page_size - 1) / s.page_size, m.cs)) {
+                err = "prefill: KV SSD tier stage failed";
+                return false;
+            }
+        } else {
+            basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                core::qsa_kv_format(st),
+                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        }
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
     if (m.qsa_bf16) {   // the default int8 / FP16 KV
@@ -285,6 +292,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
+    // Flush completed blocks from the pinned write-ring to NVMe SSD before the next chunk can wrap it.
+    if (st.ssd_tier != nullptr) {
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess ||
+            !core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/false)) {
+            err = "prefill: KV SSD tier flush failed";
+            return false;
+        }
+    }
     ++qsa_index;
     return true;
 }

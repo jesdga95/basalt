@@ -61,7 +61,7 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
 // kv_q8.cu's kv_append_q8_kernel for one row of one KV head: thread d holds value d; groups of 64 are warp pairs
 __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
                                               const int32_t* table, int8_t* codes, uint16_t* scales, int8_t* host_codes,
-                                              uint16_t* host_scales, float* wmax) {
+                                              uint16_t* host_scales, float* wmax, long long ring_blocks = 0) {
     const int groups = HD / KV_Q8_GROUP, g = d / KV_Q8_GROUP, t = d % KV_Q8_GROUP;
     float a = abs_ieee(x);
     for (int o = 16; o > 0; o >>= 1) a = max_ieee(a, __shfl_xor_sync(0xffffffffu, a, o));
@@ -82,7 +82,8 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
         if (t == 0) scales[row * groups + g] = sbits;
     }
     if (host_codes != nullptr) {
-        const long long row = ((pos / page_size) * n_kv_heads + h) * page_size + (pos % page_size);
+        const long long hb = ring_blocks > 0 ? ((pos / page_size) % ring_blocks) : (pos / page_size);
+        const long long row = (hb * n_kv_heads + h) * page_size + (pos % page_size);
         host_codes[row * HD + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) host_scales[row * groups + g] = sbits;
     }
@@ -281,9 +282,9 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
-                          a.host.k_scale, sums);
+                          a.host.k_scale, sums, a.host.ring_blocks);
             append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, a.host.v_q,
-                          a.host.v_scale, sums);
+                          a.host.v_scale, sums, a.host.ring_blocks);
         } else {
             // qsa.cu's kv_append_kernel, per row: [page][kv_head][page_size][head_dim]
             kp[d] = y;
