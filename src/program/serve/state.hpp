@@ -323,6 +323,11 @@ public:
     bool ensure_window_pool(const std::vector<basalt::core::ConversationRate>& rates,
                             const std::vector<basalt::core::ConversationKv>& kv);
     bool window_pool_ready() const { return window_pool && window_pool->enabled(); }
+    // The streamed park/restore tallies the CONV line reports: conversations streamed to disk when the RAM tier
+    // refused them, streamed parks the windowed gate or the disk queue refused (those conversations are dropped, so
+    // they cold-re-prefill on their return), the bytes of small parts and K/V tail those parks carried, and the
+    // restores that read a parked conversation back through the window pool instead of reading it whole.
+    uint64_t stream_parked = 0, stream_drops = 0, stream_park_bytes = 0, stream_restored = 0;
     virtual int64_t disk_min_tokens() const = 0;
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const {

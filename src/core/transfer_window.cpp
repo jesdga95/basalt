@@ -61,14 +61,23 @@ bool TransferWindowPool::take(Slot& out) {
 bool TransferWindowPool::try_acquire(Slot& out) {
     std::lock_guard<std::mutex> lk(mu_);
     if (slots_.empty()) return false;
-    return take(out);
+    if (!take(out)) return false;
+    ++acquires_;
+    return true;
 }
 
 bool TransferWindowPool::acquire(Slot& out) {
     std::unique_lock<std::mutex> lk(mu_);
     if (slots_.empty()) return false;
+    if (free_count_ == 0) ++waits_;   // every slot is out with a transfer: this one waits for the disk or the GPU
     cv_.wait(lk, [&] { return free_count_ != 0; });
+    ++acquires_;
     return take(out);
+}
+
+TransferWindowPool::Stats TransferWindowPool::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return Stats{acquires_, waits_, slots_.size() - free_count_};
 }
 
 void TransferWindowPool::release(Slot slot) {

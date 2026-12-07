@@ -11,8 +11,10 @@ Protocol (one line each):
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
     message ends with the pool's reason); the server answers each as a request over the context (a 400).
-  * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X]`, the conversation cache's
-    figures after a park or a restore (never a reply line, like INFO).
+  * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X][ streamed=N drops=N
+    stream_bytes=N stream_restored=N win_slots=N win_slot_bytes=N win_acquires=N win_waits=N]`, the conversation cache's
+    figures after a park or a restore (never a reply line, like INFO); the streamed tail is the #1559 streamed
+    park/restore counters and the transfer-window pool's counters and gauges, absent from older engines.
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]`, a newline, then
     nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
@@ -141,8 +143,11 @@ QUIT_DISK_S = 300.0      # ... with a disk tier: it writes the conversations it 
 
 
 def conversation_facts(line: str) -> dict:
-    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X]`): the cache's figures
-    after a park or, with restored and restored_ms, after a restore."""
+    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X][ streamed=N
+    drops=N stream_bytes=N stream_restored=N win_slots=N win_slot_bytes=N win_acquires=N win_waits=N]`): the cache's
+    figures after a park or, with restored and restored_ms, after a restore.  The streamed tail is the streamed
+    park/restore counters (streamed, drops, stream_bytes, stream_restored) and the transfer-window pool's reporting
+    (win_slots and win_slot_bytes gauges, win_acquires and win_waits counters); older engines send no tail."""
     facts = {}
     for kv in line.split()[1:]:
         k, _, v = kv.partition("=")

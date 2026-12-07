@@ -25,6 +25,8 @@ TEMPLATE = ROOT / "serve" / "chat_template.jinja"
 # the protocol lines as the engine prints them (src/program/serve, tests/program/protocol_lines_test.cpp)
 PARK = "CONV parked=6 bytes=13314398618 evictions=3"
 RESTORE = "CONV parked=5 bytes=12000000000 evictions=1 restored=187342 restored_ms=912.3"
+STREAMED = ("CONV parked=7 bytes=14000000000 evictions=4 refused=12 streamed=9 drops=2 stream_bytes=3221225472 "
+            "stream_restored=5 win_slots=2 win_slot_bytes=8388608 win_acquires=768 win_waits=3")
 
 
 class ConvLine(unittest.TestCase):
@@ -38,6 +40,12 @@ class ConvLine(unittest.TestCase):
     def test_a_line_with_the_refused_count(self):
         self.assertEqual(conversation_facts("CONV parked=0 bytes=0 evictions=0 refused=942"),
                          {"parked": 0, "bytes": 0, "evictions": 0, "refused": 942})
+
+    def test_a_line_with_the_streamed_tail(self):
+        self.assertEqual(conversation_facts(STREAMED),
+                         {"parked": 7, "bytes": 14000000000, "evictions": 4, "refused": 12,
+                          "streamed": 9, "drops": 2, "stream_bytes": 3221225472, "stream_restored": 5,
+                          "win_slots": 2, "win_slot_bytes": 8388608, "win_acquires": 768, "win_waits": 3})
 
     def test_a_word_that_is_not_a_number_is_skipped(self):
         self.assertEqual(conversation_facts("CONV parked=2 bytes=x"), {"parked": 2})

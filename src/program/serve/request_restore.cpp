@@ -288,6 +288,7 @@ Flow Request::restore() {
                                   "and tail read in %.1f ms, %.2f GB; %llu MiB windowed)", (long long) on_disk.tokens,
                                   ms, (double) image.bytes() / 1e9, (unsigned long long) (footprint >> 20));
                     stream_restore = true;
+                    ++runtime_.stream_restored;
                     stream_rates = std::move(rates);
                     incoming.emplace(std::move(image));
                     in_tokens = on_disk.tokens;
