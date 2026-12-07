@@ -46,7 +46,7 @@ the shares, and checks the model's modes without loading it.
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards | refused |
-| [Gemma 4](../models/gemma4.md#cards) | refused | 2 cards for the dense 12B and 31B | refused |
+| [Gemma 4](../models/gemma4.md#cards) | refused | 2 cards for the 12B, 26B A4B and 31B; 26B experts stay with their layers | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
