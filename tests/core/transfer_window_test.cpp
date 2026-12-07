@@ -1,7 +1,8 @@
 // The transfer-window pool (transfer_window.hpp): a disabled pool hands out nothing, an enabled one gives every slot
 // 4096-aligned and distinct bytes handed out front to back, a full pool blocks a try_acquire and a release unblocks a
-// waiting acquire, a slot's bytes are usable, an unpinned pool locks nothing, and a doubled or stale release is
-// ignored without corrupting the count.
+// waiting acquire, a slot's bytes are usable, an unpinned pool locks nothing, a doubled or stale release is
+// ignored without corrupting the count, and the stats count the transfers carried, the acquisitions that had to wait
+// for a slot and the slots out right now.
 #include "basalt/core/transfer_window.hpp"
 
 #include <atomic>
@@ -56,6 +57,7 @@ int main() {
         CHECK(pool.slot_bytes() == kSlot);
         CHECK(pool.count() == 4);
         CHECK(pool.locked_bytes() == 0);   // no pin given: nothing is locked
+        CHECK(pool.stats().acquires == 0 && pool.stats().waits == 0 && pool.stats().in_use == 0);
         std::vector<TransferWindowPool::Slot> held;
         for (size_t i = 0; i < 4; ++i) {
             TransferWindowPool::Slot s;
@@ -65,14 +67,19 @@ int main() {
             CHECK(s.index == i);
             held.push_back(s);
         }
+        // Every slot taken counts as a transfer carried, none of them waited, and all four are out.
+        CHECK(pool.stats().acquires == 4 && pool.stats().waits == 0 && pool.stats().in_use == 4);
         for (size_t i = 0; i < held.size(); ++i)
             for (size_t j = i + 1; j < held.size(); ++j) CHECK(held[i].data != held[j].data);
         TransferWindowPool::Slot s;
         CHECK(!pool.try_acquire(s));   // full
+        CHECK(pool.stats().acquires == 4);   // a refused try_acquire carries nothing and does not wait
         fill_pattern(held[0].data, kSlot, 0xA5);
         CHECK(all_equal(held[0].data, kSlot, 0xA5));
         for (const auto& h : held) pool.release(h);
+        CHECK(pool.stats().in_use == 0);
         CHECK(pool.try_acquire(s));    // a release made a slot free again
+        CHECK(pool.stats().acquires == 5 && pool.stats().in_use == 1);
         pool.release(s);
     }
 
@@ -90,9 +97,14 @@ int main() {
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         CHECK(!got.load());
+        // The waiter counted itself once it was blocked, and the pool is fully out.
+        CHECK(pool.stats().waits == 1 && pool.stats().in_use == 2 && pool.stats().acquires == 2);
         pool.release(a);
         t.join();
         CHECK(got.load());
+        CHECK(pool.stats().acquires == 3 && pool.stats().waits == 1 && pool.stats().in_use == 1);
+        pool.release(b);
+        CHECK(pool.stats().in_use == 0);
     }
 
     // A doubled or stale release is ignored, and the pool still works afterwards.

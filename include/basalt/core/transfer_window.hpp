@@ -8,8 +8,10 @@
 // to lock stays ordinary memory: the pool is fixed either way, so admission is deterministic, and the copy runs at
 // link speed only where the lock took.
 //
-// The pool never grows. A caller that must not stall checks `try_acquire`; the streaming park lets `acquire` block,
-// which is the backpressure that keeps the GPU's cells until the disk has absorbed the piece already copied.
+// The pool never grows. A caller that must not stall checks `try_acquire`; the streaming restore's block loop calls
+// `acquire`, which is the backpressure that keeps the piece already copied on its way: a block waits for a slot rather
+// than the transfer needing one slot per block. (A streamed park carries its own one-slot buffer in the store's writer
+// job, sized the same way, so it needs no slot from this pool.)
 #pragma once
 
 #include "basalt/core/conversation_cache.hpp"   // HostPin
@@ -52,6 +54,15 @@ public:
     /// Returns a slot. Called by whoever holds it once its transfer is done (the writer, after the file lands).
     void release(Slot slot);
 
+    /// What the pool has carried: slots handed out, acquisitions that found every slot out and had to wait (the
+    /// backpressure the design counts on), and slots out with a transfer right now.
+    struct Stats {
+        size_t acquires = 0;
+        size_t waits = 0;
+        size_t in_use = 0;
+    };
+    Stats stats() const;
+
 private:
     /// Takes a free slot with `mu_` held; false only when none is free. `try_acquire` and `acquire` both call it.
     bool take(Slot& out);
@@ -62,6 +73,7 @@ private:
     std::vector<char> pinned_;        // one flag per slot: 1 = page-locked, to unpin on destruction
     size_t free_count_ = 0;
     size_t locked_total_ = 0;
+    size_t acquires_ = 0, waits_ = 0;   // transfers carried, and acquisitions that had to wait for a slot
     const HostPin* pin_ = nullptr;
     mutable std::mutex mu_;
     std::condition_variable cv_;      // signaled on release; `acquire` waits on it

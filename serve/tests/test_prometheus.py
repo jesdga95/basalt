@@ -345,7 +345,9 @@ class SpillAndTelemetry(unittest.TestCase):
             "engine": {"model": "M", "max_context": 4096},
             "live": {"state": "idle"},
             "totals": {},
-            "conversation": {"parked": 6, "bytes": 13314398618, "evictions": 3, "refused": 942},
+            "conversation": {"parked": 6, "bytes": 13314398618, "evictions": 3, "refused": 942,
+                             "streamed": 9, "drops": 2, "stream_bytes": 3221225472, "stream_restored": 5,
+                             "win_slots": 2, "win_slot_bytes": 8388608, "win_acquires": 768, "win_waits": 3},
         }
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
@@ -353,6 +355,14 @@ class SpillAndTelemetry(unittest.TestCase):
         self.assertIn('basalt_conversation_cache_bytes{model_name="M"} 13314398618', text)
         self.assertIn('basalt_conversation_cache_evictions_total{model_name="M"} 3', text)
         self.assertIn('basalt_conversation_parking_refused_total{model_name="M"} 942', text)
+        self.assertIn('basalt_conversation_streamed_total{model_name="M"} 9', text)
+        self.assertIn('basalt_conversation_stream_dropped_total{model_name="M"} 2', text)
+        self.assertIn('basalt_conversation_streamed_bytes{model_name="M"} 3221225472', text)
+        self.assertIn('basalt_conversation_stream_restored_total{model_name="M"} 5', text)
+        self.assertIn('basalt_transfer_window_slots{model_name="M"} 2', text)
+        self.assertIn('basalt_transfer_window_slot_bytes{model_name="M"} 8388608', text)
+        self.assertIn('basalt_transfer_window_acquires_total{model_name="M"} 768', text)
+        self.assertIn('basalt_transfer_window_waits_total{model_name="M"} 3', text)
         self.assertIn('basalt_conversation_cache_restores_total{model_name="M"} 2', text)
         self.assertIn('basalt_conversation_cache_restored_tokens_total{model_name="M"} 200000', text)
         self.assertIn('basalt_conversation_cache_restore_seconds_total{model_name="M"} 1.2505', text)
@@ -361,6 +371,19 @@ class SpillAndTelemetry(unittest.TestCase):
         t2 = render_prometheus([(m2, PromStats().snapshot())])
         assert_valid_prometheus(self, t2)
         self.assertNotIn("conversation_cache", t2)
+        self.assertNotIn("conversation_streamed", t2)
+        self.assertNotIn("conversation_stream_dropped", t2)
+        self.assertNotIn("conversation_stream_restored", t2)
+        self.assertNotIn("transfer_window", t2)
+        # An older engine's CONV line without the streamed tail emits none of the new ones
+        m3 = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+              "conversation": {"parked": 1, "bytes": 7, "evictions": 0, "refused": 2}}
+        t3 = render_prometheus([(m3, PromStats().snapshot())])
+        assert_valid_prometheus(self, t3)
+        self.assertIn('basalt_conversation_parking_refused_total{model_name="M"} 2', t3)
+        self.assertNotIn("transfer_window", t3)
+        self.assertNotIn("conversation_streamed", t3)
+        self.assertNotIn("conversation_stream_", t3)
 
     def test_expert_lookups_and_draft_position_counters(self):
         p = PromStats().snapshot()
