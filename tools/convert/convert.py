@@ -787,6 +787,14 @@ def source_paths(given) -> list[Path]:
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
 
+def same_tokens(a, b) -> bool:
+    """Two token lists of one vocabulary: equal, except that an unused id may be `[PADn]` in one (llama.cpp's name) and
+    `<|reserved_token_n|>` in the other (tiktoken_tokenizer.py's, as in a pack built from the Qwen4 checkpoint)."""
+    if a is None or b is None or len(a) != len(b):
+        return a == b
+    return all(x == y or {x, y} == {f"[PAD{i}]", f"<|reserved_token_{i}|>"} for i, (x, y) in enumerate(zip(a, b)))
+
+
 def convert(a) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -869,8 +877,8 @@ def convert(a) -> None:
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
-            if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv.get("tokenizer.ggml.tokens"):
-                die(f"{a.sections_from}s vocabulary differs from the GGUFs; its drafter and vision sections would not fit")
+            if not same_tokens(base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")):
+                die(f"{a.sections_from}'s vocabulary differs from the GGUF's; its drafter and vision sections would not fit")
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
