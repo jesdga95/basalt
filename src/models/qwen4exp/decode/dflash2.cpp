@@ -21,7 +21,6 @@
 #include <climits>
 #include <cstring>
 #include <optional>
-#include <tuple>
 #include <vector>
 
 namespace basalt::core {
@@ -170,21 +169,35 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
     return -1;
 }
 
+bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes) {
+    void* pred_device = nullptr;
+    void* succ_device = nullptr;
+    auto map = [&](void*& host, void*& device) {
+        void* block = nullptr;
+        if (cudaHostAlloc(&block, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+        host = block;
+        return cudaHostGetDevicePointer(&device, host, 0) == cudaSuccess;
+    };
+    void* pred_host = nullptr;
+    void* succ_host = nullptr;
+    if (!map(pred_host, pred_device) || !map(succ_host, succ_device)) {
+        (void) cudaGetLastError();
+        if (pred_host) cudaFreeHost(pred_host);
+        if (succ_host) cudaFreeHost(succ_host);
+        return false;
+    }
+    std::memcpy(pred_host, pred, bytes);
+    std::memcpy(succ_host, succ, bytes);
+    pred_host_ = pred_host;
+    succ_host_ = succ_host;
+    pred_all_ = static_cast<const uint16_t*>(pred_device);
+    succ_all_ = static_cast<const uint16_t*>(succ_device);
+    return true;
+}
+
 bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
                                         std::string& err) {
-    const size_t rank = (size_t) c_.rank, n = listed.size(), table = (size_t) sel_rows_ * rank * 2;
-    // the whole tables, in pinned host memory the device reads
-    for (auto [src, host, view] : {std::tuple{pred, &pred_host_, &pred_all_}, std::tuple{succ, &succ_host_, &succ_all_}}) {
-        void* d = nullptr;
-        if (cudaHostAlloc(host, table, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostGetDevicePointer(&d, *host, 0) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "dflash2: no pinned host memory for the selector's codebooks";
-            return false;
-        }
-        std::memcpy(*host, src, table);
-        *view = (const uint16_t*) d;
-    }
+    const size_t rank = (size_t) c_.rank, n = listed.size();
     // the listed tokens' rows on the device, and each token's row there (-1: not listed)
     std::vector<int32_t> col((size_t) sel_rows_, -1);
     std::vector<uint16_t> rows(n * rank);
@@ -203,7 +216,7 @@ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* su
     succ_ = ds;
     col_of_ = dc;
     basalt::log::info("basalt dflash2", "selector rows of %zu listed tokens on the device, the whole codebooks in %.1f MiB of "
-                      "pinned host memory", n, (double) (2 * table) / 1048576.0);
+                      "pinned host memory", n, (double) ((size_t) sel_rows_ * rank * 4) / 1048576.0);
     return true;
 }
 
@@ -253,12 +266,20 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const uint64_t table_bytes = (uint64_t) sel_rows_ * c_.rank * 2;
     uint64_t pred_off = 0, succ_off = 0;
     if (!find(pred_name, sel_rows_ * c_.rank, pred_off) || !find(succ_name, sel_rows_ * c_.rank, succ_off)) return false;
+    const auto* pred_data = reinterpret_cast<const uint16_t*>(host.data() + pred_off);
+    const auto* succ_data = reinterpret_cast<const uint16_t*>(host.data() + succ_off);
     const uint64_t cut[2] = {std::min(pred_off, succ_off), std::max(pred_off, succ_off)};   // in the section's order
     std::vector<int32_t> listed;
     // the shortlist keeps the device offsets past each cut aligned, and takes codebooks that do not overlap
-    const bool shortlist = dflash2_head_mode(vocab_.empty() ? 0 : vocab_.size()) == Dflash2Head::Listed &&
-                           table_bytes % 256 == 0 && cut[0] + table_bytes <= cut[1];
-    if (shortlist && !dflash2_read_list(vocab_, sel_rows_, c_.top_k, listed, err)) return false;
+    bool shortlist = dflash2_head_mode(vocab_.empty() ? 0 : vocab_.size()) == Dflash2Head::Listed &&
+                     table_bytes % 256 == 0 && cut[0] + table_bytes <= cut[1];
+    if (shortlist) {
+        if (!dflash2_read_list(vocab_, sel_rows_, c_.top_k, listed, err)) return false;
+        if (!map_selector_codebooks(pred_data, succ_data, table_bytes)) {
+            basalt::log::warn("basalt dflash2", "selector codebooks could not be mapped; using device tables");
+            shortlist = false;
+        }
+    }
     // a span's place on the device: the section's offset less the cut codebooks before it
     auto dev_off = [&](uint64_t off) {
         if (!shortlist) return off;
@@ -348,8 +369,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (!shortlist) {
         pred_ = (const uint16_t*) (w_ + pred_off);
         succ_ = (const uint16_t*) (w_ + succ_off);
-    } else if (!shortlist_selector((const uint16_t*) (host.data() + pred_off), (const uint16_t*) (host.data() + succ_off),
-                                   listed, err)) {
+    } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
         return false;
     }
     L_.resize((size_t) c_.layers);

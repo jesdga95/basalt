@@ -162,6 +162,7 @@ private:
     const int32_t* col_of_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
+    bool map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes);
     bool shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
                             std::string& err);
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
