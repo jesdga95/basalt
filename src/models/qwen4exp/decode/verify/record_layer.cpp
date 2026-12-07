@@ -186,7 +186,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
             ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
             ma.bo = v_.bo_;
-            ma.out = mid_chain_out_exact(ma.type_o, ma.wo);
+            ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
             ma.in_place = n == 1 && v_.gdn_in_place_;
             ma.rec_flags = v_.mid_rec_flags_;
             mid_ok = mid_chain_supported(ma);
@@ -427,10 +427,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // batch windows: many rows, many misses
-            ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
-            ra.stage_k = v_.dm_->stage_k;
-        }
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
@@ -450,14 +446,6 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.mode = 1;
         }
         if (!glue_on) dec_moe_route(ra, cs);
-        if (ra.stage_src != nullptr) {   // the staged share's copy, beside the ring and CUDA0's own experts
-            cudaEventRecord(v_.dm_->st_fork, cs);
-            cudaStreamWaitEvent(v_.dm_->st_s, v_.dm_->st_fork, 0);
-            PdlScope pst(false);
-            dec_moe_stage(ra, v_.staging_, v_.dm_->stage_stride,
-                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), v_.dm_->stage_blocks, v_.dm_->st_s);
-            cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
-        }
     } else if (route_planned) {
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,

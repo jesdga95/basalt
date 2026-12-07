@@ -5,6 +5,7 @@ Flash-Next's. The checkpoint stores BF16 dense tensors and NVFP4 experts, the la
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_qwen4moe.py'"""
 import json
 import multiprocessing
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -611,6 +612,37 @@ class DenseInt8Test(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("int8 dense copy already", run.stderr)
 
+    def test_splice_a_new_ple_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "i8")
+            tokenizer_files(d, spec.vocab)
+            fresh, stale, spliced = (Path(tmp) / f"{m}.basalt" for m in ("fresh", "stale", "spliced"))
+            self.convert(tmp, "--checkpoint", d, "--out", fresh, "--ple-q", "iq4_nl")
+            # BASE: the same pack with other bytes in its table
+            shutil.copyfile(fresh, stale)
+            f = ModelFile(str(stale))
+            t = json.loads(f.read("meta"))["tensors"]["per_layer_token_embd.weight"]
+            with open(stale, "r+b") as out:
+                out.seek(f.section("gguf")[0] + t["offset"])
+                out.write(b"\0" * t["bytes"])
+            self.convert(tmp, "--splice", stale, "--ple-q", "iq4_nl", "--checkpoint", d, "--out", spliced)
+            a, s = ModelFile(str(fresh)), ModelFile(str(spliced))
+            self.assertEqual(s.names(), a.names())
+            for name in a.names():
+                self.assertEqual(s.section(name), a.section(name), name)
+                self.assertEqual(s.read(name), a.read(name), name)
+            self.assertTrue(s.verify("gguf") and s.verify("meta"))
+            # another row format: the table's record changes, every other tensor keeps its bytes
+            for q in ("q8_0",):
+                built, other = Path(tmp) / f"{q}.basalt", Path(tmp) / f"{q}-spliced.basalt"
+                self.convert(tmp, "--checkpoint", d, "--out", built, "--ple-q", q)
+                self.convert(tmp, "--splice", fresh, "--ple-q", q, "--checkpoint", d, "--out", other)
+                b_, o_ = ModelFile(str(built)), ModelFile(str(other))
+                for name in b_.names():
+                    self.assertEqual(o_.read(name), b_.read(name), (q, name))
+
     def test_rounding_against_the_stored_scale(self):
         x = np.zeros((2, 256), np.float32)
         x[0, :4] = [127.0, -63.5, 0.5, -0.5]
@@ -753,7 +785,7 @@ class Fp8PleTableRecordTest(unittest.TestCase):
         ple = self.table("F32", "iq4_nl")
         self.assertEqual((ple.type_name, ple.conversion["dst_type"]), ("IQ4_NL", "IQ4_NL"))
         self.assertIn("IQ4_NL", ple.conversion["method"])
-        self.assertIn("nearest codebook entry", ple.conversion["method"])   # not the q8_0 rounding
+        self.assertIn("signed scale", ple.conversion["method"])   # not the q8_0 rounding
 
     def test_q8_0_rows_keep_the_reference_rounding(self):
         self.assertIn("ggml reference rounding", self.table("BF16", "q8_0").conversion["method"])

@@ -3,6 +3,7 @@
 #include "basalt/protocol.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
+#include "basalt_version.h"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
 

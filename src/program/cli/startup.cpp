@@ -3,6 +3,7 @@
 #include "help.hpp"
 #include "serve.hpp"
 
+#include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"

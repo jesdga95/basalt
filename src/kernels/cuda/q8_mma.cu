@@ -5,6 +5,7 @@
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
 #include "basalt/kernels/q8_mma.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -177,8 +178,10 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
     };
 
     const int nkt = k / BK;
-    stage_x(0, 0);
+    // (a programmatic dependent: the first weights stage before the wait, the activations after it)
     stage_w(0);
+    pdl_wait();
+    stage_x(0, 0);
     cp_commit();
 
 #pragma unroll 1
@@ -276,8 +279,8 @@ void launch(const Args& a) {
     }
     sg.n = a.nseg;
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cfg::kBlockTokens - 1) / Cfg::kBlockTokens));
-    q8_a16_mma_kernel<Cfg><<<grid, Cfg::kThreads, Cfg::kSharedBytes, a.s>>>(reinterpret_cast<const __nv_bfloat16*>(a.x), sg,
-                                                                           a.k, a.n);
+    launch_pdl(q8_a16_mma_kernel<Cfg>, grid, dim3(Cfg::kThreads), (size_t) Cfg::kSharedBytes, a.s,
+               reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
 }
 
 using R32T64 = Schedule<32, 64, 64, 32, 16, 2, 3>;
@@ -384,6 +387,7 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
 #pragma unroll
     for (int ni = 0; ni < kNt; ++ni) acc[ni][0] = acc[ni][1] = acc[ni][2] = acc[ni][3] = 0.0f;
     stage_codes(0);
+    pdl_wait();
     stage_x(0);
     cp_commit();
     cp_wait_all();
@@ -510,7 +514,8 @@ void launch_sliced(const Args& a) {
         attr = true;
     }
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cap - 1) / Cap));
-    q8_sliced_kernel<S, SharedScales><<<grid, S::kThreads, smem, a.s>>>(reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
+    launch_pdl(q8_sliced_kernel<S, SharedScales>, grid, dim3(S::kThreads), (size_t) smem, a.s,
+               reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
 }
 
 // ninfer's tables for few tokens (Sliced<capacity, k warps, min blocks, staged scales>)

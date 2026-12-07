@@ -61,21 +61,15 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
     return p;
 }
 
-/// Default VRAM reserve (MiB) applied on top of `kModuleRoom` (512 MiB) when `--vram-reserve-mib` is omitted
-/// (`adapter.cpp` passes 0 rather than the 700 MiB global option default).
-/// - Single card / peer main card (`cards <= 1`): keeps #1165's 1536 MiB safety floor so default `basalt serve` has
-///   headroom for 41-layer graph capture, `dfly`, and `mmq` prefill scratch.
-/// - Multi-card layer split (`cards > 1`): 512 MiB per card (+ 512 MiB `kModuleRoom` = 1024 MiB/card, 2048 MiB
-///   combined), since each card runs half the layers and only the head card runs the drafter — avoiding a 4 GiB
-///   combined reservation on 2x16 GB rigs.
-/// An explicit `--vram-reserve-mib` (`given == true`) is always honoured as requested.
+/// The model's own spare (MiB) on top of `kModuleRoom` (512 MiB) when `--vram-reserve-mib` is omitted; a value given is
+/// honoured as it is (program/flag_rules.hpp).
+/// - Single card / peer main card (`cards <= 1`): 1536 MiB, headroom for 41-layer graph capture, `dfly`, and `mmq` prefill
+///   scratch.
+/// - Multi-card layer split (`cards > 1`): 512 MiB per card (+ 512 MiB `kModuleRoom` = 1024 MiB/card, 2048 MiB combined),
+///   since each card runs half the layers and only the head card runs the drafter.
 constexpr int kDefaultSingleCardReserveMib = 1536;
 constexpr int kDefaultSplitCardReserveMib = 512;
 
-inline int tier_vram_reserve_mib(int requested_mib, bool given, int cards) {
-    if (given) return std::max(requested_mib, 0);
-    const int floor_mib = cards > 1 ? kDefaultSplitCardReserveMib : kDefaultSingleCardReserveMib;
-    return std::max(requested_mib, floor_mib);
-}
+inline int default_vram_reserve_mib(int cards) { return cards > 1 ? kDefaultSplitCardReserveMib : kDefaultSingleCardReserveMib; }
 
 }  // namespace basalt::models::hy4flash::ctxp
