@@ -1,4 +1,7 @@
 """GET /status: in batch mode it reports the newest live request, and clears when none runs."""
+import collections
+import time
+
 from serve.tests.test_concurrency import Slots
 
 
@@ -44,6 +47,27 @@ class Status(Slots):
         self.wait_for(lambda: self.status()["prompt_tokens"] != first["prompt_tokens"], "the newer request shows")
         for t in ts:
             t.join(20)
+
+    def test_the_rate_stays_while_the_newest_reads(self):
+        self.start({"go": "word " * 20})
+        now = time.time()
+        older = {"busy": True, "phase": "answering", "generated": 40, "started": now - 6,
+                 "first_token": now - 2, "prompt_tokens": 10, "max_tokens": 100}
+        newest = {"busy": True, "phase": "reading the prompt", "generated": 0, "started": now,
+                  "first_token": None, "prompt_tokens": 10, "max_tokens": 100}
+        with self.svc.status_lock:
+            self.svc.live_reqs[id(older)] = (older, collections.deque([(now - 1.0, 0), (now, 50)]))
+            self.svc.live_reqs[id(newest)] = (newest, collections.deque())
+        self.addCleanup(self.drop_live, older, newest)
+        s = self.get("/status")
+        self.assertEqual(s["phase"], "reading the prompt")     # the newest request's phase
+        self.assertEqual(s["generated"], 0)
+        self.assertGreater(s["tokens_per_s"], 0)               # the service still decodes
+
+    def drop_live(self, *sts):
+        with self.svc.status_lock:
+            for st in sts:
+                self.svc.live_reqs.pop(id(st), None)
 
     def test_one_ending_shows_the_other(self):
         self.start({"short": "ok", "long": "word " * 80}, n=2, delay=0.03)
