@@ -116,11 +116,6 @@ class Qwen4(Qwen):
     marked_controls = MARKED
     video_max_tokens = 12288    # the video processor's own budget (video_preprocessor_config.json's longest_edge)
 
-    def forced_opening(self, name):
-        if name is None:
-            return frontend.CALL_START + "\n"
-        return super().forced_opening(name)
-
     def template(self, source):
         return Qwen4Template()
 
