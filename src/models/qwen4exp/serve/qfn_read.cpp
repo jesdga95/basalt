@@ -254,11 +254,11 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 (fixed_chunk <= 0 || want == p.sp->chunk()))
                 continue;   // its loan covers this (a fixed chunk must be the layout's)
             // the slots the new loan takes again are not refilled first (their experts would be
-            // overwritten by the new layout): only their table entries go back, and the loop that follows
-            // lends them again; the new loan's refill brings their experts back after the prompt
+            // overwritten by the new layout): they join the new loan's list after the refill, and
+            // their table entries stay kNotResident the whole time - an upload between here and the
+            // marking loop (xq_drain's) would advertise prompt-buffer bytes as expert weights
             if (!ov_copied) {
                 serve_loans::LoanSplit split = serve_loans::split_loan(p.lent, first);
-                for (const auto& [i, slot] : split.again) rt_.host_res[(size_t) i] = slot;
                 again = std::move(split.again);
                 p.lent = std::move(split.back);
             }
@@ -266,6 +266,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             // loans too, and their buffers are still laid out in their caches - marking those slots
             // resident again would hand the next window a prompt buffer in place of an expert
             if (!refill_one(p, e)) return false;
+            for (const auto& t : again) p.lent.emplace_back(t);
         }
         const basalt::core::OnDevice on(p.dev);
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
