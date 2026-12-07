@@ -126,7 +126,7 @@ void copy_cells_domains() {
         std::vector<std::pair<void*, size_t>> mem;
         void* take(size_t bytes) {
             void* p = nullptr;
-            cudaMalloc(&p, bytes ? bytes : 1);
+            CHECK(cudaMalloc(&p, bytes ? bytes : 1) == cudaSuccess);
             mem.push_back({p, bytes});
             return p;
         }
@@ -177,11 +177,16 @@ void copy_cells_domains() {
     };
     auto copies = [&](const char* what, Side& dst, Side& src) {
         std::string err;
+        // the spare row behind the copied range, before the copy: both sides are filled independently, so
+        // the dst's own bytes there are what an over-copy off by one row would overwrite with the src's
+        void* const pooled = dst.st.idx_fp8 ? (void*) dst.st.idx_pooled_fp8 : (void*) dst.st.idx_pooled;
+        const size_t row = (size_t) g.idx_key_dim * (dst.st.idx_fp8 ? 1u : 4u);
+        uint8_t* const spare = static_cast<uint8_t*>(pooled) + (size_t) (29 / s.idx_block + 2) * row;
+        const std::vector<uint8_t> spare_before = get(spare, row);
         CHECK(qsa_state_copy_cells(dst.st, src.st, g, 3, 29, copy, err, copy_2d));
         cudaDeviceSynchronize();
         // the copy reaches pooled rows [0, 9) for cells [3, 29) and its spare; row 9 stays the dst's own
-        void* const pooled = dst.st.idx_fp8 ? (void*) dst.st.idx_pooled_fp8 : (void*) dst.st.idx_pooled;
-        const size_t pooled_n = 9 * (size_t) g.idx_key_dim * (dst.st.idx_fp8 ? 1u : 4u);
+        const size_t pooled_n = 9 * row;
         bool same = true;
         for (size_t i = 0; i < dst.mem.size(); ++i) {
             const auto& [p, n] = dst.mem[i];
@@ -189,7 +194,8 @@ void copy_cells_domains() {
             same = same && get(p, want) == get(src.mem[i].first, want);
         }
         CHECK(same);
-        std::printf("  copy cells %s: bitwise\n", what);
+        CHECK(get(spare, row) == spare_before);
+        std::printf("  copy cells %s: bitwise, the spare row behind the range untouched\n", what);
     };
     {
         Side rot = make(true, true, false), unrot = make(false, true, false);
