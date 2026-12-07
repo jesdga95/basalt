@@ -134,7 +134,7 @@ struct Smem {
     VElem v[CH][VROW];
     float ks[CH][NG];
     float vs[CH][NG];
-    float s[16][CH + 1];
+    float s[CH][16 + 4];   // [cell][head row]: the (gid, 2 tig) thread map hits banks 8 tig + gid - no conflicts
     float qmax[THREADS / 32];
     float alpha[16];
     float lsum[16];
@@ -399,10 +399,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                 sc[3] = fmaf(tg[3], s1, sc[3]);
             }
             const int c = cb + 2 * tig;
-            S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
-            S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
-            S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
-            S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            S.s[c][gid] = c < nh ? sc[0] * qdown : -INFINITY;
+            S.s[c + 1][gid] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
+            S.s[c][gid + 8] = c < nh ? sc[2] * qdown : -INFINITY;
+            S.s[c + 1][gid + 8] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
         }
         __syncthreads();
         // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
@@ -411,7 +411,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
             const int r = t >> 3, sub = t & 7;
             float x[PER], mx = -INFINITY;
 #pragma unroll
-            for (int j = 0; j < PER; ++j) { x[j] = S.s[r][sub * PER + j]; mx = fmaxf(mx, x[j]); }
+            for (int j = 0; j < PER; ++j) { x[j] = S.s[sub * PER + j][r]; mx = fmaxf(mx, x[j]); }
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             const float m_old = S.mrow[r];
@@ -420,7 +420,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
                 const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.s[r][sub * PER + j] = e;
+                S.s[sub * PER + j][r] = e;
                 sum += e;
             }
 #pragma unroll
@@ -459,10 +459,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                 const int cA = ks * 16 + 2 * tig, cB = cA + 8;
                 const float w0 = S.vs[cA][vg] * vup, w1 = S.vs[cA + 1][vg] * vup, w2 = S.vs[cB][vg] * vup,
                             w3 = S.vs[cB + 1][vg] * vup;
-                const float p00 = S.s[gid][cA] * w0, p01 = S.s[gid][cA + 1] * w1;
-                const float p10 = S.s[gid + 8][cA] * w0, p11 = S.s[gid + 8][cA + 1] * w1;
-                const float p02 = S.s[gid][cB] * w2, p03 = S.s[gid][cB + 1] * w3;
-                const float p12 = S.s[gid + 8][cB] * w2, p13 = S.s[gid + 8][cB + 1] * w3;
+                const float p00 = S.s[cA][gid] * w0, p01 = S.s[cA + 1][gid] * w1;
+                const float p10 = S.s[cA][gid + 8] * w0, p11 = S.s[cA + 1][gid + 8] * w1;
+                const float p02 = S.s[cB][gid] * w2, p03 = S.s[cB + 1][gid] * w3;
+                const float p12 = S.s[cB][gid + 8] * w2, p13 = S.s[cB + 1][gid + 8] * w3;
                 uint32_t ah[4], al[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
