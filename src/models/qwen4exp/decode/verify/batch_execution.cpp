@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
@@ -236,6 +237,10 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+    if (!basalt::core::cuda_drain_error("the batch window's end")) {
+        err = "verify batch: an error latched at the window's end";
+        return false;
+    }
     if (!ar_plan_intact(err)) return false;
     if (prof_on_) collect_profile();
     ++windows;
