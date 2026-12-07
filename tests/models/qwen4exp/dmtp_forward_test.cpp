@@ -81,11 +81,15 @@ bool read_case(const std::string& path, Case& c) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    int fixed = 0;   // the diagnostic --ctx-cells VALUE pair, when given
-    for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--ctx-cells") == 0) { fixed = i; break; }
-    if (argc != 4 + (fixed ? 2 : 0)) return fail("usage: dmtp_forward_test MINI_PACK.basalt CASE.bin OUT.bin [--ctx-cells N]");
-    const std::string pack = argv[1], case_path = argv[2], out_path = argv[3];
+    std::string weights = "nvfp4";   // the engine's default (--dmtp-weights)
+    std::vector<char*> pos;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--weights") == 0 && i + 1 < argc) weights = argv[++i];
+        else pos.push_back(argv[i]);
+    }
+    if (pos.size() != 3 || (weights != "bf16" && weights != "nvfp4"))
+        return fail("usage: dmtp_forward_test MINI_PACK.basalt CASE.bin OUT.bin [--weights bf16|nvfp4]");
+    const std::string pack = pos[0], case_path = pos[1], out_path = pos[2];
     Case c;
     if (!read_case(case_path, c)) return fail("the case file is not a DMTP case (tools/dmtp_reference.py's arrays)");
 
@@ -111,9 +115,9 @@ int main(int argc, char** argv) {
     DmtpConfig cfg0;
     if (!DmtpConfig::from_meta(meta, g, sec->bytes, cfg0, err)) return fail("load: " + err);
     int64_t ctx_cells = std::max<int64_t>(c.t_ctx + 64, cfg0.window + 64);   // the rings hold the window whatever the case's context
-    for (int i = 1; i < argc; ++i)   // diagnostic: mirror a run's ring size (the full layer's window is its capacity)
-        if (std::strcmp(argv[i], "--ctx-cells") == 0 && i + 1 < argc) ctx_cells = std::atoll(argv[i + 1]);
-    if (!d.load(mf.range("dmtp"), meta, g, 1, ctx_cells, err)) return fail("load: " + err);
+    for (size_t i = 0; i + 1 < pos.size(); ++i)   // diagnostic: mirror a run's ring size (the full layer's window is its capacity)
+        if (std::strcmp(pos[i], "--ctx-cells") == 0) ctx_cells = std::atoll(pos[i + 1]);
+    if (!d.load(mf.range("dmtp"), meta, g, 1, ctx_cells, dmtp_weights_of(weights), err)) return fail("load: " + err);
     const DmtpConfig& cfg = d.config();
     const int64_t N = g.n_embd, rows = cfg.scored_last - cfg.scored_first + 1;
     if ((int64_t) c.taps.size() != (int64_t) c.t_ctx * (int64_t) cfg.targets.size() * N)

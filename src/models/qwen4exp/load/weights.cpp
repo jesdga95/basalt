@@ -72,7 +72,8 @@ int weights(Context& context) {
             return 1;
         }
         dm_bytes = basalt::core::DmtpDrafter::plan_bytes(dc, g, std::max(o.batch, 1), srcs.dmtp.bytes, head_bytes,
-                                                         std::min(o.max_context, (int64_t) 262144));
+                                                         std::min(o.max_context, (int64_t) 262144),
+                                                         basalt::core::dmtp_weights_of(o.dmtp_weights));
     }
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head

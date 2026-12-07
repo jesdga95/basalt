@@ -228,6 +228,8 @@ def main() -> int:
     ap.add_argument("--work", type=Path, help="where the case, the reference's output and the mini pack go (a temp dir)")
     ap.add_argument("--tol", type=float, default=HIDDEN_REL_TOL)
     ap.add_argument("--engine-case", type=Path, help="a case the engine captured (--exp dmtp_case PATH): reference vs engine on it")
+    ap.add_argument("--weights", choices=("bf16", "nvfp4"), default="nvfp4",
+                    help="the drafter's weights the engine rounds at load (the engine's default nvfp4)")
     a = ap.parse_args()
     base = Path(os.environ.get("TEMP", str(ROOT))) / "opencode"
     work = a.work or Path(tempfile.mkdtemp(prefix="dmtp_parity_", dir=base if base.is_dir() else None))
@@ -263,11 +265,11 @@ def main() -> int:
     with np.load(ref_out) as z:
         want_h, want_d = z["hidden"], z["delta"]
 
-    out = run([str(exe), str(pack), str(case_bin), str(work / "out.bin")], "the engine's forward")
+    out = run([str(exe), str(pack), str(case_bin), str(work / "out.bin"), "--weights", a.weights], "the engine's forward")
     print(out.strip())
     hidden, delta = read_out(work / "out.bin")
     print(f"case {'engine ' + str(a.engine_case) if a.engine_case else f'seed {a.seed}, ctx {a.ctx}'}; "
-          f"weights {'synthetic' if a.synthetic else a.ckpt}")
+          f"weights {'synthetic' if a.synthetic else a.ckpt}; engine --weights {a.weights}")
     rel_h = diff("hidden", hidden, want_h)
     diff("delta", delta, want_d)
     ok = rel_h < a.tol

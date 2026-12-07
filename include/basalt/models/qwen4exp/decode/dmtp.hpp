@@ -31,6 +31,16 @@ namespace basalt::core {
 
 class NativeHead;
 
+/// The drafter's projections on the device.  Rounding changes the drafts; the target verifies each one.  Nvfp4: the
+/// interleaved q/gate, k, v, o, gate, up and down in NVFP4 planes rounded from their Q8_0 (an fp16 scale per 32 values),
+/// fc, the convolutions, the hc mixers and the conditioner in Q8 planes of that Q8_0.  The selector, the block-inject
+/// rows and the norms stay as they are.
+enum class DmtpWeights { Bf16, Nvfp4 };
+/// --dmtp-weights' value (bf16 or nvfp4).
+inline DmtpWeights dmtp_weights_of(const std::string& v) {
+    return v == "nvfp4" ? DmtpWeights::Nvfp4 : DmtpWeights::Bf16;
+}
+
 struct DmtpConfig {
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, rotary = 0, ff = 0, conv_group = 0;
     int rank = 0, top_k = 0, hc = 0, hc_lowrank = 0;
@@ -56,10 +66,11 @@ public:
     /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the head's 2-bit
     /// copy for a Q8_0 head of `head_bytes`).  The full-attention layers' rings hold `ctx_cells` positions each.
     static uint64_t plan_bytes(const DmtpConfig& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               uint64_t head_bytes, int64_t ctx_cells);
-    /// Reads the section's weights (BF16) to the current device and allocates `sessions` ring sets; the full-attention
-    /// layers' rings hold `ctx_cells` positions.
-    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, int64_t ctx_cells, std::string& err);
+                               uint64_t head_bytes, int64_t ctx_cells, DmtpWeights wf);
+    /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets; the
+    /// full-attention layers' rings hold `ctx_cells` positions.
+    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, int64_t ctx_cells,
+              DmtpWeights wf, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     bool on() const { return loaded_; }
@@ -116,6 +127,7 @@ public:
 private:
     struct Mat {
         const uint8_t* w = nullptr;
+        const float* scale = nullptr;   // NVFP4: the matrix's FP32 multiplier
     };
     struct Mixer {   // a sublayer's read of the streams, or the final mixer's
         Mat down, up;
@@ -130,6 +142,9 @@ private:
     struct Ring { uint16_t *k = nullptr, *v = nullptr; int64_t cap = 0; };
     void gemm(const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
               const kernels::wgemm::Workspace& ws, cudaStream_t s) const;   // BF16 matrices, one call
+    /// One call of up to three matrices of format `fmt`: w[i] ([rows[i]][K]) into y[i].
+    void gemm(kernels::wgemm::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K,
+              const void* act, int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
     /// One read of the streams: the normed rows xhat_, the low-rank gate, the mixed rows mixed_.
     void mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out);
     /// The block's launch sequence, conditioner to selector (the draft graph's body, capture or replay).
@@ -146,8 +161,10 @@ private:
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int sliding_ = 0;
     std::vector<void*> allocs_;
-    uint8_t* w_ = nullptr;   // the section's bytes on the device
+    uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
     bool loaded_ = false;
+    kernels::wgemm::Format big_ = kernels::wgemm::Format::Bf16;    // the interleaved q/gate, k, v, o, gate, up, down
+    kernels::wgemm::Format small_ = kernels::wgemm::Format::Bf16;  // fc, the convolutions, the hc mixers, the conditioner
     Mat fc_;
     Mixer final_;
     Mat sel_h_;
@@ -172,6 +189,7 @@ private:
     Lane lane_[2];
     cudaStream_t own_ = nullptr;   // lane 1's stream
     void* act_ = nullptr;
+    void* act_h_ = nullptr;   // NVFP4: the SwiGLU pair's bf16 rows for down
     float *kb_ = nullptr, *vb_ = nullptr;
     float *emb_ = nullptr, *delta_ = nullptr, *hn_ = nullptr, *cd_ = nullptr;
     float *x_ = nullptr, *xhat_ = nullptr, *z_ = nullptr, *gate_ = nullptr, *mixw_ = nullptr, *mixed_ = nullptr;

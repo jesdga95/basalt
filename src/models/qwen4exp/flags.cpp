@@ -85,6 +85,13 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             basalt::log::error("basalt", "--drafter: mtp, dflash2 or dmtp"); { code = 2; return true; }
         }
     }
+    else if (a == "--dmtp-weights") {
+        o.dmtp_weights = args.next("--dmtp-weights");
+        if (o.dmtp_weights != "bf16" && o.dmtp_weights != "nvfp4") {
+            basalt::log::error("basalt", "--dmtp-weights: bf16 or nvfp4");
+            { code = 2; return true; }
+        }
+    }
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
     else if (a == "--control-vector-scaled") {

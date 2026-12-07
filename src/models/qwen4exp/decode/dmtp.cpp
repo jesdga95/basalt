@@ -9,6 +9,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
@@ -71,13 +72,34 @@ bool layer_list(const Json& a, int64_t n, std::vector<int>& out, std::string& er
     return true;
 }
 
+uint64_t q8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 32) * 34; }
+
+// The layers' gemm matrices as (rows, K): the big ones (the interleaved q/gate, k, v, o, gate, up, down) first.
+struct Shape { int64_t rows, K; };
+std::vector<Shape> layer_shapes(const DmtpConfig& c, int64_t N) {
+    const int64_t AQ = (int64_t) c.n_head * c.head_dim, KV = (int64_t) c.n_kv * c.head_dim,
+                   conv = 4 * (N / c.conv_group), wide = (int64_t) c.hc * N, lr = c.hc_lowrank;
+    return {{2 * AQ, N}, {KV, N}, {KV, N}, {N, AQ}, {c.ff, N}, {c.ff, N}, {N, c.ff}, {conv, N}, {conv, N},
+            {lr, wide}, {wide, lr}, {lr, wide}, {wide, lr}};
+}
+constexpr size_t kBigMats = 7;
+
+// The device bytes of a matrix in format f.
+uint64_t mat_bytes(wg::Format f, int64_t rows, int64_t K) {
+    return f == wg::Format::Nvfp4 ? kernels::nvfp4p::bytes(rows, K) : f == wg::Format::Q8 ? q8_bytes(rows, K)
+                                                                                          : (uint64_t) rows * K * 2;
+}
+
 // The window gemm's workspace a lane holds: every call shape of the drafter, for the most rows a call takes.
-void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT, int64_t KV, int64_t AQ, int64_t ff, int64_t groups,
-                    int64_t rank, int64_t hc, int B, int R, size_t& need_p, size_t& need_t) {
+void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT, int64_t KV, int64_t AQ, int64_t ff,
+                    int64_t groups, int64_t rank, int64_t hc, int B, int R, wg::Format big, wg::Format small,
+                    size_t& need_p, size_t& need_t) {
     need_p = need_t = 0;
-    auto need = [&](int64_t K, std::initializer_list<int64_t> rows, int T) {
+    auto need = [&](wg::Format f, int64_t K, std::initializer_list<int64_t> rows, int T,
+                    wg::Epilogue epi = wg::Epilogue::Store) {
         wg::Call cl;
-        cl.fmt = wg::Format::Bf16;
+        cl.fmt = f;
+        cl.epi = epi;
         cl.K = K;
         cl.n = 0;
         for (int64_t r : rows) cl.m[cl.n++].rows = r;
@@ -87,18 +109,23 @@ void lane_workspace(int64_t N, int64_t lr, int64_t cr, int64_t wide, int64_t NT,
         need_p = std::max(need_p, p * gr);
         need_t = std::max(need_t, t * gr);
     };
-    need(N * NT, {N}, R);
-    need(N, {KV, KV}, R);
-    need(N, {4 * groups}, B);
-    need(N, {2 * AQ, KV, KV}, B);
-    need(AQ, {N}, B);
-    need(N, {ff, ff}, B);
-    need(ff, {N}, B);
-    need(N, {rank}, B);
-    need(wide, {lr, hc}, B);
-    need(lr, {wide}, B);
-    need(N, {cr}, 1);
-    need(cr, {N}, 1);
+    need(small, N * NT, {N}, R);
+    need(big, N, {KV, KV}, R);
+    need(small, N, {4 * groups}, B);
+    need(big, N, {2 * AQ, KV, KV}, B);
+    need(big, AQ, {N}, B);
+    need(big, N, {ff, ff}, B, big == wg::Format::Nvfp4 ? wg::Epilogue::SwiGLU : wg::Epilogue::Store);
+    need(big, ff, {N}, B);
+    need(wg::Format::Bf16, N, {rank}, B);
+    if (small == wg::Format::Bf16) {   // a mixer's read: its down and the inject rows in one call
+        need(wg::Format::Bf16, wide, {lr, hc}, B);
+    } else {   // the inject rows stay BF16: the two products run apart
+        need(small, wide, {lr}, B);
+        need(wg::Format::Bf16, wide, {hc}, B);
+    }
+    need(small, lr, {wide}, B);
+    need(small, N, {cr}, 1);
+    need(small, cr, {N}, 1);
 }
 
 float bf16_to_f32(uint16_t h) {
@@ -198,7 +225,7 @@ void* DmtpDrafter::dev(size_t bytes, bool& ok) {
 }
 
 uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                                 uint64_t head_bytes, int64_t ctx_cells) {
+                                 uint64_t head_bytes, int64_t ctx_cells, DmtpWeights wf) {
     const int64_t N = g.n_embd, KV = (int64_t) c.n_kv * c.head_dim;
     const int64_t full = (int64_t) c.full_layers.size(), sliding = c.layers - full;
     const int64_t cap = c.window + 64, cells = std::max<int64_t>(ctx_cells, cap);
@@ -206,13 +233,48 @@ uint64_t DmtpDrafter::plan_bytes(const DmtpConfig& c, const ModelGeometry& g, in
     const uint64_t rings = (uint64_t) sessions * 2 * ring_cells * KV * 2;
     const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * N * (4 + 2);
     const uint64_t scratch = kernels::gqa_decode_scratch_floats(cells + 64, c.block, c.n_head) * 4;
+    if (wf != DmtpWeights::Bf16) {   // the rounded projections in place of their BF16
+        const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Q8;
+        const int64_t NT = (int64_t) c.targets.size(), wide = (int64_t) c.hc * N, lr = c.hc_lowrank, cr = c.cond_rank;
+        uint64_t bf = (uint64_t) N * N * NT * 2, rounded = mat_bytes(small, N, N * NT);   // fc
+        const std::vector<Shape> sh = layer_shapes(c, N);
+        for (size_t i = 0; i < sh.size(); ++i) {
+            bf += (uint64_t) c.layers * sh[(size_t) i].rows * sh[(size_t) i].K * 2;
+            rounded += (uint64_t) c.layers * mat_bytes(i < kBigMats ? big : small, sh[(size_t) i].rows, sh[(size_t) i].K);
+        }
+        for (const Shape& s2 : {Shape{lr, wide}, Shape{wide, lr}}) {   // the final mixer
+            bf += (uint64_t) s2.rows * s2.K * 2;
+            rounded += mat_bytes(small, s2.rows, s2.K);
+        }
+        for (const Shape& s2 : {Shape{cr, N}, Shape{N, cr}}) {   // the conditioner
+            bf += (uint64_t) s2.rows * s2.K * 2;
+            rounded += mat_bytes(small, s2.rows, s2.K);
+        }
+        section_bytes = section_bytes - std::min(section_bytes, bf) + rounded;
+    }
+    uint64_t rounded_ws = 0;
+    if (wf != DmtpWeights::Bf16) {   // the rounded formats' own room
+        // each lane's window gemm workspace past BF16's, the SwiGLU's bf16 rows, and the Q8_0 staging of the largest matrix
+        size_t p0 = 0, t0 = 0, p1 = 0, t1 = 0;
+        lane_workspace(N, c.hc_lowrank, c.cond_rank, (int64_t) c.hc * N, (int64_t) c.targets.size(), KV,
+                       (int64_t) c.n_head * c.head_dim, c.ff, N / c.conv_group, c.rank, c.hc, c.block, kTapRows,
+                       wg::Format::Bf16, wg::Format::Bf16, p0, t0);
+        lane_workspace(N, c.hc_lowrank, c.cond_rank, (int64_t) c.hc * N, (int64_t) c.targets.size(), KV,
+                       (int64_t) c.n_head * c.head_dim, c.ff, N / c.conv_group, c.rank, c.hc, c.block, kTapRows,
+                       wg::Format::Nvfp4, wg::Format::Q8, p1, t1);
+        const uint64_t ws0 = (p0 + t0) * 4, ws1 = (p1 + t1) * 4;
+        uint64_t staging = q8_bytes(N, N * (int64_t) c.targets.size());
+        for (const Shape& sh : layer_shapes(c, N)) staging = std::max(staging, q8_bytes(sh.rows, sh.K));
+        staging = std::max(staging, q8_bytes(c.cond_rank, N));
+        rounded_ws = 2 * (ws1 > ws0 ? ws1 - ws0 : 0) + wg::act_bytes(c.ff) + staging;
+    }
     uint64_t screen = 0;
     if (kernels::q80_screen_supported((int) N)) {   // rows of a Q8_0 head (the most a head of these bytes holds)
         const int64_t rows = (int64_t) (head_bytes / ((uint64_t) N / 32 * 34));
         screen = kernels::q80_screen_bytes((int) N, rows) + kernels::q80_screen_topk_scratch_bytes(rows, c.block);
     }
     // the draft graphs' exec memory (measured at prewarm: ~1.3 MiB a session graph)
-    return section_bytes + rings + taps + scratch + screen + (uint64_t) sessions * (1408ull << 10) + (64ull << 20);
+    return section_bytes + rings + taps + scratch + screen + rounded_ws + (uint64_t) sessions * (1408ull << 10) + (64ull << 20);
 }
 
 int DmtpDrafter::tap_slot(int64_t l) const {
@@ -277,7 +339,7 @@ void DmtpDrafter::case_write(int64_t pos) {
 }
 
 bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, int64_t ctx_cells,
-                       std::string& err) {
+                       DmtpWeights wf, std::string& err) {
     if (!DmtpConfig::from_meta(meta, g, section.bytes, c_, err)) return false;
     const Json* tens = meta.get("dmtp")->get("tensors");
     if (tens == nullptr || !tens->is_object()) { err = "dmtp: meta.dmtp has no tensor table"; return false; }
@@ -286,14 +348,18 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim, HD = c_.head_dim;
     const int64_t hc = c_.hc, wide = hc * N, lr = c_.hc_lowrank, cr = c_.cond_rank;
     const int NT = (int) c_.targets.size(), groups = (int) (N / c_.conv_group), B = c_.block, R = kTapRows;
+    big_ = wf == DmtpWeights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
+    small_ = wf == DmtpWeights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
     std::vector<uint8_t> host((size_t) section.bytes);
     if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
     bool ok = true;
-    // BF16: the section's bytes, as they are, to the device
-    w_ = (uint8_t*) dev(section.bytes, ok);
-    if (!ok || cudaMemcpy(w_, host.data(), section.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = "dmtp: the weights do not fit on the device";
-        return false;
+    // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
+    if (wf == DmtpWeights::Bf16) {
+        w_ = (uint8_t*) dev(section.bytes, ok);
+        if (!ok || cudaMemcpy(w_, host.data(), section.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dmtp: the weights do not fit on the device";
+            return false;
+        }
     }
     auto find = [&](const std::string& name, int64_t elems, uint64_t& off) {
         if (!dflash2_span(tens->get(name), (uint64_t) elems * 2, section.bytes, off)) {
@@ -305,8 +371,66 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
     auto bf = [&](const std::string& name, int64_t elems) -> Mat {
         uint64_t off = 0;
         Mat m;
-        if (find(name, elems, off)) m.w = w_ + off;
+        if (!find(name, elems, off)) return m;
+        if (w_ != nullptr) {
+            m.w = w_ + off;
+            return m;
+        }
+        void* d = dev((size_t) elems * 2, ok);
+        if (!ok || cudaMemcpy(d, host.data() + off, (size_t) elems * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dmtp: the weights do not fit on the device";
+            return m;
+        }
+        m.w = (const uint8_t*) d;
         return m;
+    };
+    // a projection in format f: BF16 as stored, else its Q8_0 (rounded here), as Q8 planes or rounded on to NVFP4 planes
+    std::vector<uint8_t> q8h;
+    void* q8d = nullptr;   // the Q8_0 blocks on the device while they convert
+    struct Free {
+        void*& p;
+        ~Free() { if (p) cudaFree(p); }
+    } free_q8d{q8d};
+    auto rounded = [&](wg::Format f, const uint16_t* src, int64_t rows, int64_t K, const std::string& what) -> Mat {
+        Mat m;
+        if (!dflash2_roundable(rows, K, wg::k_chunk(f), f == wg::Format::Nvfp4)) {
+            err = "dmtp: " + what + " has a shape --dmtp-weights cannot round; use bf16";
+            return m;
+        }
+        const uint64_t qb = q8_bytes(rows, K);
+        if (q8d == nullptr) {   // sized for the largest projection
+            uint64_t most = q8_bytes(N, N * NT);
+            for (const Shape& sh : layer_shapes(c_, N)) most = std::max(most, q8_bytes(sh.rows, sh.K));
+            most = std::max(most, q8_bytes(cr, N));
+            if (cudaMalloc(&q8d, most) != cudaSuccess) {
+                q8d = nullptr;
+                (void) cudaGetLastError();
+                ok = false;
+            }
+        }
+        void* d = dev((size_t) mat_bytes(f, rows, K), ok);
+        float* sc = f == wg::Format::Nvfp4 ? (float*) dev(16, ok) : nullptr;
+        if (!ok) { err = "dmtp: the weights do not fit on the device"; return m; }
+        q8h.resize(qb);
+        quantize_bf16_q8_0(src, qb / 34 * 32, q8h.data());
+        if (cudaMemcpy(q8d, q8h.data(), qb, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dmtp: rounding " + what + " failed on the device";
+            return m;
+        }
+        if (f == wg::Format::Q8) wg::q8_planes(q8d, rows, K, d, nullptr);
+        else kernels::nvfp4p::from_q8(q8d, rows, K, d, sc, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = "dmtp: rounding " + what + " failed on the device";
+            return m;
+        }
+        m.w = (const uint8_t*) d;
+        m.scale = sc;
+        return m;
+    };
+    auto mat = [&](wg::Format f, const std::string& name, int64_t rows, int64_t K) -> Mat {
+        uint64_t off = 0;
+        if (!find(name, rows * K, off)) return Mat{};
+        return f == wg::Format::Bf16 ? bf(name, rows * K) : rounded(f, (const uint16_t*) (host.data() + off), rows, K, name);
     };
     // n values on the device as fp32, widened from the file's BF16 (a zero-centered norm's weight plus one, for the readers
     // that take the offset folded)
@@ -336,27 +460,30 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
                 std::memcpy(&v[((int64_t) (2 * h) * HD + r) * N], q + ((int64_t) h * HD + r) * N, (size_t) N * 2);
                 std::memcpy(&v[((int64_t) (2 * h + 1) * HD + r) * N], gt + ((int64_t) h * HD + r) * N, (size_t) N * 2);
             }
-        Mat m;
-        m.w = (const uint8_t*) dev((size_t) 2 * AQ * N * 2, ok);
-        if (!ok || cudaMemcpy((void*) m.w, v.data(), (size_t) 2 * AQ * N * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "dmtp: the weights do not fit on the device";
-            return Mat{};
+        if (big_ == wg::Format::Bf16) {
+            Mat m;
+            m.w = (const uint8_t*) dev((size_t) 2 * AQ * N * 2, ok);
+            if (!ok || cudaMemcpy((void*) m.w, v.data(), (size_t) 2 * AQ * N * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dmtp: the weights do not fit on the device";
+                return Mat{};
+            }
+            return m;
         }
-        return m;
+        return rounded(big_, v.data(), 2 * AQ, N, qn);
     };
     const auto mixer = [&](const std::string& p) {
         Mixer m;
         m.norm = f32(p + "hc_norm.weight", wide, false);
-        m.down = bf(p + "input_mix_weight_down.weight", lr * wide);
-        m.up = bf(p + "input_mix_weight_up.weight", wide * lr);
+        m.down = mat(small_, p + "input_mix_weight_down.weight", lr, wide);
+        m.up = mat(small_, p + "input_mix_weight_up.weight", wide, lr);
         return m;
     };
-    fc_ = bf("fc.weight", N * N * NT);
+    fc_ = mat(small_, "fc.weight", N, N * NT);
     hidden_norm_ = f32("hidden_norm.weight", N, true);   // zero-centered: norm_pack takes the offset folded
     final_ = mixer("hc_mixer.");
     cond_norm_ = f32("mtp_prefix_conditioner.norm.weight", N, false);
-    cond_down_ = bf("mtp_prefix_conditioner.down_proj.weight", cr * N);
-    cond_up_ = bf("mtp_prefix_conditioner.proj.weight", N * cr);
+    cond_down_ = mat(small_, "mtp_prefix_conditioner.down_proj.weight", cr, N);
+    cond_up_ = mat(small_, "mtp_prefix_conditioner.proj.weight", N, cr);
     sel_h_ = bf("candidate_selector.hidden_projection.weight", (int64_t) c_.rank * N);
     const uint16_t *pred = nullptr, *succ = nullptr;
     {   // the codebooks: [vocab][rank] each, the vocabulary checked at bind
@@ -372,17 +499,17 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
         Layer& D = L_[(size_t) l];
         D.full = std::find(c_.full_layers.begin(), c_.full_layers.end(), l) != c_.full_layers.end();
         D.q = q_gate(p);
-        D.k = bf(p + "self_attn.k_proj.weight", KV * N);
-        D.v = bf(p + "self_attn.v_proj.weight", KV * N);
-        D.o = bf(p + "self_attn.o_proj.weight", N * AQ);
-        D.gate = bf(p + "mlp.gate_proj.weight", c_.ff * N);
-        D.up = bf(p + "mlp.up_proj.weight", c_.ff * N);
-        D.down = bf(p + "mlp.down_proj.weight", N * c_.ff);
-        D.conv_a = bf(p + "attention_conv.kernel_projection.weight", 4LL * groups * N);
-        D.conv_f = bf(p + "mlp_conv.kernel_projection.weight", 4LL * groups * N);
+        D.k = mat(big_, p + "self_attn.k_proj.weight", KV, N);
+        D.v = mat(big_, p + "self_attn.v_proj.weight", KV, N);
+        D.o = mat(big_, p + "self_attn.o_proj.weight", N, AQ);
+        D.gate = mat(big_, p + "mlp.gate_proj.weight", c_.ff, N);
+        D.up = mat(big_, p + "mlp.up_proj.weight", c_.ff, N);
+        D.down = mat(big_, p + "mlp.down_proj.weight", N, c_.ff);
+        D.conv_a = mat(small_, p + "attention_conv.kernel_projection.weight", 4LL * groups, N);
+        D.conv_f = mat(small_, p + "mlp_conv.kernel_projection.weight", 4LL * groups, N);
         D.mix_a = mixer(p + "attn_hc.");
         D.mix_m = mixer(p + "mlp_hc.");
-        D.inject_a = bf(p + "attn_hc.block_inject_weight.weight", hc * wide);
+        D.inject_a = bf(p + "attn_hc.block_inject_weight.weight", hc * wide);   // the combine kernel reads it: BF16
         D.inject_m = bf(p + "mlp_hc.block_inject_weight.weight", hc * wide);
         D.q_norm = f32(p + "self_attn.q_norm.weight", HD, true);   // Gemma norms: the offset folded for attn_qk_prepare
         D.k_norm = f32(p + "self_attn.k_norm.weight", HD, true);
@@ -394,6 +521,10 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
     succ_ = succ;
     host.clear();
     host.shrink_to_fit();
+    if (q8d != nullptr) {
+        cudaFree(q8d);
+        q8d = nullptr;
+    }
     // the rings: sliding layers a window and a block past it, so a block's own cells never cover a position the window
     // still reads; full-attention layers the whole context
     rings_.assign((size_t) sessions, std::vector<Ring>((size_t) c_.layers));
@@ -415,6 +546,7 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
         if (ok) cudaMemset(ln.taps, 0, (size_t) R * NT * N * 4);
     }
     act_ = lane_[0].act;
+    if (big_ == wg::Format::Nvfp4) act_h_ = dev(wg::act_bytes(c_.ff), ok);
     kb_ = lane_[0].kb;
     vb_ = lane_[0].vb;
     emb_ = (float*) dev((size_t) B * N * 4, ok);
@@ -465,7 +597,7 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
     gexec_.assign((size_t) sessions, nullptr);
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     size_t need_p = 0, need_t = 0;
-    lane_workspace(N, lr, cr, wide, NT, KV, AQ, c_.ff, groups, c_.rank, hc, B, R, need_p, need_t);
+    lane_workspace(N, lr, cr, wide, NT, KV, AQ, c_.ff, groups, c_.rank, hc, B, R, big_, small_, need_p, need_t);
     for (Lane& ln : lane_) {
         ln.ws.partial = (float*) dev(need_p * 4, ok);
         ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
@@ -475,6 +607,8 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
     }
     if (!ok) { err = "dmtp: out of device memory for its workspace"; return false; }
     if (cudaGetLastError() != cudaSuccess) { err = "dmtp: load failed on the device"; return false; }
+    if (wf == DmtpWeights::Nvfp4)
+        basalt::log::info("basalt dmtp", "dmtp: projections rounded at load to NVFP4 (fc, convolutions, mixers and conditioner Q8)");
     loaded_ = true;
     return true;
 }
@@ -506,11 +640,16 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
 
 void DmtpDrafter::gemm(const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
                        const kernels::wgemm::Workspace& ws, cudaStream_t s) const {
+    gemm(wg::Format::Bf16, w, rows, y, n, K, act, T, ws, s);
+}
+
+void DmtpDrafter::gemm(wg::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
+                       int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const {
     wg::Call cl;
-    cl.fmt = wg::Format::Bf16;
+    cl.fmt = fmt;
     cl.K = K;
     cl.n = n;
-    for (int i = 0; i < n; ++i) cl.m[i] = {w[i].w, rows[i], nullptr, y[i], rows[i]};
+    for (int i = 0; i < n; ++i) cl.m[i] = {w[i].w, rows[i], w[i].scale, y[i], rows[i]};
     wg::gemm(cl, act, T, ws, s);
 }
 
@@ -522,7 +661,17 @@ void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, 
         const Mat w[2] = {m.down, inject};
         const int64_t r[2] = {lr, c_.hc};
         float* y[2] = {z_, inject_};
-        gemm(w, r, y, inject.w != nullptr ? 2 : 1, wide, act_, T, lane_[0].ws, s);
+        if (small_ == wg::Format::Bf16) {   // the down and the inject rows in one call
+            gemm(w, r, y, inject.w != nullptr ? 2 : 1, wide, act_, T, lane_[0].ws, s);
+        } else {   // the inject rows stay BF16: the two products run apart, both from the same packed rows
+            gemm(small_, w, r, y, 1, wide, act_, T, lane_[0].ws, s);
+            if (inject.w != nullptr) {
+                const Mat wi[1] = {inject};
+                const int64_t ri[1] = {c_.hc};
+                float* yi[1] = {inject_};
+                gemm(wg::Format::Bf16, wi, ri, yi, 1, wide, act_, T, lane_[0].ws, s);
+            }
+        }
     }
     dk::dmtp_gate_pre(z_, T, lr, c_.hc, gate_, s);
     wg::pack(gate_, lr, lr, T, act_, s);
@@ -530,7 +679,7 @@ void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, 
         const Mat w[1] = {m.up};
         const int64_t r[1] = {wide};
         float* y[1] = {mixw_};
-        gemm(w, r, y, 1, lr, act_, T, lane_[0].ws, s);
+        gemm(small_, w, r, y, 1, lr, act_, T, lane_[0].ws, s);
     }
     dk::dmtp_mix_mean(mixw_, xhat_, T, c_.hc, N, out, s);
 }
@@ -557,7 +706,7 @@ bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaS
         const Mat w[1] = {fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s);
+        gemm(small_, w, r, y, 1, K, ln.act, n, ln.ws, s);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -568,7 +717,7 @@ bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaS
         const Mat w[2] = {D.k, D.v};
         const int64_t r[2] = {KV, KV};
         float* y[2] = {ln.kb, ln.vb};
-        gemm(w, r, y, 2, N, ln.act, n, ln.ws, s);
+        gemm(big_, w, r, y, 2, N, ln.act, n, ln.ws, s);
         const Ring& rg = rings_[(size_t) sess][(size_t) l];
         kernels::attn_qk_prepare(nullptr, ln.kb, ln.vb, nullptr, D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k,
                                  rg.v, pos, s, c_.head_dim, false, rg.cap);
@@ -607,7 +756,7 @@ bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, 
         const Mat w[1] = {fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s);
+        gemm(small_, w, r, y, 1, K, ln.act, T, ln.ws, s);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -618,7 +767,7 @@ bool DmtpDrafter::commit_window(const int* sess, const int* row0, const int* n, 
         const Mat w[2] = {D.k, D.v};
         const int64_t r[2] = {KV, KV};
         float* y[2] = {ln.kb, ln.vb};
-        gemm(w, r, y, 2, N, ln.act, T, ln.ws, s);
+        gemm(big_, w, r, y, 2, N, ln.act, T, ln.ws, s);
         for (int i = 0; i < count; ++i) {
             if (n[i] <= 0) continue;
             const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
@@ -668,14 +817,14 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         const Mat w[1] = {cond_down_};
         const int64_t r[1] = {cr};
         float* y[1] = {cd_};
-        gemm(w, r, y, 1, N, act_, 1, lane_[0].ws, s);
+        gemm(small_, w, r, y, 1, N, act_, 1, lane_[0].ws, s);
     }
     wg::pack(cd_, cr, cr, 1, act_, s);
     {
         const Mat w[1] = {cond_up_};
         const int64_t r[1] = {N};
         float* y[1] = {delta_};
-        gemm(w, r, y, 1, cr, act_, 1, lane_[0].ws, s);
+        gemm(small_, w, r, y, 1, cr, act_, 1, lane_[0].ws, s);
     }
     dk::dmtp_block_init(emb, delta_, c_.t1_slot, B, c_.hc, N, x_, s);
     kernels::WindowSegs segs;
@@ -691,7 +840,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             const Mat w[1] = {kp};
             const int64_t r[1] = {4LL * groups};
             float* y[1] = {dyn_};
-            gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
+            gemm(small_, w, r, y, 1, N, act_, B, lane_[0].ws, s);
             kernels::dyn_conv2(mixed_, dyn_, 4LL * groups, base, bh_, B, N, c_.conv_group, s, &segs);
             wg::pack(bh_, N, N, B, act_, s);
         };
@@ -703,7 +852,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             const Mat w[3] = {D.q, D.k, D.v};
             const int64_t r[3] = {2 * AQ, KV, KV};
             float* y[3] = {qfull_, kb_, vb_};
-            gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
+            gemm(big_, w, r, y, 3, N, act_, B, lane_[0].ws, s);
         }
         // the rope positions and the block's cell0 read on the device (the staging copies land them per round)
         kernels::attn_qk_prepare(qfull_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3_, B, c_.n_head, c_.n_kv, qo_,
@@ -727,7 +876,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             const Mat w[1] = {D.o};
             const int64_t r[1] = {N};
             float* y[1] = {out_};
-            gemm(w, r, y, 1, AQ, act_, B, lane_[0].ws, s);
+            gemm(big_, w, r, y, 1, AQ, act_, B, lane_[0].ws, s);
         }
         kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, y_, B, N, c_.conv_group, s, &segs);
         dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, 0.0f, s);
@@ -735,19 +884,31 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         mix(D.mix_m, D.inject_m, B, s, mixed_);
         wg::pack(mixed_, N, N, B, act_, s);
         conv(D.conv_f, D.base_f);
-        {
+        const void* act_down = act_;
+        if (big_ == wg::Format::Nvfp4) {   // the pair's epilogue writes h as down's bf16 rows
+            wg::Call cl;
+            cl.fmt = big_;
+            cl.K = N;
+            cl.n = 2;
+            cl.epi = wg::Epilogue::SwiGLU;
+            cl.m[0] = {D.gate.w, c_.ff, D.gate.scale, nullptr, c_.ff};
+            cl.m[1] = {D.up.w, c_.ff, D.up.scale, nullptr, c_.ff};
+            cl.act_out = act_h_;
+            wg::gemm(cl, act_, B, lane_[0].ws, s);
+            act_down = act_h_;
+        } else {
             const Mat w[2] = {D.gate, D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
-            gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s);
+            gemm(big_, w, r, y, 2, N, act_, B, lane_[0].ws, s);
+            kernels::swiglu_scaled(g_, u_, nullptr, nullptr, h_, B, c_.ff, c_.ff, s);
+            wg::pack(h_, c_.ff, c_.ff, B, act_, s);
         }
-        kernels::swiglu_scaled(g_, u_, nullptr, nullptr, h_, B, c_.ff, c_.ff, s);
-        wg::pack(h_, c_.ff, c_.ff, B, act_, s);
         {
             const Mat w[1] = {D.down};
             const int64_t r[1] = {N};
             float* y[1] = {out_};
-            gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s);
+            gemm(big_, w, r, y, 1, c_.ff, act_down, B, lane_[0].ws, s);
         }
         kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, y_, B, N, c_.conv_group, s, &segs);
         dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, c_.clip, s);
