@@ -1,0 +1,44 @@
+name: ci gate
+
+# One sweep on a schedule (the pr-labels pattern: pull_request_target is blocked on public repos, and a sweep can
+# also act on fork runs, which event workflows cannot). It unsticks pull requests whose CI waits for approval
+# (authors with a merged PR here are approved automatically), comments on a PR whose ci run failed with the
+# failing job and the run link, and comments once per PR when the description claims a performance or quality
+# gain without the revisions, power limit or artifact CONTRIBUTING.md asks for (tools/check_pr_evidence.py).
+# Comments are marker-edited and removed when the condition clears; nothing here merges or blocks.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only log what the sweep would do"
+        type: boolean
+        default: true
+
+permissions:
+  pull-requests: write
+  actions: write   # approving a waiting fork run
+
+concurrency:
+  group: ci-gate-sweep
+  cancel-in-progress: true
+
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Sweep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY: ${{ inputs.dry_run && 'true' || '' }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$REPO")
+          [ "$DRY" = true ] && args+=(--dry-run)
+          python3 tools/ci_gate_sweep.py "${args[@]}"
