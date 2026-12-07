@@ -81,6 +81,15 @@ Prompt chunks run the dense and expert products as MMQ (q8_1 rows, int8 mma, fp3
 tensor cores, so their rows round differently from decoded ones. The chunk size moves the rounding too: a 4,500-row prompt read
 in one chunk against 1,024-row chunks gives last-row KL 0.0032.
 
+- **FP8 prompt attention:** with `--kv fp8`, a chunk's QK and PV products accumulate in fp16 over each 32-dim pair and are
+  flushed into fp32; the softmax statistics and the output stay fp32. Against the fp32-accumulating kernel on the FP32-epsilon
+  base (100 chunks, 25,500 rows, `--kv fp8`, `--expert-cache 4800`, T 1): mean KLD 0.2072 against 0.2041 (paired +0.0030,
+  95% interval -0.0034 to +0.0097), top-1 86.19% against 86.45% (-0.26 points, -0.58 to +0.07), PPL 17.562 against 17.534.
+  Both differences are inside their paired interval.
+- **Indexer scores:** the tensor-core scores split each query into an fp16 high part, accumulated in fp32, and its rounding
+  residual, accumulated in fp16; the parity test puts them within 3e-7 relative of the fp32 scores. The top-K select on
+  given scores is exact, ties included.
+
 ## Drafting
 
 `--spec` verifies up to 6 rows at once (the default). Each verify row equals plain decode's, including the indexer's pooled keys,
