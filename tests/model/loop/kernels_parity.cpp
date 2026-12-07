@@ -111,7 +111,8 @@ void test_gemm() {
         check(same_bits(dsp.get((size_t) (n * out)).data(), y.data(), (size_t) (n * out)) &&
                   same_bits(dspacc.get((size_t) (n * out)).data(), acc.data(), (size_t) (n * out)),
               "split tiles give the tiles' bits" + tag);
-        // the same rows from a one-row launch and an eight-row window: the warp shape against the tile shape
+        // the same rows from a one-row launch and an eight-row window: without the scratch the warp shape (several
+        // chunks) or the tiles (one), with it the tiles split by chunk, against the tiles over all n rows
         bool bits = true;
         for (int64_t t : {(int64_t) 0, (int64_t) 37, n - 1}) {
             check(k::loop_gemm(dx.p + t * in, in, dw.p, in, done.p, out, 1, out, in, false, nullptr, 0, nullptr, err), err);
@@ -119,6 +120,10 @@ void test_gemm() {
         }
         check(k::loop_gemm(dx.p + 40 * in, in, dw.p, in, dwin.p, out, 8, out, in, false, nullptr, 0, nullptr, err), err);
         bits = bits && same_bits(dwin.get((size_t) (8 * out)).data(), y.data() + 40 * out, (size_t) (8 * out));
+        check(k::loop_gemm(dx.p + 40 * in, in, dw.p, in, dwin.p, out, 8, out, in, false, dpart.p, part_floats, nullptr, err), err);
+        bits = bits && same_bits(dwin.get((size_t) (8 * out)).data(), y.data() + 40 * out, (size_t) (8 * out));
+        check(k::loop_gemm(dx.p + 37 * in, in, dw.p, in, done.p, out, 1, out, in, false, dpart.p, part_floats, nullptr, err), err);
+        bits = bits && same_bits(done.get((size_t) out).data(), y.data() + 37 * out, (size_t) out);
         check(bits, "a row's bits do not depend on its launch" + tag);
     }
     check(!k::loop_gemm(nullptr, 0, nullptr, 0, nullptr, 0, 1, 1, k::kLoopMaxInner + 1, false, nullptr, 0, nullptr, err) &&

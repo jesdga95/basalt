@@ -1,8 +1,9 @@
 // src/model/loop/kernels.cu - the looped adapter's shared kernels.  See include/basalt/model/loop/kernels.hpp.
 //
-// The products have three launch shapes with one arithmetic: a warp per output for the few rows of a decode window,
-// 64 x 64 tiles for a prompt chunk, and the same tiles with a block per chunk when the tiles are too few to fill the
-// card (a low-rank down projection: a few outputs over a long inner dimension).  All sum chunk c (inner indices
+// The products have three launch shapes with one arithmetic: 64 x 64 tiles, the same tiles with a block per chunk when
+// they are too few to fill the card (a low-rank down projection: a few outputs over a long inner dimension), and a warp
+// per output for a few rows over several chunks that the tiles cannot split (no scratch for the chunk sums: its lanes
+// each sum a chunk, where one chunk would leave 31 of 32 lanes idle).  All sum chunk c (inner indices
 // [c * kLoopChunk, (c + 1) * kLoopChunk)) in order with fmaf from 0, then add the chunks' sums in order to 0, then add
 // that to y when accumulating.
 #include "basalt/model/loop/kernels.hpp"
@@ -15,7 +16,7 @@ namespace {
 
 constexpr int THREADS = 256;
 constexpr float kEps = 1e-6f;
-constexpr int kWarpRows = 32;   // a launch of at most this many rows takes the warp shape
+constexpr int kWarpRows = 32;   // a launch of at most this many rows over several chunks may take the warp shape
 constexpr int kLaneChunks = (int) (kLoopMaxInner / kLoopChunk + 31) / 32;
 constexpr int BM = 64, BN = 64, BK = 16, TM = BM / 16, TN = BN / 16;
 constexpr int64_t kSplitTiles = 256;   // a tile launch of fewer tiles takes a block per chunk (given the scratch)
@@ -261,7 +262,9 @@ bool loop_gemm(const float* x, int64_t ldx, const float* w, int64_t ldw, float* 
         err = "loop_gemm: inner dimension " + std::to_string((long long) in) + " is out of range";
         return false;
     }
-    if (n <= kWarpRows) {
+    const int64_t chunks = (in + kLoopChunk - 1) / kLoopChunk;
+    const bool can_split = part != nullptr && chunks > 1 && (size_t) (n * out * chunks) <= part_floats;
+    if (n <= kWarpRows && chunks > 1 && !can_split) {
         const int64_t blocks = (n * out + THREADS / 32 - 1) / (THREADS / 32);
         if (!fits(blocks, "loop_gemm", err)) return false;
         gemm_warp_kernel<<<(unsigned) blocks, THREADS, 0, (cudaStream_t) stream>>>(x, ldx, w, ldw, y, ldy, n, out, in, accumulate);
@@ -273,8 +276,7 @@ bool loop_gemm(const float* x, int64_t ldx, const float* w, int64_t ldw, float* 
             return false;
         }
         // a few tiles over a long inner dimension leave most of the card idle: a block per chunk, then their sums in order
-        const int64_t chunks = (in + kLoopChunk - 1) / kLoopChunk;
-        const bool split = part != nullptr && chunks > 1 && mb * nb < kSplitTiles && (size_t) (n * out * chunks) <= part_floats;
+        const bool split = can_split && mb * nb < kSplitTiles;
         gemm_tile_kernel<<<dim3((unsigned) mb, (unsigned) nb, split ? (unsigned) chunks : 1u), THREADS, 0, (cudaStream_t) stream>>>(
             x, ldx, w, ldw, y, ldy, n, out, in, accumulate, split ? part : nullptr);
         if (split) {
