@@ -55,11 +55,28 @@ inline std::string context_kv_room_line(long long prompt, const std::string& why
            " tokens) exceeds the context the KV pool has room for (" + why + ")\n";
 }
 
-/// `CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X]`: the conversation cache's RAM tier and the
-/// parkings RAM admission refused since startup, after a park, a refusal or (with `restored` >= 0, the tokens a request
-/// got back and the ms it took) a restore.
+/// The streamed park/restore figures of the conversation cache, carried by the `CONV` line: what the paths that move
+/// a conversation one block-file-sized piece at a time carried, and what the window pool is doing right now.
+struct ConversationStream {
+    uint64_t streamed = 0;        // conversations streamed to disk when the RAM park tier refused them
+    uint64_t drops = 0;           // streamed parks the windowed RAM gate or the disk queue refused
+    uint64_t stream_bytes = 0;    // the small parts and K/V tail those parks carried through host RAM
+    uint64_t restored = 0;        // restores that read a parked conversation through the window pool, not whole
+    size_t win_slots = 0;         // transfer-window slots in the pool (zero until the first streamed restore)
+    uint64_t win_slot_bytes = 0;  // one slot: one block's K/V cells across every layer
+    uint64_t win_acquires = 0;    // blocks the pool has carried on streamed restores: times win_slot_bytes moved
+    uint64_t win_waits = 0;       // acquisitions that found every slot out: the transfer pipeline's backpressure
+};
+
+/// `CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X][ streamed=N drops=N stream_bytes=N
+/// stream_restored=N win_slots=N win_slot_bytes=N win_acquires=N win_waits=N]`: the conversation cache's RAM tier and
+/// the parkings RAM admission refused since startup, after a park, a refusal or (with `restored` >= 0, the tokens a request
+/// got back and the ms it took) a restore.  With `stream`, the streamed paths and their window pool as well:
+/// the engine sends it once the pool exists or something has streamed, so a server that never sees it has nothing to
+/// report.
 inline std::string conversation_line(size_t parked, size_t bytes, size_t evictions, uint64_t refused,
-                                     long long restored = -1, double restored_ms = 0) {
+                                     long long restored = -1, double restored_ms = 0,
+                                     const ConversationStream* stream = nullptr) {
     std::string l = "CONV parked=" + std::to_string(parked) + " bytes=" + std::to_string(bytes) +
                     " evictions=" + std::to_string(evictions) + " refused=" + std::to_string(refused);
     if (restored >= 0) {
@@ -67,6 +84,14 @@ inline std::string conversation_line(size_t parked, size_t bytes, size_t evictio
         std::snprintf(ms, sizeof ms, "%.1f", restored_ms);
         l += " restored=" + std::to_string(restored) + " restored_ms=" + ms;
     }
+    if (stream != nullptr)
+        l += " streamed=" + std::to_string(stream->streamed) + " drops=" + std::to_string(stream->drops) +
+             " stream_bytes=" + std::to_string(stream->stream_bytes) +
+             " stream_restored=" + std::to_string(stream->restored) +
+             " win_slots=" + std::to_string(stream->win_slots) +
+             " win_slot_bytes=" + std::to_string(stream->win_slot_bytes) +
+             " win_acquires=" + std::to_string(stream->win_acquires) +
+             " win_waits=" + std::to_string(stream->win_waits);
     return l + "\n";
 }
 

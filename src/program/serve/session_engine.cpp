@@ -306,10 +306,6 @@ public:
         return idle;
     }
 
-    // Streamed-park tallies: conversations streamed to disk when the RAM tier refused, and dropped when the
-    // windowed gate or the disk queue refused the transfer.  Commit 6 reports these.
-    uint64_t stream_parked = 0, stream_drops = 0;
-
     // The outcome of streaming an idle conversation's K/V to the disk tier.
     enum class StreamPark { streamed, refused, unsupported };
 
@@ -405,6 +401,7 @@ public:
             if (sp == StreamPark::streamed) {
                 streamed = true;
                 ++stream_parked;
+                stream_park_bytes += stream_bytes;
             } else if (sp == StreamPark::refused) {
                 stream_dropped = true;   // the gate or the disk queue refused: free the VRAM, cold re-prefill on return
                 ++stream_drops;
