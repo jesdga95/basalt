@@ -1,0 +1,43 @@
+{
+  "submitter": "kolianik",
+  "date": "2026-12-07",
+  "commit": "d42d7bf719",
+  "engine_version": "0.7.1",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 25.1
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 24.6
+    }
+  ],
+  "ram_gib": 125,
+  "cpu": "Intel Core i7-14700K, 20 cores",
+  "ram_gbps": 78.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 14996.4,
+  "prefill_64k_tps": 19703.3,
+  "decode_tps": 458.8,
+  "decode_conv_tps": 396.1,
+  "decode_struct_tps": 496.3,
+  "decode_prose_tps": 350.4,
+  "accept_conv_pct": 71.3,
+  "accept_struct_pct": 88.5,
+  "accept_prose_pct": 64.8,
+  "draft_len_conv": 1.5,
+  "draft_len_struct": 2.2,
+  "draft_len_prose": 1.1,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8"
+}
