@@ -64,6 +64,15 @@ double pcie_frac_for_gbps(double gbps, double base) {
     return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
 }
 
+// The most experts one adaptive round swaps into the VRAM tier, for a link measured at `gbps`.  A round's copies run
+// over the link beside the next decode window and share it with the window's own host traffic, so their bytes must
+// stay a small part of what the link moves in a window: `base` from 50 GB/s up, below that in proportion to the
+// bandwidth, at least `floor`.
+int adapt_swaps_for_gbps(double gbps, int base, int floor) {
+    if (gbps <= 0.0 || gbps >= 50.0) return base;
+    return std::max(floor, (int) std::lround((double) base * gbps / 50.0));
+}
+
 // The current card's host-to-device rate the plans use: the startup probe's best burst, or under --reproducible the
 // link the driver reports (generation and width, never timed) times what a copy reaches of it, so every start plans the
 // same.  `how` (when given) says which, for the log; 0 when neither can say.
