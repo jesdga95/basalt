@@ -535,25 +535,38 @@ public:
         est += park_prefault_inflight_bytes();   // cancellation can leave a segment in flight
         const uint64_t floor = untiered_park_floor();
         auto& pool = conversations->segment_pool();
-        pool.trim(std::min(full_segments, est / basalt::core::ConversationBuffer::segment_bytes));
-        if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) return true;
-
+        constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
+        const size_t target = std::min(full_segments, est / segment);
+        pool.trim(target, /*reclaim_heap=*/false);
+        const bool dropped = conversations->drop_untiered_park(target * segment);
+        if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
+            basalt::platform::release_free_heap();
+            if (dropped) report_conversations();
+            else report_park_pool();
+            return true;
+        }
         const size_t warm_bytes = pool.bytes();
         basalt::core::SavedConversation image;
-        const bool captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
+        bool captured = false;
+        try {
+            captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
+        } catch (const std::bad_alloc&) {
+            err = "out of memory";
+        }
         const size_t reused = warm_bytes - pool.bytes();
-        pool.clear();
+        pool.clear(/*reclaim_heap=*/false);
         if (!captured) {
-            report_park_pool();
-            if (!state_refused) return false;
-            note_state_refused("parking a conversation", err);
+            image = {};
+            basalt::platform::release_free_heap();
+            note_state_refused("parking an untiered conversation", err);
             err.clear();
+            if (dropped) report_conversations();
+            else report_park_pool();
             return true;
         }
         image.recycle_segments = full_segments != 0;
         const size_t bytes = image.bytes();
-        const size_t recycle_limit = conversations->has_recyclable_slot() ? park_recycle_limit(full_segments) : 0;
-        conversations->put_slot(std::move(image), bs.size(), recycle_limit);
+        conversations->put_slot(std::move(image), bs.size());
         basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                           live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);

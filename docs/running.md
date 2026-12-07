@@ -31,9 +31,10 @@ with a 400 that names the length.
 Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
 from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
-prefix moves the conversation it displaces to RAM, one at a time while RAM stays above `--ram-reserve-mib`, and the conversation's
-next turn resumes from it. With neither conversation tier enabled, Qwen4 reuses full host K/V allocations from discarded
-images and can prepare missing allocations during decode or idle time. The spare storage is bounded by the live image's
+prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
+`--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's next turn resumes from it.
+With neither conversation tier enabled, Qwen4 can feed full host K/V allocations from the old park into its replacement
+and prepare missing allocations during decode or idle time. The spare storage is bounded by the live image's
 need and the park's free-RAM floor. Idle without a live image drops the spare storage; the RAM guard can also
 release it without losing a conversation. The engine signals the worker to stop before prompt reads and parks,
 without waiting. Park admission accounts for the worker's in-flight segment.

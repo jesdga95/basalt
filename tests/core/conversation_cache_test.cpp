@@ -111,6 +111,14 @@ int run_conversation_cache_test() {
         check(cache.segment_pool().bytes() == segment && incoming.kv[0].k.empty(),
               "consuming a restore replaces, rather than grows, the pool");
         cache.put_slot(recyclable(3), 1);
+        const size_t evictions = cache.evictions();
+        check(cache.drop_untiered_park(2 * segment) && cache.size() == 0 && cache.evictions() == evictions + 1 &&
+              cache.segment_pool().bytes() == 2 * segment, "the old park supplements the existing pool for its replacement");
+        ConversationBuffer replacement;
+        replacement.resize_for_overwrite(2 * segment, &cache.segment_pool());
+        check(cache.segment_pool().bytes() == 0, "the next capture uses both warm segments");
+        cache.segment_pool().recycle(replacement, segment);
+        cache.put_slot(recyclable(3), 1);
         cache.evict_until_fits([&] { return cache.size() == 0; });
         check(cache.segment_pool().bytes() == 0, "pressure eviction does not restock the pool");
         auto superseded = recyclable(4);
@@ -373,6 +381,28 @@ int run_conversation_cache_test() {
         check(!lone.shares_start_only(lone.best(b_prompt, {}, true)), "a root-only image is taken as before");
     }
     {
+        ConversationCheckpoint root, shared, side, main;
+        root.source = ConversationCheckpoint::kRoot;
+        root.ids = {1, 2};
+        shared.ids = {1, 2, 3, 4};
+        shared.imgs = {{2, 42}};
+        side.ids = {1, 2, 3, 4, 9};
+        main.ids = {1, 2, 3, 4, 8};
+        side.imgs = main.imgs = shared.imgs;
+        const std::vector<ConversationCheckpoint> outgoing{root, shared, side}, incoming{root, shared, main};
+        const std::vector<int32_t> returning{1, 2, 3, 4, 8, 7};
+        check(untiered_shares_turn(outgoing, incoming, returning, shared.imgs, 5),
+              "an exact shared turn before the restored boundary skips the side branch's park");
+        check(!untiered_shares_turn({root, side}, incoming, returning, shared.imgs, 5),
+              "sharing only the root still parks the displaced conversation");
+        check(!untiered_shares_turn(outgoing, incoming, returning, shared.imgs, 2),
+              "a restore cutting back to the root does not keep the shared turn");
+        check(!untiered_shares_turn(outgoing, incoming, {1, 2, 3, 5, 8, 7}, shared.imgs, 5),
+              "equal-length tokens on a different path do not skip parking");
+        check(!untiered_shares_turn(outgoing, incoming, returning, {{2, 43}}, 5),
+              "different pictures do not skip parking");
+    }
+    {
         ConversationCache disabled(0,4), no_slots(1024,0);
         check(!disabled.enabled() && !no_slots.enabled(), "both disable switches");
         check(!disabled.put(image({1,2,3})) && !no_slots.put(image({1,2,3})), "disabled cache stores nothing");
@@ -407,6 +437,10 @@ int run_conversation_cache_test() {
         off.put_slot(std::move(back), 1);
         check(off.slot_size() == 1 && off.best(next, {}, true).tokens == 3 &&
               off.best(std::vector<int32_t>{9, 8, 7}, {}, true).tokens == 0, "a second park replaces the first");
+        const size_t evictions = off.evictions();
+        check(off.drop_untiered_park() && off.size() == 0 && off.slot_size() == 0 && off.bytes() == 0 &&
+              off.slot_bytes() == 0 && off.evictions() == evictions + 1, "release the previous park before a new capture");
+        check(!off.drop_untiered_park() && off.evictions() == evictions + 1, "no previous park to drop twice");
     }
     {   // beside a budget: the idle slots' conversations neither count against it nor leave for it
         const size_t one = image({1, 2, 3}).bytes();

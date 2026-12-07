@@ -404,6 +404,25 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     return (int64_t) n;
 }
 
+// The returning request must still follow the shared turn, not just the shared system prompt.
+inline bool untiered_shares_turn(const std::vector<ConversationCheckpoint>& outgoing,
+                                 const std::vector<ConversationCheckpoint>& incoming,
+                                 const std::vector<int32_t>& prompt, const std::vector<ConversationImageKey>& images,
+                                 int64_t restored) {
+    int64_t root = 0;
+    for (const auto* chain : {&outgoing, &incoming})
+        for (const auto& c : *chain)
+            if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, (int64_t) c.ids.size());
+    for (const auto& c : incoming) {
+        const int64_t pos = (int64_t) c.ids.size();
+        if (c.source != ConversationCheckpoint::kTurnEnd || pos <= root || pos > restored ||
+            !conversation_prefix(c, prompt, images)) continue;
+        for (const auto& old : outgoing)
+            if (old.source == ConversationCheckpoint::kTurnEnd && old.ids == c.ids && old.imgs == c.imgs) return true;
+    }
+    return false;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -426,12 +445,12 @@ public:
     bool has_recyclable_slot() const {
         return std::any_of(entries_.begin(), entries_.end(), [](const auto& image) { return image.recycle_segments; });
     }
-    // Keep only segments from this discarded image, never a second retained image's worth.
-    void recycle_slot(SavedConversation&& image, size_t limit) {
+    // A replacement capture can supplement its prefaulted pool up to the same limit.
+    void recycle_slot(SavedConversation&& image, size_t limit, bool replace_pool = true) {
         if (!image.from_slot || !image.recycle_segments || enabled() || spill_) return;
         image.recycle_segments = false;
-        segment_pool_.clear();
-        if (limit < ConversationBuffer::segment_bytes) return;
+        if (replace_pool) segment_pool_.clear();
+        if (limit < ConversationBuffer::segment_bytes || segment_pool_.bytes() >= limit) return;
         for (auto& layer : image.kv) {
             segment_pool_.recycle(layer.k, limit);
             segment_pool_.recycle(layer.v, limit);
@@ -514,6 +533,14 @@ public:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         forget(out);
         return out;
+    }
+
+    // Release the old one-slot park before allocating its replacement.
+    bool drop_untiered_park(size_t recycle_limit = 0) {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
+        recycle_slot(take(0), recycle_limit, /*replace_pool=*/false);
+        ++evictions_;
+        return true;
     }
 
     // Reserve before allocating a snapshot. held is an incoming image removed

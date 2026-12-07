@@ -180,16 +180,16 @@ public:
     ConversationSegmentPool(ConversationSegmentPool&&) noexcept = default;
     ConversationSegmentPool& operator=(ConversationSegmentPool&&) noexcept = default;
     size_t bytes() const { return free_.size() * ConversationBuffer::segment_bytes; }
-    void clear() {
+    void clear(bool reclaim_heap = true) {
         const bool freed = !free_.empty();
         std::vector<ConversationBuffer::Segment>().swap(free_);
-        if (freed) basalt::platform::release_free_heap();
+        if (freed && reclaim_heap) basalt::platform::release_free_heap();
     }
-    void trim(size_t segments) {
-        if (segments == 0) clear();
+    void trim(size_t segments, bool reclaim_heap = true) {
+        if (segments == 0) clear(reclaim_heap);
         else if (free_.size() > segments) {
             free_.resize(segments);
-            basalt::platform::release_free_heap();
+            if (reclaim_heap) basalt::platform::release_free_heap();
         }
     }
 
