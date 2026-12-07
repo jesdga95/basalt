@@ -1407,8 +1407,11 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
-            cudaSuccess) {
+        // both instantiations opt in: the FP32 one and the E4M3-pooled one (--indexer-fp8), whichever launches
+        if (cudaFuncSetAttribute(block_scores_bf16_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
+                cudaSuccess ||
+            cudaFuncSetAttribute(block_scores_bf16_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
+                cudaSuccess) {
             cudaGetLastError();
             return false;
         }
