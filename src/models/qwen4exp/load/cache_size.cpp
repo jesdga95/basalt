@@ -11,7 +11,7 @@ namespace basalt::models::qwen4exp::generate {
 
 int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
                         bool one_card) {
-    const int64_t T = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+    const int64_t T = basalt::models::qwen4exp::window_rows(o);   // the verifier's rows, a batch window's with slots
     const int64_t nG = basalt::core::loop_extra_gdn(g, c, 0, g.n_layers);
     const int64_t nQ = basalt::core::loop_extra_qsa(g, c, 0, g.n_layers);
     int64_t b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nQ * g.idx_key_dim + 4 * g.hc_dim() + g.hc +

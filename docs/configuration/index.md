@@ -238,12 +238,12 @@ Every extra pass adds state and compute, not another copy of the model's weights
 | `loop-adapter` | engine | path | off | The adapter's `.safetensors` (its `.json` beside it), or a directory holding them; F32, BF16 or F16 tensors. Models without loop hooks refuse it. |
 | `loop-passes` | engine | 1 .. the checkpoint's `max_trained_passes` (3 for this adapter) | checkpoint `num_passes` | 1 dispatches the original fast path without bridges or extra state. 2 and more use trained looping. |
 
-It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs one slot on one
-card, with `gpu-mode peer` (the peer's prompt split and GDN head split are then off; peer has not been measured) or with
-`gpu-mode split` when every cut falls outside the core, so the core's passes run on one card; a cut inside the core is
-refused, naming it (set `gpu-share` to move it; split has not been measured). It is refused with `max-running` above 1,
-a control vector and `--profile`; the server then runs one slot. Checkpoints with a nonzero LoRA B are refused until
-that path is checked against the reference.
+It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs at any
+`max-running`, every slot holding its own state for each extra visit (its caches backed from the KV pool as it grows),
+on one card, with `gpu-mode peer` (the peer's prompt split and GDN head split are then off; peer has not been measured)
+or with `gpu-mode split` when every cut falls outside the core, so the core's passes run on one card; a cut inside the
+core is refused, naming it (set `gpu-share` to move it; split has not been measured). It is refused with a control
+vector and `--profile`. Checkpoints with a nonzero LoRA B are refused until that path is checked against the reference.
 
 Change passes at startup, not in the middle of a conversation. State for different adapters or pass counts is not
 interchangeable. See [looped adapter precision](../precision/looped-adapter.md) for the arithmetic and validation limits.

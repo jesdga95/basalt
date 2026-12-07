@@ -122,8 +122,7 @@ int main() {
                   !models::qwen4exp::cli::validate_generation_options(loop, false),
               "looped serving accepts the implicit single slot");
         loop.batch = 2;
-        check(models::qwen4exp::cli::validate_generation_options(loop, false).value_or(0) == 2,
-              "looped serving refuses parallel slots");
+        check(!models::qwen4exp::cli::validate_generation_options(loop, false), "looped serving takes parallel slots");
 #endif
         check(lossy_of(*q, {}).empty(), "qwen4exp with no flag is not lossy");
         const auto one = lossy_of(*q, {"--route-tail-skip", "7"});
