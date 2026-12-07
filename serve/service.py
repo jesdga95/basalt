@@ -1504,20 +1504,25 @@ class Service:
                 if getattr(self.vision, "in_engine", False) or self._vision_down():
                     self.ensure_loaded()
                 try:
+                    started = time.monotonic()
                     if not videos:
-                        self.embeddings.path, counts = self.vision.encode(datas)
-                        return counts
-                    jobs = [(item["type"], data, None if item["type"] == "image" else
-                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
-                            for item, data in zip(media, datas)]
-                    self.embeddings.path, results = self.vision.encode_media(jobs)
-                    return results
+                        self.embeddings.path, results = self.vision.encode(datas)
+                    else:
+                        jobs = [(item["type"], data, None if item["type"] == "image" else
+                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                                for item, data in zip(media, datas)]
+                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                    ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)
                     raise
         finally:
             with self.images_lock:
                 self.images_waiting -= held
+        tokens = sum(r for r in results if isinstance(r, int))
+        print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+              f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+        return results
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
