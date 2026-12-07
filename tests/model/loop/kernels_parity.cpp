@@ -89,30 +89,39 @@ double stream_rms(const double* v, int64_t ne) {
 
 void test_gemm() {
     std::string err;
-    // shapes: inner widths inside one chunk, on a chunk edge and across chunks; outputs below and above a tile
-    const int64_t shapes[][2] = {{5, 3}, {130, 256}, {64, 700}, {7, 1300}};
+    // shapes: inner widths inside one chunk, on a chunk edge and across chunks; outputs below and above a tile; a
+    // low-rank down projection over a prompt block's rows (the shape the split tiles are for)
+    const int64_t shapes[][3] = {{5, 3, 100}, {130, 256, 100}, {64, 700, 100}, {7, 1300, 100}, {128, 8192, 256}};
     for (const auto& sh : shapes) {
-        const int64_t out = sh[0], in = sh[1], n = 100;
+        const int64_t out = sh[0], in = sh[1], n = sh[2];
+        const size_t part_floats = (size_t) (n * out * ((in + k::kLoopChunk - 1) / k::kLoopChunk));
         const std::vector<float> x = values((size_t) (n * in), 1), w = values((size_t) (out * in), 2), y0 = values((size_t) (n * out), 3);
-        Dev dx(x), dw(w), dy((size_t) (n * out)), dacc(y0), done((size_t) out), dwin((size_t) (8 * out));
-        const bool ok = k::loop_gemm(dx.p, in, dw.p, in, dy.p, out, n, out, in, false, nullptr, err) &&
-                        k::loop_gemm(dx.p, in, dw.p, in, dacc.p, out, n, out, in, true, nullptr, err);
+        Dev dx(x), dw(w), dy((size_t) (n * out)), dacc(y0), done((size_t) out), dwin((size_t) (8 * out)), dsp((size_t) (n * out)),
+            dspacc(y0), dpart(part_floats);
+        const bool ok = k::loop_gemm(dx.p, in, dw.p, in, dy.p, out, n, out, in, false, nullptr, 0, nullptr, err) &&
+                        k::loop_gemm(dx.p, in, dw.p, in, dacc.p, out, n, out, in, true, nullptr, 0, nullptr, err) &&
+                        k::loop_gemm(dx.p, in, dw.p, in, dsp.p, out, n, out, in, false, dpart.p, part_floats, nullptr, err) &&
+                        k::loop_gemm(dx.p, in, dw.p, in, dspacc.p, out, n, out, in, true, dpart.p, part_floats, nullptr, err);
         check(ok, "loop_gemm launches: " + err);
         const std::vector<float> y = dy.get((size_t) (n * out)), acc = dacc.get((size_t) (n * out));
         const std::string tag = " (out " + std::to_string((long long) out) + ", in " + std::to_string((long long) in) + ")";
         check(rel_err(y, gemm_ref(x, w, nullptr, n, out, in)) < 1e-5, "loop_gemm against FP64" + tag);
         check(rel_err(acc, gemm_ref(x, w, &y0, n, out, in)) < 1e-5, "accumulating loop_gemm against FP64" + tag);
+        // the tiles with a block per chunk (where the inner dimension has several) against the tiles summing them all
+        check(same_bits(dsp.get((size_t) (n * out)).data(), y.data(), (size_t) (n * out)) &&
+                  same_bits(dspacc.get((size_t) (n * out)).data(), acc.data(), (size_t) (n * out)),
+              "split tiles give the tiles' bits" + tag);
         // the same rows from a one-row launch and an eight-row window: the warp shape against the tile shape
         bool bits = true;
         for (int64_t t : {(int64_t) 0, (int64_t) 37, n - 1}) {
-            check(k::loop_gemm(dx.p + t * in, in, dw.p, in, done.p, out, 1, out, in, false, nullptr, err), err);
+            check(k::loop_gemm(dx.p + t * in, in, dw.p, in, done.p, out, 1, out, in, false, nullptr, 0, nullptr, err), err);
             bits = bits && same_bits(done.get((size_t) out).data(), y.data() + t * out, (size_t) out);
         }
-        check(k::loop_gemm(dx.p + 40 * in, in, dw.p, in, dwin.p, out, 8, out, in, false, nullptr, err), err);
+        check(k::loop_gemm(dx.p + 40 * in, in, dw.p, in, dwin.p, out, 8, out, in, false, nullptr, 0, nullptr, err), err);
         bits = bits && same_bits(dwin.get((size_t) (8 * out)).data(), y.data() + 40 * out, (size_t) (8 * out));
         check(bits, "a row's bits do not depend on its launch" + tag);
     }
-    check(!k::loop_gemm(nullptr, 0, nullptr, 0, nullptr, 0, 1, 1, k::kLoopMaxInner + 1, false, nullptr, err) &&
+    check(!k::loop_gemm(nullptr, 0, nullptr, 0, nullptr, 0, 1, 1, k::kLoopMaxInner + 1, false, nullptr, 0, nullptr, err) &&
               err.find("inner dimension") != std::string::npos,
           "an inner dimension past the limit is refused");
 }
@@ -122,11 +131,11 @@ void test_many_rows() {
     const int64_t n = 70000, hc = 2, ne = 16, hcd = hc * ne, out = 3;
     const std::vector<float> x = values((size_t) (n * hcd), 4), w = values((size_t) (out * hcd), 5);
     Dev dx(x), dw(w), dy((size_t) (n * out)), dn((size_t) (n * hcd)), done((size_t) hcd), dgo((size_t) out);
-    check(k::loop_gemm(dx.p, hcd, dw.p, hcd, dy.p, out, n, out, hcd, false, nullptr, err) &&
+    check(k::loop_gemm(dx.p, hcd, dw.p, hcd, dy.p, out, n, out, hcd, false, nullptr, 0, nullptr, err) &&
               k::loop_grms(dx.p, nullptr, dn.p, nullptr, n, hc, ne, nullptr, err) && cudaDeviceSynchronize() == cudaSuccess,
           "launches past 65535 rows: " + err);
     const int64_t t = n - 1;
-    check(k::loop_gemm(dx.p + t * hcd, hcd, dw.p, hcd, dgo.p, out, 1, out, hcd, false, nullptr, err) &&
+    check(k::loop_gemm(dx.p + t * hcd, hcd, dw.p, hcd, dgo.p, out, 1, out, hcd, false, nullptr, 0, nullptr, err) &&
               k::loop_grms(dx.p + t * hcd, nullptr, done.p, nullptr, 1, hc, ne, nullptr, err),
           err);
     check(same_bits(dy.get((size_t) (n * out)).data() + t * out, dgo.get((size_t) out).data(), (size_t) out) &&

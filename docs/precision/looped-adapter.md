@@ -39,8 +39,10 @@ targets, core bounds and state slots. Their tests run in `ctest`:
 
 - `loop_schedule_test` and `loop_checkpoint_test` (CPU): visits, extra state slots and gate and LoRA folds per pass;
   a synthetic checkpoint read in F32, BF16, F16 and as a directory bundle, and malformed ones refused.
-- `loop_kernels_parity` (GPU): every row kernel against an FP64 reference; the warp and tile gemm shapes are bit
-  identical, so a row's result does not depend on how many rows run with it, up to 70000 rows in one launch.
+- `loop_kernels_parity` (GPU): every row kernel against an FP64 reference; the warp and tile gemm shapes, and the
+  tiles that sum each 256-wide chunk of the inner dimension in a block of their own (a low-rank down projection: few
+  tiles over a long inner dimension), are bit identical, so a row's result does not depend on how many rows run with
+  it, up to 70000 rows in one launch.
 
 `tools/greedy_identity.py` on the real pack (conv, struct and prose fixtures, 512 tokens each, default drafting):
 

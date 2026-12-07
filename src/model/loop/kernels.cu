@@ -1,8 +1,10 @@
 // src/model/loop/kernels.cu - the looped adapter's shared kernels.  See include/basalt/model/loop/kernels.hpp.
 //
-// The products have two launch shapes with one arithmetic: a warp per output for the few rows of a decode window and
-// 64 x 64 tiles for a prompt chunk.  Both sum chunk c (inner indices [c * kLoopChunk, (c + 1) * kLoopChunk)) in order
-// with fmaf from 0, then add the chunks' sums in order to 0, then add that to y when accumulating.
+// The products have three launch shapes with one arithmetic: a warp per output for the few rows of a decode window,
+// 64 x 64 tiles for a prompt chunk, and the same tiles with a block per chunk when the tiles are too few to fill the
+// card (a low-rank down projection: a few outputs over a long inner dimension).  All sum chunk c (inner indices
+// [c * kLoopChunk, (c + 1) * kLoopChunk)) in order with fmaf from 0, then add the chunks' sums in order to 0, then add
+// that to y when accumulating.
 #include "basalt/model/loop/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -16,6 +18,7 @@ constexpr float kEps = 1e-6f;
 constexpr int kWarpRows = 32;   // a launch of at most this many rows takes the warp shape
 constexpr int kLaneChunks = (int) (kLoopMaxInner / kLoopChunk + 31) / 32;
 constexpr int BM = 64, BN = 64, BK = 16, TM = BM / 16, TN = BN / 16;
+constexpr int64_t kSplitTiles = 256;   // a tile launch of fewer tiles takes a block per chunk (given the scratch)
 static_assert(kLoopChunk % BK == 0, "a tile step never crosses a chunk");
 
 bool launched(const char* what, std::string& err) {
@@ -77,10 +80,11 @@ __global__ void __launch_bounds__(THREADS) gemm_warp_kernel(const float* __restr
     if (lane == 0) y[t * ldy + o] = accumulate ? __fadd_rn(y[t * ldy + o], total) : total;
 }
 
-// one 64 x 64 tile of (rows, outputs); thread (ty, tx) holds rows ty + 16 i and outputs tx + 16 j
+// one 64 x 64 tile of (rows, outputs); thread (ty, tx) holds rows ty + 16 i and outputs tx + 16 j.  With `part` the
+// block sums only chunk blockIdx.z and writes that sum to part[chunk][row][output]; chunk_sum_kernel adds them.
 __global__ void __launch_bounds__(THREADS) gemm_tile_kernel(const float* __restrict__ x, int64_t ldx, const float* __restrict__ w,
                                                             int64_t ldw, float* __restrict__ y, int64_t ldy, int64_t n, int64_t out,
-                                                            int64_t in, bool accumulate) {
+                                                            int64_t in, bool accumulate, float* __restrict__ part) {
     __shared__ float xs[BK][BM + 1];
     __shared__ float ws[BK][BN + 1];
     const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
@@ -90,16 +94,18 @@ __global__ void __launch_bounds__(THREADS) gemm_tile_kernel(const float* __restr
     for (int i = 0; i < TM; ++i)
 #pragma unroll
         for (int j = 0; j < TN; ++j) chunk[i][j] = total[i][j] = 0.0f;
-    for (int64_t k0 = 0; k0 < in; k0 += BK) {
+    const int64_t kb = part != nullptr ? (int64_t) blockIdx.z * kLoopChunk : 0;
+    const int64_t ke = part != nullptr && kb + kLoopChunk < in ? kb + kLoopChunk : in;
+    for (int64_t k0 = kb; k0 < ke; k0 += BK) {
         for (int e = threadIdx.x; e < BM * BK; e += THREADS) {
             const int r = e / BK, kk = e % BK;
             const int64_t row = m0 + r, k = k0 + kk;
-            xs[kk][r] = row < n && k < in ? x[row * ldx + k] : 0.0f;
+            xs[kk][r] = row < n && k < ke ? x[row * ldx + k] : 0.0f;
             const int64_t col = n0 + r;
-            ws[kk][r] = col < out && k < in ? w[col * ldw + k] : 0.0f;
+            ws[kk][r] = col < out && k < ke ? w[col * ldw + k] : 0.0f;
         }
         __syncthreads();
-        const int steps = in - k0 < BK ? (int) (in - k0) : BK;
+        const int steps = ke - k0 < BK ? (int) (ke - k0) : BK;
         for (int kk = 0; kk < steps; ++kk) {
             float a[TM], b[TN];
 #pragma unroll
@@ -112,7 +118,7 @@ __global__ void __launch_bounds__(THREADS) gemm_tile_kernel(const float* __restr
                 for (int j = 0; j < TN; ++j) chunk[i][j] = fmaf(a[i], b[j], chunk[i][j]);
         }
         __syncthreads();
-        if ((k0 + BK) % kLoopChunk == 0 || k0 + BK >= in) {
+        if ((k0 + BK) % kLoopChunk == 0 || k0 + BK >= ke) {
 #pragma unroll
             for (int i = 0; i < TM; ++i)
 #pragma unroll
@@ -128,10 +134,27 @@ __global__ void __launch_bounds__(THREADS) gemm_tile_kernel(const float* __restr
         for (int j = 0; j < TN; ++j) {
             const int64_t row = m0 + ty + 16 * i, col = n0 + tx + 16 * j;
             if (row < n && col < out) {
+                if (part != nullptr) {
+                    part[((int64_t) blockIdx.z * n + row) * out + col] = total[i][j];
+                    continue;
+                }
                 float* d = y + row * ldy + col;
                 *d = accumulate ? __fadd_rn(*d, total[i][j]) : total[i][j];
             }
         }
+}
+
+// one output: the chunks' sums of a split tile launch added in order to 0, then to y when accumulating.  A block wrote
+// 0 + its chunk's sum, which is that sum (an fmaf chain from +0 is never -0), so this is the tiles' addition.
+__global__ void __launch_bounds__(THREADS) chunk_sum_kernel(const float* __restrict__ part, float* __restrict__ y, int64_t ldy,
+                                                            int64_t n, int64_t out, int chunks, bool accumulate) {
+    const int64_t i = (int64_t) blockIdx.x * THREADS + threadIdx.x;
+    if (i >= n * out) return;
+    const int64_t r = i / out, c = i % out;
+    float total = 0.0f;
+    for (int k = 0; k < chunks; ++k) total = __fadd_rn(total, part[((int64_t) k * n + r) * out + c]);
+    float* d = y + r * ldy + c;
+    *d = accumulate ? __fadd_rn(*d, total) : total;
 }
 
 // one row: stream c's y = x rsqrt(mean(x^2) + eps) w; rms = sqrt(mean(x^2) + eps)
@@ -215,6 +238,7 @@ LoopScratchFloats loop_scratch_floats(int64_t rows, int64_t hc, int64_t n_embd, 
     f.ns = f.na = (size_t) (rows * hc * n_embd);
     f.rms = (size_t) (rows * hc);
     f.tmp = (size_t) rows * (size_t) max_rank;
+    f.part = f.tmp * (size_t) ((hc * n_embd + kLoopChunk - 1) / kLoopChunk);
     return f;
 }
 
@@ -225,11 +249,13 @@ LoopScratch loop_scratch_at(float* base, int64_t rows, int64_t hc, int64_t n_emb
     s.na = s.ns + f.ns;
     s.rms = s.na + f.na;
     s.tmp = s.rms + f.rms;
+    s.part = s.tmp + f.tmp;
+    s.part_floats = f.part;
     return s;
 }
 
 bool loop_gemm(const float* x, int64_t ldx, const float* w, int64_t ldw, float* y, int64_t ldy, int64_t n, int64_t out,
-               int64_t in, bool accumulate, void* stream, std::string& err) {
+               int64_t in, bool accumulate, float* part, size_t part_floats, void* stream, std::string& err) {
     if (n <= 0 || out <= 0) return true;
     if (in <= 0 || in > kLoopMaxInner) {
         err = "loop_gemm: inner dimension " + std::to_string((long long) in) + " is out of range";
@@ -246,8 +272,17 @@ bool loop_gemm(const float* x, int64_t ldx, const float* w, int64_t ldw, float* 
             err = "loop_gemm: too many outputs";
             return false;
         }
-        gemm_tile_kernel<<<dim3((unsigned) mb, (unsigned) nb), THREADS, 0, (cudaStream_t) stream>>>(x, ldx, w, ldw, y, ldy, n, out, in,
-                                                                                                    accumulate);
+        // a few tiles over a long inner dimension leave most of the card idle: a block per chunk, then their sums in order
+        const int64_t chunks = (in + kLoopChunk - 1) / kLoopChunk;
+        const bool split = part != nullptr && chunks > 1 && mb * nb < kSplitTiles && (size_t) (n * out * chunks) <= part_floats;
+        gemm_tile_kernel<<<dim3((unsigned) mb, (unsigned) nb, split ? (unsigned) chunks : 1u), THREADS, 0, (cudaStream_t) stream>>>(
+            x, ldx, w, ldw, y, ldy, n, out, in, accumulate, split ? part : nullptr);
+        if (split) {
+            if (!launched("loop_gemm", err)) return false;
+            const int64_t blocks = (n * out + THREADS - 1) / THREADS;
+            if (!fits(blocks, "loop_gemm", err)) return false;
+            chunk_sum_kernel<<<(unsigned) blocks, THREADS, 0, (cudaStream_t) stream>>>(part, y, ldy, n, out, (int) chunks, accumulate);
+        }
     }
     return launched("loop_gemm", err);
 }
@@ -266,9 +301,9 @@ bool loop_entry_rows(const LoopEntry& e, const float* anchor, const float* mprev
     const int64_t hcd = hc * n_embd;
     if (!loop_grms(mprev, e.norm_s, s.ns, nullptr, n, hc, n_embd, stream, err) ||
         !loop_grms(anchor, e.norm_a, s.na, s.rms, n, hc, n_embd, stream, err) ||
-        !loop_gemm(s.ns, hcd, e.a, 2 * hcd, s.tmp, e.rank, n, e.rank, hcd, false, stream, err) ||
-        !loop_gemm(s.na, hcd, e.a + hcd, 2 * hcd, s.tmp, e.rank, n, e.rank, hcd, true, stream, err) ||
-        !loop_gemm(s.tmp, e.rank, e.b, e.rank, s.na, hcd, n, hcd, e.rank, false, stream, err))
+        !loop_gemm(s.ns, hcd, e.a, 2 * hcd, s.tmp, e.rank, n, e.rank, hcd, false, s.part, s.part_floats, stream, err) ||
+        !loop_gemm(s.na, hcd, e.a + hcd, 2 * hcd, s.tmp, e.rank, n, e.rank, hcd, true, s.part, s.part_floats, stream, err) ||
+        !loop_gemm(s.tmp, e.rank, e.b, e.rank, s.na, hcd, n, hcd, e.rank, false, s.part, s.part_floats, stream, err))
         return false;
     entry_kernel<<<(unsigned) n, THREADS, 0, (cudaStream_t) stream>>>(anchor, s.ns, s.rms, s.na, e.gs, e.gm, R, (int) n_embd, (int) hc,
                                                                       e.delta_rms_match);
@@ -280,8 +315,8 @@ bool loop_mixer_rows(const LoopMixer& m, const float* mprev, float* R, int64_t n
     if (n <= 0) return true;
     const int64_t hcd = hc * n_embd;
     if (!loop_grms(mprev, m.norm, s.ns, nullptr, n, hc, n_embd, stream, err) ||
-        !loop_gemm(s.ns, hcd, m.a, hcd, s.tmp, m.rank, n, m.rank, hcd, false, stream, err) ||
-        !loop_gemm(s.tmp, m.rank, m.b, m.rank, s.na, hcd, n, hcd, m.rank, false, stream, err))
+        !loop_gemm(s.ns, hcd, m.a, hcd, s.tmp, m.rank, n, m.rank, hcd, false, s.part, s.part_floats, stream, err) ||
+        !loop_gemm(s.tmp, m.rank, m.b, m.rank, s.na, hcd, n, hcd, m.rank, false, s.part, s.part_floats, stream, err))
         return false;
     mixer_kernel<<<(unsigned) n, THREADS, 0, (cudaStream_t) stream>>>(R, s.na, m.g, m.dk, (int) n_embd, (int) hc, m.delta_rms_match);
     return launched("loop_mixer_rows", err);
@@ -290,8 +325,8 @@ bool loop_mixer_rows(const LoopMixer& m, const float* mprev, float* R, int64_t n
 bool loop_lora_rows(const LoopLora& w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n, float* tmp, void* stream,
                     std::string& err) {
     if (n <= 0) return true;
-    return loop_gemm(x, ldx, w.a, w.in, tmp, w.rank, n, w.rank, w.in, false, stream, err) &&
-           loop_gemm(tmp, w.rank, w.b, w.rank, y, ldy, n, w.out, w.rank, true, stream, err);
+    return loop_gemm(x, ldx, w.a, w.in, tmp, w.rank, n, w.rank, w.in, false, nullptr, 0, stream, err) &&
+           loop_gemm(tmp, w.rank, w.b, w.rank, y, ldy, n, w.out, w.rank, true, nullptr, 0, stream, err);
 }
 
 bool loop_f16_rows(const uint16_t* src, int64_t lds, float* dst, int64_t cols, int64_t rows, void* stream, std::string& err) {

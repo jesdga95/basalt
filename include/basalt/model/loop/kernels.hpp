@@ -52,18 +52,21 @@ struct LoopMixer {
     bool delta_rms_match = true;
 };
 
-/// The row drivers' scratch for n rows: ns and na n * hc_dim floats, rms n * hc, tmp n * (the widest rank).
+/// The row drivers' scratch for n rows: ns and na n * hc_dim floats, rms n * hc, tmp n * (the widest rank), part tmp's
+/// floats times hc_dim's chunks (a split product's chunk sums, `part_floats` of them).
 struct LoopScratch {
     float* ns = nullptr;
     float* na = nullptr;
     float* rms = nullptr;
     float* tmp = nullptr;
+    float* part = nullptr;
+    size_t part_floats = 0;
 };
 
 /// The floats of each LoopScratch buffer for `rows` rows.
 struct LoopScratchFloats {
-    size_t ns = 0, na = 0, rms = 0, tmp = 0;
-    size_t total() const { return ns + na + rms + tmp; }
+    size_t ns = 0, na = 0, rms = 0, tmp = 0, part = 0;
+    size_t total() const { return ns + na + rms + tmp + part; }
 };
 LoopScratchFloats loop_scratch_floats(int64_t rows, int64_t hc, int64_t n_embd, int max_rank);
 /// Carves `rows` rows' scratch out of `base` (loop_scratch_floats(...).total() floats).
@@ -72,8 +75,10 @@ LoopScratch loop_scratch_at(float* base, int64_t rows, int64_t hc, int64_t n_emb
 // Rows are hc streams of n_embd floats, contiguous.
 
 /// y[t][o] = (accumulate ? y[t][o] : 0) + sum_k w[o][k] x[t][k] on n rows; x rows `ldx` apart, w rows `ldw`, y rows `ldy`.
+/// `part` (or null) holds `part_floats` floats: a launch of few tiles over several chunks sums each chunk in a block of
+/// its own there when n * out * chunks fit, then adds them in order (the same bits, more of the card busy).
 bool loop_gemm(const float* x, int64_t ldx, const float* w, int64_t ldw, float* y, int64_t ldy, int64_t n, int64_t out,
-               int64_t in, bool accumulate, void* stream, std::string& err);
+               int64_t in, bool accumulate, float* part, size_t part_floats, void* stream, std::string& err);
 /// Per (row, stream) RMSNorm: y = x rsqrt(mean(x^2) + 1e-6) w (w is hc * n_embd, null: 1); rms (n * hc, optional) the root.
 bool loop_grms(const float* x, const float* w, float* y, float* rms, int64_t n, int64_t hc, int64_t n_embd, void* stream,
                std::string& err);
