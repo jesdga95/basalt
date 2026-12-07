@@ -1413,8 +1413,14 @@ bool ConversationStore::load_streaming(const Match& m, SavedConversation& out,
             kv_cells[s.index] = s.meta[1];
             if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0)
                 return fail("bad K/V extents", SIZE_MAX);
-            k.cells = s.meta[1];        // the whole extent the metadata describes, as save_tail wrote it
-            k.pooled_rows = s.meta[5];
+            // The head describes the extent the PARK captured, and that runs past the conversation's tokens: a
+            // session's positions include the room its next window still needs.  The model seam validates an image
+            // against the live layout at the MATCH's extent, so - exactly as the whole-image load above - re-derive
+            // the extent from the match.  The file's sections are the park's longer ones; the tail read takes the
+            // prefix the match asks for.
+            k.cells = (P + k.page_size - 1) / k.page_size * k.page_size;
+            k.pooled_rows = s.meta[5] > 0 ? P / ib + 1 : 0;
+            if (k.cells > s.meta[1] || k.pooled_rows > s.meta[5]) return fail("K/V shorter than the match", SIZE_MAX);
         } else if (s.kind == kKvRate) {
             if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
             if (s.meta[0] < 0 || s.meta[1] < 0 || s.meta[2] < 0 || s.meta[3] < 0 || s.meta[4] < 0)
@@ -1454,9 +1460,10 @@ bool ConversationStore::load_streaming(const Match& m, SavedConversation& out,
         const uint8_t bit = (uint8_t) (1u << kind);
         if (seen_tail[(size_t) i] & bit) return fail("K/V sizes do not line up", SIZE_MAX);
         seen_tail[(size_t) i] |= bit;
-        if (s.bytes != want[(size_t) i][(size_t) kind]) return fail("K/V sizes do not line up", SIZE_MAX);
+        // the section is the park's extent past the blocks, which is at least the match's: read the match's prefix
+        if (s.bytes < want[(size_t) i][(size_t) kind]) return fail("K/V sizes do not line up", SIZE_MAX);
         ConversationBuffer* d = dsts[(size_t) i][(size_t) kind];
-        parts.push_back({0, &s, s.bytes, [d](uint64_t o, const uint8_t* p, uint64_t c) {
+        parts.push_back({0, &s, want[(size_t) i][(size_t) kind], [d](uint64_t o, const uint8_t* p, uint64_t c) {
             d->visit(o, c, [&](uint8_t* q, size_t m2, size_t at) {
                 std::memcpy(q, p + (at - o), m2);
                 return true;
