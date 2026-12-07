@@ -39,10 +39,10 @@ targets, core bounds and state slots. Their tests run in `ctest`:
 
 - `loop_schedule_test` and `loop_checkpoint_test` (CPU): visits, extra state slots and gate and LoRA folds per pass;
   a synthetic checkpoint read in F32, BF16, F16 and as a directory bundle, and malformed ones refused.
-- `loop_kernels_parity` (GPU): every row kernel against an FP64 reference; the warp and tile gemm shapes, and the
-  tiles that sum each 256-wide chunk of the inner dimension in a block of their own (a low-rank down projection: few
-  tiles over a long inner dimension), are bit identical, so a row's result does not depend on how many rows run with
-  it, up to 70000 rows in one launch.
+- `loop_kernels_parity` (GPU): every row kernel against an FP64 reference; every launch shape of the products (a warp
+  per output, a decode window's block per chunk and 8 outputs, 64 x 64 tiles, and tiles with a block per 256-wide chunk
+  of the inner dimension) gives the same bits, so a row's result does not depend on how many rows run with it, up to
+  70000 rows in one launch.
 
 `tools/greedy_identity.py` on the real pack (conv, struct and prose fixtures, 512 tokens each, default drafting):
 
@@ -51,22 +51,37 @@ targets, core bounds and state slots. Their tests run in `ctest`:
 - three passes against no adapter: they differ, so the passes reach the output.
 
 `tools/batch_identity.py` on the real pack at two and three passes: every slot's tokens, alone and together at 2 and 8
-slots, equal a one-slot engine's. A layer split is checked on the CPU only: `loop_schedule_test` holds every cut against
-the core and `qwen4exp_loop_session_test` checks that a split stage holding the core uses its own carve's state slots; it
-has not run on two cards.
+slots, equal a one-slot engine's.
 
-These are identity and smoke checks. Speed, memory at long context and the author-reported quality gains are not
-established here for this NVFP4 pack; full-length inference and parity against a BF16 looped reference need
-separate validation.
+A layer split is checked on the CPU, where `loop_schedule_test` holds every cut against the core and
+`qwen4exp_loop_session_test` checks that the stage holding the core uses its own carve's state slots and gets the
+adapter's tables on its card, and on two RTX 5080 cards at three passes (jesdga95/basalt#1439): with the cut before the
+core (the core on the second card), after it, and with `--gpu-mode peer`, `--spec 0` against `--spec 8` is identical;
+after the cut and in peer mode the batch check holds at 2 and 8 slots; a cut inside the core is refused at start; one
+pass under a split equals no adapter. With the core on the second card the batch check differs at 2 and 8 slots, and it
+does without the adapter too: that card's expert cache sizes itself by the slot count, so some of its experts move to
+the CPU.
+
+Speed on one RTX 5090 at 400 W with every expert on the card: one pass costs what the build without the adapter costs.
+At three passes a decode window takes 1.63 to 1.72 times one pass's (conv, struct and prose fixtures) and a prompt read
+1.71 times at 16K tokens and 1.93 times at 64K, against 1.80 times the visits. With half the experts in RAM a decode
+window takes about the same ratio and a 16K prompt read 1.55 times.
+
+The author-reported quality gains are not established for this NVFP4 pack: greedy AIME 2024/25 and BBH runs and a
+community HMMT run show gains inside their run-to-run noise. Full-length inference and parity against a BF16 looped
+reference need separate validation.
 
 ## State and memory
 
 The physical model remains 40 layers. One/two/three passes execute 40/56/72 visits, with 30/42/54 GDN states
 and 10/14/18 QSA caches. Weights and expert residency are shared across visits.
-Extra state and prompt/verifier buffers displace expert-cache capacity; they do not silently reduce context.
+Extra state and prompt/verifier buffers displace expert-cache capacity; they do not silently reduce context. The KV
+grows 1.39 and 1.78 times at two and three passes: at 1M tokens and three passes a full context's KV (21.2 GiB with
+`--kv int8`) is more than a 32 GB card's expert cache (16.9 GiB), which elastic KV gives up as the context fills.
 Every slot of the batch windows holds its own extra states; their caches back from the KV pool beside the slot's other
 caches, and snapshots, checkpoints and parked conversations carry them.
 
 Pass counts are immutable for a running engine. Persisted conversations are keyed by the adapter's complete
 contents, metadata and effective pass count. DFlash uses the final core visit's taps; taps outside the core
-are taken once. The checkpoint supplies no trained DFlash bridges, so drafting acceptance must be measured.
+are taken once. The checkpoint supplies no trained DFlash bridges; at three passes the drafter's acceptance on the conv,
+struct and prose fixtures is within a point of one pass's.
