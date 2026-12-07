@@ -1857,7 +1857,7 @@ void ArenaExpertSource::close() {
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    map_.prefetch(lay.blob_offset(layer, expert), lay.blob_bytes(layer));
+    map_.prefetch(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
 }
 
 // Only the pages wholly inside the blob: a page shared with a neighbour the CPU may still read stays (see
@@ -1865,13 +1865,13 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
 uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    return map_.release(lay.blob_offset(layer, expert), lay.blob_bytes(layer));
+    return map_.release(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
+    return lay.blob_offset(layer, expert) + lay.blob_size(layer, expert) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
@@ -1880,7 +1880,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+    return dev_slice_[(size_t) layer] + (lay.blob_offset(layer, expert) - lay.layer_offset(layer));
 }
 
 const uint8_t* ArenaExpertSource::resident_blob(int64_t layer, int64_t expert) const {

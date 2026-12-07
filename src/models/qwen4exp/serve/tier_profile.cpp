@@ -70,8 +70,8 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
             if (peer_at_start[i] >= 0) want_peer.emplace_back(peer_at_start[i], (int32_t) i);
     } else {
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        for (int64_t l = 1; l < g.n_layers; ++l)
-            if (lay.blob_bytes(l) != lay.blob_bytes(0)) { e = "PROBE adapt: profile= needs one blob size"; return false; }
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            if (lay.has_per_expert(l) || lay.blob_bytes(l) != lay.blob_bytes(0)) { e = "PROBE adapt: profile= needs one blob size"; return false; }
         if (xcache.per_layer_admission()) { e = "PROBE adapt: profile= needs a cache shared by all layers"; return false; }
         std::vector<std::pair<int32_t, int32_t>> q;
         int64_t qslots = 0;

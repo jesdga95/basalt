@@ -207,6 +207,7 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
     std::vector<uint8_t> in_ram((size_t) g.n_expert);
     std::vector<serve_loans::RoutedTrade> trades;
     for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (lay.has_per_expert(l)) continue;   // v8 per-expert slots have distinct byte sizes; skip tail trades
         const float* u = drive.d.usage.data() + (size_t) (l * g.n_expert);
         int32_t* r = host_res.data() + (size_t) (l * g.n_expert);
         for (int64_t ex = 0; ex < g.n_expert; ++ex) in_ram[(size_t) ex] = src.has_resident(l, ex) ? 1 : 0;
@@ -225,7 +226,7 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
                 kind = cudaMemcpyHostToDevice;
                 ++from_ram;
             }
-            if (cudaMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_bytes(l), kind, adapt_stream) !=
+            if (cudaMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_size(l, t.hot), kind, adapt_stream) !=
                 cudaSuccess) {
                 e = std::string("moving an expert out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -374,7 +375,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         if (pick < 0) continue;
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xc.fill_slot_queued(slot, b, ferr,
-                (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
+                (int64_t) basalt::kernels::cpu::expert_layout().blob_size(layer, pick % g.n_expert))) {
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }

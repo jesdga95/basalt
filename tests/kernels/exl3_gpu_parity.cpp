@@ -710,11 +710,37 @@ int pair_v8_grouped_check(cudaStream_t s) {
     std::printf("PAIR1 v8 bundled multi-rate (%d groups, %zu gu / %zu down buckets) vs separate: %s\n",
                 kG, gu_b.size(), d_b.size(), exact ? "BIT-EXACT ok" : "DIFFER FAIL");
 
+    // Device-planned v8 dispatch (`exl3_expert_grouped_v8_dev`): CUDA-graph-compatible, zero host buckets
+    std::vector<k::Exl3ExpertDesc> h_descs(kG);
+    for (int g = 0; g < kG; ++g)
+        h_descs[g] = k::exl3_expert_desc_pair1(fmts[g].gu_type, fmts[g].d_type, H, FF);
+    std::vector<int32_t> h_eids(kE, 0);
+    for (int g = 0; g < kG; ++g)
+        for (int e = start[g]; e < start[g + 1]; ++e) h_eids[dst[e]] = g;
+    k::Exl3ExpertDesc* d_descs = nullptr;
+    int32_t* d_eids = nullptr;
+    float* d_out_dev = nullptr;
+    CK(cudaMalloc(&d_descs, (size_t) kG * sizeof(k::Exl3ExpertDesc)));
+    CK(cudaMalloc(&d_eids, (size_t) kE * 4));
+    CK(cudaMalloc(&d_out_dev, (size_t) kE * H * 4));
+    CK(cudaMemcpy(d_descs, h_descs.data(), (size_t) kG * sizeof(k::Exl3ExpertDesc), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_eids, h_eids.data(), (size_t) kE * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemset(d_out_dev, 0, (size_t) kE * H * 4));
+    k::exl3_expert_grouped_v8_dev(H, FF, d_descs, d_eids, d_ptr, d_start, d_ng, d_dst, d_tok, kG, kE, d_x, d_scr,
+                                  d_out_dev, s, 0, kLim);
+    std::vector<float> h_dev((size_t) kE * H);
+    CK(cudaMemcpyAsync(h_dev.data(), d_out_dev, h_dev.size() * 4, cudaMemcpyDeviceToHost, s));
+    CK(cudaStreamSynchronize(s));
+    const bool exact_dev = std::memcmp(h_ref.data(), h_dev.data(), h_ref.size() * 4) == 0;
+    std::printf("PAIR1 v8 device-planned multi-rate (%d groups) vs separate: %s\n",
+                kG, exact_dev ? "BIT-EXACT ok" : "DIFFER FAIL");
+    cudaFree(d_descs); cudaFree(d_eids); cudaFree(d_out_dev);
+
     for (auto* p : d_blobs) cudaFree(p);
     cudaFree(d_x); cudaFree(d_out_ref); cudaFree(d_out_v8); cudaFree(d_scr);
     cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gui); cudaFree(d_di);
-    return exact ? 0 : 1;
+    return (exact && exact_dev) ? 0 : 1;
 }
 
 }  // namespace

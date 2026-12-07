@@ -82,7 +82,7 @@ int resident_plan(Context& context) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
-                const uint64_t b = lay.blob_bytes(l);
+                const uint64_t b = lay.blob_size(l, e);
                 total += b;
                 if (srcp->pinned(l, e)) pinned += b;
             }
@@ -146,7 +146,7 @@ int resident_plan(Context& context) {
     basalt::core::FileCache file_cache;
     for (int64_t l = 0; l < g.n_layers; ++l)
         file_cache.layer_bytes = std::max<uint64_t>(file_cache.layer_bytes,
-                                                    (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l));
+                                                    basalt::kernels::cpu::expert_layout().layer_total_bytes(l));
     // --serve: free places in the RAM copy take the evicted experts (no exchange buffers)
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
@@ -200,7 +200,7 @@ int resident_plan(Context& context) {
             const int32_t slot = stp->cache.slot_of(pr.first, pr.second);
             if (slot < 0) continue;
             if (slot < first) stage_held.push_back(pr);
-            else stage_lent_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(pr.first);
+            else stage_lent_bytes += basalt::kernels::cpu::expert_layout().blob_size(pr.first, pr.second);
         }
     }
     // the elastic KV's tail keeps its experts in RAM too (a slot lent to the KV becomes a CPU miss read from RAM),
@@ -304,7 +304,7 @@ int resident_plan(Context& context) {
             for (int64_t e = 0; e < g.n_expert; ++e)
                 if (peer.has(l, e)) {
                     peer_only.emplace_back((int32_t) l, (int32_t) e);
-                    peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
+                    peer_only_bytes += basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 }
     }
 
