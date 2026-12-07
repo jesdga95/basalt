@@ -1,5 +1,6 @@
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -243,12 +244,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     flags_ = req;
     // one slot's window graphs: a slot beside it counts its own as it takes a conversation (Session::ensure_positions)
     elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
-    if (req.vram_reserve_mib > 0) {
-        const int floor = (int) (driver_floor() / kMiB);
-        if (req.vram_reserve_mib < floor)
-            return {model::Status::Error, "inkling2: --vram-reserve-mib " + std::to_string(req.vram_reserve_mib) + " is below " +
-                                              std::to_string(floor) + " MiB"};
-        spare_ = (uint64_t) req.vram_reserve_mib * kMiB;
+    {
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                                           (int) (kCardSpare / kMiB), (int) (driver_floor() / kMiB));
+        program::log_vram_reserve("basalt inkling2", reserve);
+        spare_ = reserve.how == program::VramReserve::How::Default ? 0 : (uint64_t) reserve.mib * kMiB;   // (0: each step's own default)
     }
     cudaGetDevice(&device_);
     ldev_ = device_;
