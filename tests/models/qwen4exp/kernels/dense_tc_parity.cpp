@@ -70,6 +70,9 @@ const Case CASES[] = {
     {"kv Q8_0", 8, 2560, 512, 34, {0, -1}},
     {"tail Q8_0", 8, 1024, 1000, 34, {0, -1}},
     {"tail2 Q8_0", 8, 1536, 999, 34, {0, -1}},
+    {"out Q8_0 a3b", 8, 4096, 2048, 34, {0, -1}},
+    {"qkv Q8_0 a3b", 8, 2048, 8192, 34, {0, -1}},
+    {"out Q6_K a3b", 14, 4096, 2048, 210, {208, -1}},
     {"kv IQ3_S", 21, 6144, 512, 110, {0, -1}},
     // the int8-row form (codes, then a float scale a row): Qwen4-35B-A3B's attention q, k/v and output, GDN qkv / z
     {"q I8ROW", 1001, 2048, 8192, 32, {-1, -1}},

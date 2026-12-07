@@ -280,6 +280,7 @@ public:
         if (!sh_) {
             sh_ = std::make_shared<Shared>();
             if (!sh_->init(m_, m_.window_rows(), true, err)) return false;
+            sh_->batch.set_slots(m_.sessions());
             m_.shared() = sh_;
         }
         x_ = sh_.get();

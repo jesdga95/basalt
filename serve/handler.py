@@ -571,10 +571,21 @@ def make_handler(target: Service | Router):
                 shown = router.shown()
                 with shown.status_lock:
                     s = dict(shown.status)
+                    live = list(shown.live_reqs.values())
+                    if live:                          # batch mode: self.status is a start-time copy;
+                        st = dict(live[-1][0])        # serve the newest request
+                        st.setdefault("started", shown.status.get("started"))
+                        s.update(st)
+                    elif not s.get("busy"):           # no request running: a finished copy is stale
+                        s.update(phase=None, generated=0)
+                    # the rate belongs to the service, as in metrics(): any running request decoding,
+                    # though the one shown may still be reading its prompt
+                    decoding = any(st.get("first_token") is not None for st, _ in live) or \
+                               (not live and s.get("first_token"))
                 now = time.time()
                 if s.get("busy"):
                     s["elapsed_s"] = round(now - s["started"], 1)
-                    if s.get("first_token"):
+                    if decoding:
                         s["tokens_per_s"] = round(shown._tok_s(), 1)
                         s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
                 for k in ("started", "first_token"):
@@ -1158,6 +1169,11 @@ def make_handler(target: Service | Router):
         def _responses_prepare(self, req):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
+            items = req.get("input")
+            if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
+                    and any(item.get("type") in responses_api.COMPACTION_ITEMS for item in items)):
+                self.svc.foreign_compaction_noted = True
+                print("[server] warning: /v1/responses skipped compaction history it cannot decode", flush=True)
             tools, names, skipped = responses_api.request_tools(req)
             try:
                 tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)

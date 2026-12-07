@@ -100,6 +100,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.fail_layer = d.layers;
         return;
     }
+    const int64_t n = n_tok * k;
+    // The expert -> job map is reset on every exit, not only the normal one: an early return after jobs were
+    // assigned would otherwise leave stale indices for the next window's entries to reuse.
+    struct JobOfReset {
+        ExpertDispatch& d;
+        const int32_t* ids;
+        int64_t n;
+        ~JobOfReset() {
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t e = ids[i];
+                if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
+            }
+        }
+    } job_of_reset{d, ids, n};
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT));
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
@@ -117,7 +131,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
-    const int64_t n = n_tok * k;
     if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
@@ -134,7 +147,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                // a missing residency table reads as "nothing is resident", the else branch's reading
+                if (e >= 0 && e < d.n_expert &&
+                    (d.host_res == nullptr || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0) &&
                     !(d.peer != nullptr && d.peer->has(d.layers, e))) ++nmiss;
             }
         }
@@ -152,7 +167,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int q = 0; q < nd; ++q) {
                 const int64_t i0 = distinct[q];
                 const int32_t e = ids[i0];
-                if (e < 0 || e >= d.n_expert || d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0 ||
+                if (e < 0 || e >= d.n_expert || (d.host_res != nullptr && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ||
                     (d.peer != nullptr && d.peer->has(d.layers, e)))
                     continue;
                 int cnt = 0;
@@ -174,7 +189,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int kd = -1;
             unsigned long long ptr = 0;
             if (e >= 0 && e < d.n_expert) {
-                const int32_t slot = d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e];
+                const int32_t slot = d.host_res != nullptr ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] : -1;
                 if (slot >= 0) {
                     kd = 0;
                     ptr = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
@@ -274,7 +289,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * act_stride);
             else
-                act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
@@ -354,10 +369,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
-    for (int64_t i = 0; i < n_tok * k; ++i) {
-        const int64_t e = ids[i];
-        if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
-    }
     if (njobs > 0 && n_tok > 12 && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);   // (what the pool took a job: a wide window's)
     d.multi_misses += njobs;
     ++d.layers;

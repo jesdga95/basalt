@@ -14,6 +14,7 @@ namespace basalt::program::serve {
 
 template <class B>
 Flow Request::decode_loop(B& b) {
+    using Host = basalt::core::DecodeHostTiming;
     constexpr bool kSpec = B::kSpeculates;
     if (const Flow flow = b.decode_begin(); flow != Flow::proceed) return flow;
     p = fold_p0;
@@ -46,6 +47,7 @@ Flow Request::decode_loop(B& b) {
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+        Host::mark(-1);
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();
@@ -104,6 +106,7 @@ Flow Request::decode_loop(B& b) {
                                           hist_n, b.history_stage());
             b.upload_history(T);
         }
+        Host::mark(Host::kWindowSetup);
         b.mark_before_run();
         runtime_.stats_lookups_begin();
         typename B::TierStep tier(b);
@@ -210,6 +213,7 @@ Flow Request::decode_loop(B& b) {
             }
         }
         const Clock::time_point tw1 = Clock::now();
+        Host::mark(-1);
         // the picks this window sends and the rows it keeps: a window that ends the reply keeps no row past its
         // last pick, and that pick is the next token, as at any window's end
         const ReplyRows rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr);
@@ -222,6 +226,7 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
+        Host::mark(Host::kCommit);
         for (int i = 0; i < keep; ++i) consumed.push_back(window[(size_t) i]);
         draft_offered += T - 1 - e0;
         draft_accepted += std::max(0, emit_a - e0);
@@ -235,6 +240,7 @@ Flow Request::decode_loop(B& b) {
             after_ran = true;
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
             if (!hold) tier.after_commit();
+            Host::mark(-1);
             const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
             for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
                 if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
@@ -247,6 +253,7 @@ Flow Request::decode_loop(B& b) {
             }
             std::fflush(stdout);
             emitted = Clock::now();
+            Host::mark(Host::kEmit);
         };
         b.count_round();
         const int64_t sent0 = produced_n;
@@ -296,9 +303,11 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
+        Host::mark(-1);
         if constexpr (kSpec) {
             if (timed_round && !eos && !grammar_dead) b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0);
         }
+        Host::mark(Host::kObserve);
         b.mark_loop_end();
         if (eos) { finish = "stop"; break; }
         if (grammar_dead) { finish = "error"; break; }

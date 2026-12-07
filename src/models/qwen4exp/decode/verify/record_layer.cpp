@@ -186,7 +186,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
             ra.gate_act = g.gdn_gate_silu ? GdnGate::Silu : GdnGate::Sigmoid;
             ma.bo = v_.bo_;
-            ma.out = mid_chain_out_exact(ma.type_o, ma.wo);
+            ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
             ma.in_place = n == 1 && v_.gdn_in_place_;
             ma.rec_flags = v_.mid_rec_flags_;
             mid_ok = mid_chain_supported(ma);
