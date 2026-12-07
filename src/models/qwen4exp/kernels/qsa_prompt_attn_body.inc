@@ -29,17 +29,82 @@ __device__ __forceinline__ uint32_t i8x2_to_h2(uint32_t x) {
     return *reinterpret_cast<uint32_t*>(&h);
 }
 
-// Four E2M1 codes (one nibble per byte of n, bits 0..2) times two, as int8 bytes: the magnitudes 0 1 2 3 4 6 8 12
-// come out of a register table through byte_perm and each nibble's sign bit negates its byte. E2M1x2's values, with
-// no constant table a dynamic index could send to local memory.
-__device__ __forceinline__ uint32_t e2m1x2_bytes(uint32_t n) {
-    // byte_perm picks each output byte with a nibble of the selector, so the four 3-bit magnitudes
-    // (one per byte of n, sign bits stripped - the sign path below handles those) move to nibbles 0..3
-    const uint32_t sel = (n & 7u) | ((n >> 4) & 0x70u) | ((n >> 8) & 0x700u) | ((n >> 12) & 0x7000u);
-    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
-    const uint32_t neg = __vsub4(0u, pos);
-    const uint32_t sign = ((n << 4) & 0x80808080u) >> 7;   // 0x01 where the nibble is negative
-    return pos ^ ((pos ^ neg) & __vsub4(0u, sign));        // one LOP3
+// Four E2M1 codes (one nibble per byte of w, bit 3 the sign) times two, as two int8 u32s: the bytes' low nibbles widen
+// to *lo (element j of the block), the high ones to *hi (element j + 16). The magnitudes 0 1 2 3 4 6 8 12 come out of a
+// register table through byte_perm, its selector carrying the nibbles compacted from every other byte; the sign bits
+// negate per byte with wraparound SIMD adds ((pos ^ 1) + 1 in the byte = -pos for the even x2 codes), which is exact
+// and needs no second table a dynamic index could send to local memory.
+__device__ __forceinline__ void e2m1x4_bytes(uint32_t w, uint32_t& lo, uint32_t& hi) {
+    const uint32_t x = w >> 4;   // the high nibbles, into the low nibbles' place (shared by both selectors)
+    const uint32_t selL = (w & 7u) | (x & 0x70u) | ((x >> 4) & 0x700u) | ((x >> 8) & 0x7000u);
+    const uint32_t selH = (x & 7u) | ((x >> 4) & 0x70u) | ((x >> 8) & 0x700u) | ((x >> 12) & 0x7000u);
+    const uint32_t posL = __byte_perm(0x03020100u, 0x0c080604u, selL);
+    const uint32_t posH = __byte_perm(0x03020100u, 0x0c080604u, selH);
+    const uint32_t s = (w >> 3) & 0x11111111u;    // the nibbles' sign bits: the low ones at bit 8i, the high at 8i + 4
+    const uint32_t sL = s & 0x01010101u;
+    const uint32_t sH = s >> 4;
+    lo = __vadd4(posL ^ __vsub4(0u, sL), sL);
+    hi = __vadd4(posH ^ __vsub4(0u, sH), sH);
+}
+
+// The Ith u32 of the five-uint4 window a row half was loaded into (I compile-time, so it stays a register).
+template <int I> __device__ __forceinline__ uint32_t nvfp4_win32(const uint4 (&w)[5]) {
+    const uint4 v = w[I >> 2];
+    return (I & 3) == 0 ? v.x : (I & 3) == 1 ? v.y : (I & 3) == 2 ? v.z : v.w;
+}
+
+// The four code bytes at window byte B (B % 4 is 0 or 2: a block's words start at its qs, byte 2 of an even block
+// offset). At 0 mod 4 they are one register; at 2 they straddle two, joined by a funnel shift.
+template <int B> __device__ __forceinline__ uint32_t nvfp4_win_code(const uint4 (&w)[5]) {
+    return (B & 3) == 0 ? nvfp4_win32<B / 4>(w)
+                        : __funnelshift_r(nvfp4_win32<B / 4>(w), nvfp4_win32<B / 4 + 1>(w), 16);
+}
+
+// The 18 bytes at window byte B (block AB of the row: an E4M3 scale pair, then 16 E2M1 code bytes) as the exact x2
+// int8 codes in dst's uint4 pair and the two scale floats in sc - what the per-block gather wrote, byte for byte.
+template <int B, int AB>
+__device__ __forceinline__ void nvfp4_block(const uint4 (&w)[5], int8_t* dst, float* sc) {
+    const uint32_t db = (B & 3) == 0 ? nvfp4_win32<B / 4>(w) & 0xffffu : nvfp4_win32<B / 4>(w) >> 16;
+    sc[2 * AB] = kv4_e4m3_value(db & 0xffu) * 0.5f;
+    sc[2 * AB + 1] = kv4_e4m3_value(db >> 8) * 0.5f;
+    uint4 lo, hi;
+    e2m1x4_bytes(nvfp4_win_code<B + 2>(w), lo.x, hi.x);
+    e2m1x4_bytes(nvfp4_win_code<B + 6>(w), lo.y, hi.y);
+    e2m1x4_bytes(nvfp4_win_code<B + 10>(w), lo.z, hi.z);
+    e2m1x4_bytes(nvfp4_win_code<B + 14>(w), lo.w, hi.w);
+    reinterpret_cast<uint4*>(dst)[2 * AB] = lo;
+    reinterpret_cast<uint4*>(dst)[2 * AB + 1] = hi;
+}
+
+// One half of a row (blocks 4H..4H+3, window bytes 64H..64H+79): a block lands at window byte 8H + 18j.
+template <int H> __device__ __forceinline__ void nvfp4_row_half(const uint4 (&w)[5], int8_t* dst, float* sc) {
+    nvfp4_block<8 * H + 18 * 0, 4 * H + 0>(w, dst, sc);
+    nvfp4_block<8 * H + 18 * 1, 4 * H + 1>(w, dst, sc);
+    nvfp4_block<8 * H + 18 * 2, 4 * H + 2>(w, dst, sc);
+    nvfp4_block<8 * H + 18 * 3, 4 * H + 3>(w, dst, sc);
+}
+
+// This thread's row half of the chunk whose cells start at c0, loaded straight into registers: the gather runs one
+// chunk ahead (each iteration issues the next chunk's loads before the scores), so the pool reads' latency hides
+// under the chunk's MMA work. Cells past the list zero-fill - a zero window decodes to zero codes and zero scales,
+// exactly the fill the masked cells need - so no invalid-row path remains anywhere downstream.
+__device__ __forceinline__ void nvfp4_prefetch(uint4 (&w)[5], const QsaAttnPools& p, const int32_t* ids, int c0, int n,
+                                               int c, int kv, int half, int kvh, int n_kv_heads, int page_size) {
+    constexpr int BYTES = (HD / QK4_0) * (int) sizeof(block_q4_0);
+    long long r = -1;
+    if (c0 + c < n) {
+        const int cell = __ldg(ids + c0 + c);
+        const long long page = (long long) __ldg(p.page_table + cell / page_size);
+        r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+    }
+    if (r >= 0) {
+        const unsigned char* src = (kv != 0 ? p.v_q4 : p.k_q4) + (size_t) r * BYTES + 16 * (4 * half);
+#pragma unroll
+        for (int k = 0; k < 5; ++k) w[k] = __ldg(reinterpret_cast<const uint4*>(src) + k);
+    } else {
+#pragma unroll
+        for (int k = 0; k < 5; ++k) w[k] = make_uint4(0, 0, 0, 0);
+    }
 }
 
 __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // element k in the low half
@@ -127,6 +192,21 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
 
+    // mode 5's gather runs as a one-chunk register pipeline: chunk 0's windows load here, and every iteration then
+    // issues the next chunk's loads before its scores, hiding the pool reads under the tensor-core work
+    constexpr int NV5_ITEMS = (4 * CH + THREADS - 1) / THREADS;
+    [[maybe_unused]] uint4 wreg[NV5_ITEMS][5];
+    if constexpr (KV_MODE == 5) {
+#pragma unroll
+        for (int j = 0; j < NV5_ITEMS; ++j) {
+            const int i = t + j * THREADS;
+            if (i < 4 * CH) {
+                const int kv = i / (2 * CH), rem = i % (2 * CH);
+                nvfp4_prefetch(wreg[j], p, ids, 0, n, rem % CH, kv, rem / CH, kvh, n_kv_heads, page_size);
+            }
+        }
+    }
+
     for (int c0 = 0; c0 < n; c0 += CH) {
         const int nh = min(CH, n - c0);
         if (t < CH) {
@@ -142,38 +222,26 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
         if constexpr (KV_MODE == 5) {
-            // NVFP4 K and V: two 16-value groups per 18-byte block_q4_0; each E2M1 code * 2 is an exact int8 in
-            // [-12, 12]. The codes' 16 bytes (2-byte aligned) read as eight u16 and every u32's 4 nibbles map to
-            // their signed magnitudes in registers (e2m1x2_bytes), the whole block leaving as two uint4 stores.
-            constexpr int BLKS = HD / QK4_0;
-            constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
-            for (int i = t; i < 2 * CH * BLKS; i += THREADS) {
-                const int kv = i / (CH * BLKS), rem = i % (CH * BLKS), c = rem / BLKS, b = rem % BLKS;
-                const long long r = S.row[c];
-                uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
-                float d0 = 0.0f, d1 = 0.0f;
-                if (r >= 0) {
-                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((kv == 0 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
-                    const uint16_t db = __ldg(&blk->d);
-                    d0 = kv4_e4m3_value(db & 0xffu) * 0.5f;
-                    d1 = kv4_e4m3_value(db >> 8) * 0.5f;
-                    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs);
-                    uint32_t w[4];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j)
-                        w[j] = (uint32_t) __ldg(q16 + 2 * j) | ((uint32_t) __ldg(q16 + 2 * j + 1) << 16);
-                    // per byte: the low nibble is element j (times two), the high one element j + 16
-                    lo = make_uint4(e2m1x2_bytes(w[0] & 0x0F0F0F0Fu), e2m1x2_bytes(w[1] & 0x0F0F0F0Fu),
-                                    e2m1x2_bytes(w[2] & 0x0F0F0F0Fu), e2m1x2_bytes(w[3] & 0x0F0F0F0Fu));
-                    hi = make_uint4(e2m1x2_bytes((w[0] >> 4) & 0x0F0F0F0Fu), e2m1x2_bytes((w[1] >> 4) & 0x0F0F0F0Fu),
-                                    e2m1x2_bytes((w[2] >> 4) & 0x0F0F0F0Fu), e2m1x2_bytes((w[3] >> 4) & 0x0F0F0F0Fu));
+            // NVFP4 K and V: a row is eight 18-byte block_q4_0 (an E4M3 scale pair, then 16 E2M1 code bytes - every
+            // code times two is an exact int8 in [-12, 12]) at r*BYTES, so one KV head's page region is a dense array
+            // of 144-byte rows, 16-byte aligned. Two threads split a row (four blocks, five uint4 pieces each, the
+            // middle one shared) and every load is one 16-byte __ldg; the windows sit in the registers the previous
+            // iteration prefetched, so only the widen and the stores remain here, and the codes and scales leave for
+            // S.k/S.v and S.ks/S.vs bit for bit as the per-block gather had them.
+            for (int j = 0; j < NV5_ITEMS; ++j) {
+                const int i = t + j * THREADS;
+                if (i < 4 * CH) {
+                    // half is uniform per warp (a warp's lanes cover one half's 32 rows), so the row-half decode
+                    // below never forks a warp in two
+                    const int kv = i / (2 * CH), rem = i % (2 * CH), half = rem / CH, c = rem % CH;
+                    int8_t* dst = kv != 0 ? &S.v[c][0] : &S.k[c][0];
+                    float* sc = (kv != 0 ? S.vs : S.ks)[c];
+                    if (half == 0) {
+                        nvfp4_row_half<0>(wreg[j], dst, sc);
+                    } else {
+                        nvfp4_row_half<1>(wreg[j], dst, sc);
+                    }
                 }
-                int8_t* dst = kv == 0 ? &S.k[c][b * QK4_0] : &S.v[c][b * QK4_0];
-                reinterpret_cast<uint4*>(dst)[0] = lo;
-                reinterpret_cast<uint4*>(dst)[1] = hi;
-                auto& sc = (kv == 0 ? S.ks : S.vs)[c];
-                sc[2 * b] = d0;
-                sc[2 * b + 1] = d1;
             }
         } else if constexpr (KV_MODE == 7) {
             // K8V5: K from its Q8_0 blocks (exact int8 codes, a scale per 32); V from its Q5_1 blocks dequantized to
@@ -286,6 +354,16 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
             }
         }
         __syncthreads();
+        if constexpr (KV_MODE == 5) {   // the next chunk's rows load while the scores and p.v run
+#pragma unroll
+            for (int j = 0; j < NV5_ITEMS; ++j) {
+                const int i = t + j * THREADS;
+                if (i < 4 * CH) {
+                    const int kv = i / (2 * CH), rem = i % (2 * CH);
+                    nvfp4_prefetch(wreg[j], p, ids, c0 + CH, n, rem % CH, kv, rem / CH, kvh, n_kv_heads, page_size);
+                }
+            }
+        }
         // scores: warp w takes cells 8w..8w+7 (one n-tile) over all 256 dims, per scale group (64 dims; q4_0's 32)
         constexpr int NG = Smem<KV_MODE>::NG, KPG = HD / 16 / NG;   // groups per row, 16-dim MMA steps per group
 #pragma unroll
