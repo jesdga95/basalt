@@ -94,9 +94,10 @@ struct SegDst {
 /// dst[k] + {off_c, off_c, off_hv, off_hv} instead of a.h / a.gate / a.beta at its window rows.
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
                      const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0);
-/// dec_gdn_rec_seg in two launches, the same bits: dec_gdn_rec_split's kernel per segment (no clusters, so two segments
-/// run in one wave) on the gates dec_gdn_gates wrote for the window's n_tok rows (`gates`), then dec_gdn_rec_norm over
-/// those rows.  a.o: the raw output, laid out as y (it may be a.y: each value is read and then written by one thread).
+/// dec_gdn_rec_seg in three launches, the same bits, on the gates dec_gdn_gates wrote for the window's n_tok rows
+/// (`gates`): every segment's conv, q/k L2 norm and h (once per channel), its recurrence (dec_gdn_rec_split's sums, no
+/// clusters, so several segments run in one wave), then dec_gdn_rec_norm over those rows.  a.o: the raw output, laid out
+/// as y (it may be a.y: each value is read and then written by one thread).
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                            void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values

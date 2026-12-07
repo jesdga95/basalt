@@ -195,14 +195,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
 }
 
 void slot_state_remap(SessionState& s) {
-    // the state's ranges were backed again, zeroed: the page tables start as the identity, as qsa_state_init left them
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
-        QsaState& st = s.qsa_states[s.qsa_ord0 + j];
-        if (st.kv_mode != 0 || st.page_table == nullptr || st.n_pages <= 0) continue;
-        std::vector<int32_t> tab((size_t) st.n_pages);
-        for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) (i * st.page_mul);
-        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
-    }
+    // the state's ranges were backed again, zeroed (its page tables are the shared identity, outside them)
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
@@ -235,9 +228,9 @@ void session_release(SessionState& s) {
 int64_t session_kv_cells(const SessionState& s) {
     int64_t c = -1;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
-        const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena;
-        if (a == nullptr) return -1;
-        c = c < 0 ? a->cells() : std::min(c, a->cells());
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_arena == nullptr && st.kv_group == nullptr) return -1;   // not elastic
+        if (st.kv_arena != nullptr) c = c < 0 ? st.kv_arena->cells() : std::min(c, st.kv_arena->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
     return c;

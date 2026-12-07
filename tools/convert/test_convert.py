@@ -667,16 +667,10 @@ class PleFp8Test(unittest.TestCase):
         codes = rng.integers(0, 256, size=(7, S.PLE_DIM), dtype=np.uint8)
         codes[(codes & 0x7F) == 0x7F] = 0x38
         scale = 0.0125
-        # IQ4_NL: 18 bytes a block, and the bytes are ggml's packing (fp16 d, then 16 bytes of nibbles low-first)
+        # IQ4_NL: the products rounded once by the converter's IQ4_NL rule, 18 bytes a block
         iq = S.fp8_rows_to_iq4_nl(codes, scale)
         x = S.fp8_e4m3_table()[np.frombuffer(codes, np.uint8)] * np.float32(scale)
-        b = x.reshape(-1, 32)
-        d = (np.abs(b).max(axis=1) / 127).astype(np.float16)
-        q = np.abs(b[:, :, None] - S.IQ4_NL_TABLE[None, None, :] * d.astype(np.float32)[:, None, None]).argmin(axis=2)
-        want = np.empty((b.shape[0], 18), np.uint8)
-        want[:, :2] = d.view(np.uint8).reshape(-1, 2)
-        want[:, 2:] = q[:, :16] | (q[:, 16:] << 4)
-        self.assertEqual(iq, want.tobytes())
+        self.assertEqual(iq, S.iq4_nl(x))
         self.assertEqual(len(iq), (codes.size // 32) * 18)
         got = S.fp8_rows_to_q8_0(codes, scale)
         self.assertEqual(len(got), 7 * S.PLE_DIM // 32 * 34)
@@ -684,6 +678,18 @@ class PleFp8Test(unittest.TestCase):
         ref = (S.fp8_e4m3_table()[codes] * np.float32(scale)).reshape(-1, 32)
         step = np.abs(ref).max(axis=1, keepdims=True) / 127.0
         self.assertTrue((np.abs(deq - ref) <= step * 0.6 + 1e-9).all())
+
+    def test_iq4_nl_positive_peak_is_not_clipped(self):
+        # the codebook ends at +113 but -127: a block whose largest value is positive takes a negative scale, so the
+        # peak lands on -127 instead of being clipped to 113/127 of itself
+        x = np.linspace(-0.1, 0.1, 32, dtype=np.float32)
+        x[5] = 1.0
+        blk = np.frombuffer(S.iq4_nl(x), np.uint8)
+        d = float(blk[:2].copy().view(np.float16)[0])
+        q = np.concatenate([blk[2:] & 15, blk[2:] >> 4])
+        self.assertLess(d, 0)
+        self.assertEqual(q[5], 0)
+        self.assertAlmostEqual(S.IQ4_NL_TABLE[q[5]] * d, 1.0, delta=0.01)    # an unsigned amax / 127 scale gives 0.89
 
     def test_reads_safetensors_shards(self):
         rng = np.random.default_rng(2)

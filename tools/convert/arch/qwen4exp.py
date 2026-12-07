@@ -49,7 +49,9 @@ class Qwen4Exp(Arch):
     def split_source(self, model, kv):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the
         checkpoint is not pre-quantized: `attn_qkv_gate`, `ssm_beta_alpha`, `hc_attn_down_inject`, `hc_ffn_down_inject`. The pack
-        keeps them apart as Flash-Next's GGUFs did: each half is the rows of the merged tensor, a view of the same bytes."""
+        keeps them apart as Flash-Next's GGUFs did: each half is the rows of the merged tensor, a view of the same bytes.
+        A GGUF that carries the model's next-n (MTP) layers as its last blocks has them left out first (drop_nextn)."""
+        kv = self.drop_nextn(model, kv)
         S = int(kv.get("qwen4exp.ssm.state_size", 0))
         k_heads, v_heads = int(kv.get("qwen4exp.ssm.group_count", 0)), int(kv.get("qwen4exp.ssm.time_step_rank", 0))
         lowrank, hc = int(kv.get("qwen4exp.hyper_connection.low_rank", 0)), int(kv.get("qwen4exp.hyper_connection.count", 0))
@@ -77,6 +79,49 @@ class Qwen4Exp(Arch):
                 at += n
         model.where.clear()
         model.where.update(where)
+
+    @staticmethod
+    def drop_nextn(model, kv):
+        """Some llama.cpp Qwen4 GGUFs (Unsloth's, bartowski's) store the next-n draft layer as the last `nextn_predict_layers`
+        blocks (block_count 41 for Qwen4-35B-A3B, `blk.40.nextn.*` beside an ordinary block's tensors). The engine reads no
+        drafter from a qwen4exp GGUF's blocks: kept, the layer would become one more main layer. So its tensors leave the source,
+        and the metadata reads as the GGUF without them (llama.cpp's own split of the same model: block_count 40, no
+        nextn_predict_layers, the per-layer arrays one entry shorter); the drafter comes from --sections-from or there is none.
+        Returns the metadata as the rest of the conversion reads it."""
+        k, n = int(kv.get("qwen4exp.nextn_predict_layers", 0) or 0), int(kv.get("qwen4exp.block_count", 0) or 0)
+        if k <= 0:
+            return kv
+        from model_sections import ConvertError
+        if k >= n:
+            raise ConvertError(f"qwen4exp.nextn_predict_layers {k} leaves no main layer of block_count {n}")
+        drop = set(range(n - k, n))
+        layer = lambda name: int(m.group(1)) if (m := re.match(r"blk\.(\d+)\.", name)) else None
+        for L in sorted(drop):
+            if not any(name.startswith(f"blk.{L}.nextn.") for name in model.where):
+                raise ConvertError(f"blk.{L} is a next-n layer by qwen4exp.nextn_predict_layers but has no blk.{L}.nextn.* tensors")
+        gone = [name for name in model.where if layer(name) in drop]
+        for name in gone:
+            del model.where[name]
+
+        def trimmed(md):
+            out = {}
+            for key, v in md.items():
+                if key == "qwen4exp.nextn_predict_layers":
+                    continue
+                if key == "qwen4exp.block_count":
+                    v = n - k
+                elif key.startswith("qwen4exp.") and isinstance(v, list) and len(v) == n:
+                    v = v[:n - k]
+                out[key] = v
+            return out
+        # the shards' own metadata, which the tensor table and the pack's gguf_kv are read from
+        for g in getattr(model, "files", ()):
+            new = trimmed(g.metadata)
+            g.metadata.clear()
+            g.metadata.update(new)
+        print(f"note: blocks {', '.join(f'blk.{L}' for L in sorted(drop))} are the GGUF's next-n draft layer ({len(gone)} tensors): "
+              f"left out; the pack has {n - k} layers and takes its drafter from --sections-from, if given", flush=True)
+        return trimmed(kv)
 
     def license(self, kv):
         """The model's license, with its full text (the license requires it in every copy)."""

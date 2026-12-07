@@ -658,7 +658,7 @@ void PeerStateDeleter::operator()(SessionState* s) const {
 
 bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err, int layer_end) {
     const Geometry& g = m.g;
-    const size_t H = (size_t) g.n_embd, slot = (size_t) kBatch * H * 2;
+    const size_t H = (size_t) g.n_embd, slot = (size_t) m.rows * H * 2;
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // window products plan as the card that holds layer 0 (before this stage's model sizes their workspace)

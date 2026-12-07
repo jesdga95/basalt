@@ -4,6 +4,7 @@
 // card 0 runs the first layers, card 1 the rest with the output head and the drafter (cards(), card_of()).
 #pragma once
 
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
@@ -33,7 +34,9 @@ struct DevTensor {
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
 constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
-constexpr int kBatchRows = 64;  // rows of a batch window: the slots' windows side by side, one slot's at least a row
+constexpr int kBatchRows = 64;  // the widest batch window: the slots' windows side by side, one slot's at least a row
+/// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
+constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxWindow, kBatchRows); }
 constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residual streams and the experts' pairs)
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
@@ -89,6 +92,8 @@ public:
     /// The pack, opened read-only through the file cache.
     int fd() const { return fd_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
+    /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kBatchRows.
+    int batch_rows() const { return window_rows(sessions()); }
     /// Card `card`'s KV pool (continuous.md): every session backs its latent caches, pooled keys and its slot state there
     /// as its conversation grows; the expert tier gives its copies way to them.
     core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }

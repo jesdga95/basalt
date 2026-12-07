@@ -383,7 +383,7 @@ private:
         // conversation of the whole context must fit
         const bool mtp = o.drafter == dense::Drafter::Mtp;
         const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
+        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                                 (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                                 (req.gpus.cards.size() < 2 ? 0
                                  : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
@@ -867,10 +867,10 @@ public:
     int quality_window() const override { return 0; }
     // the slots cost their recurrent state alone while every cell backs from the KV pool (not with --kv-resident, nor on a
     // layer split, whose later layers' cells sit on the cards that hold them)
-    int pool_slots(const program::CommonOptions& o) const override {
+    bool pooled_slots(const program::CommonOptions& o) const override {
         const size_t b = o.gpu_mode.find_first_not_of(" \t"), e = o.gpu_mode.find_last_not_of(" \t");
         const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
-        return o.kv_pool && o.kv_resident == 0 && !split ? kMaxRunning : 1;
+        return o.kv_pool && o.kv_resident == 0 && !split;
     }
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone (dense prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }

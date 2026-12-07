@@ -10,6 +10,24 @@ from serve.models import dialect_for
 from serve.models.qwen import Qwen
 from serve.models.qwen4 import MARK, Qwen4, is_qwen4_template
 
+
+class TestQwen4ForcedOpening(unittest.TestCase):
+    def test_required_tool_choice(self):
+        from serve.models.qwen4 import Qwen4
+
+        self.assertEqual(
+            Qwen4().forced_opening(None),
+            "<tool_call>\n",
+        )
+
+    def test_named_tool_choice_unchanged(self):
+        from serve.models.qwen4 import Qwen4
+
+        self.assertEqual(
+            Qwen4().forced_opening("search"),
+            "<tool_call>\n<function=search>\n",
+        )
+
 # the shape of the Qwen4-35B-A3B template, reduced to what the dialect depends on
 QWEN4 = """\
 {%- set effort = 'off' if enable_thinking is false else (reasoning_effort | default('high', true)) -%}
