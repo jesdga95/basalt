@@ -51,7 +51,11 @@ The scheduler follows vLLM's v1 scheduler (FCFS, whole-prompt admission, a 2048-
 newest-first preemption with preempted requests resuming before new ones) with three exceptions:
 
 - **Bitwise batch invariance.** A request's tokens are the same alone, batched, drafted or not: row classes (below), the
-  canonical prompt grid and row-invariant kernels. vLLM's batch-shape-dependent kernels give no such guarantee.
+  canonical prompt grid and row-invariant kernels. vLLM's batch-shape-dependent kernels give no such guarantee. It holds when
+  every routed expert is computed on one side, all on the GPU or all on the CPU; with experts split between VRAM and RAM (an
+  expert cache, the CPU pool, the PCIe share) a token's bits can depend on where its experts ran, which depends on the cache's
+  history, so outputs can differ in the last bits between runs and between alone and batched
+  ([batching.md](batching.md#lossless-identity)).
 - **Single-stream full context.** The pool always holds one conversation of `--max-context`; slots are only made beside it,
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read gives way at its next chunk boundary to a much shorter waiting request (`BYIELD`), so a

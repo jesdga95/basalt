@@ -10,7 +10,7 @@ show the load: `load.percent` and `load.gib`, the GiB placed so far in one figur
 ## Concurrent requests
 
 A model of several slots runs one request at a time unless `--max-running N` (config `"max-running"`) asks for more, up to its most
-slots (64): vLLM's `max_num_seqs`. It makes the N slots from its KV pool while the pool still holds one conversation of the whole
+slots (64): vLLM's `max_num_seqs`. `--max-running 1` is the same as leaving it out. It makes the N slots from its KV pool while the pool still holds one conversation of the whole
 `--max-context`, on one card or several alike, and admits a request when the pool backs its prompt; further requests wait in arrival
 order. A start pays for the N it is given: the batch windows and the slots' shared buffers are sized for N slots' rows, so 8 slots
 reserve less than 64 and one slot reserves least (the start log's expert cache or KV pool line is larger by what that leaves). One long agent session can hold most of the pool while short requests run beside it, and a
@@ -19,6 +19,11 @@ it holds. When the pool runs short, idle conversations move to the conversation 
 waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).
 `--no-kv-pool` (config `"kv-pool": false`) gives each of `--max-running` slots (2 or more) its own KV for the whole `--max-context`,
 fixed at start: no slot waits for room or parks, at N times the KV.
+
+A request's tokens are the same alone and batched (greedy) when every routed expert is computed on one side: all on the GPU
+(Qwen4-35B-A3B resident) or all on the CPU. With experts split between VRAM and RAM (an expert cache, the CPU pool, the PCIe
+share) a token's bits can depend on where its experts ran, which depends on the cache's history, so outputs can differ in the
+last bits between runs and between alone and batched ([batching](architecture/batching.md#lossless-identity)).
 
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.
@@ -66,6 +71,8 @@ Each request ends with one `done` line:
 ### Request timing fields
 
 The API's `timings` object and the matching `done`-line values are request-level wall-clock totals, not single-window CUDA timings. `prompt_ms` covers prompt reading; `decode_ms` covers decoding after prompt setup, including host time and gaps between decode windows or engine passes that belong to the request. A request that moves between solo and batch execution accumulates the applicable parts, so compare these fields with other request-level measurements. Use the engine log or `basalt-bench` window metrics when you need a per-window or kernel-oriented rate.
+
+When the engine reports decode windows, `timings.decode_windows` counts them and `timings.decode_window_tokens` counts output tokens from those passes. Dividing the latter by the former gives the server log's `dl` before rounding. The counts include prompt-lookup windows and are independent of draft acceptance.
 
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
 taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
@@ -199,7 +206,7 @@ says where the dumps go, and `--trace-gap-ms` lets a long decode gap dump it on 
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
-- `--vram-reserve-mib` below 256 is refused on Windows and WSL2 (128 on Linux): less free VRAM makes the driver page GPU memory.
+- `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
   the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy and top-up also leave 2 GiB beside the reserve

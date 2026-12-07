@@ -181,6 +181,17 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             ids.clear();
             total += hammer(rd, rb, 3, 0.3, ids, "delay 4 ms");
             rd.set_injected_delay_us(0);
+            // the hammer's random rows need not repeat in a short run on a slow host: read one window twice
+            if (cache > 0) {
+                std::vector<uint32_t> rows(kHeads);
+                for (int i = 0; i < kHeads; ++i) rows[i] = 1000u + 7u * (uint32_t) i;
+                std::vector<uint8_t> out(rows.size() * rb);
+                for (int pass = 0; pass < 2; ++pass) {
+                    const auto t = rd.issue(rows.data(), rows.size(), out.data());
+                    CHECK(rd.collect(t, err), "repeat window: %s", err.c_str());
+                    rows_match(rows, out.data(), rb, "repeat window");
+                }
+            }
             const ng::ReaderStats s = rd.snapshot();
             CHECK(s.reads > 0, "no SSD read went out");
             if (cache > 0) CHECK(s.cache_hits > 0, "the row cache never hit");

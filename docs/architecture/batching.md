@@ -45,7 +45,7 @@ convolution a search.
 
 Positions and tokens are staged on the card per row, so a captured graph replays at any positions. The segment table
 (which rows belong to which session, and each session's cache addresses) is fixed per composition: the sessions and their
-row counts. A model captures one graph per composition and keeps the most recently used ones.
+row counts. A model captures one graph per composition and keeps the most recently used ones: 16 a slot of the start, up to 128 (`BatchShared::graph_cap`), which is what a start that charges for the graphs sets aside.
 
 ### Scheduling slots x draft rows
 
@@ -82,7 +82,7 @@ Shared code never names a model (`tools/check_model_layering.sh`).
 | A batch window's segments (rows, per-row positions and tokens) and the graph cache keyed by composition | `model/batch_window.hpp` |
 | The device form of the segment table and a row's segment lookup, for any model's kernels | `kernels/window_segs.hpp` |
 | Segment-aware shared kernels: attention (`gqa_decode_attn_segs`), GDN recurrence (`dec_gdn_rec_seg`) | `kernels/gqa_attn.hpp`, `kernels/gdn_window.hpp` |
-| The conformance check: solo windows against the same windows batched, bitwise | `model/batch_check.hpp`, `--diag-batch-check` |
+| The conformance check: each session's windows alone from a fresh start against the same windows in company, bitwise | `model/batch_check.hpp`, `--diag-batch-check` |
 | Serve identity and throughput across slot counts against one slot | `tools/batch_identity.py` |
 
 ### Per-slot state and shared scratch
@@ -138,7 +138,7 @@ whose pool already grows with its conversation and lends the rest of the card to
    `batch_ready`, and the batch's windows run in turn. `batch_end` (optional) runs once on every exit after `batch_stage`,
    with the status of the stream's sync after every draw (none on an earlier exit); false withholds the window's results.
 4. Run the checks: `basalt --model FILE --max-running 4 --tokens-file PROMPT --diag-batch-check` (every row of every composition
-   bitwise its solo window), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
+   bitwise its alone run from a fresh start), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
    and together, equal to a one-slot engine's).
 
 ## Models on the driver
@@ -274,6 +274,12 @@ rows.
   call, where it sits among them, or which conversations the others belong to. Products take a fixed reduction order per row
   whatever the column count; experts compute per (row, expert) entry; attention splits a row's keys by its own key count,
   never by the launch's bound; convolutions read only their own segment.
+- **Scope:** batch identity holds when every routed expert of a token is computed on one side: all on the GPU (Qwen4-35B-A3B
+  resident, any fully resident pack) or all on the CPU. A routed expert's bits depend on the kernel that computes it, and the
+  GPU's and the CPU's differ in activation rounding and summation order. With experts split between VRAM and RAM (an expert
+  cache, the CPU pool, the PCIe share of a wide window) a token's bits can depend on where its experts ran, which follows the
+  cache's contents and history: outputs can then differ in the last bits between two runs and between a request alone and
+  the same request batched. The kernels' row invariance above still holds on each side.
 - **A request alone in its slot** runs the solo path: one busy slot is a group of one, which runs `decode_window`, the same
   code as one slot. Its tokens are bitwise those of one slot.
 - **Concurrent requests** each give the tokens they give alone, greedy: their rows' logits are bitwise the same, and verify
@@ -287,8 +293,11 @@ rows.
 - **Kernel parity:** each segment-aware kernel against the same segments run one call each, bitwise
   (`<model>_kernels_parity`).
 - **Batch check** (`--diag-batch-check`, `model/batch_check.hpp`): through the session interface only, windows of 1 to 3
-  rows of several sessions alone, then batched in order, in reverse order and in pairs; every row's pick and each window's
-  last logits bitwise the solo window's.
+  rows of each session alone from a fresh start (the prompt read again from position 0, twice: a session that does not repeat
+  itself alone is reported, since its bits depend on its history), then the same windows with every session started fresh and
+  batched in order, in reverse order and in pairs; every row's pick and each window's logits bitwise the alone run's. A
+  window is compared only with one that followed the same windows: a session's state moves with each window it runs, so a
+  solo window and a batch window run one after the other on the same state are not comparable.
 - **CLI identity:** greedy tokens of the branch against main, plain and drafted (`--spec 1` and default), short and 16K
   prompts: one slot is unchanged.
 - **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine, then in an engine

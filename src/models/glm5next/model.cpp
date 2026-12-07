@@ -1,5 +1,6 @@
 // src/models/glm5next/model.cpp - loads a glm5-next pack onto the GPU, then sizes the caches and one session from
 // the pack geometry (§5.1).
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/artifact/gguf_reader.hpp"   // ggml_type_name, for the expert types a pack carries
 #include "basalt/core/expert_tier.hpp"
@@ -367,7 +368,9 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     // window goes on top of them. Leave the card room for the pass and a window, or the first request runs out of
     // memory part way through the layers while the tier sits on the room they needed.
     const int own_mib = (int) (footprint_ / (1ull << 20));
-    if (req_.vram_reserve_mib < kScratchReserveMib + own_mib) req_.vram_reserve_mib = kScratchReserveMib + own_mib;
+    const program::VramReserve reserve = program::resolve_vram_reserve(req_.vram_reserve_given, req_.vram_reserve_mib, 0, kScratchReserveMib + own_mib);
+    program::log_vram_reserve("basalt glm5next", reserve);
+    req_.vram_reserve_mib = reserve.mib;
     basalt::log::info("basalt glm5next", "the pass holds %d MiB on the card outside a window, so the tier leaves at least %d MiB free",
                       own_mib, req_.vram_reserve_mib);
     // Portable as well as mapped: a second card reads the rows its experts compute land in, and the activations it

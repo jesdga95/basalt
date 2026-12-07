@@ -95,10 +95,7 @@ void Verifier::hs_init() {
         {
             const OnDevice on(device_);
             void* d = nullptr;
-            ok = ok && cudaEventCreateWithFlags(&hs_fork_, cudaEventDisableTiming) == cudaSuccess &&
-                 cudaEventCreateWithFlags(&hs_post_, cudaEventDisableTiming) == cudaSuccess &&
-                 cudaStreamCreateWithFlags(&hs_cs_, cudaStreamNonBlocking) == cudaSuccess &&
-                 mapped(basalt::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
+            ok = ok && mapped(basalt::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
                  mapped(basalt::kernels::q80p_vhead_input_bytes(N, T), &hs_input_, &d) && mapped(lb, &hs_list_, &d);
         }
         if (!ok) {
@@ -172,11 +169,8 @@ void Verifier::hs_free() {
     }
     {
         const OnDevice on(device_);
-        if (hs_cs_) { cudaStreamSynchronize(hs_cs_); cudaStreamDestroy(hs_cs_); }
         if (hs_y0_) cudaFree(hs_y0_);
         if (hs_in_) cudaEventDestroy(hs_in_);
-        if (hs_fork_) cudaEventDestroy(hs_fork_);
-        if (hs_post_) cudaEventDestroy(hs_post_);
         for (void* p : {hs_hxq_, (void*) hs_hy_, hs_link_, hs_input_, hs_list_}) if (p) cudaFreeHost(p);
     }
     hs_rows_ = 0; hs_dev_ = -1;
@@ -184,8 +178,8 @@ void Verifier::hs_free() {
     hs_w_ = hs_xq_ = hs_hxq_ = hs_scr_ = hs_link_ = hs_input_ = hs_list_ = nullptr;
     hs_y_ = hs_y0_ = hs_hy_ = nullptr;
     hs_k_ = nullptr;
-    hs_s_ = hs_cs_ = nullptr;
-    hs_in_ = hs_out_ = hs_fork_ = hs_post_ = nullptr;
+    hs_s_ = nullptr;
+    hs_in_ = hs_out_ = nullptr;
 }
 
 bool Verifier::hs_launch(int T, std::string& err) {
