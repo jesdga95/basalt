@@ -1,5 +1,6 @@
 """The GGUF -> pack path for the GGUFs llama.cpp's converter writes for Qwen4 (Qwen4-MoE and dense Qwen4 are both arch `qwen4exp`;
-a dense one has n_expert 0): the weights it merges are split back, a dense model has no experts section.
+a dense one has n_expert 0): the weights it merges are split back, a dense model has no experts section; and what
+--sections-from takes from a pack built from the checkpoint.
 
     python3 -m unittest discover -s tools/convert -p 'test_convert_qwen4exp_gguf.py'
     BASALT_QWEN4_GGUF_DIR=<dir with moe/moe.gguf, nople/nople.gguf, dense/dense.gguf> ...   # also converts the real tiny GGUFs
@@ -17,6 +18,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import arch as A  # noqa: E402
+import convert  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import TensorInfo  # noqa: E402
 from model_file import ModelFile  # noqa: E402
@@ -159,6 +161,23 @@ class TinyGgufTest(unittest.TestCase):
         self.assertLessEqual({"blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.3.ffn_down.weight"}, tensors)
         self.assertEqual(meta["gguf_kv"]["general.architecture"], "qwen4exp")
         self.assertEqual(meta["gguf_kv"]["qwen4exp.feed_forward_length"], 384)
+
+
+class SameTokensTest(unittest.TestCase):
+    """--sections-from: the base pack's token list against the GGUF's."""
+
+    def test_unused_ids_may_be_named_either_way(self):
+        pack = ["a", "b", "<|reserved_token_2|>", "<|reserved_token_3|>"]
+        gguf = ["a", "b", "[PAD2]", "[PAD3]"]
+        self.assertTrue(convert.same_tokens(pack, gguf))
+        self.assertTrue(convert.same_tokens(gguf, pack))
+        self.assertTrue(convert.same_tokens(pack, list(pack)))
+        self.assertFalse(convert.same_tokens(pack, ["a", "b", "[PAD3]", "[PAD2]"]))   # the id must match the name
+        self.assertFalse(convert.same_tokens(pack, ["a", "c", "[PAD2]", "[PAD3]"]))
+        self.assertFalse(convert.same_tokens(pack, gguf[:3]))
+        self.assertFalse(convert.same_tokens(["a", "[PAD1]"], ["a", "x"]))
+        self.assertFalse(convert.same_tokens(None, gguf))
+        self.assertTrue(convert.same_tokens(None, None))
 
 
 if __name__ == "__main__":
