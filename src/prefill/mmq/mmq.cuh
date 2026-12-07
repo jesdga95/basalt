@@ -970,7 +970,10 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
 template <ggml_type type, int J, bool fallback>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
-    if (args.x_ptrs != nullptr) {
+    // A tile size without a config (half of them) has no kernel and no launch code: mul_mat_q_switch_J never picks it.
+    if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
+        GGML_ABORT("mul_mat_q: no config for J=%d", J);
+    } else if (args.x_ptrs != nullptr) {
         launch_mul_mat_q_impl<type, J, fallback, true>(ctx, args, stream);
     } else {
         launch_mul_mat_q_impl<type, J, fallback, false>(ctx, args, stream);
@@ -1076,15 +1079,16 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 template <ggml_type type, bool fallback, int J>
 static void mul_mat_q_load_J(const size_t smpbo) {
     if constexpr (J <= 128) {
-        const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);
-        const int nbytes_shared = config.type != GGML_TYPE_COUNT ? (int) mmq_get_nbytes_shared(config) : 0;
-        if (nbytes_shared > 0 && (size_t) nbytes_shared <= smpbo) {
-            ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false>);
-            mul_mat_q_raise_smem<type, J, fallback, false>(nbytes_shared);
-            ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, true>);
-            mul_mat_q_raise_smem<type, J, fallback, true>(nbytes_shared);
-            if (ggml_cuda_mmq_get_stream_k(type, J, fallback))
-                ggml_cuda_func_load((const void *) mul_mat_q_stream_k_fixup<type, J, fallback>);
+        if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type != GGML_TYPE_COUNT) {   // a tile size with a config
+            const int nbytes_shared = (int) mmq_get_nbytes_shared(ggml_cuda_mmq_get_config(type, J, fallback));
+            if (nbytes_shared > 0 && (size_t) nbytes_shared <= smpbo) {
+                ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, false>);
+                mul_mat_q_raise_smem<type, J, fallback, false>(nbytes_shared);
+                ggml_cuda_func_load((const void *) mul_mat_q<type, J, fallback, true>);
+                mul_mat_q_raise_smem<type, J, fallback, true>(nbytes_shared);
+                if (ggml_cuda_mmq_get_stream_k(type, J, fallback))
+                    ggml_cuda_func_load((const void *) mul_mat_q_stream_k_fixup<type, J, fallback>);
+            }
         }
         mul_mat_q_load_J<type, fallback, J + 8>(smpbo);
     }
