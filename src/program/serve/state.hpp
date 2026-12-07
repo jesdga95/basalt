@@ -115,7 +115,9 @@ public:
     virtual bool next_batch_window() = 0;
     virtual void probe_command(const std::string& line, std::string& e) = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
-    virtual void sleep_command(bool down, std::string& e) = 0;
+    /// SLEEP (`down`) or WAKE: the model gives its VRAM back, or takes it again. `reply` gets the VRAM line that
+    /// answers the command; it is not written here, so the caller can send it as the last thing a SLEEP does.
+    virtual void sleep_command(bool down, std::string& e, std::string& reply) = 0;
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}
@@ -523,6 +525,9 @@ public:
     double busy_now() const {
         return busy_s + (busy_on ? std::chrono::duration<double>(Clock::now() - busy_from).count() : 0.0);
     }
+    /// A SLEEP was answered and no WAKE or request has come since: the server may have the driver hold the process's
+    /// GPU state in host memory (sleep_order.hpp), so the idle engine starts nothing that calls the GPU.
+    bool asleep{};
     int admit_slot{};
     int solo_slot{};
     long long admit_max_new{};

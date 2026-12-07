@@ -224,15 +224,13 @@ public:
         }
         return model_reply(reserve, slots, reply);
     }
-    void sleep_command(bool down, std::string& e) override {
-        std::string reply;
+    void sleep_command(bool down, std::string& e, std::string& reply) override {
         int64_t slots = -1;
         if (const basalt::model::Result r = session().set_low_memory(down, slots); !r.ok()) {
             e = r.message;
             return;
         }
         model_reply(-1, slots, &reply);
-        std::fputs(reply.c_str(), stdout);
     }
     void between_requests(const std::string&) override {}
     Flow run_request() override;
