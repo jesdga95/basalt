@@ -2260,7 +2260,8 @@ target_link_libraries(ple_reader_concurrency_test PRIVATE platform warnings Thre
 target_include_directories(ple_reader_concurrency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 basalt_embed_manifest(ple_reader_concurrency_test)
 basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
-set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120)
+# The test runs four callers itself; keep other CPU tests from competing with them, especially the close latency check.
+set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
