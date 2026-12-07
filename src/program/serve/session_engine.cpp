@@ -397,9 +397,9 @@ public:
         while (true) {
             const int64_t ceil = sessions_[(size_t) exclude_session]->kv_ceiling();
             if (ceil < 0 || kv_need <= ceil) break;
-            // the same grace as pool_yield: a conversation idle for less than kParkAfterBusy keeps its KV, and this request's cells
-            // come from the expert cache; one that is really short of cells still gets them (pool_back's refusal path)
-            const auto cand = idle_slots(exclude_session, /*any=*/false);
+            // no grace here: this runs only once the ceiling is already short of what the request needs, so an idle conversation
+            // goes rather than the request being refused; the cells it frees cannot come from anywhere else
+            const auto cand = idle_slots(exclude_session, /*any=*/true);
             bool parked = false;
             for (const auto& it : cand) {
                 if (park_idle_slot(it.second)) {
