@@ -163,6 +163,8 @@ public:
     /// decoding on): only the pages it still keeps are copied, and the copy is refused when they miss the draft window
     /// at `cells` (store_span).
     bool copy_store(int from, int to, int64_t cells, std::string& err, bool held = false);
+    /// Host-only check of the source's draft window, including the rows copy_store would flush.
+    bool can_copy_store(int from, int64_t cells) const;
     /// The pages copy_store takes from a sequence that holds its own cells from `low` on (held_from): from `first` up
     /// to the page of `cells`, `keep` pages at most, not below the page of `low`.  `ok` is false when the window of
     /// `window` cells (and the 64 a draft reads past it) before `cells` starts below `low`; with no window (`window`

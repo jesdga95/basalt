@@ -63,6 +63,7 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
         solo_bound_->ple_prev[1] = -1;
         solo_bound_->ple_token = -1;
     }
+    if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
 
@@ -234,9 +235,6 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
 
 bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
-    // the block drafter's rings are never saved or copied with a conversation: below `pos` they may hold another
-    // conversation's rows, or this one's overwritten since, so its drafts attend only from `pos` on
-    if (df_on) dflash2.forget_before(b, pos);
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
@@ -324,7 +322,9 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
         mtp.restored_main(positions, kv.back().held_from);
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
-    return cards_idle("restoring cells", e);
+    if (!cards_idle("restoring cells", e)) return false;
+    if (df_on) dflash2.forget_before(b, 0);
+    return true;
 }
 
 // slot `from`'s cells below `positions` into slot `to`, device to device: the target K/V below a position the slot has
@@ -332,14 +332,19 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
 // along with later contents; the checkpoint's running state, mounted after, rewrites the spare row.  The draft layer's
 // store keeps only its last pages: its copy is refused once the source has run past the window (copy_store `held`).
 bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string& e) {
-    solo_leave(e);
     if (from == to) { e = "a slot copies no cells into itself"; return false; }
     if (draft_cells() && !batch_spec) { e = "the draft layer's cells have no slot stores"; return false; }
+    if (draft_cells() && !mtp.can_copy_store(from, positions)) {
+        e = "mtp: the source sequence's draft window has left its store";
+        return false;
+    }
+    solo_leave(e);
     if (!ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
     }
+    if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::SessionState& s = stage_state(k, from);
         const basalt::core::SessionState& t = stage_state(k, to);
@@ -349,8 +354,9 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
             if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
                 return false;
     }
-    if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return false;
-    return cards_idle("copying cells", e);
+    if (!cards_idle("copying cells", e)) return false;
+    if (df_on) dflash2.forget_before(to, positions);
+    return true;
 }
 
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {

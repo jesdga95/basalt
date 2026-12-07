@@ -76,9 +76,10 @@ public:
     /// caller makes room for it first (the server counts it against the expert cache); commit, commit_window, draft and
     /// draft_batch refuse a session without one.
     bool rings_for(int sess, std::string& err);
-    /// Session `sess`'s rings below `pos` are not known to hold its conversation (its running state was mounted at
-    /// `pos`): its drafts attend from `pos` on, until a commit writes a lower position.
+    /// A slot copy leaves its drafter's rings behind. Start attention at the copied position; 0 clears the floor.
     void forget_before(int sess, int64_t pos);
+    /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
+    void skip_prompt_gap(int sess, int64_t tail);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).

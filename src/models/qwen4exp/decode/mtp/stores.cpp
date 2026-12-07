@@ -98,6 +98,18 @@ bool MtpDrafter::use_store(int id, std::string& err) {
     return true;
 }
 
+bool MtpDrafter::can_copy_store(int from, int64_t cells) const {
+    if (from < 0 || (size_t) from >= store_lo_.size()) return false;
+    const size_t f = (size_t) from;
+    const int64_t ps = shapes_of(*g_).page_size;
+    const int64_t pages = (cells + ps - 1) / ps;
+    if (pages > store_pages_[f] || store_mapped(from) < std::min(pages, store_ring_[f])) return false;
+    int64_t low = store_lo_[f];
+    if (const int64_t end = kept_end(from); end >= 0)
+        low = held_from(low, pend_cell0_[f], std::min(end, st_.max_cells), store_ring_[f], store_pages_[f], ps);
+    return store_span(cells, low, ps, window_, 0).ok;
+}
+
 bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err, bool held) {
     if (n_stores_ == 0 || from == to) return true;
     if (from < 0 || from > n_stores_ || to < 0 || to > n_stores_) { err = "mtp: no such K/V store"; return false; }
@@ -114,9 +126,10 @@ bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err, b
     const int64_t keep = std::min(from == cur_ ? n1 : store_ring_[(size_t) from], to == cur_ ? n1 : store_ring_[(size_t) to]);
     int64_t first = std::max<int64_t>(0, n1 - keep);
     if (held) {   // a sequence past `cells` keeps only its last ring of pages (the working state a store's ring back)
-        const StoreSpan s = store_span(std::min(cells, n1 * ps), store_lo_[(size_t) from], ps, window_, keep);
+        if (cells > n1 * ps) { err = "mtp: the copy's draft cells are not backed"; return false; }
+        const StoreSpan s = store_span(cells, store_lo_[(size_t) from], ps, window_, keep);
         if (!s.ok) { err = "mtp: the source sequence's draft window has left its store"; return false; }
-        first = std::max(first, s.first);   // the pages below are never read: the window starts above them
+        first = s.first;   // the pages below are never read: the window starts above them
     }
     copy_pages(to, to == cur_, from, from == cur_, first, n1, lay, na);
     if (to == cur_) note_cells(0, cells);

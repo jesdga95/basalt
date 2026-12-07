@@ -534,6 +534,9 @@ public:
     }
     bool slots_share_cells() const override { return false; }
     bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
+    bool slot_copy_possible(int b, int64_t positions) override {
+        return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
+    }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
 

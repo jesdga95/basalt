@@ -292,31 +292,42 @@ int run_prompt_parts_test() {
         const auto starts = [&](const std::vector<int32_t>& ids, const std::vector<int32_t>& imgs) {
             return imgs.empty() && ids.size() <= prompt.size() && std::equal(ids.begin(), ids.end(), prompt.begin());
         };
+        const auto eligible = [&](int, const auto& ids, const auto& imgs) { return starts(ids, imgs); };
         std::vector<FakeSlot> slots(3);
         slots[0].active = true;   // decodes on past its turn checkpoint
         slots[0].ids = {1, 2, 3, 4, 5, 6, 9, 9, 9};
         slots[0].checks = {{{1, 2}, {}}, {{1, 2, 3, 4, 5, 6}, {}}, {{1, 2, 3, 9}, {}}};
-        auto s = basalt::program::serve::slot_start(slots, 1, true, 0, false, starts);
+        auto s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
         check(s.slot == 0 && s.tokens == 6 && s.at == &slots[0].checks[1],
               "a decoding slot's turn checkpoint starts a request in another slot; another branch's does not");
-        check(basalt::program::serve::slot_start(slots, 0, true, 0, false, starts).slot == -1, "the request's own slot is no source");
-        check(basalt::program::serve::slot_start(slots, 1, false, 0, false, starts).slot == -1, "another control vector setting: none");
-        check(basalt::program::serve::slot_start(slots, 1, true, 6, false, starts).slot == -1, "nothing longer than the start already held");
-        check(basalt::program::serve::slot_start(slots, 1, true, 0, true, starts).at == &slots[0].checks[1],
+        check(basalt::program::serve::slot_start(slots, 0, true, 0, false, eligible).slot == -1, "the request's own slot is no source");
+        check(basalt::program::serve::slot_start(slots, 1, false, 0, false, eligible).slot == -1, "another control vector setting: none");
+        check(basalt::program::serve::slot_start(slots, 1, true, 6, false, eligible).slot == -1, "nothing longer than the start already held");
+        check(basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible).at == &slots[0].checks[1],
               "a decoding slot's live end is never a source");
+        const auto reject_deep = [&](int slot, const auto& ids, const auto& imgs) {
+            return (slot != 0 || ids.size() < 6) && starts(ids, imgs);
+        };
+        const auto short_start = basalt::program::serve::slot_start(slots, 1, true, 0, false, reject_deep);
+        check(short_start.slot == 0 && short_start.at == &slots[0].checks[0],
+              "a refused checkpoint leaves the slot's shorter eligible checkpoint");
+        check(basalt::program::serve::slot_start(slots, 1, true, 2, false, reject_deep).slot == -1,
+              "a refused checkpoint leaves the already held resume point");
         slots[0].active = false;
-        check(basalt::program::serve::slot_start(slots, 1, true, 0, false, starts).slot == -1, "a slot that neither decodes nor keeps its conversation: none");
+        check(basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible).slot == -1, "a slot that neither decodes nor keeps its conversation: none");
         slots[2].cached = true;   // idle, its whole conversation a start of the prompt
         slots[2].ids = {1, 2, 3, 4, 5, 6, 7};
         slots[2].checks = {{{1, 2, 3, 4}, {}}};
-        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, starts);
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
         check(s.slot == 2 && s.tokens == 4 && s.at == &slots[2].checks[0], "without live ends an idle slot gives its checkpoint");
-        s = basalt::program::serve::slot_start(slots, 1, true, 0, true, starts);
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible);
         check(s.slot == 2 && s.tokens == 7 && s.at == nullptr, "with live ends an idle slot gives its whole conversation");
         slots[0].active = true;
         slots[2].checks = {{{1, 2, 3, 4, 5, 6}, {}}};
-        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, starts);
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
         check(s.slot == 0 && s.at == &slots[0].checks[1], "two slots with the same start: the first one");
+        check(basalt::program::serve::slot_start(slots, 1, true, 0, false, reject_deep).at == &slots[2].checks[0],
+              "the second slot wins an equal match refused by the first slot");
         // a request in slot 1 whose only match is in the solo chain (slot 0's conversation): the longest past the floor
         const std::vector<FakeCk> solo = {{{1, 2}, {}}, {{1, 2, 3, 4, 5}, {}}, {{1, 2, 3, 9, 9, 9}, {}}, {{1, 2, 3, 4, 5}, {}}};
         check(basalt::program::serve::chain_start(solo, 0, starts) == &solo[1],
@@ -329,12 +340,15 @@ int run_prompt_parts_test() {
         using basalt::program::serve::slot_root_checkpoint;
         check(s.chain == &slots[0].checks, "a slot's start carries that slot's chain");
         const std::vector<FakeCk> solo_root = {{{1, 2}, {}}, {{1, 2, 3, 4, 5, 6, 7}, {}}};
-        const auto t = chain_or_slot(s, 0, solo_root, 0, starts);
+        const auto t = chain_or_slot(s, 0, solo_root, 0, eligible);
         check(t.slot == 0 && t.tokens == 7 && t.at == &solo_root[1] && t.chain == &solo_root,
               "a longer start in the solo chain: that checkpoint and the solo chain");
-        const auto u = chain_or_slot(s, 0, solo, 0, starts);
+        const auto u = chain_or_slot(s, 0, solo, 0, eligible);
         check(u.at == &slots[0].checks[1] && u.chain == &slots[0].checks,
               "a shorter start in the solo chain: the slot's start");
+        const auto refused_solo = chain_or_slot(short_start, 0, solo_root, 0, reject_deep);
+        check(refused_solo.at == short_start.at && refused_solo.chain == short_start.chain,
+              "a refused longer start in the solo chain leaves the eligible slot start");
         const auto below = [](const std::vector<int32_t>& imgs, int64_t pos) {
             std::vector<int32_t> out;
             for (int32_t x : imgs)

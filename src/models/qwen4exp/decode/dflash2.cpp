@@ -525,6 +525,11 @@ void Dflash2Drafter::forget_before(int sess, int64_t pos) {
     if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max<int64_t>(pos, 0);
 }
 
+void Dflash2Drafter::skip_prompt_gap(int sess, int64_t tail) {
+    if (sess >= 0 && (size_t) sess < from_.size() && from_[(size_t) sess] > 0)
+        from_[(size_t) sess] = std::max(from_[(size_t) sess], tail);
+}
+
 bool Dflash2Drafter::rings_for(int sess, std::string& err) {
     if (sess < 0 || (size_t) sess >= rings_.size()) {
         err = "dflash2: rings for a session the drafter does not hold";
