@@ -868,7 +868,8 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         gs.causal = c_.causal;
         gs.min_pos = 0;
         gs.block = true;   // every row shares the anchor's window
-        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, ao_, s, true);
+        // the sliding layers' budget is their ring (a window and a block past it); the full layer's the context
+        kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, D.full ? att_cells_ : rg.cap, ao_, s, true);
         kernels::attn_gate(ao_, qfull_, ga_, B, c_.n_head, s);
 
         wg::pack(ga_, AQ, AQ, B, act_, s);
