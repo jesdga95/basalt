@@ -233,6 +233,9 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | `dynamic` | inside the engine, on the main GPU | none at rest (some pinned RAM) | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
 
+`--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
+default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
+
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after.
 Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
 prompt. Gemma 4
