@@ -423,6 +423,11 @@ Result QfnSession::round_begin(int running) {
     return {};
 }
 
+basalt::core::DecodeHostTiming::AdaptStats QfnSession::decode_adapt_stats() const {
+    return {e_.adapt_in_bytes.load(std::memory_order_relaxed), e_.adapt_out_bytes.load(std::memory_order_relaxed),
+            e_.adapt_worker_ns.load(std::memory_order_relaxed)};
+}
+
 // ---- the engine's facts
 
 Result QfnSession::probe_env(basalt::program::ProbeEnv& env) { return e_.probe_env(env); }

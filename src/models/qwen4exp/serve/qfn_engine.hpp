@@ -307,6 +307,7 @@ private:
     int xq_stage{};
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
+    std::atomic<uint64_t> adapt_in_bytes{}, adapt_out_bytes{}, adapt_worker_ns{};
     int64_t xq_swapped{};
     int64_t xq_noplace{};
     // The landed words (Verifier::landed_words): a round's incoming copies are queued in layer order, each layer's
@@ -370,6 +371,13 @@ private:
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
+    std::optional<int64_t> repro_kv_budget_;
+    std::atomic<uint64_t> repro_prompt_bytes_{0};   // own scratch can be allocated by a prompt worker
+    mutable std::atomic<bool> repro_kv_pressure_noted_{false};
+    void init_repro_kv_budget();
+    int64_t tracked_kv_vram() const;
+    int64_t kv_vram_room(int64_t live_free, int64_t reserve) const;
+    int64_t read_kv_vram_room(int64_t reserve) const;
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
@@ -468,6 +476,7 @@ private:
     bool kv_drain(std::string& e);
     /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
+    static constexpr uint64_t kSoloGraphBytes = 48ull << 20;
     void warm_host_planned_graphs();
     void warm_solo_graphs();
     /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)

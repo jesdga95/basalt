@@ -156,6 +156,7 @@ struct PleIoOptions {
 /// EXL3 table's codebook by byte sum and head biases, so the GPU decodes exactly what `read_row` returns.
 struct PleHostView {
     const uint8_t* data = nullptr;   ///< row r at data + r * row_bytes
+    const uint8_t* device = nullptr; ///< `data` as a card reads it, when the table's hold registered it with the driver
     uint64_t n_rows = 0;
     uint32_t row_bytes = 0;
     int hd = 0;
