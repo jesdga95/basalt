@@ -202,6 +202,24 @@ class DenseJobTest(unittest.TestCase):
             self.assertEqual(len(E._dense_job(("rows", parts, 128, 128, None, "Q6_K"))), 128 * k_in // 256 * 210)
 
 
+class GdnGeometryTest(unittest.TestCase):
+    """Exl3Dense reorders the GDN rows and columns with the checkpoint's own head counts, as the BF16 path does."""
+
+    def test_the_index_follows_the_checkpoints_heads(self):
+        for k_heads, v_heads in ((16, 48), (16, 32)):    # Flash-Next, Qwen4-35B-A3B
+            d = E.Exl3Dense.__new__(E.Exl3Dense)
+            d.gdn, d.gdn_first = (k_heads, v_heads, 128), 2 * k_heads * 128
+            qkv, z = 2 * k_heads * 128 + v_heads * 128, v_heads * 128
+            t = lambda how, ne: types.SimpleNamespace(src=how, how=how, ne=ne, type_name="Q8_0")
+            d.tensors = {"qkv": t("vrows", (256, qkv)), "z": t("zrows", (256, z)), "out": t("vcols", (z, 256))}
+            d.ck = types.SimpleNamespace(t={h: (None, 0, "EXL3") for h in ("vrows", "zrows", "vcols")},
+                                         parts={h: () for h in ("vrows", "zrows", "vcols")})
+            idx = {n: next(d.jobs(n))[4] for n in d.tensors}
+            np.testing.assert_array_equal(idx["qkv"], S.gdn_index(qkv, d.gdn_first, v_heads, k_heads, 128))
+            np.testing.assert_array_equal(idx["z"], S.gdn_index(z, 0, v_heads, k_heads, 128))
+            np.testing.assert_array_equal(idx["out"], idx["z"])
+
+
 class MatTypeTest(unittest.TestCase):
     """The stored type of a projection: Q6_K up to 6 bits per weight where rows are whole 256-value blocks."""
 
