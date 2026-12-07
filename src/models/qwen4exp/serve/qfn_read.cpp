@@ -512,32 +512,53 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
         // a layer split's rows sit on the last stage's card, maybe in its cache's elastic tail: VMM memory only that
         // card may read, and these cards have no peer access, so the drafter on CUDA0 gets them through pinned host
-        // memory (the prompt path synchronised the stage's stream before this call)
+        // memory (the prompt path synchronised the stage's stream before this call).  The drafter reads only the rows
+        // from its window on: the rows before it (cut to whole prefill groups) are never read, so they are not copied;
+        // the rest go over in blocks through one pinned buffer, cut at the same group boundaries as one call would use.
+        bool bounced = false;
         if (rt_.multi_gpu && rt_.mtp_on && !rt_.stages.empty()) {
-            const size_t bytes = (size_t) T * (size_t) (rt_.g.hc * rt_.g.n_embd) * sizeof(float);
-            if (bytes > rt_.rows_host_bytes_) {
+            static constexpr int64_t kBounceRows = 2048;   // a multiple of the prefill group (kVerifySegMaxT at most)
+            static_assert(kBounceRows % basalt::kernels::kVerifySegMaxT == 0, "a block holds whole prefill groups");
+            if (!rt_.mtp.use_main(ce)) return false;   // first_needed() is the main store's
+            const int64_t HCN = (int64_t) rt_.g.hc * rt_.g.n_embd;
+            const int64_t G = rt_.mtp.prefill_group();
+            int64_t r0 = std::max<int64_t>(0, std::min<int64_t>(rt_.mtp.first_needed() - p0, T));
+            r0 -= r0 % G;
+            if (r0 > 0 && !rt_.mtp.prefill(R_rows_in, nxt.data(), r0, p0, ce)) return false;   // never dereferenced, as on main
+            const int64_t blk = kBounceRows / G * G;
+            const size_t cap = (size_t) (kBounceRows * HCN) * sizeof(float);
+            if (cap > rt_.rows_host_bytes_) {
                 if (rt_.rows_host_ != nullptr) cudaFreeHost(rt_.rows_host_);
                 rt_.rows_host_ = nullptr;
                 rt_.rows_host_bytes_ = 0;
-                if (cudaHostAlloc(&rt_.rows_host_, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                if (cudaHostAlloc(&rt_.rows_host_, cap, cudaHostAllocPortable) != cudaSuccess) {
                     (void) cudaGetLastError();
                     ce = "mtp prefill: pinned memory for the relayed rows refused";
                     return false;
                 }
-                rt_.rows_host_bytes_ = bytes;
+                rt_.rows_host_bytes_ = cap;
             }
-            const basalt::core::OnDevice on(rt_.stages.back()->dev);
-            if (cudaMemcpy(rt_.rows_host_, R_rows, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                (void) cudaGetLastError();
-                ce = "mtp prefill: copying the rows off the last stage failed";
-                return false;
+            // one bounce buffer serves every block: reusing rows_host_ relies on prefill_cur's cudaStreamSynchronize(cs_),
+            // which ends each block's prefill before the next block's copy writes the buffer
+            for (int64_t off = r0; off < T; off += blk) {
+                const int64_t n = std::min<int64_t>(blk, T - off);
+                const size_t nbytes = (size_t) (n * HCN) * sizeof(float);
+                {
+                    const basalt::core::OnDevice on(rt_.stages.back()->dev);
+                    if (cudaMemcpy(rt_.rows_host_, R_rows_in + (size_t) (off * HCN), nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        ce = "mtp prefill: copying the rows off the last stage failed";
+                        return false;
+                    }
+                }
+                if (!rt_.mtp.prefill(static_cast<const float*>(rt_.rows_host_), nxt.data() + off, n, p0 + off, ce)) return false;
             }
-            R_rows = static_cast<const float*>(rt_.rows_host_);
+            bounced = true;
         }
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty()) return false;
-        if (rt_.mtp_on && !batched) {
+        if (rt_.mtp_on && !batched && !bounced) {
             // The drafter stages offset + cell (the base table's convention), while its prefill graphs bake the
             // table pointer they are given - and a picture read has moved it (see drafter_prefill_at_base).
             const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
