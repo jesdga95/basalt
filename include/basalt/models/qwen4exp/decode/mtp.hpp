@@ -25,6 +25,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -251,6 +252,8 @@ public:
     QsaState& kv_state_rw();
     void wrote(int64_t lo, int64_t hi) { note_cells(lo, hi); }
     int64_t first_needed() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
+    /// the rows one prefill group takes (prefill_cur splits a call into groups of this many rows)
+    int prefill_group() const { return (int) std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT); }
     int device() const { return device_; }
     bool idle(std::string& err) {
         const OnDevice on_device(device_);

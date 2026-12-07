@@ -76,7 +76,7 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
         int64_t blk0 = -1;   // the first row of the block in `relay_` (rows on another GPU come over in blocks)
-        const int64_t batch = std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT);
+        const int64_t batch = prefill_group();
         for (int64_t c = 0; c < n; c += batch) {
             const int T = (int) std::min<int64_t>(batch, n - c);
             if (cell0 + c + T <= first_needed) continue;
