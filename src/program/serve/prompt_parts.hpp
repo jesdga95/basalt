@@ -89,12 +89,14 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
         checks.erase(checks.begin() + (std::ptrdiff_t) *i);
 }
 
-/// Another slot's start of a prompt: `slot` -1 for none; `at` the slot's checkpoint, null for its whole conversation.
+/// Another slot's start of a prompt: `slot` -1 for none; `at` the slot's checkpoint, null for its whole conversation;
+/// `chain` the checkpoints it comes from (the slot's root is looked up there).
 template <class Checkpoint>
 struct SlotStart {
     int slot = -1;
     int64_t tokens = 0;
     const Checkpoint* at = nullptr;
+    const std::vector<Checkpoint>* chain = nullptr;
 };
 
 /// The longest start of the prompt past `floor` tokens that a slot other than `own` holds with the request's control
@@ -109,10 +111,10 @@ auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floo
         const Slot& sl = slots[(size_t) b];
         if (b == own || (!sl.active && !sl.cached) || sl.cvec != cvec) continue;
         if (live_ends && !sl.active && (int64_t) sl.ids.size() > std::max(floor, best.tokens) && starts(sl.ids, sl.imgs))
-            best = {b, (int64_t) sl.ids.size(), nullptr};
+            best = {b, (int64_t) sl.ids.size(), nullptr, &sl.checks};
         for (const Checkpoint& c : sl.checks)
             if ((int64_t) c.ids.size() > std::max(floor, best.tokens) && starts(c.ids, c.imgs))
-                best = {b, (int64_t) c.ids.size(), &c};
+                best = {b, (int64_t) c.ids.size(), &c, &sl.checks};
     }
     return best;
 }
@@ -127,6 +129,16 @@ const Checkpoint* chain_start(const std::vector<Checkpoint>& checks, int64_t flo
             best = &c;
             floor = (int64_t) c.ids.size();
         }
+    return best;
+}
+
+/// `best`, or the longest checkpoint of `checks` past it and `floor` as slot `slot`'s, with `checks` as its chain (the
+/// solo chain is slot 0's conversation, kept apart from slot 0's own chain).
+template <class Checkpoint, class Starts>
+SlotStart<Checkpoint> chain_or_slot(SlotStart<Checkpoint> best, int slot, const std::vector<Checkpoint>& checks,
+                                    int64_t floor, Starts starts) {
+    if (const Checkpoint* c = chain_start(checks, std::max(floor, best.tokens), starts))
+        best = {slot, (int64_t) c->ids.size(), c, &checks};
     return best;
 }
 

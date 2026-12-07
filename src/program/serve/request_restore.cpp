@@ -165,20 +165,17 @@ Flow Request::restore() {
     // share a start (a system prompt, a conversation that goes on in another slot) read it once, whichever slot holds it.
     // Slots with sessions of their own copy only a checkpoint.
     const auto starts = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs) { return starts_with(ids, imgs); };
-    if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints()) {
-        const auto from = slot_start(runtime_.bs, own_slot, want_cvec, resume, runtime_.slots_share_cells() && !in_slot, starts);
-        slot_source = from.slot;
-        slot_tokens = from.tokens;
-        slot_ck = from.at;
-    }
+    SlotStart<ConvCheckpoint> from;
+    if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints())
+        from = slot_start(runtime_.bs, own_slot, want_cvec, resume, runtime_.slots_share_cells() && !in_slot, starts);
     // a request in another slot: the solo session's chain is slot 0's conversation, a source like the rest (whatever
     // leaves slot 0's cells clears or moves that chain: clear_solo_book, park_idle_slot)
     if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints() && in_slot && runtime_.slot0_solo() && solo_book.cvec == want_cvec)
-        if (const ConvCheckpoint* c = chain_start(solo_book.checks, std::max(resume, slot_tokens), starts)) {
-            slot_source = 0;
-            slot_tokens = (int64_t) c->ids.size();
-            slot_ck = c;
-        }
+        from = chain_or_slot(from, 0, solo_book.checks, resume, starts);
+    slot_source = from.slot;
+    slot_tokens = from.tokens;
+    slot_ck = from.at;
+    slot_chain = from.chain;
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
@@ -347,15 +344,16 @@ Flow Request::restore() {
             // that gave way, above, brought the slot's whole chain already
             if (runtime_.checks.empty()) {
                 const BSlot& src = runtime_.bs[(size_t) slot_source];
+                const std::vector<ConvCheckpoint>& chain = slot_chain != nullptr ? *slot_chain : src.checks;
                 const size_t root = slot_root_checkpoint(
-                    src.checks, slot_ck, slot_ck != nullptr ? slot_ck->ids : src.ids,
+                    chain, slot_ck, slot_ck != nullptr ? slot_ck->ids : src.ids,
                     slot_ck != nullptr ? slot_ck->imgs : src.imgs,
                     [this](const std::vector<ImgKey>& m, int64_t l) { return runtime_.imgs_below(m, l); },
                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
                         return basalt::core::conversation_ids_equal(a, n_ids, b);
                     });
-                if (root < src.checks.size()) {
-                    runtime_.checks.push_back(src.checks[root]);
+                if (root < chain.size()) {
+                    runtime_.checks.push_back(chain[root]);
                     runtime_.checks.back().used = ++runtime_.check_clock;
                 }
             }
