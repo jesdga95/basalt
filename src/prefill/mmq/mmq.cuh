@@ -443,9 +443,10 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 // The weights of channel `c`: with per-expert pointers (`x_ptrs`) the matrix x_ptrs[c], else `x`, whose channels lie
-// stride_channel_x apart (the kernel adds that to the row offset).  One kernel serves both.  A pointer loaded from
-// device memory enters as a generic pointer; asserting global address space lets the compiler emit LDG instead of
-// serialized generic LD against tile stores.
+// stride_channel_x apart.  One kernel serves both: it adds the channel's and the sample's strides to the row offset,
+// and the launch passes them as zero with pointers.  A pointer loaded from device memory enters as a generic
+// pointer; asserting global address space lets the compiler emit LDG instead of serialized generic LD against tile
+// stores.
 static __device__ __forceinline__ const char * mmq_x_of(const char * __restrict__ x, const char * const * __restrict__ x_ptrs, uint32_t c) {
     const char * xp = x_ptrs != nullptr ? x_ptrs[c] : x;
 #if defined(__CUDA_ARCH__)
@@ -542,10 +543,7 @@ static __global__ void mul_mat_q(
         const int tile_y_max_j = col_diff - jt*J - 1;
 
         const char * xp = mmq_x_of(x, x_ptrs, fastdiv(zt, channel_ratio));
-        int offset_x = it*I*stride_row_x;
-        if (x_ptrs == nullptr) {
-            offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
-        }
+        const int offset_x = it*I*stride_row_x + fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
 
         mul_mat_q_process_tile<type, J, fallback>
             (xp, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup,
@@ -640,10 +638,7 @@ static __global__ void mul_mat_q(
         const int tile_y_max_j = col_diff - jt*J - 1;
 
         const char * xp = mmq_x_of(x, x_ptrs, fastdiv(zt, channel_ratio));
-        int offset_x = it*I*stride_row_x;
-        if (x_ptrs == nullptr) {
-            offset_x += fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
-        }
+        const int offset_x = it*I*stride_row_x + fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x;
 
         mul_mat_q_process_tile<type, J, fallback>
             (xp, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup,
@@ -844,6 +839,10 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     mul_mat_q_raise_smem<type, J, fallback>(nbytes_shared);
 
+    // with a pointer an expert the pointer is the whole base: no strides to add (mmq_x_of)
+    const int64_t stride_channel_x = args.x_ptrs ? 0 : args.stride_channel_x;
+    const int64_t stride_sample_x  = args.x_ptrs ? 0 : args.stride_sample_x;
+
     const int nty  = (args.nrows_x   + config.I - 1) / config.I;
     const int ntx  = (args.ncols_max + config.J - 1) / config.J;
     const int ntzw = args.nchannels_y * args.nsamples_y;
@@ -865,8 +864,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         mul_mat_q<type, J, fallback><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
             (args.x, args.x_ptrs, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-             channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
-             sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+             channel_ratio_fd, nchannels_y_fd, stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+             sample_ratio_fd, nsamples_y_fd, stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
              ntx_fd);
         return;
     }
@@ -894,8 +893,8 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     mul_mat_q<type, J, fallback><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
         (args.x, args.x_ptrs, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
-         channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
-         sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+         channel_ratio_fd, nchannels_y_fd, stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+         sample_ratio_fd, nsamples_y_fd, stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
          ntx_fd);
 
     if (!fixup_needed) {
