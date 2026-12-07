@@ -417,6 +417,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         ln.rows = (int) z.rows;
         ln.kv_rows = (int) z.kv;
         ln.taps = (float*) dev((size_t) z.rows * NT * N * 4, ok);
+        // zeroed: the start's warm commit reads row 0 before any window has written the taps (qfn_solo.cpp)
+        if (ok && cudaMemset(ln.taps, 0, (size_t) z.rows * NT * N * 4) != cudaSuccess) ok = false;
         ln.act = dev((size_t) z.act * 2, ok);
         ln.ctx = (float*) dev((size_t) z.rows * N * 4, ok);
         ln.kb = (float*) dev((size_t) z.kv * KV * 4, ok);
