@@ -75,9 +75,9 @@ LoopScratch loop_scratch_at(float* base, int64_t rows, int64_t hc, int64_t n_emb
 // Rows are hc streams of n_embd floats, contiguous.
 
 /// y[t][o] = (accumulate ? y[t][o] : 0) + sum_k w[o][k] x[t][k] on n rows; x rows `ldx` apart, w rows `ldw`, y rows `ldy`.
-/// `part` (or null) holds `part_floats` floats: a launch of few tiles over several chunks sums each chunk in a block of
-/// its own there when n * out * chunks fit, then adds them in order (the same bits, more of the card busy); without it a
-/// few rows over several chunks take a warp per output.
+/// `part` (or null) holds `part_floats` floats: a product over several chunks sums each chunk on its own there when
+/// n * out * chunks fit (a few rows a warp per output and chunk, more rows a block per chunk when the tiles are few), then
+/// adds them in order: the same bits, more of the card busy.
 bool loop_gemm(const float* x, int64_t ldx, const float* w, int64_t ldw, float* y, int64_t ldy, int64_t n, int64_t out,
                int64_t in, bool accumulate, float* part, size_t part_floats, void* stream, std::string& err);
 /// Per (row, stream) RMSNorm: y = x rsqrt(mean(x^2) + 1e-6) w (w is hc * n_embd, null: 1); rms (n * hc, optional) the root.

@@ -1,9 +1,10 @@
 // src/model/loop/kernels.cu - the looped adapter's shared kernels.  See include/basalt/model/loop/kernels.hpp.
 //
-// The products have three launch shapes with one arithmetic: 64 x 64 tiles, the same tiles with a block per chunk when
-// they are too few to fill the card (a low-rank down projection: a few outputs over a long inner dimension), and a warp
-// per output for a few rows over several chunks that the tiles cannot split (no scratch for the chunk sums: its lanes
-// each sum a chunk, where one chunk would leave 31 of 32 lanes idle).  All sum chunk c (inner indices
+// The products have four launch shapes with one arithmetic.  At most 32 rows (a decode window): a warp per (output,
+// chunk) whose lanes are the rows, or, over several chunks without the scratch for their sums, a warp per output whose
+// lanes each sum a chunk.  More rows (a prompt chunk, a batch window): 64 x 64 tiles, with a block per chunk when they
+// are too few to fill the card (a low-rank down projection: a few outputs over a long inner dimension).  All sum chunk c
+// (inner indices
 // [c * kLoopChunk, (c + 1) * kLoopChunk)) in order with fmaf from 0, then add the chunks' sums in order to 0, then add
 // that to y when accumulating.
 #include "basalt/model/loop/kernels.hpp"
@@ -16,7 +17,7 @@ namespace {
 
 constexpr int THREADS = 256;
 constexpr float kEps = 1e-6f;
-constexpr int kWarpRows = 32;   // a launch of at most this many rows over several chunks may take the warp shape
+constexpr int kWarpRows = 32;   // a launch of at most this many rows takes a warp per (output, chunk) or per output
 constexpr int kLaneChunks = (int) (kLoopMaxInner / kLoopChunk + 31) / 32;
 constexpr int BM = 64, BN = 64, BK = 16, TM = BM / 16, TN = BN / 16;
 constexpr int64_t kSplitTiles = 256;   // a tile launch of fewer tiles takes a block per chunk (given the scratch)
@@ -79,6 +80,32 @@ __global__ void __launch_bounds__(THREADS) gemm_warp_kernel(const float* __restr
             if (i * 32 + l < chunks) total = __fadd_rn(total, v);
         }
     if (lane == 0) y[t * ldy + o] = accumulate ? __fadd_rn(y[t * ldy + o], total) : total;
+}
+
+// a warp per (output, chunk), lane t row t: chunk c of row t summed in order with fmaf from 0.  One chunk is the whole
+// product (0 + the sum, then y + that when accumulating); with `part` the sum goes to part[chunk][row][output] for
+// chunk_sum_kernel.  The lanes read one weight row together.
+__global__ void __launch_bounds__(THREADS) gemm_rows_kernel(const float* __restrict__ x, int64_t ldx, const float* __restrict__ w,
+                                                            int64_t ldw, float* __restrict__ y, int64_t ldy, int64_t n, int64_t out,
+                                                            int64_t in, bool accumulate, float* __restrict__ part) {
+    const int64_t id = (int64_t) blockIdx.x * (THREADS / 32) + (threadIdx.x >> 5);
+    const int64_t chunks = (in + kLoopChunk - 1) / kLoopChunk;
+    const int64_t t = threadIdx.x & 31;
+    if (id >= out * chunks || t >= n) return;
+    const int64_t c = id / out, o = id % out;
+    const int64_t k0 = c * kLoopChunk, k1 = k0 + kLoopChunk < in ? k0 + kLoopChunk : in;
+    const float* xr = x + t * ldx;
+    const float* wr = w + o * ldw;
+    float s = 0.0f;
+#pragma unroll 8
+    for (int64_t k = k0; k < k1; ++k) s = fmaf(xr[k], wr[k], s);
+    if (part != nullptr) {
+        part[(c * n + t) * out + o] = s;
+        return;
+    }
+    const float total = __fadd_rn(0.0f, s);
+    float* d = y + t * ldy + o;
+    *d = accumulate ? __fadd_rn(*d, total) : total;
 }
 
 // one 64 x 64 tile of (rows, outputs); thread (ty, tx) holds rows ty + 16 i and outputs tx + 16 j.  With `part` the
@@ -264,7 +291,17 @@ bool loop_gemm(const float* x, int64_t ldx, const float* w, int64_t ldw, float* 
     }
     const int64_t chunks = (in + kLoopChunk - 1) / kLoopChunk;
     const bool can_split = part != nullptr && chunks > 1 && (size_t) (n * out * chunks) <= part_floats;
-    if (n <= kWarpRows && chunks > 1 && !can_split) {
+    if (n <= kWarpRows && (chunks == 1 || can_split)) {
+        const int64_t blocks = (out * chunks + THREADS / 32 - 1) / (THREADS / 32);
+        if (!fits(blocks, "loop_gemm", err)) return false;
+        gemm_rows_kernel<<<(unsigned) blocks, THREADS, 0, (cudaStream_t) stream>>>(x, ldx, w, ldw, y, ldy, n, out, in, accumulate,
+                                                                                   chunks > 1 ? part : nullptr);
+        if (chunks > 1) {
+            if (!launched("loop_gemm", err)) return false;
+            chunk_sum_kernel<<<(unsigned) ((n * out + THREADS - 1) / THREADS), THREADS, 0, (cudaStream_t) stream>>>(part, y, ldy, n, out,
+                                                                                                                (int) chunks, accumulate);
+        }
+    } else if (n <= kWarpRows) {
         const int64_t blocks = (n * out + THREADS / 32 - 1) / (THREADS / 32);
         if (!fits(blocks, "loop_gemm", err)) return false;
         gemm_warp_kernel<<<(unsigned) blocks, THREADS, 0, (cudaStream_t) stream>>>(x, ldx, w, ldw, y, ldy, n, out, in, accumulate);
