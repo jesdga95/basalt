@@ -832,6 +832,8 @@ if(PEER_ADA)
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_vram.cu
+    src/models/qwen4exp/kernels/pk_moe.cu
     src/prefill/moe_mmq.cu
     src/prefill/mmq/mmq_host.cu
     src/prefill/mmq/quantize.cu
@@ -1195,7 +1197,11 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME tokenizer_test COMMAND tokenizer_test)
   set_tests_properties(tokenizer_test PROPERTIES TIMEOUT 60)
 endif()
-add_executable(basalt-bench src/program/bench_main.cpp src/program/quality_suite.cpp)
+# basalt-bench and basalt-probe start the engine, so each waits for it (add_dependencies below). Their sources are
+# object libraries, which do not wait: on a clean build they compile beside the engine's, not after its link.
+add_library(basalt_bench_objects OBJECT src/program/bench_main.cpp src/program/quality_suite.cpp)
+add_executable(basalt-bench)
+target_link_libraries(basalt-bench PRIVATE basalt_bench_objects)
 basalt_ship_to_bin(basalt-bench)
 # the image encoder sidecar, bin/basalt-vision (its own project, built with this one)
 add_subdirectory(tools/vision)
@@ -1249,13 +1255,14 @@ if(BUILD_TESTING)
     set_tests_properties(ffmpeg_abi_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
-add_dependencies(basalt-bench basalt basalt-device git_stamp)
+add_dependencies(basalt-bench basalt basalt-device)
+add_dependencies(basalt_bench_objects git_stamp)
 add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
-target_include_directories(basalt-bench PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(basalt-bench PRIVATE engine_session platform warnings ${CMAKE_DL_LIBS})
+target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
 basalt_embed_manifest(basalt-bench)
-target_compile_definitions(basalt-bench PRIVATE
+target_compile_definitions(basalt_bench_objects PRIVATE
   BASALT_BENCH_ENGINE="$<TARGET_FILE:basalt>"
   BASALT_BENCH_DEVICE="$<TARGET_FILE:basalt-device>"
   BASALT_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/bench"
@@ -1264,12 +1271,14 @@ target_compile_definitions(basalt-bench PRIVATE
   BASALT_BENCH_CUDA="${CMAKE_CUDA_COMPILER_VERSION}")
 
 # basalt-probe: starts the engine, measures its rates and cold decode speed, prints a report
-add_executable(basalt-probe src/program/probe_main.cpp)
+add_library(basalt_probe_objects OBJECT src/program/probe_main.cpp)
+add_executable(basalt-probe)
+target_link_libraries(basalt-probe PRIVATE basalt_probe_objects)
 basalt_ship_to_bin(basalt-probe)
 add_dependencies(basalt-probe basalt)
-target_link_libraries(basalt-probe PRIVATE engine_session platform warnings ${CMAKE_DL_LIBS})
+target_link_libraries(basalt_probe_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
 basalt_embed_manifest(basalt-probe)
-target_compile_definitions(basalt-probe PRIVATE
+target_compile_definitions(basalt_probe_objects PRIVATE
   BASALT_BENCH_ENGINE="$<TARGET_FILE:basalt>"
   BASALT_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/bench")
 
@@ -1460,6 +1469,10 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/community_row_fix_test.py
                           $<TARGET_FILE:community_row_test> ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(community_row_fix_test PROPERTIES TIMEOUT 60)
+  # a name a program test imports from a sibling module exists: the model-gated tests import only at run time
+  basalt_cpu_test(NAME program_import_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/program_import_test.py)
+  set_tests_properties(program_import_test PROPERTIES TIMEOUT 60)
   # protocol lines written from several threads each arrive whole on stdout
   add_executable(protocol_test tests/core/protocol_test.cpp)
   target_include_directories(protocol_test PRIVATE include)
@@ -1660,11 +1673,17 @@ add_executable(hc_fused_parity tests/models/qwen4exp/kernels/hc_fused_parity.cpp
 target_include_directories(hc_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fused_parity COMMAND hc_fused_parity 20 1 8 --check-only --stress 200)
+add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp)
+target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mid_chain_parity COMMAND mid_chain_parity 20)
 set_tests_properties(mid_chain_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+basalt_gpu_test(NAME mid_chain_parity_a3b COMMAND mid_chain_parity --a3b-parity)
+set_tests_properties(mid_chain_parity_a3b PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 # mid_chain with one SM held (mid_chain_parity --hold), built with a short wait bound: below it the launch waits for the
 # release and is bitwise, past it the waits give up through the abort word instead of trapping
 add_executable(mid_chain_hold tests/models/qwen4exp/kernels/mid_chain_parity.cpp src/models/qwen4exp/kernels/mid_chain.cu)
@@ -2573,6 +2592,12 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_mmq_mxfp4_test PRIVATE mmq ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_mmq_mxfp4_test COMMAND prefill_mmq_mxfp4_test --no-bench)
   set_tests_properties(prefill_mmq_mxfp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # every MMQ kernel a launch can pick (20 formats, each tile width, plain and fallback tiles, both launch shapes, both
+  # ways to address the weights) against a double-precision reference
+  add_executable(prefill_mmq_tiles_test tests/cuda/prefill_mmq_tiles_test.cpp)
+  target_link_libraries(prefill_mmq_tiles_test PRIVATE mmq ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_mmq_tiles_test COMMAND prefill_mmq_tiles_test)
+  set_tests_properties(prefill_mmq_tiles_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 if(BUILD_TESTING)
   # NVFP4 block decode against the E2M1/UE4M3 spec (exhaustive) and ggml's row dequantizer; with an experts.bin,
@@ -2648,6 +2673,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
+  basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.

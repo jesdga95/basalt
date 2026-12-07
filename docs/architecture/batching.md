@@ -158,8 +158,8 @@ Every model batches through the shared driver and the shared rounds: no separate
   `batch_draw` runs its sampler. The window scratch is the model's, shared by every session. A layer split runs its two cards'
   graphs itself (`batch_captured` false: `forward_batch` keeps each card's shape-keyed graphs in its model's `BatchShared`).
   The block drafter's batched pass (`draft_batch`) stays the model's.
-- **Gemma 4** (`src/models/gemma4`) is on the driver. A dense pack's window holds up to 64 rows (`kBatchRows`), a pack with
-  experts 16 (`kRows`); the attention runs a window's rows in groups of 16 (its split scratch), each group with its rows'
+- **Gemma 4** (`src/models/gemma4`) is on the driver. A window holds 16 rows a slot (`kRows`) up to 64 (`kBatchRows`); a pack with
+  experts keeps 16 without the KV pool or with experts off the card; the attention runs a window's rows in groups of 16 (its split scratch), each group with its rows'
   segments (`KvSegs`).
 - **Qwen3.8-Flash-Next** (`src/models/qwen4exp`) keeps its own serving runtime (prompt split, elastic KV arena, peer
   expert tier, conversation cache); its slots batch through the shared rounds and driver (see Retrofits).
@@ -217,14 +217,14 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   Hy4.
 - **Kernels:** the compressor and the indexer take segments the way GDN does (`dec_gdn_rec_seg`: each segment from its own
   state); the window and compressed attention take per-segment caches.
-- **On the driver:** the session derives `BatchSession`, `batch_rows` 8 (a decode window's `kMaxT`), `batch_captured` false
+- **On the driver:** the session derives `BatchSession`, `batch_rows` 8 a slot (a decode window's `kMaxT`) up to 64 (`kMaxRows`), `batch_captured` false
   (the host places experts layer by layer, so the forward runs directly every window). Per segment: the attention through
   that session's own ops (caches, ring, compressor state: the same call as its solo window of that many rows), the Engram
   reads and projection, the DSpark feature rows. Every row: the mixes, norms, router, shared and routed experts and the
   head. `draft_batch` runs each session's DSpark block in turn (one shared drafter) and holds its drafts for `draft_end`.
 - **Experts:** mostly in RAM and in the file on most machines. Batching is slower than the windows in turn when most
-  experts are in RAM (the MoE caveat below): a batch's rows reach a wider union of RAM experts, and the 8-row cap trims
-  each slot's drafts. That is a limit of the hardware, accepted for one batching path. One slot runs its solo window, the
+  experts are in RAM (the MoE caveat below): a batch's rows reach a wider union of RAM experts, and past 8 slots the 64-row cap
+  trims each slot's drafts. That is a limit of the hardware, accepted for one batching path. One slot runs its solo window, the
   same code, so it is unchanged.
 
 ### Qwen3.8-Flash-Next
@@ -243,7 +243,8 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   them and the others only advance their draft K/V. Between rounds the runtime backs each slot's next cells (a slot whose
   cells wait for a prompt read beside it sits the round out, `slot_ready`) and steps the adaptive tier. The runtime's own
   serving (prompt split, peer tier, conversation cache, the solo loop) stays its own.
-- **Cap:** 8 rows, the verifier's window (`kVerifyMaxT`). `--max-running 1` with `--kv int8` is one slot (the batch identity
+- **Cap:** 8 rows a slot (`kVerifySegMaxT`), up to 64 where the host plans a window's experts (`kVerifyHostMaxT`) and 256 with
+  every expert resident (`kVerifyMaxT`). `--max-running 1` with `--kv int8` is one slot (the batch identity
   tool's reference).
 - **Checks:** `--diag-batch-check` runs in the serving engine, where the slots exist; a slot reads the check's prompt
   through its own windows.

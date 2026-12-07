@@ -161,9 +161,9 @@ A model whose cost a row is not smooth in a window's rows has its rounds shaped 
 into groups (`GroupPolicy`): for each row-count class
 (4, 8, 12, 16, 24, 32, 48 and more rows) a running mean of the rows a millisecond of one to four near-equal groups; a round takes
 the number that ran fastest, a number not measured yet is tried every 8th round and every 24th round tries the next one, so the
-means follow the state; a retry that leaves its number clearly behind doubles the wait before the next (up to 16 times). Flash-Next, whose device-planned tail holds 12 rows and is cheaper a row than its host-planned wide
-window, splits its mid-size rounds; a dense or resident model loses to the probing alone (Qwen3.6 at 8 streams), so it keeps
-the default. The model states only its row limit
+means follow the state; a retry that leaves its number clearly behind doubles the wait before the next (up to 16 times). DeepSeek-V4.1-Flash, whose wide
+window costs its missed experts' bytes, has its rounds cut this way; Flash-Next runs one group a round, and a dense or
+resident model loses to the probing alone (Qwen3.6 at 8 streams), so it keeps the default. The model states only its row limit
 (`batch_rows`). A pool admits a slot only with the VRAM for its state above the reserve and a few window graphs' room, so the
 requests past what memory admits wait (BWAIT) instead of failing.
 
@@ -171,8 +171,8 @@ Whether such a round's slots draft is measured the same way (`SpecPolicy`): for 
 class of running slots the tokens a millisecond of the whole round (windows, commits and drafts) with drafts and with one row a
 slot, each arm held for a run of four rounds whose first is not counted, the other arm retried every 32nd run (backing off the
 same way, up to 8 times). A draft row is
-worth its cost only where a window's row is cheap next to the drafter's pass; on Flash-Next, whose window cost is its missed
-experts' bytes a row and whose drafter runs one slot at a time, mid-size rounds run without drafts. A model whose windows' bits
+worth its cost only where a window's row is cheap next to the drafter's pass; on DeepSeek-V4.1-Flash, whose window cost is its missed
+experts' bytes a row, drafts rarely pay once many slots run; Flash-Next drafts every round (`full_draft_windows`). A model whose windows' bits
 depend on its drafter having seen every window keeps the default.
 
 Every round runs every ready slot (vLLM's scheduler): each live slot gets a row before any slot gets draft rows, and no

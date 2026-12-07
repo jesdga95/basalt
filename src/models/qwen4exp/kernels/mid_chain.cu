@@ -685,8 +685,8 @@ int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(t
 
 #ifndef MID_VARIANT
 // the out phase adds a row as dense_tc_one does (Q8_0: as the two-warp-group 1024-value chunks)
-bool mid_chain_out_exact(int type_o, const void* wo) {
-    return dense_tc_layout(type_o, O_NIN, O_NOUT, wo) == (type_o == 8 ? DenseTcLayout::split2 : DenseTcLayout::one);
+bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
+    return dense_tc_layout(type_o, n_in, n_out, wo) == (type_o == 8 ? DenseTcLayout::split2 : DenseTcLayout::one);
 }
 #endif
 

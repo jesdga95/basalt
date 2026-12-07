@@ -550,7 +550,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             "placeholder": ["The server restarted."],
         })
 
-    def test_three_slot_grid_storage_guard_and_null_ccd(self):
+    def test_three_slot_grid_storage_guard_and_hardware_panel(self):
         self.assertIn(".scards.n3, .scards.n4", APP_CSS)
         self.assertIn(".scards.n2, .scards.n3, .scards.n4", APP_CSS)
         if not NODE:
@@ -587,7 +587,9 @@ const ctx = {
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   setTab("hw");
   $("#auth").onsubmit({ preventDefault() {} });
-  drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 1, ram_total: 2 }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
+  const GiB = 1024 ** 3;
+  drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
+    ram_parts: { experts: 20 * GiB, other: 40 * GiB, page_cache: 16 * GiB } }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
   globalThis.out = { tab, apiKey, hwHtml: $("#p-hw").innerHTML };`, ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 """
@@ -605,3 +607,6 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertIn("<b>-</b>", o["hwHtml"])
         self.assertIn("<span>CCD 2</span>", o["hwHtml"])
         self.assertIn("<b>0%</b>", o["hwHtml"])
+        self.assertEqual(re.findall(r'title="([^"]+ [\d.]+ GiB)"', o["hwHtml"]),
+                         ["Experts 20.0 GiB", "Other 40.0 GiB", "Available 4.0 GiB"])
+        self.assertIn("<dt>Page cache</dt><dd>16.0", o["hwHtml"])
