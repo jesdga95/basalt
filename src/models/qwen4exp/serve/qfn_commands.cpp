@@ -141,7 +141,6 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 QfnEngine::~QfnEngine() {
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
-    if (rows_host_ != nullptr) cudaFreeHost(rows_host_);
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
@@ -158,6 +157,7 @@ QfnEngine::~QfnEngine() {
         const basalt::core::OnDevice on(st->dev);
         (void) cudaDeviceSynchronize();
     }
+    if (rows_host_ != nullptr) cudaFreeHost(rows_host_);   // after the streams: the copy into it is synchronous, but no stream may still read it
     for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
         if (p.own == nullptr) continue;
         const basalt::core::OnDevice on(p.dev);
