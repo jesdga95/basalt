@@ -30,8 +30,13 @@ struct HadamardSpec {
     std::map<int, std::vector<float>> signs;        ///< width -> +1/-1 per input value (empty: identity signs)
     std::vector<uint8_t> roles;                     ///< per layer: bit 0 gate, bit 1 up, bit 2 down
     bool any() const { return block > 0; }
-    bool gu(int64_t layer) const { return block > 0 && (roles[(size_t) layer] & 3u) != 0; }
-    bool down(int64_t layer) const { return block > 0 && (roles[(size_t) layer] & 4u) != 0; }
+    /// A layer outside the model is not folded: roles only ever covers the layers parse() was given.
+    bool gu(int64_t layer) const {
+        return block > 0 && layer >= 0 && (size_t) layer < roles.size() && (roles[(size_t) layer] & 3u) != 0;
+    }
+    bool down(int64_t layer) const {
+        return block > 0 && layer >= 0 && (size_t) layer < roles.size() && (roles[(size_t) layer] & 4u) != 0;
+    }
 };
 
 /// Parses the `experts.hadamard` section's text for a model of `n_layers` layers.  False with a reason when it is
