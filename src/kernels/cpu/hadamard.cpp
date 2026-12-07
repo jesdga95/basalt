@@ -89,6 +89,10 @@ bool hadamard_parse(const std::string& text, int64_t n_layers, HadamardSpec& h, 
 }
 
 void hadamard_rotate(float* x, int n, int block, const float* signs) {
+    // A width that is not a whole number of blocks is a caller bug (the experts' widths are whole blocks): the
+    // transform below would run past the end of x, so leave the input alone rather than corrupt the heap.
+    if (block <= 0 || n % block)
+        return;
     if (signs)
         for (int i = 0; i < n; ++i) x[i] *= signs[i];
     const float scale = 1.0f / std::sqrt((float) block);
