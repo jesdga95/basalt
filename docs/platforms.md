@@ -98,10 +98,12 @@ frames decode on the CPU.
   `std::normal_distribution`, whose numbers belong to the standard library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and
   IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is re-recorded or retuned from one machine. Of the other two,
   `ds41_vision_reserve_test` fills the card to a free-memory target, so on an integrated part its result depends on what the tests
-  before it left behind - it passes on its own and moved between two full runs - and `dense_tc_parity` ends on
-  `dense_w8a8: no int8 plane quantized for this activation buffer (n_in 2048, ncols 9)` before it prints a verdict, every case that ran
-  having passed: the plane is looked up by device and activation pointer, and a lookup of one that was never quantized for that shape
-  leaves `dense_w8a8`, `w8a8_head` and `w8a8_head_rows` ending the process.
+  before it left behind - it passes on its own and moved between two full runs - and `dense_tc_parity`'s one real check, the shared
+  expert's swiglu-down at 1024 columns: all twenty-two of its narrow-window comparisons differ from the same rows of the 32-wide
+  window, fused (T=1,2,3) and unfused (T=1,3,4,8) alike, while at 512 columns every one of them is bitwise equal. Up to three columns
+  the int8-row form runs its own gemv kernel and beyond that a chain whose tile is picked by how its blocks fill the card
+  (`src/kernels/cuda/native_mmvq.cu:2983`, `:2835`), so the wide reference depends on the machine's SM count and the narrow runs do
+  not. Neither side is weighed against an exact value, so which is wrong, if either, is not measured here.
 
 ## Building on Windows
 
