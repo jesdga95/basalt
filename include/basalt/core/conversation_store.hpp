@@ -72,10 +72,13 @@ class ConversationStore {
 public:
     /// Cells behind one pooled row of a K/V layer's index (before open).
     void set_row_cells(int64_t cells) { row_cells_ = cells > 0 ? cells : 1; }
+    /// Cells behind one pooled row of the indexer (what set_row_cells was given): the divisor a block's pooled rows are cut by.
+    int64_t row_cells() const { return row_cells_; }
     struct Match {
         size_t index = 0;
         int64_t tokens = 0;
         uint64_t entry_id = 0;
+        int64_t stored = 0;   ///< the conversation's whole length; tokens == stored is the aligned continuation a streamed restore reads
     };
     struct Stats {
         size_t files = 0, written = 0, restored = 0, evicted = 0, dropped = 0;
@@ -104,6 +107,22 @@ public:
     /// the chain's root (its shortest checkpoint) and that state once more when it is a checkpoint.  A file that fails
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it).
     bool load(const Match& m, SavedConversation& out, std::string& error);
+
+    /// Streaming restore's block read: reads block `block` of `m`'s conversation into `buf` (buf_bytes =
+    /// conversation_block_payload_bytes), the file's sections copied back-to-back in the order the writer cut them -
+    /// the very layout the model's block seam reads.  With the conversation's tail and rates read alongside, a
+    /// parked conversation's K/V comes back block by block without the whole image ever landing in host RAM.
+    bool read_block(const Match& m, int64_t block, uint8_t* buf, uint64_t buf_bytes, std::string& error);
+
+    /// The streaming restore's read: the small parts, the rates and the K/V tail of `m`'s conversation, cut at
+    /// m.tokens exactly as `load` cuts them, but with the blocks left out - the serve loop draws each one through
+    /// `read_block` into a window-pool slot beside this call, so the whole image never lands in host RAM.  `out.kv`
+    /// carries each layer's tail alone: the metadata describes the whole extent (as the park's save_tail wrote it),
+    /// the buffers hold the cells [tail_from, extent) and nothing else - the sizes conversation_kv_restore_tail
+    /// validates.  `rates` comes back for the caller to size the block slot.  A conversation still queued, not yet
+    /// on disk, is refused.
+    bool load_streaming(const Match& m, SavedConversation& out, std::vector<ConversationRate>& rates,
+                        std::string& error);
 
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
     /// a turn back) are dropped.  False, with nothing queued and a line that says why, when the image is larger than

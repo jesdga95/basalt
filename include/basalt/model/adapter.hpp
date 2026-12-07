@@ -372,6 +372,27 @@ public:
         (void) kv; (void) rates; (void) blocks; (void) positions; (void) block_cells;
         return {Status::NotImplemented, "this model keeps no cells"};
     }
+    /// The streaming sibling of restore_cells(): puts a parked conversation's K/V back from the disk tier without
+    /// materialising its blocks.  `kv` holds each layer's tail - the cells past its last whole block - and `rates`
+    /// each layer's bytes per cell and per pooled row, exactly as save_cells_streaming gave them; the model writes
+    /// the tail back and emits `blocks`, a source serve draws each whole block through, slot-to-device, at the
+    /// block's cell range.  `block_cells` is the store's K/V cells per block file.  Write-only: the resident refill
+    /// is the caller's, once every block and the tail have landed.
+    virtual Result restore_cells_streaming(const std::vector<core::ConversationKv>& kv,
+                                           const std::vector<core::ConversationRate>& rates, int64_t positions,
+                                           int64_t block_cells,
+                                           std::function<bool(int64_t, uint8_t*, std::string&)>& blocks) {
+        (void) kv; (void) rates; (void) positions; (void) block_cells; (void) blocks;
+        return {Status::NotImplemented, "this model keeps no cells"};
+    }
+    /// Whether this model can stream a parked conversation's K/V back from the disk tier without materialising its
+    /// blocks (restore_cells_streaming).  The serve's streamed restore reads this before it commits to the windowed
+    /// path, so a model without the seam keeps the whole-image read.
+    virtual bool streams_cells_restore() const { return false; }
+    /// The resident refill a streamed restore needs once every write - its tail and every block - has landed.  The
+    /// streaming seams (restore_cells_streaming and its block source) are write-only; the caller runs this once after
+    /// the last block, at `positions`.  A model that keeps no cells need not override it.
+    virtual Result settle_cells(int64_t positions) { (void) positions; return {}; }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The positional state below `positions` copied device to device from `from`, another session of this model whose
     /// cells below `positions` hold the conversation to continue; copies_cells() says whether the model does.

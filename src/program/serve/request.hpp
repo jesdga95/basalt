@@ -101,6 +101,8 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    bool stream_restore{};   ///< `incoming`'s K/V arrives block by block through the window pool at restore_image, not a whole-image restore_cells
+    std::vector<basalt::core::ConversationRate> stream_rates;   ///< the rates sizing the window slots of a streamed restore
     Clock::time_point restore_t0{};
     int64_t read_from{};
 

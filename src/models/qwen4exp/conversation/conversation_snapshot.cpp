@@ -302,6 +302,47 @@ bool conversation_kv_save_tail(ConversationKv& image, const QsaState& st, const 
     return true;
 }
 
+// The restore side's mirror of conversation_kv_save_tail: the tail's buffers - the cells [tail_from, upto), the small
+// remainder that rode in the conversation file - go back into the device's pools.  The blocks themselves the caller
+// streams slot-to-device through conversation_kv_block_restore.  Write-only, like that seam: the metadata describes
+// the whole extent (as save_tail wrote it), so the tail's own payload size is what is validated here, and the
+// resident refill a restored conversation needs is the caller's, once every write - tail and blocks - has landed.
+bool conversation_kv_restore_tail(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                  int64_t tail_from, int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
+    if (tail_from < 0 || tail_from > l.cells) {
+        error = "conversation snapshot: tail start past the K/V extent";
+        return false;
+    }
+    if (image.format != l.format || image.heads != g.n_head_kv || image.head_dim != g.head_dim ||
+        image.page_size != l.page_size || image.pooled_rows != l.pooled_rows || image.idx_dim != g.idx_key_dim) {
+        error = "conversation snapshot: incompatible K/V geometry";
+        return false;
+    }
+    const auto dst = pools(st);
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    for (size_t i = 0; i < dst.size(); ++i) {
+        // save_tail's base reversed: where the tail begins in the device's linear space and how much of it there is.
+        const uint64_t unit = i == 4 ? (l.pooled_rows > 0 ? sizes[i] / (uint64_t) l.pooled_rows : 0)
+                                     : (l.cells > 0 ? sizes[i] / (uint64_t) l.cells : 0);
+        const uint64_t base = unit * (uint64_t) (i == 4 ? tail_from / ib : tail_from);
+        const uint64_t n = base < sizes[i] ? sizes[i] - base : 0;
+        if (src[i]->size() != n) { error = "conversation snapshot: invalid tail payload size"; return false; }
+        if (!n) continue;
+        if (!dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+        size_t page = 0, stride = 0;
+        page_span(st, l, sizes[i], i, page, stride);
+        if (!src[i]->visit(0, n, [&](const uint8_t* p, size_t got, size_t at) {
+                return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), got, base + at, error);
+            })) return false;
+    }
+    return true;
+}
+
 // One K/V layer's bytes per cell and per pooled row - the rates a streamed park's block seam and the store's
 // put_streaming are given.  Pure geometry: the layout's byte counts over its cells and rows, so the slot's sections
 // size exactly as the block file's section table records them.
@@ -358,6 +399,11 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
     return false;
 }
 }  // namespace
+
+// The resident refill the streaming seams leave to the caller: settle_resident, exposed for the serve-side hook.
+bool conversation_kv_settle(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    return settle_resident(st, g, upto, error);
+}
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
