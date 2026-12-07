@@ -498,6 +498,94 @@ def splice_ple(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def splice_mtp(a) -> None:
+    """--splice BASE --mtp --checkpoint DIR --out PACK: BASE (a qwen4exp --one-copy pack whose draft layer is its
+    checkpoint's mtp.* tensors) with that layer converted again from DIR's mtp.* tensors: mtp/dense, mtp/experts and the
+    draft layer's matrices in hc_fp8, as a build from DIR followed by --hc-fp8 and --one-copy writes them. DIR holds the
+    same tensors at the same shapes (config.json and the shards with mtp.* tensors suffice), so every section keeps its
+    place and size. meta.sources follows DIR's shards; every other section, and every other tensor of hc_fp8, is copied
+    byte for byte."""
+    import multiprocessing
+    import checkpoint as C
+    src, out = Path(a.splice), Path(a.out)
+    if not src.is_file():
+        die(f"missing input: {src}")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    base = ModelFile(str(src))
+    meta = json.loads(base.read("meta"))
+    if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
+        die(f"{src} is no qwen4exp pack")
+    rec = meta.get("mtp") or {}
+    if rec.get("from") != "checkpoint mtp.*" or (rec.get("dense") or {}).get("tuning"):
+        die(f"{src}: its draft layer is not its checkpoint's mtp.* tensors as converted; --mtp converts only those")
+    fp8 = (meta.get("hc_fp8") or {}).get("tensors") or {}
+    if "hc8" in base.sections or not fp8 or any(n.startswith("mtp.") for n in (meta.get("dense_i8") or {}).get("tensors") or {}):
+        die(f"{src} holds draft-layer tensors in more than one form; --mtp takes a --one-copy pack")
+    draft_fp8 = {n: e for n, e in fp8.items() if n.startswith("mtp.")}
+    try:
+        ck = C.Checkpoint(a.checkpoint)
+        mtp = C.CheckpointMtp(ck, {n[len("mtp."):] for n in draft_fp8})
+        hc = C.HcFp8(ck, draft_only=True)
+        dense = b"".join(mtp.dense_chunks())
+    except S.ConvertError as e:
+        die(str(e))
+    index = mtp.dense_index()
+    if index != base.read("mtp/dense.index"):
+        die(f"{a.checkpoint}: its draft layer's tensors or shapes are not {src}'s (mtp/dense.index would change)")
+    if mtp.expert_bytes != base.section("mtp/experts")[1]:
+        die(f"{a.checkpoint}: its draft experts take {mtp.expert_bytes} bytes, {src}'s {base.section('mtp/experts')[1]}")
+    hc_at = base.section("hc_fp8")[1] - hc.total     # the draft layer's matrices are the section's last
+    if {n: {**e, "codes": hc_at + e["codes"], "scales": hc_at + e["scales"]} for n, e in hc.entries.items()} != draft_fp8:
+        die(f"{src}: hc_fp8 does not end with the draft layer's matrices at {a.checkpoint}'s shapes")
+    sources = {r["path"]: r for r in meta.get("sources") or []}
+    for path in sorted({ck.t[n][0] for n in ck.t if n.startswith("mtp.")}):
+        if path.name not in sources:
+            die(f"{src}: meta.sources has no {path.name}; the pack comes from a checkpoint with other shards")
+        sources[path.name].update(source_record(path))
+    rec["source_sha256"] = mtp.source_sha256()
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with multiprocessing.Pool(a.workers) as pool:
+            print("writing sections:", flush=True)
+            for name in base.names():
+                if name == "meta":
+                    continue
+                off, size = base.section(name)
+                if name == "mtp/dense":
+                    job.bytes(name, dense)
+                elif name == "mtp/dense.index":
+                    job.bytes(name, index)
+                elif name == "mtp/experts":
+                    job.chunks(name, mtp.expert_chunks(pool))
+                elif name == "hc_fp8" and hc.total:
+                    t = time.time()
+                    w.add_parts(name, [(str(src), off, hc_at), Stream(hc.total, hc.chunks(pool))], C.I8_ALIGN)
+                    job._report(name, w.entries[-1][2], time.time() - t)
+                else:
+                    job.file(name, src, off, size)
+                    if w.entries[-1][3] != base.sections[name][2]:
+                        die(f"section {name}: the copy's SHA-256 differs from {src}'s")
+                if w.entries[-1][1:3] != (off, size):
+                    die(f"section {name} would not keep its place and size")
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
 def splice_one_copy(a) -> None:
     """--one-copy --splice BASE --out PACK: BASE (a qwen4exp pack with an hc_fp8 section) with every tensor in one form.
     The hyper-connection down and up matrices stay only as hc_fp8 (they leave gguf, dense, dense_i8, mtp/dense and the hc8
@@ -1720,6 +1808,11 @@ def main():
                     help="with --splice PACK and --out: PACK (qwen4exp, with its hc_fp8 section) with every tensor in one "
                          "form: the hyper-connection down and up matrices only as hc_fp8, the draft layer's int8 rows out of "
                          "dense_i8, the dense pool's tensors out of gguf, the head only as head_i8")
+    ap.add_argument("--mtp", action="store_true",
+                    help="with --splice PACK, --checkpoint DIR and --out: PACK (qwen4exp, --one-copy) with its draft layer "
+                         "converted again from DIR's mtp.* tensors (mtp/dense, mtp/experts and the draft layer's hc_fp8 "
+                         "matrices); DIR holds the same tensors at the same shapes, every other section is copied byte "
+                         "for byte")
     ap.add_argument("--splice", metavar="PACK.basalt",
                     help="with --dense-i8 only, --checkpoint DIR and --out: PACK (built from DIR, without an int8 copy) "
                          "with the int8 copy in place of the layers' Q6_K/Q8_0 projections; the rest of gguf keeps its "
@@ -1779,6 +1872,12 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
+    if a.mtp:
+        if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
+                or a.dense_i8 or a.into or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
+            ap.error("--mtp takes --splice, --checkpoint and --out")
+        splice_mtp(a)
+        return
     if a.splice and a.one_copy:
         if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.checkpoint or not a.out or a.into or a.undo_dir \
                 or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:

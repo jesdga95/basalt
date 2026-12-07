@@ -35,6 +35,11 @@ prefix moves the conversation it displaces to RAM, one at a time, if free RAM st
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
+With the RAM conversation cache enabled, continuing the latest turn does not
+park the same conversation again. On displacement the RAM cache can reuse an image that covers the outgoing tokens,
+images and checkpoints. It becomes the newest park; restoring it uses the older capture's running state, which need
+not be bitwise identical to the outgoing state.
+
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
 
@@ -69,7 +74,7 @@ Each request ends with one `done` line:
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
 - `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With several slots a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
-- `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe.
+- `hit`: expert cache hit rate. `pcie`: share of routed experts read over PCIe. Each is left out when the engine sent no value for the request.
 
 ### Request timing fields
 
@@ -129,6 +134,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `peer`
   (a bus copy or another card) and `cpu`, with `lookups_s`, `peer_s` and `ram_s` a second. A batch window several slots share
   counts its lookups for each of them; a model whose slots run through the stages of `gpu-mode split` counts none per slot.
+- `/metrics` `history.gpus[]`: per card, the series `util`, `power`, `temp`, `mem_used`, `pcie_rx_mb` and `pcie_tx_mb`, 60 samples at 1 s each.
 - `/metrics` `engine`: `commit` (the build's), and `expert_slots`, the experts every card holds now (fewer while asleep).
 - `/metrics` `hardware`: each card's `sm_clock` and `mem_clock` (MHz), `throttle` (what holds the clocks down, empty for nothing),
   `expert_slots` and `h2d_gbps` (the host-to-device link as the start measured it; Flash-Next measures it, the other models
@@ -166,6 +172,8 @@ Send an empty JSON object (`{}`), with `Content-Type: application/json` and the 
 same-origin/trusted-origin checks as `/load`. `/sleep` checkpoints the current model through the same Linux driver
 suspend path as idle sleep and stops its vision sidecar. `200 {"status": "asleep"}` confirms that both have released
 their VRAM. Its process, RAM and conversations remain. Repeated sleep/wake calls are idempotent.
+
+A refused control keeps its status and code (`409 busy`, `501 unsupported`, `503 no ram` or `503 not loaded`) and adds a `reason`. `no ram` also returns `ram_free_mib` (free host RAM), `state_mib` (the GPU state to hold) and `keep_mib` (the RAM to keep free). `/wake` gives a reason only when the router is busy; `not loaded` has none.
 
 After explicit sleep, inference, automatic model swaps and `/load` return `503` until `/wake` succeeds. Idle sleep alone
 continues to wake on the next request. An external GPU owner must wait for sleep's `200` before taking the cards and
@@ -242,6 +250,9 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | GPU number | sidecar `bin/basalt-vision` on that card | a slice of its expert cache | GPU encode |
 | `dynamic` | inside the engine, on the main GPU | none at rest (some pinned RAM) | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
+
+`--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
+default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after.
 Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a

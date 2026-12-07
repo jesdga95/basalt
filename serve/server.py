@@ -242,7 +242,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         mode = a.vision
         spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
                                    vision=False if a.mock_engine or mode == "off" else mode,
-                                   engine_words=tuple(file_engine + cli_engine))
+                                   engine_words=tuple(file_engine + cli_engine),
+                                   vision_exe=a.vision_exe)
         try:
             cfg.update(modelfile.model_config(spec, a.engine_bin))
         except (OSError, ValueError, KeyError) as e:

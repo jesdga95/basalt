@@ -485,17 +485,26 @@ public:
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         if (!live_ok || live.empty()) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
-        int64_t deepest = 0;
-        for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        // a request that resumes from this conversation's latest checkpoint continues it: nothing is displaced
-        if (!conversations->enabled() && !disk.enabled()) return (kept > 0 && kept >= deepest) || park_untiered();
-        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
-        bool to_disk = !conversations->enabled();
-        if (to_disk && !disk_wants) return true;
-        if (!to_disk)
-            if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
+        if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
+        const bool ram_on = conversations->enabled();
+        if (!ram_on && !disk.enabled()) return park_untiered();
+        const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
+        if (ram_on) {
+            const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
+            const size_t dropped = cover
+                ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
+                : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);
+            if (dropped)
                 basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                                   "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
+            if (cover) {
+                if (dropped) report_conversations();
+                return true;
+            }
+        }
+        const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
+        bool to_disk = !ram_on;
+        if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
         size_t estimate = session().running_bytes() + session().cells_bytes(positions) +
                           live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
@@ -514,7 +523,15 @@ public:
             err.clear();
             return true;
         }
-        (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
+        if (to_disk) {
+            (void) disk.put(std::move(image), kDiskQueueCap);
+        } else {
+            const size_t bytes = image.bytes();
+            if (conversations->put(std::move(image), held))
+                basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
+                                  live.size(), (double) bytes / 1048576.0,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
         report_conversations();
         for (auto& s : conversations->take_spilled())
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
@@ -556,7 +573,16 @@ public:
         report_conversations();
         return true;
     }
-    bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
+    // a checkpoint of slot `b`: its cells into this session, then its running state; a slot's own end is not copied
+    bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override {
+        if (at == nullptr) { e = "this model's slots copy only a checkpoint"; return false; }
+        ckd_finish();
+        const int64_t pos = (int64_t) at->ids.size();
+        basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
+        if (r.ok()) r = restore_running_from(at->state_a, pos);
+        if (!r.ok()) { e = r.message; return false; }
+        return true;
+    }
     // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override {
         if (b == 0) return true;
@@ -564,6 +590,10 @@ public:
         return false;
     }
     bool slots_share_cells() const override { return false; }
+    bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
+    bool slot_copy_possible(int b, int64_t positions) override {
+        return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
+    }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
 
@@ -1247,8 +1277,8 @@ private:
         if (!sl.sfx)
             sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                    (size_t) runtime_.o.max_context + 4096);
-        sl.sfx->sync(runtime_.live.data(), runtime_.live.size());
-        sl.sfx->append(x);
+        const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
+        sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
     }
     Flow restore_image() override {
         const int64_t positions = (int64_t) incoming->live.ids.size();

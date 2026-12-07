@@ -10,6 +10,7 @@ from unittest import mock
 from serve.engine.errors import EngineDied, GpuBusy
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.service import RamShort
 from serve.router import Router
 from serve.service import Service
 from serve.tests.test_sleep import SleepyEngine
@@ -77,7 +78,9 @@ class SleepControl(unittest.TestCase):
     def test_busy_does_not_sleep_or_hold_ownership(self):
         turn = self.router.join(self.svc)
         try:
-            self.assertEqual(self.post("/sleep"), (409, {"status": "busy"}))
+            code, body = self.post("/sleep")
+            self.assertEqual((code, body["status"]), (409, "busy"))
+            self.assertEqual(body["reason"], "another model is swapping, unloading or serving a request")
             self.assertEqual(self.engine.sleeps, 0)
             self.assertIsNone(self.router.external_sleep)
         finally:
@@ -96,13 +99,33 @@ class SleepControl(unittest.TestCase):
         self.assertEqual(self.engine.sleeps, 0)
 
     def test_ram_unsupported_and_dead_engine_are_not_success(self):
-        with mock.patch.object(self.svc, "_sleep_fits", return_value="RAM too low"):
-            self.assertEqual(self.post("/sleep"), (503, {"status": "no ram"}))
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=RamShort(1, 2, 3)):
+            code, body = self.post("/sleep")
+            self.assertEqual((code, body["status"], body["reason"]), (503, "no ram", "the GPU state would not fit in RAM"))
         with mock.patch.object(self.engine, "can_sleep", return_value=False):
-            self.assertEqual(self.post("/sleep"), (501, {"status": "unsupported"}))
+            code, body = self.post("/sleep")
+            self.assertEqual((code, body["status"]), (501, "unsupported"))
         self.engine.up = False
         self.assertEqual(self.post("/sleep"), (503, {"status": "not loaded"}))
         self.assertIsNone(self.router.external_sleep)
+
+    def test_no_ram_refusal_carries_the_numbers(self):
+        self.ram.stop()                                  # the real RAM check, not setUp's stand-in
+        with mock.patch.object(self.svc, "used_vram_mib", return_value=13724), \
+                mock.patch("serve.service.available_ram_mib", return_value=9551):
+            code, body = self.post("/sleep")
+        self.assertEqual(code, 503)
+        self.assertEqual(body["status"], "no ram")
+        self.assertEqual({k: body[k] for k in ("ram_free_mib", "state_mib", "keep_mib")},
+                         {"ram_free_mib": 9551, "state_mib": 13724, "keep_mib": 8192})
+        self.assertIn("reason", body)
+        self.assertEqual(self.engine.sleeps, 0)
+
+    def test_busy_refusal_says_why(self):
+        self.svc.status["queued"] = 1
+        code, body = self.post("/sleep")
+        self.assertEqual((code, body["status"]), (409, "busy"))
+        self.assertEqual(body["reason"], "a request is running or queued")
 
     def test_failed_wake_keeps_automatic_admission_blocked(self):
         self.post("/sleep")

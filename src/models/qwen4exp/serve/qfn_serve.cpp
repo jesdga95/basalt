@@ -214,6 +214,7 @@ int QfnEngine::serve() {
         at_exit();
         return rc;
     }
+    loan_return_ready_ = true;
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;
