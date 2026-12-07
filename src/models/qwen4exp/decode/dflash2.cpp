@@ -30,6 +30,25 @@ namespace {
 
 constexpr int kGgmlQ8_0 = 8;
 
+// A lane's buffers: `rows` tap rows (a commit's rows), lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
+// widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
+// V) rows kv_layers' layers take at once, or a draft's.
+struct LaneSize {
+    int64_t rows = 0, act = 0, kv = 0;
+};
+LaneSize lane_size(const Dflash2Config& c, int64_t n_embd, int64_t rows, int64_t draft_rows) {
+    const int64_t NT = (int64_t) c.targets.size(), AQ = (int64_t) c.n_head * c.head_dim;
+    LaneSize z;
+    z.rows = rows;
+    z.act = std::max(rows * NT * n_embd, draft_rows * std::max({n_embd, AQ, (int64_t) c.ff}));
+    z.kv = std::max(draft_rows, std::min((int64_t) c.layers * rows, (int64_t) Dflash2Drafter::kTapRows));
+    return z;
+}
+uint64_t lane_bytes(const Dflash2Config& c, int64_t n_embd, const LaneSize& z) {
+    const int64_t NT = (int64_t) c.targets.size(), KV = (int64_t) c.n_kv * c.head_dim;
+    return (uint64_t) (z.rows * NT * n_embd * 4 + z.act * 2 + z.rows * n_embd * 4 + 2 * z.kv * KV * 4 + z.rows * 3 * 4);
+}
+
 // An integer setting in int's range (a value outside it is refused, not truncated).
 int num(const Json& m, const char* k, bool& ok) {
     const Json* v = m.get(k);
@@ -124,13 +143,14 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
     return p;
 }
 
-uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                                    uint64_t head_bytes) {
+uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int window_rows,
+                                    uint64_t section_bytes, uint64_t head_bytes) {
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) c.layers * 2 * cap * c.n_kv * c.head_dim * 2;   // session 0's; the others' come on use
-    const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
     // the draft scratch for a block per batch slot
     const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), kBatchSlots);
+    const uint64_t taps = lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, std::max(window_rows, 1), rows)) +
+                          lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, kTapRows, 0));
     const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
     const uint64_t per_row = (uint64_t) (4 * N + 4 * groups + 3 * AQ + 3 * (int64_t) c.ff + c.rank + kernels::kLogprobStride) * 4 + 2 * N;
     // the solo draft's mask-token rows and candidate_path's pair scores
@@ -148,7 +168,7 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
 }
 
 bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-                          std::string& err) {
+                          int window_rows, std::string& err) {
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
     vocab_ = vocab;
     const Json* tens = meta.get("dflash2")->get("tensors");
@@ -286,22 +306,29 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     cap_ = c_.window + 64;
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
     if (!rings_for(0, err)) return false;
-    const int B = c_.block, R = kTapRows;
-    for (Lane& ln : lane_) {
-        ln.taps = (float*) dev((size_t) R * NT * N * 4, ok);
-        ln.act = dev((size_t) R * NT * N * 2, ok);
-        ln.ctx = (float*) dev((size_t) R * N * 4, ok);
-        ln.kb = (float*) dev((size_t) R * KV * 4, ok);
-        ln.vb = (float*) dev((size_t) R * KV * 4, ok);
-        ln.pos3 = (int32_t*) dev((size_t) R * 3 * 4, ok);
-        if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * R * 3 * 4, cudaHostAllocDefault) != cudaSuccess) ok = false;
+    const int B = c_.block;
+    // the draft scratch: a block per batch slot (draft takes the first block's rows)
+    const int RB = B * std::min(std::max(sessions, 1), kBatchSlots);
+    rows_max_ = RB;
+    // lane 0: a window's rows and the drafts' (it holds the draft's activations and K/V rows); lane 1: a prompt chunk's
+    const LaneSize zs[2] = {lane_size(c_, N, std::max(window_rows, 1), RB), lane_size(c_, N, kTapRows, 0)};
+    for (int k = 0; k < 2; ++k) {
+        Lane& ln = lane_[k];
+        const LaneSize& z = zs[k];
+        ln.rows = (int) z.rows;
+        ln.kv_rows = (int) z.kv;
+        ln.taps = (float*) dev((size_t) z.rows * NT * N * 4, ok);
+        ln.act = dev((size_t) z.act * 2, ok);
+        ln.ctx = (float*) dev((size_t) z.rows * N * 4, ok);
+        ln.kb = (float*) dev((size_t) z.kv * KV * 4, ok);
+        ln.vb = (float*) dev((size_t) z.kv * KV * 4, ok);
+        ln.pos3 = (int32_t*) dev((size_t) z.rows * 3 * 4, ok);
+        if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * z.rows * 3 * 4, cudaHostAllocDefault) != cudaSuccess)
+            ok = false;
     }
     act_ = lane_[0].act;
     kb_ = lane_[0].kb;
     vb_ = lane_[0].vb;
-    // the draft scratch: a block per batch slot (draft takes the first block's rows)
-    const int RB = B * std::min(std::max(sessions, 1), kBatchSlots);
-    rows_max_ = RB;
     xn_ = (float*) dev((size_t) RB * N * 4, ok);
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     if (ok && cudaStreamCreateWithFlags(&early_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
@@ -348,15 +375,21 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             need_t = std::max(need_t, t * gr);
         }
     };
-    need(N * NT, {N}, R);
-    need(N, {KV, KV}, R);
-    need(N, {4LL * groups}, RB);
-    need(N, {AQ, KV, KV}, RB);
-    need(AQ, {N}, RB);
-    need(N, {c_.ff, c_.ff}, RB);
-    need(c_.ff, {N}, RB);
-    need(N, {c_.rank}, RB);
-    for (Lane& ln : lane_) {
+    // a lane's own: a commit's shapes (kv_project's K and V products, up to kMaxMatrices a call), lane 0's also a draft's
+    for (int k = 0; k < 2; ++k) {
+        Lane& ln = lane_[k];
+        need_p = need_t = 0;
+        need(N * NT, {N}, ln.rows);
+        need(N, {KV, KV}, ln.rows);
+        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.rows);
+        if (k == 0) {
+            need(N, {4LL * groups}, RB);
+            need(N, {AQ, KV, KV}, RB);
+            need(AQ, {N}, RB);
+            need(N, {c_.ff, c_.ff}, RB);
+            need(c_.ff, {N}, RB);
+            need(N, {c_.rank}, RB);
+        }
         ln.ws.partial = (float*) dev(need_p * 4, ok);
         ln.ws.tickets = (int32_t*) dev(need_t * 4, ok);
         ln.ws.partial_floats = need_p;
@@ -364,6 +397,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
     }
     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
+    for (int k = 0; k < 2; ++k) {
+        const uint64_t bytes = lane_bytes(c_, N, zs[k]) + (lane_[k].ws.partial_floats + lane_[k].ws.tickets_n) * 4;
+        basalt::log::info("basalt dflash2", "lane %d: %d tap rows, %.1f MiB on the device", k, lane_[k].rows,
+                          (double) bytes / 1048576.0);
+    }
     // the block's input rows: the anchor (set per draft), then the mask token
     std::vector<int32_t> tk((size_t) RB, c_.mask_id);
     cudaMemcpy(tok_, tk.data(), (size_t) RB * 4, cudaMemcpyHostToDevice);
@@ -498,8 +536,11 @@ void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const
 }
 
 // layers l0 .. l1 - 1's K and V rows of the committed context (ln.act, T rows) in one launch: layer l's at kb / vb +
-// (l - l0) * T * KV.  kv_layers(T): the layers whose rows fit the buffers together.
-int Dflash2Drafter::kv_layers(int T) const { return std::max(1, std::min(c_.layers, kTapRows / std::max(T, 1))); }
+// (l - l0) * T * KV.  kv_layers(ln, T): the layers whose rows fit the lane's buffers together, at most kTapRows rows.
+int Dflash2Drafter::kv_layers(const Lane& ln, int T) const {
+    const int t = std::max(T, 1);
+    return std::max(1, std::min({c_.layers, kTapRows / t, ln.kv_rows / t}));
+}
 void Dflash2Drafter::kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const {
     const int64_t KV = (int64_t) c_.n_kv * c_.head_dim;
     const size_t m = 2 * (size_t) (l1 - l0);
@@ -552,7 +593,7 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
 
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
     if (n <= 0) return true;
-    if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > kTapRows) {
+    if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > lane_[lane].rows) {
         err = "dflash2: a commit outside the drafter's rows";
         return false;
     }
@@ -562,7 +603,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
-    if (ln.at + n > (int64_t) kStages * kTapRows) ln.at = 0;
+    if (ln.at + n > (int64_t) kStages * ln.rows) ln.at = 0;
     int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
@@ -579,7 +620,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
-    const int per = kv_layers(n);
+    const int per = kv_layers(ln, n);
     for (int l0 = 0; l0 < c_.layers; l0 += per) {
         const int l1 = std::min(c_.layers, l0 + per);
         kv_project(ln, n, l0, l1, s);
@@ -611,7 +652,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
                                    cudaStream_t s, std::string& err) {
     int T = 0;
     for (int i = 0; i < count; ++i) {
-        if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > kTapRows) {
+        if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || row0[i] < 0 || n[i] < 0 || row0[i] + n[i] > lane_[0].rows) {
             err = "dflash2: a commit outside the drafter's rows";
             return false;
         }
@@ -621,7 +662,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     if (T == 0) return true;
     Lane& ln = lane_[0];
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
-    if (ln.at + T > (int64_t) kStages * kTapRows) ln.at = 0;
+    if (ln.at + T > (int64_t) kStages * ln.rows) ln.at = 0;
     int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
     ln.at += T;
     for (int t = 0; t < T; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = 0;   // rows no slot keeps: projected, not stored
@@ -643,7 +684,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
-    const int per = kv_layers(T);
+    const int per = kv_layers(ln, T);
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
         const int l0 = l - l % per;
