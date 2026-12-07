@@ -135,9 +135,29 @@ float bf16_to_f32(uint16_t h) {
     return f;
 }
 
+// The models a published DMTP draft exists for; a pack of any other model does not take one.
+const char* const draft_models[] = {"Qwen4-35B-A3B"};
+
+// The pack's model, read from the GGUF metadata's general.name; a trailing parenthesized part (the
+// projector's tag) is not the model's name, and an unnamed pack reads as empty.
+std::string pack_model(const Json& meta) {
+    const Json* kv = meta.get("gguf_kv");
+    const Json* n = kv ? kv->get("general.name") : nullptr;
+    if (n == nullptr || !n->is_string()) return {};
+    std::string name = n->s;
+    const size_t paren = name.find(" (");
+    if (paren != std::string::npos) name.resize(paren);
+    return name;
+}
+
 }  // namespace
 
 bool DmtpConfig::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, DmtpConfig& c, std::string& err) {
+    const std::string model = pack_model(meta);
+    if (model.empty()) { err = "dmtp: the pack does not name its model, so no dmtp draft exists for it"; return false; }
+    bool listed = false;
+    for (const char* m : draft_models) if (model == m) { listed = true; break; }
+    if (!listed) { err = "dmtp: " + model + " has no dmtp draft"; return false; }
     const Json* d = meta.get("dmtp");
     if (d == nullptr || !d->is_object()) { err = "dmtp: the pack has no meta.dmtp"; return false; }
     bool ok = true;

@@ -17,6 +17,8 @@ from dfly_attach import read_header
 
 SECTION = "dmtp"
 ROTARY_FACTOR = 0.25
+# the models a published DMTP draft exists for; a pack of any other model does not take one
+DMTP_MODELS = ("Qwen4-35B-A3B",)
 CONV_KERNEL = 2
 CONV_PROJ_ROWS = 512
 
@@ -192,6 +194,9 @@ def add_dmtp(a, source_record=None) -> None:
     kv = meta.get("gguf_kv") or {}
     if kv.get("general.architecture") != "qwen4exp":
         die(f"{pack} is no qwen4exp pack")
+    name = kv.get("general.name") or ""
+    if name.split(" (")[0] not in DMTP_MODELS:
+        die(f"{pack} is {name or 'a pack that does not name its model'}, a model no dmtp draft exists for")
     if SECTION in m.names() or meta.get(SECTION):
         die(f"{pack} has a dmtp drafter already")
     vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))

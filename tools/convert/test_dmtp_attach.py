@@ -68,11 +68,17 @@ class DmtpAttachTest(unittest.TestCase):
         self.cfg_path = self.dir / "config.json"
         self.cfg_path.write_text(json.dumps(CONFIG))
         self.pack = self.t / "p.basalt"
+        self.make_pack()
+
+    def make_pack(self, name="Qwen4-35B-A3B"):
+        if self.pack.exists():
+            self.pack.unlink()
         w = ModelWriter(str(self.pack))
         w.add_bytes("dense", b"d" * 100)
         w.add_bytes("dflash2", b"f" * 64)
         w.add_bytes("meta", json.dumps({
-            "gguf_kv": {"general.architecture": "qwen4exp", "qwen4exp.embedding_length": HIDDEN,
+            "gguf_kv": {"general.architecture": "qwen4exp", "general.name": name,
+                        "qwen4exp.embedding_length": HIDDEN,
                         "qwen4exp.block_count": N_LAYERS, "qwen4exp.vocab_size": VOCAB},
             "dflash2": {"section": "dflash2"}, "sources": [],
         }).encode())
@@ -183,6 +189,20 @@ class DmtpAttachTest(unittest.TestCase):
         cfg = copy.deepcopy(CONFIG)
         del cfg["dflash_config"]
         self.assertIn("dflash_config", self.refuse(cfg))
+
+    def test_the_pack_model_gate(self):
+        # only a pack of the model a published draft exists for takes a dmtp section
+        for name in ("Qwen3.6-27B", "Qwen3.8-Flash-Next", "Qwen4-35B-A3B-abliterated", ""):
+            self.make_pack(name)
+            with mock.patch.object(D, "read_header", return_value=fake_header()):
+                with self.assertRaises(SystemExit) as cm:
+                    D.add_dmtp(self.args())
+            self.assertIn("no dmtp draft exists for", str(cm.exception))
+        # the name's trailing parenthesized part (the projector's tag) is not the model's name
+        self.make_pack("Qwen4-35B-A3B (mmproj)")
+        with mock.patch.object(D, "read_header", return_value=fake_header()):
+            with redirect_stdout(io.StringIO()):
+                D.add_dmtp(self.args())
 
     def test_the_last_target_layer_is_allowed(self):
         self.assertEqual(self.record()["target_layers"][-1], N_LAYERS - 1)

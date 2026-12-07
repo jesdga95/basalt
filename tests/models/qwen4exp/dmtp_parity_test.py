@@ -136,7 +136,8 @@ def build_pack(pack: Path, ckpt: Path, synthetic: bool, seed: int, work: Path) -
             import shutil
             shutil.copyfile(ckpt / "model.safetensors", src)
     record = dmtp_attach.dmtp_record(src, json.loads((cfg_dir / "config.json").read_text(encoding="utf-8")), H, VOCAB, 40)
-    meta = {"gguf_kv": {"general.architecture": "qwen4exp", "qwen4exp.embedding_length": H, "qwen4exp.block_count": 40},
+    meta = {"gguf_kv": {"general.architecture": "qwen4exp", "general.name": "Qwen4-35B-A3B",
+                        "qwen4exp.embedding_length": H, "qwen4exp.block_count": 40},
             "dmtp": record}
     w = ModelWriter(str(pack))
     w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
