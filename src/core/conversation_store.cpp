@@ -356,6 +356,7 @@ struct ConversationStore::Job {
     SavedConversation image;
     std::string name;
     uint64_t key = 0, bytes = 0;
+    uint64_t write_bytes = 0;                 ///< what the write puts in the folder (0: as `bytes`)
     std::vector<std::string> held;            ///< part files it refers to, counted while it is written
     std::vector<uint64_t> blocks, check_keys;
     // streaming (put_streaming): the caller's rates, the block source and the one slot a block is drawn through;
@@ -1572,6 +1573,16 @@ uint64_t conversation_block_payload_bytes(const std::vector<ConversationRate>& r
     return block_payload_bytes(rates, kv, ib);
 }
 
+uint64_t conversation_kv_range_bytes(const std::vector<ConversationRate>& rates, int64_t ib, int64_t cells) {
+    uint64_t n = 0;
+    const int64_t rows = ib > 0 ? cells / ib : 0;
+    for (const ConversationRate& r : rates) {
+        for (int k = 0; k < 4; ++k) n += r.cell[k] * (uint64_t) std::max<int64_t>(0, cells);
+        n += r.row * (uint64_t) std::max<int64_t>(0, rows);
+    }
+    return n;
+}
+
 bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     if (!open_ || image.live.ids.empty() || !image.stage_images.empty()) return false;
     if (!prepare_stored_image(image)) return false;
@@ -1597,15 +1608,15 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
 }
 
 bool ConversationStore::put_streaming(SavedConversation&& image, std::vector<ConversationRate> rates,
-                                     StreamBlockSource blocks, uint64_t queue_cap) {
+                                     StreamBlockSource blocks, uint64_t queue_cap, uint64_t write_bytes) {
     if (!open_ || image.live.ids.empty() || !image.stage_images.empty() || !blocks) return false;
     if (rates.size() != image.kv.size()) return false;
     if (!prepare_stored_image(image)) return false;
     const int64_t ib = std::max<int64_t>(1, row_cells_);
     const uint64_t slot_bytes = block_payload_bytes(rates, image.kv, ib);
     // the RAM a streamed job holds: the small parts and the tail in the image, plus the one slot a block is drawn
-    // through.  The writer's floor check still applies; the disk figure a streamed write needs is the serve layer's
-    // admission gate's, which knows the block count before the write starts.
+    // through - that is what the queue cap counts.  The folder grows by `write_bytes` (every block file, not one
+    // slot), which is what the writer's free-space floor has to leave room for.
     const uint64_t bytes = image.bytes() + slot_bytes;
     std::lock_guard<std::mutex> lk(mu_);
     if (bytes > queue_cap || queue_bytes_ + writing_bytes_ > queue_cap - bytes) return false;
@@ -1613,6 +1624,7 @@ bool ConversationStore::put_streaming(SavedConversation&& image, std::vector<Con
     job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
     job->name = conversation_name(identity_, job->key);
     job->bytes = bytes;
+    job->write_bytes = write_bytes;
     job->streaming = true;
     job->rates = std::move(rates);
     job->blocks_source = std::move(blocks);
@@ -1741,12 +1753,15 @@ void ConversationStore::writer() {
         std::string why;
         uint64_t wrote = 0, whole = 0;
         const uint64_t free_bytes = basalt::platform::disk_free_bytes(dir_);
-        const bool room = free_bytes >= kSpaceFloor && job->bytes <= free_bytes - kSpaceFloor;
+        // a streamed job holds far less RAM than it writes (one block slot, not the image), so the volume's free-space
+        // floor is charged to the figure the folder actually grows by
+        const uint64_t need = job->write_bytes > 0 ? job->write_bytes : job->bytes;
+        const bool room = free_bytes >= kSpaceFloor && need <= free_bytes - kSpaceFloor;
         const bool ok = room && write_job(*job, wrote, whole, why);
         if (!room)
             basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, not written (%.1f GiB "
-                              "image, %.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
-                              (double) job->bytes / 1073741824.0, (double) kSpaceFloor / 1073741824.0);
+                              "to write, %.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
+                              (double) need / 1073741824.0, (double) kSpaceFloor / 1073741824.0);
         else if (!ok)
             basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
         std::lock_guard<std::mutex> lk(mu_);

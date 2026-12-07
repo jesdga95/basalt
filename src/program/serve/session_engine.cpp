@@ -353,9 +353,17 @@ public:
         // whole by the seam above.  Admitted while that fits the free space above the streamed floor.
         const uint64_t slot = basalt::core::conversation_block_payload_bytes(rates, image.kv, session().disk_row_cells());
         const uint64_t footprint = image.bytes() + slot + whole_bytes;
-        bytes_out = image.bytes();
+        // What the write puts in the folder: every block file (the cells up to the tail, every layer) plus the
+        // conversation file's own parts.  The RAM gate above is charged the windowed figure; this is the disk figure,
+        // and the counter the report and the log line carry - a streamed park holds one slot in RAM while it writes
+        // the whole K/V, so the two are not the same number.
+        const int64_t block_cells =
+            positions / basalt::core::kConversationBlockCells * basalt::core::kConversationBlockCells;
+        const uint64_t write_bytes =
+            image.bytes() + basalt::core::conversation_kv_range_bytes(rates, session().disk_row_cells(), block_cells);
+        bytes_out = write_bytes;
         if (!admit_parking(footprint, stream_floor, "stream park", (size_t) positions, footprint)) return StreamPark::refused;
-        if (!disk.put_streaming(std::move(image), std::move(rates), std::move(blocks), disk_queue_cap())) {
+        if (!disk.put_streaming(std::move(image), std::move(rates), std::move(blocks), disk_queue_cap(), write_bytes)) {
             basalt::log::warn("basalt serve", "%s's idle conversation was not streamed to disk: the disk queue is over "
                               "its cap", who.c_str());
             return StreamPark::refused;
