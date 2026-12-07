@@ -341,6 +341,106 @@ __global__ void ssd_ack_kernel(KvSsdRing* ring) {
     __threadfence_system();
 }
 
+// Process-wide shared RAM L2 pool across all QSA layers (MFlashKV §6.1-6.2):
+// retrieval-heavy layers naturally claim more RAM L2 slots while local/sliding-window layers use fewer.
+class KvSsdSharedRamPool {
+public:
+    static KvSsdSharedRamPool& get() {
+        static KvSsdSharedRamPool p;
+        return p;
+    }
+
+    bool acquire(int64_t total_slots, uint8_t*& h_out, uint8_t*& d_out, int64_t& actual_slots) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ref_count_ == 0) {
+            const int64_t want = std::max<int64_t>(1024, total_slots);
+            if (!alloc_mapped_4k<uint8_t>((size_t) want * kKvSsdCodeBytes, h_codes_, d_codes_)) {
+                return false;
+            }
+            n_slots_ = want;
+            slot_owner_.assign((size_t) want, nullptr);
+            slot_block_.assign((size_t) want, -1);
+            slot_ref_.assign((size_t) want, 0);
+            hand_ = 0;
+        }
+        ++ref_count_;
+        h_out = h_codes_;
+        d_out = d_codes_;
+        actual_slots = n_slots_;
+        return true;
+    }
+
+    void release_owner(KvSsdTier* owner) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int64_t i = 0; i < n_slots_; ++i) {
+            if (slot_owner_[(size_t) i] == owner) {
+                slot_owner_[(size_t) i] = nullptr;
+                slot_block_[(size_t) i] = -1;
+                slot_ref_[(size_t) i] = 0;
+            }
+        }
+        if (ref_count_ > 0 && --ref_count_ == 0) {
+            free_mapped_4k(h_codes_, d_codes_);
+            n_slots_ = 0;
+            slot_owner_.clear();
+            slot_block_.clear();
+            slot_ref_.clear();
+            hand_ = 0;
+        }
+    }
+
+    void clear_owner(KvSsdTier* owner) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int64_t i = 0; i < n_slots_; ++i) {
+            if (slot_owner_[(size_t) i] == owner) {
+                slot_owner_[(size_t) i] = nullptr;
+                slot_block_[(size_t) i] = -1;
+                slot_ref_[(size_t) i] = 0;
+            }
+        }
+    }
+
+    int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int64_t n = n_slots_;
+        for (;;) {
+            const int64_t idx = hand_;
+            hand_ = (hand_ + 1) % n;
+            if (slot_owner_[(size_t) idx] == nullptr || slot_block_[(size_t) idx] < 0) {
+                slot_owner_[(size_t) idx] = owner;
+                slot_block_[(size_t) idx] = new_block;
+                slot_ref_[(size_t) idx] = 1;
+                return (int32_t) idx;
+            }
+            if (slot_ref_[(size_t) idx] == 0) {
+                KvSsdTier* prev = slot_owner_[(size_t) idx];
+                const int32_t old = slot_block_[(size_t) idx];
+                if (prev != nullptr && old >= 0) prev->on_shared_evict(old);
+                slot_owner_[(size_t) idx] = owner;
+                slot_block_[(size_t) idx] = new_block;
+                slot_ref_[(size_t) idx] = 1;
+                return (int32_t) idx;
+            }
+            slot_ref_[(size_t) idx] = 0;
+        }
+    }
+
+    ~KvSsdSharedRamPool() {
+        free_mapped_4k(h_codes_, d_codes_);
+    }
+
+private:
+    std::mutex mu_;
+    int ref_count_ = 0;
+    int64_t n_slots_ = 0;
+    uint8_t* h_codes_ = nullptr;
+    uint8_t* d_codes_ = nullptr;
+    std::vector<KvSsdTier*> slot_owner_;
+    std::vector<int32_t> slot_block_;
+    std::vector<uint8_t> slot_ref_;
+    int64_t hand_ = 0;
+};
+
 // Single shared CPU I/O worker thread for all active KvSsdTier instances (QSA layers run sequentially,
 // so 1 thread services all layers without stealing CPU cores from the expert pool).
 class KvSsdSharedWorker {
@@ -421,7 +521,7 @@ KvSsdTier::~KvSsdTier() {
 }
 
 bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram_slots, int64_t max_miss,
-                     std::string* err) {
+                     std::string* err, bool use_shared_ram, int64_t shared_total_slots) {
     shutdown();
     if (n_blocks <= 0 || n_ram_slots <= 0 || max_miss <= 0) {
         if (err) *err = "kv_ssd_tier: invalid dimensions";
@@ -432,10 +532,18 @@ bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram
         return false;
     }
 
+    use_shared_ram_ = use_shared_ram;
+    int64_t effective_ram_slots = n_ram_slots;
     bool ok = true;
     ok = ok && alloc_mapped_4k<KvSsdRing>(1, h_ring_, dev_.ring);
     ok = ok && alloc_mapped_4k<int32_t>((size_t) n_blocks, h_ram_table_, dev_.ram_table);
-    ok = ok && alloc_mapped_4k<uint8_t>((size_t) n_ram_slots * kKvSsdCodeBytes, h_ram_codes_, dev_.ram_codes);
+    if (use_shared_ram_) {
+        ok = ok && KvSsdSharedRamPool::get().acquire(
+            shared_total_slots > 0 ? shared_total_slots : n_ram_slots,
+            h_ram_codes_, dev_.ram_codes, effective_ram_slots);
+    } else {
+        ok = ok && alloc_mapped_4k<uint8_t>((size_t) n_ram_slots * kKvSsdCodeBytes, h_ram_codes_, dev_.ram_codes);
+    }
     ok = ok && alloc_mapped_4k<uint16_t>((size_t) n_blocks * 32, h_ram_k_scale_, dev_.ram_k_scale);
     ok = ok && alloc_mapped_4k<uint16_t>((size_t) n_blocks * 32, h_ram_v_scale_, dev_.ram_v_scale);
     ok = ok && alloc_mapped_4k<uint8_t>((size_t) max_miss * kKvSsdCodeBytes, h_staging_codes_, dev_.staging_codes);
@@ -456,13 +564,15 @@ bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram
     dev_.ram_hit_rslots = d_scratch_ + max_miss;
     dev_.ram_hit_vslots = d_scratch_ + 2 * max_miss;
     dev_.n_blocks = n_blocks;
-    dev_.n_ram_slots = n_ram_slots;
+    dev_.n_ram_slots = effective_ram_slots;
     dev_.max_miss = max_miss;
 
     std::fill_n(h_ram_table_, (size_t) n_blocks, -1);
-    ram_slot_block_.assign((size_t) n_ram_slots, -1);
-    ram_slot_ref_.assign((size_t) n_ram_slots, 0);
-    ram_clock_hand_ = 0;
+    if (!use_shared_ram_) {
+        ram_slot_block_.assign((size_t) n_ram_slots, -1);
+        ram_slot_ref_.assign((size_t) n_ram_slots, 0);
+        ram_clock_hand_ = 0;
+    }
 
     h_write_scratch_ = static_cast<uint8_t*>(alloc_aligned_4k(kKvSsdCodeBytes));
     if (!h_write_scratch_) {
@@ -497,7 +607,16 @@ void KvSsdTier::shutdown() {
     free_mapped_4k(h_staging_codes_, dev_.staging_codes);
     free_mapped_4k(h_ram_v_scale_, dev_.ram_v_scale);
     free_mapped_4k(h_ram_k_scale_, dev_.ram_k_scale);
-    free_mapped_4k(h_ram_codes_, dev_.ram_codes);
+    if (use_shared_ram_) {
+        if (h_ram_codes_) {
+            KvSsdSharedRamPool::get().release_owner(this);
+            h_ram_codes_ = nullptr;
+            dev_.ram_codes = nullptr;
+        }
+        use_shared_ram_ = false;
+    } else {
+        free_mapped_4k(h_ram_codes_, dev_.ram_codes);
+    }
     free_mapped_4k(h_ram_table_, dev_.ram_table);
     free_mapped_4k(h_ring_, dev_.ring);
     dev_ = KvSsdTierDev{};
@@ -507,7 +626,16 @@ void KvSsdTier::shutdown() {
     ready_ = false;
 }
 
+void KvSsdTier::on_shared_evict(int32_t old_block) {
+    if (h_ram_table_ && old_block >= 0 && old_block < dev_.n_blocks) {
+        h_ram_table_[old_block] = -1;
+    }
+}
+
 int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block) {
+    if (use_shared_ram_) {
+        return KvSsdSharedRamPool::get().alloc_slot_and_evict(this, new_block);
+    }
     const int64_t n = dev_.n_ram_slots;
     for (;;) {
         const int64_t idx = ram_clock_hand_;
@@ -568,9 +696,45 @@ bool KvSsdTier::put_blocks_bulk_host(int64_t first_block, int64_t n, const uint8
 void KvSsdTier::clear_ram_cache() {
     if (!ready_) return;
     std::fill_n(h_ram_table_, (size_t) dev_.n_blocks, -1);
-    std::fill(ram_slot_block_.begin(), ram_slot_block_.end(), -1);
-    std::fill(ram_slot_ref_.begin(), ram_slot_ref_.end(), (uint8_t) 0);
-    ram_clock_hand_ = 0;
+    if (use_shared_ram_) {
+        KvSsdSharedRamPool::get().clear_owner(this);
+    } else {
+        std::fill(ram_slot_block_.begin(), ram_slot_block_.end(), -1);
+        std::fill(ram_slot_ref_.begin(), ram_slot_ref_.end(), (uint8_t) 0);
+        ram_clock_hand_ = 0;
+    }
+}
+
+bool KvSsdTier::warm_blocks_host(const int32_t* block_ids, size_t count) {
+    if (!ready_ || count == 0 || !block_ids) return true;
+    const int64_t committed = (int64_t) h_ring_->committed_blocks;
+    std::vector<int32_t> to_load;
+    to_load.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const int32_t b = block_ids[i];
+        if (b < 0 || b >= committed) continue;
+        if (h_ram_table_[b] >= 0) continue;
+        to_load.push_back(b);
+    }
+    if (to_load.empty()) return true;
+
+    std::vector<basalt::platform::KvSsdStore::ReadReq> reqs;
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    reqs.reserve(to_load.size());
+    pairs.reserve(to_load.size());
+    for (int32_t b : to_load) {
+        if (h_ram_table_[b] >= 0) continue;
+        const int32_t rsl = alloc_ram_slot_and_evict(b);
+        reqs.push_back({(uint64_t) b, h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes, 1});
+        pairs.push_back({b, rsl});
+    }
+    if (reqs.empty()) return true;
+    if (!store_.read_blocks_batch(reqs.data(), reqs.size())) return false;
+    std::atomic_thread_fence(std::memory_order_release);
+    for (const auto& [b, rsl] : pairs) {
+        h_ram_table_[b] = rsl;
+    }
+    return true;
 }
 
 void KvSsdTier::reset() {
@@ -798,6 +962,106 @@ void kv_ssd_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvSsd
     ssd_ack_kernel<<<1, 1, 0, cs>>>(tier.ring);
     check_cuda("ssd_ack");
 }
+
+// Process-wide shared RAM L2 pool across all QSA layers (MFlashKV §6.1-6.2):
+// retrieval-heavy layers naturally claim more RAM L2 slots while local/sliding-window layers use fewer.
+class KvSsdSharedRamPool {
+public:
+    static KvSsdSharedRamPool& get() {
+        static KvSsdSharedRamPool p;
+        return p;
+    }
+
+    bool acquire(int64_t total_slots, uint8_t*& h_out, uint8_t*& d_out, int64_t& actual_slots) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ref_count_ == 0) {
+            const int64_t want = std::max<int64_t>(1024, total_slots);
+            if (!alloc_mapped_4k<uint8_t>((size_t) want * kKvSsdCodeBytes, h_codes_, d_codes_)) {
+                return false;
+            }
+            n_slots_ = want;
+            slot_owner_.assign((size_t) want, nullptr);
+            slot_block_.assign((size_t) want, -1);
+            slot_ref_.assign((size_t) want, 0);
+            hand_ = 0;
+        }
+        ++ref_count_;
+        h_out = h_codes_;
+        d_out = d_codes_;
+        actual_slots = n_slots_;
+        return true;
+    }
+
+    void release_owner(KvSsdTier* owner) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int64_t i = 0; i < n_slots_; ++i) {
+            if (slot_owner_[(size_t) i] == owner) {
+                slot_owner_[(size_t) i] = nullptr;
+                slot_block_[(size_t) i] = -1;
+                slot_ref_[(size_t) i] = 0;
+            }
+        }
+        if (ref_count_ > 0 && --ref_count_ == 0) {
+            free_mapped_4k(h_codes_, d_codes_);
+            n_slots_ = 0;
+            slot_owner_.clear();
+            slot_block_.clear();
+            slot_ref_.clear();
+            hand_ = 0;
+        }
+    }
+
+    void clear_owner(KvSsdTier* owner) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int64_t i = 0; i < n_slots_; ++i) {
+            if (slot_owner_[(size_t) i] == owner) {
+                slot_owner_[(size_t) i] = nullptr;
+                slot_block_[(size_t) i] = -1;
+                slot_ref_[(size_t) i] = 0;
+            }
+        }
+    }
+
+    int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int64_t n = n_slots_;
+        for (;;) {
+            const int64_t idx = hand_;
+            hand_ = (hand_ + 1) % n;
+            if (slot_owner_[(size_t) idx] == nullptr || slot_block_[(size_t) idx] < 0) {
+                slot_owner_[(size_t) idx] = owner;
+                slot_block_[(size_t) idx] = new_block;
+                slot_ref_[(size_t) idx] = 1;
+                return (int32_t) idx;
+            }
+            if (slot_ref_[(size_t) idx] == 0) {
+                KvSsdTier* prev = slot_owner_[(size_t) idx];
+                const int32_t old = slot_block_[(size_t) idx];
+                if (prev != nullptr && old >= 0) prev->on_shared_evict(old);
+                slot_owner_[(size_t) idx] = owner;
+                slot_block_[(size_t) idx] = new_block;
+                slot_ref_[(size_t) idx] = 1;
+                return (int32_t) idx;
+            }
+            slot_ref_[(size_t) idx] = 0;
+        }
+    }
+
+    ~KvSsdSharedRamPool() {
+        free_mapped_4k(h_codes_, d_codes_);
+    }
+
+private:
+    std::mutex mu_;
+    int ref_count_ = 0;
+    int64_t n_slots_ = 0;
+    uint8_t* h_codes_ = nullptr;
+    uint8_t* d_codes_ = nullptr;
+    std::vector<KvSsdTier*> slot_owner_;
+    std::vector<int32_t> slot_block_;
+    std::vector<uint8_t> slot_ref_;
+    int64_t hand_ = 0;
+};
 
 // Single shared CPU I/O worker thread for all active KvSsdTier instances (QSA layers run sequentially,
 // so 1 thread services all layers without stealing CPU cores from the expert pool).

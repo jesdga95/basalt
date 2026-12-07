@@ -86,9 +86,10 @@ public:
     KvSsdTier(const KvSsdTier&) = delete;
     KvSsdTier& operator=(const KvSsdTier&) = delete;
 
-    /// Initialize for `n_blocks` total blocks, `n_ram_slots` L2 RAM cache slots, and `max_miss` max VRAM slots.
+    /// Initialize for `n_blocks` total blocks, `n_ram_slots` L2 RAM cache slots (or shared pool if `use_shared_ram`),
+    /// and `max_miss` max VRAM slots.
     bool init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram_slots, int64_t max_miss,
-              std::string* err = nullptr);
+              std::string* err = nullptr, bool use_shared_ram = false, int64_t shared_total_slots = 0);
     void shutdown();
 
     bool is_ready() const { return ready_; }
@@ -127,8 +128,15 @@ public:
     /// Read cumulative counters.
     KvSsdCounters counters() const;
 
+    /// Warm RAM L2 with a list of block IDs (MFlashKV §6.3 prefill warmup: blocks selected by the last ~512 prompt
+    /// tokens are loaded from SSD into RAM L2 in one IoRing batch before decode starts).
+    bool warm_blocks_host(const int32_t* block_ids, size_t count);
+
     /// Called by the shared I/O worker thread to service one pending SSD fetch batch (returns true if work was done).
     bool poll_once();
+
+    /// Called by the shared RAM L2 pool when evicting a block owned by this tier.
+    void on_shared_evict(int32_t old_block);
 
 private:
     int32_t alloc_ram_slot_and_evict(int32_t new_block);
@@ -150,7 +158,8 @@ private:
     // Device-only scratch
     int32_t* d_scratch_ = nullptr;
 
-    // CPU-side RAM L2 CLOCK eviction state (owned exclusively by worker thread when running)
+    // CPU-side RAM L2 CLOCK eviction state (used when !use_shared_ram_)
+    bool use_shared_ram_ = false;
     std::vector<int32_t> ram_slot_block_;
     std::vector<uint8_t> ram_slot_ref_;
     int64_t ram_clock_hand_ = 0;

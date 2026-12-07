@@ -849,11 +849,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint16_t* hvs = hh.take<uint16_t>(rrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
 
         const int64_t n_qsa = std::max<int64_t>(1, g.n_layers - g.n_gdn_layers());
-        const int64_t ram_slots = std::min<int64_t>(
-            pages, std::max<int64_t>(1024, (int64_t) ((uint64_t) g_kv_ram_mib * 1024ULL * 1024ULL / ((uint64_t) n_qsa * basalt::kernels::kKvSsdCodeBytes))));
+        const int64_t shared_total_slots = std::max<int64_t>(
+            1024, (int64_t) ((uint64_t) g_kv_ram_mib * 1024ULL * 1024ULL / basalt::kernels::kKvSsdCodeBytes));
+        const int64_t ram_slots = std::min<int64_t>(pages, std::max<int64_t>(1024, shared_total_slots / n_qsa));
         auto* tier = new basalt::kernels::KvSsdTier();
         std::string ssd_err;
-        if (!tier->init(g_kv_ssd_dir, pages, ram_slots, p.slots, &ssd_err)) {
+        if (!tier->init(g_kv_ssd_dir, pages, ram_slots, p.slots, &ssd_err, /*use_shared_ram=*/true, shared_total_slots)) {
             basalt::log::error("basalt", "KV SSD tier init failed: %s", ssd_err.c_str());
             delete tier;
             qsa_state_release(st);
@@ -864,10 +865,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         static bool g_logged_ssd = false;
         if (!g_logged_ssd) {
             g_logged_ssd = true;
-            basalt::log::info("basalt", "KV SSD tier enabled (IoRing=%s, dir=%s, RAM_L2=%lld slots/layer [~%lld MiB total], write_ring=%lld blocks/layer)",
+            basalt::log::info("basalt", "KV SSD tier enabled (IoRing=%s, dir=%s, shared_RAM_L2=%lld slots [~%lld MiB across %lld QSA layers], write_ring=%lld blocks/layer)",
                               tier->counters().using_ioring ? "yes" : "no/iocp",
                               g_kv_ssd_dir.empty() ? "<temp>" : g_kv_ssd_dir.c_str(),
-                              (long long) ram_slots, (long long) ((ram_slots * n_qsa * 4096LL) >> 20), (long long) ring_blocks);
+                              (long long) shared_total_slots, (long long) ((shared_total_slots * 4096LL) >> 20),
+                              (long long) n_qsa, (long long) ring_blocks);
         }
     } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;

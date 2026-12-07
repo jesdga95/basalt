@@ -292,13 +292,37 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
-    // Flush completed blocks from the pinned write-ring to NVMe SSD before the next chunk can wrap it
-    // (also warm RAM L2 with the flushed blocks so the first decode steps hit RAM instead of cold SSD).
+    // Flush completed blocks from the pinned write-ring to NVMe SSD before the next chunk can wrap it,
+    // then warm the shared RAM L2 pool with the exact blocks selected by the last ~512 prompt tokens (MFlashKV §6.3).
     if (st.ssd_tier != nullptr) {
         if (cudaStreamSynchronize(m.cs) != cudaSuccess ||
-            !core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/true)) {
+            !core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/false)) {
             err = "prefill: KV SSD tier flush failed";
             return false;
+        }
+        const int64_t tail_q = std::min<int64_t>(T, 512);
+        const int64_t q0 = T - tail_q;
+        std::vector<int32_t> h_ids((size_t) (tail_q * m.cap));
+        std::vector<int32_t> h_steps((size_t) (tail_q * basalt::kernels::kStepCount));
+        if (cudaMemcpy(h_ids.data(), m.sel_ids + q0 * m.cap, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+            cudaMemcpy(h_steps.data(), m.steps_dev + q0 * basalt::kernels::kStepCount, h_steps.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::vector<int32_t> warm_blocks;
+            warm_blocks.reserve(4096);
+            for (int64_t q = 0; q < tail_q; ++q) {
+                const int32_t w = h_steps[(size_t) (q * basalt::kernels::kStepCount + basalt::kernels::kStepWidth)];
+                const int32_t* qi = h_ids.data() + (size_t) (q * m.cap);
+                int32_t prev_b = -1;
+                for (int32_t i = 0; i < w; ++i) {
+                    const int32_t b = qi[i] / (int32_t) s.page_size;
+                    if (b != prev_b) {
+                        warm_blocks.push_back(b);
+                        prev_b = b;
+                    }
+                }
+            }
+            std::sort(warm_blocks.begin(), warm_blocks.end());
+            warm_blocks.erase(std::unique(warm_blocks.begin(), warm_blocks.end()), warm_blocks.end());
+            st.ssd_tier->warm_blocks_host(warm_blocks.data(), warm_blocks.size());
         }
     }
     ++qsa_index;
