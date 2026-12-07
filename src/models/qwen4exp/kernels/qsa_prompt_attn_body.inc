@@ -1424,11 +1424,12 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     cudaStream_t st = (cudaStream_t) stream;
     if (pools.k_q80) return false;   // K8V5: no gated kernel for it
     if (pools.k_q4) {   // Q4_0: the caller rotates q and un-rotates the output, so the gate stays outside; NVFP4
-                        // takes the gated kernel, which rotates q in its prologue and the output in its epilogue
-                        // (an unrotated `nvfp4-direct` pool takes prompt_attn_kernel<5, true> once the pools carry
-                        // the rotation domain)
+                        // takes a gated kernel: a rotated pool the warp kernel (it rotates q in its prologue and
+                        // the output in its epilogue), an unrotated `nvfp4-direct` pool prompt_attn_kernel<5, true>
+                        // - the gate applies to the output as it is, so the pool's domain must route
         if (pools.v_q4 == nullptr || !pools.kv_fp4) return false;
-        return launch_warp<KV3_NVFP4, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
+        if (pools.kv_rot) return launch_warp<KV3_NVFP4, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
+        return launch<5, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
     }
     if (pools.v_q4) return false;   // hybrid K8V4: no gated kernel for it
     if (pools.k_q != nullptr) {
