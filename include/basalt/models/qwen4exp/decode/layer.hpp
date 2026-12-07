@@ -360,7 +360,8 @@ bool qsa_kv_int8();
 void qsa_set_kv_fp4(bool enabled);
 bool qsa_kv_fp4();
 /// Keep the NVFP4 codes unrotated (`--kv nvfp4-direct`, with qsa_set_kv_fp4): the post-RoPE values quantized as
-/// they are - the QAT-native layout (vLLM's `--kv-cache-dtype nvfp4`, SGLang's `fp4_e4m3_block16`). Same 576 B
+/// they are - the domain the official engines' nvfp4 KV runs this model in (vLLM's `--kv-cache-dtype nvfp4`,
+/// SGLang's `fp4_e4m3_block16`). Same 576 B
 /// per cell; the queries and the attention output stay unrotated, so the gated merge applies again.
 void qsa_set_kv_fp4_rot(bool enabled);
 bool qsa_kv_fp4_rot();
