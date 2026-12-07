@@ -4,6 +4,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
+#include <thread>
+
 namespace basalt::models::qwen4exp::serve {
 
 int64_t QfnEngine::tracked_kv_vram() const {
@@ -170,7 +172,13 @@ bool QfnEngine::kv_drain(std::string& e) {
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnEngine::cache_regrow(std::string& e) {
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
-    const int64_t room = read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
+    // Wait briefly if session_kv_map just ran on a paged driver so free-VRAM telemetry includes those new KV mappings.
+    if (basalt::platform::gpu_memory_pages() && kv_mapped_at != decltype(kv_mapped_at){} &&
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - kv_mapped_at).count() < 15.0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
+    const int64_t room = read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
     if (room <= 0) return true;
     std::string gerr;
     if (!xcache.grow(xcache.mapped_bytes() + room, gerr) && repro_kv_budget_) {
