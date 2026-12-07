@@ -10,7 +10,6 @@
 #include "basalt/platform/system.hpp"
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -521,12 +520,11 @@ void elastic_backing() {
 // A tenant of a session group's shared range under --indexer-fp8 (and the FP32 control). The group interleaves
 // `layers` states' pooled rows one state's row apart, so this state's rows sit `idx_dim * layers` bytes (fp8)
 // or floats (fp32) from their neighbours inside one range, and its KV pages sit `page_mul` pages apart the
-// same way. The grouped-stride bugs the fp8 review fixed - the snapshot span's unconditional sizeof(float)
-// pitch, and qsa_state_zero's flat fp8 memset - hid in the first fixture's fp32-sized alias, where
-// conversation_kv_verify could not see them: it walks both sides through the same span. Here the three
-// neighbours are salt canaries, every row and page of the state is compared to its expected bytes, and the
-// pooled range keeps the old fixture's slack, so a reintroduced pitch bug moves the save's reads, the
-// restore's or copy's writes or the zero's clears onto the salt and fails explicitly.
+// same way. The neighbours are the discriminator: conversation_kv_verify walks both sides through the same
+// span, so a span or clear that ignores the fp8 pitch is invisible there, while here it lands on a
+// neighbour's bytes - the three neighbours are salt canaries, every row and page of the state is compared to
+// its expected bytes, and the pooled range keeps slack past the compared rows, so a wrong pitch moves the
+// save's reads, the restore's or copy's writes or the zero's clears onto the salt and fails explicitly.
 void grouped_indexer_state(bool fp8) {
     const ModelGeometry g;
     const QsaShapes s = qsa_real_shapes();
@@ -538,8 +536,8 @@ void grouped_indexer_state(bool fp8) {
     const size_t pitch = row * (size_t) layers;   // one state's row pitch in the shared pooled range
     const size_t kv_pitch = page_kv * (size_t) layers;
     const size_t state_rows = (size_t) pages + 2; // the pages' rows plus the two spares
-    const size_t range_bytes = 4 * pitch * state_rows;   // 4x the real reservation: the slack the first
-                                                          // fixture's fp32-sized buffer gave the bug
+    const size_t range_bytes = 4 * pitch * state_rows;   // slack past the four tenants' rows: a write off
+                                                          // one tenant's pitch still lands in checked salt
     const size_t kv_range_bytes = kv_pitch * (size_t) pages + page_kv;
     const int64_t upto = 17;   // mid-page and mid-block: five KV pages, five pooled rows including the spare
     const int64_t image_rows = upto / s.idx_block + 1, image_pages = (upto + s.page_size - 1) / s.page_size;
@@ -639,8 +637,8 @@ void grouped_indexer_state(bool fp8) {
             }
         }
     };
-    // every byte outside the skipped tenants' own rows and pages is still salt: the neighbour is the
-    // discriminator the old fixture's aliasing lost
+    // every byte outside the skipped tenants' own rows and pages must still be salt: a stray write outside
+    // the compared spans has nowhere to land but on a neighbour the check reads
     auto check_salts = [&](const char* what, std::vector<int64_t> ts) {
         auto salted = [&](const char* array, uint8_t* dev, size_t bytes, uint8_t salt, size_t t_stride, size_t span,
                           size_t row_pitch, int64_t rows) {
