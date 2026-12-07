@@ -145,10 +145,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // The prompt and image buffers first, so the free memory the tier reads already lacks them. The ring of file reads
     // comes only when experts may stay in the file.
     platform::HostMemory hm;
-    auto available = [&] {
-        const uint64_t a = platform::host_available_memory(hm) ? hm.pinnable : 0;
-        return a > s_.host_cache_keep ? a - s_.host_cache_keep : 0;
-    };
+    auto available = [&] { return platform::host_available_memory(hm) ? hm.pinnable : 0; };
     const uint64_t ram_reserve = platform::ram_reserve();
     uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
@@ -203,8 +200,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
-    const uint64_t model_host = std::max(host_bytes_, s_.host_cache_keep);
-    const uint64_t whole_room = core::ram_tier_room(total > model_host ? total - model_host : 0, tier_reserve, true);
+    const uint64_t whole_room = core::ram_tier_room(total > host_bytes_ ? total - host_bytes_ : 0, tier_reserve, true);
     const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
     const uint64_t cap_places =
         (any_per_expert && slice_room >= compact_ram_total)

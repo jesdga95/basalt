@@ -104,7 +104,7 @@ class RamShort(ValueError):
 
 class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
-    load_kind = "weights"                               # what the running load is: "weights" (a start) or "wake"
+    load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
     external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
@@ -438,8 +438,7 @@ class Service:
         self.stopping.set()
 
     def load_progress(self) -> dict | None:
-        """The running load, else None: {"kind": "weights" | "ngram" | "wake"}, and for a start, from the engine's log,
-        "percent" and "gib" of what it loads now: the weights, or the n-gram table it locks in RAM (`ngram`)."""
+        """The running load: {"kind": "weights" | "wake", and for weights "percent", "gib"} from the engine's log, else None."""
         if not self.loading:
             return None
         return {"kind": self.load_kind, **((getattr(self.engine, "load_status", None) or {}) if self.load_kind == "weights" else {})}

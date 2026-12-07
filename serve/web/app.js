@@ -815,8 +815,7 @@ function draw() {
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
   const total = (live.slots || {}).total || 1, slots = M.slots || [];
   const name = (live.state || "idle")[0].toUpperCase() + (live.state || "idle").slice(1);
-  // a start's load is counted and has the bar: the weights, or the n-gram table going into RAM, each over its own bytes
-  const ld = live.state === "loading" ? live.load || {} : null, counted = ld && ld.kind !== "wake";
+  const ld = live.state === "loading" ? live.load || {} : null, weights = ld && ld.kind !== "wake";
   const models = M.models || [];
   // the start-up checks run while the page is up: how far they are, and the models they refused
   const up = M.startup && M.startup.state === "starting" ? M.startup : null, refused = (M.startup && M.startup.failed) || [];
@@ -827,13 +826,10 @@ function draw() {
   if (failed) { setState("error", failed.text); $("#state").title = failed.text; }
   else if (pending && pending.path === "v1/load") setState("loading", ACT["v1/load"][0]);
   else if (up) setState("loading", `Checking models · ${up.checked} of ${up.total}`);
-  else setState(live.state || "idle", counted ? ld.kind === "ngram" ? "Loading n-gram table" : "Loading" : ld ? "Waking up" : live.queued > 0 ? `${name} · ${live.queued} queued` : none ? models.some(m => m.status.value === "failed") ? "Load failed" : "No model" : sw);
-  const pct = counted && num(ld.percent) ? ld.percent : null;
+  else setState(live.state || "idle", weights ? "Loading" : ld ? "Waking up" : live.queued > 0 ? `${name} · ${live.queued} queued` : none ? models.some(m => m.status.value === "failed") ? "Load failed" : "No model" : sw);
+  const pct = weights && num(ld.percent) ? ld.percent : null;
   text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;
-  // the fill slides forward only: a bar that starts over (the weights after the table, the next load) is set at once
-  const fill = $("#pbar").firstElementChild;
-  fill.style.transition = (pct || 0) < parseFloat(fill.style.width) ? "none" : "";
-  $("#pbar").hidden = !counted; fill.style.width = `${pct || 0}%`;
+  $("#pbar").hidden = !weights; $("#pbar").firstElementChild.style.width = `${pct || 0}%`;
   text($("#model"), eng.model || "");
   drawModels(models, eng.model);
   drawUnload(models, live);
