@@ -492,6 +492,7 @@ void Verifier::set_plan_slot() {
     sink_.ptr = (unsigned long long*) (base + ptr_off);
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
+    sink_.ext_kind = nullptr;   // the host-planned sink carries no device kind table
     sink_.staging_cap = kStagingHost;
 }
 
