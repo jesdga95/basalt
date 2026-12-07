@@ -307,6 +307,7 @@ private:
     int xq_stage{};
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
+    std::atomic<uint64_t> adapt_in_bytes{}, adapt_out_bytes{}, adapt_worker_ns{};
     int64_t xq_swapped{};
     int64_t xq_noplace{};
     // The landed words (Verifier::landed_words): a round's incoming copies are queued in layer order, each layer's
@@ -581,6 +582,7 @@ private:
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     std::set<int> reading_{};          ///< the slots whose prompt read is open
+    std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};

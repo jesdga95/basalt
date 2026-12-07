@@ -6,6 +6,7 @@
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -85,11 +86,13 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
     size_t ws_p = 0, ws_t = 0;
     mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
     // batch windows of the sessions' rows (window_rows: up to kBatchRows, a pack with experts without the KV pool kRows),
-    // and with the KV pool a decode window's rows for a short prompt piece read beside them (no head)
+    // and with the KV pool a decode window's rows for a short prompt piece read beside them (no head); one session runs
+    // no batch window: neither their logits nor the scratch beside them
     const bool wide = pooled || !g.moe();
     const uint64_t R = (uint64_t) window_rows(sessions, wide);
-    const uint64_t side = wide ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
-    return rowbuf(R) + experts(R) + attn + side + (ws_p + ws_t) * 4 + R * (uint64_t) g.n_vocab * 4 + 256 * kMiB +
+    const bool windows = sessions > 1;
+    const uint64_t side = wide && windows ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
+    return rowbuf(R) + experts(R) + attn + side + (ws_p + ws_t) * 4 + (windows ? R * (uint64_t) g.n_vocab * 4 : 0) + 256 * kMiB +
            PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
 }
 
@@ -416,7 +419,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t asked = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
+    const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, (int) (kCardSpare / kMiB), 0);
+    program::log_vram_reserve("basalt gemma4", reserve);
+    const uint64_t asked = (uint64_t) reserve.mib * kMiB;
     card_spare_ = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t spare = card_spare_ + vision_room;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);

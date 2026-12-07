@@ -100,6 +100,38 @@ class Parsing(unittest.TestCase):
         with self.assertRaises(ResponsesError):
             input_messages({})
 
+    def test_replayed_additional_tools_items_are_skipped(self):
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "q"},
+            {"type": "additional_tools", "id": "at_1", "role": "developer",
+             "tools": [{"type": "namespace", "name": "functions", "description": "",
+                        "tools": [{"type": "custom", "name": "exec", "description": "Run JavaScript."}]}]},
+            {"type": "message", "role": "assistant", "content": "a"}]})
+        self.assertEqual(msgs, [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
+
+    def test_foreign_compaction_preserves_surrounding_messages(self):
+        for kind in ("compaction", "context_compaction"):
+            with self.subTest(kind=kind):
+                msgs = input_messages({"input": [
+                    {"type": "message", "role": "user", "content": "retained request"},
+                    {"type": kind, "id": "cmp_old", "encrypted_content": "opaque-provider-history"},
+                    {"type": "message", "role": "user", "content": "continue"},
+                ]})
+                self.assertEqual(msgs, [{"role": "user", "content": "retained request"},
+                                        {"role": "user", "content": "continue"}])
+
+    def test_foreign_compaction_separates_tool_call_turns(self):
+        msgs = input_messages({"input": [
+            {"type": "message", "role": "user", "content": "Check the release"},
+            {"type": "message", "role": "assistant", "content": "I checked the changelog."},
+            {"type": "compaction", "encrypted_content": "opaque-provider-history"},
+            {"type": "function_call", "name": "read_note", "call_id": "note", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "note", "output": "release note"},
+        ]})
+        self.assertEqual(msgs[1], {"role": "assistant", "content": "I checked the changelog."})
+        self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "read_note")
+        self.assertEqual(msgs[3], {"role": "tool", "content": "release note"})
+
     def test_tools_namespaces_custom_and_hosted(self):
         tools, names, skipped = request_tools({"tools": [
             *TOOLS, {"type": "namespace", "name": "mcp_fs", "description": "Files.",
@@ -217,6 +249,23 @@ class Server(unittest.TestCase):
 
 
 class OverHttp(Server):
+    def test_foreign_compaction_requires_readable_conversation(self):
+        for kind in ("compaction", "context_compaction"):
+            item = {"type": kind, "encrypted_content": "opaque-provider-history"}
+            for instructions in ("", "Continue the previous task."):
+                with self.subTest(kind=kind, instructions=instructions):
+                    code, r = self.post({"model": "basalt", "instructions": instructions, "input": [item]})
+                    self.assertEqual(code, 400)
+                    self.assertEqual(r["error"]["param"], "input")
+                    self.assertIn("resend readable history or send a new message", r["error"]["message"])
+
+    def test_foreign_compaction_accepts_a_new_user_message(self):
+        code, r = self.post({"model": "basalt", "input": [
+            {"type": "compaction", "encrypted_content": "opaque-provider-history"},
+            {"type": "message", "role": "user", "content": "Read this release note"},
+        ]})
+        self.assertEqual((code, r["status"]), (200, "completed"))
+
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "basalt", "input": "hi", "store": False})
         self.assertEqual(code, 200)
@@ -233,6 +282,39 @@ class OverHttp(Server):
         self.assertEqual(u["output_tokens_details"]["reasoning_tokens"], len("Read it.\n</think>"))
         self.assertEqual(u["total_tokens"], u["input_tokens"] + u["output_tokens"])
         self.assertEqual(r["store"], False)
+
+    def test_chat_completions_usage_counts_reasoning_tokens(self):
+        # #1620: the same count /v1/responses reports as output_tokens_details.reasoning_tokens
+        code, r = self.post({"model": "basalt", "messages": [{"role": "user", "content": "hi"}]},
+                            path="/v1/chat/completions")
+        self.assertEqual(code, 200)
+        u = r["usage"]
+        self.assertEqual(u["completion_tokens_details"]["reasoning_tokens"], len("Read it.\n</think>"))
+        self.assertEqual(u["total_tokens"], u["prompt_tokens"] + u["completion_tokens"])
+
+    def test_streamed_chat_completions_usage_counts_reasoning_tokens(self):
+        # the finish chunk's usage, and OpenAI's usage-only chunk under stream_options.include_usage
+        for options in (None, {"include_usage": True}):
+            with self.subTest(stream_options=options):
+                body = {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+                if options:
+                    body["stream_options"] = options
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
+                                  headers={"Content-Type": "application/json"})
+                        r = c.getresponse()
+                        raw = r.read().decode()
+                finally:
+                    c.close()
+                self.assertEqual(r.status, 200)
+                chunks = [json.loads(line[len("data: "):]) for line in raw.splitlines()
+                          if line.startswith("data: ") and line != "data: [DONE]"]
+                u = chunks[-1]["usage"]
+                if options:
+                    self.assertEqual(chunks[-1]["choices"], [])          # the usage-only chunk
+                self.assertEqual(u["completion_tokens_details"]["reasoning_tokens"], len("Read it.\n</think>"))
 
     def test_stream_event_order(self):
         code, events = self.post({"model": "basalt", "input": "hi", "stream": True,

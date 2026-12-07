@@ -1031,7 +1031,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
         raise ValueError(f"tool_choice: the request has no tool named {name!r}")
     if opening is not None:
         return tools, opening(name)
-    return tools, CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
+    return tools, CALL_START + (f"\n<function={name}>\n" if name else "\n")
 
 
 def _text_kinds(schema) -> tuple[bool, bool]:
