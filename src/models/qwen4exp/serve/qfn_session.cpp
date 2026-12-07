@@ -3,12 +3,24 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "qfn_read.hpp"
 #include "qfn_session.hpp"
+
+#include <limits>
 
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
 using basalt::model::Status;
+
+int QfnSession::between_rows() {
+    static const int rows = [] {
+        const double v = basalt::core::exp_flag("between_read", 0.0);
+        if (v <= 0) return 0;
+        return std::max(256, (int) v / 256 * 256);   // on the prompt path's 256-token grid
+    }();
+    return rows;
+}
 
 namespace {
 // stable insertion sort for the few slots a window holds
@@ -393,7 +405,15 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
-    if (stopped == 0) return {};
+    if (stopped == 0) {
+        // between_read: the other slots' windows run before the next chunk, and they read with the whole expert cache
+        // (as read_window's): the loan goes back now, the next chunk lends again
+        if (r.between && r.more) {
+            QfnRead back(e_, nullptr, nullptr, 0);
+            if (!back.finish(err)) return {Status::Error, "between_read: giving the loan back: " + err};
+        }
+        return {};
+    }
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
     return {Status::Error, err};
 }
