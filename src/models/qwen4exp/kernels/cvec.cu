@@ -46,18 +46,22 @@ bool upload_here(std::string& err) {
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-// one block per (stream, token): the pending write, then h . v over the stream, then the update
+// one block per (stream, token): the pending write, then h . v over the stream, then the update (and optional fused add)
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
-                            int64_t inj_ld, int write) {
+                            int64_t inj_ld, int write, const float* __restrict__ add_dir,
+                            const float* __restrict__ add_s_l) {
     const int c = blockIdx.x;
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
+    const bool enabled = *on != 0;
     const float s = s_l[layer];
-    const bool steer = *on != 0 && s != 0.0f;   // uniform over the block
-    if (!steer && !write) return;
+    const bool steer = enabled && s != 0.0f;   // uniform over the block
+    const bool steer_add = enabled && add_dir != nullptr && add_s_l != nullptr && add_s_l[layer] != 0.0f;
+    if (!steer && !steer_add && !write) return;
     const float* v = dir + layer * n;
+    const float* va = steer_add ? add_dir + layer * n : nullptr;
     const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
     const float* b = write ? bo + t * bo_ld : nullptr;
     float x[MAXK];
@@ -93,6 +97,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
         if (d < n) {
             float xv = x[k];
             if (steer) xv = mode == 0 ? fmaf(-dot, v[d], xv) : xv + v[d];
+            if (steer_add) xv += va[d];
             r[d] = xv;
         }
     }
@@ -137,8 +142,11 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_cvec.last = last;
     g_cvec.n_embd = n_embd;
     g_cvec.hc = hc;
-    g_cvec.steered.assign(s.size(), false);
-    for (size_t l = 0; l < s.size(); ++l) g_cvec.steered[l] = s[l] != 0.0f;
+    // Mixed mode appends a second layer table, for additions after the projection.
+    const size_t layers = mode == 2 ? s.size() / 2 : s.size();
+    g_cvec.steered.assign(layers, false);
+    for (size_t l = 0; l < layers; ++l)
+        g_cvec.steered[l] = s[l] != 0.0f || (mode == 2 && s[layers + l] != 0.0f);
     return true;
 }
 
@@ -167,9 +175,15 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
     const dim3 grid((unsigned) g_cvec.hc, (unsigned) T);
-    cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
-                                                            (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                            inj, inj_ld, write ? 1 : 0);
+    const bool mixed = g_cvec.mode == 2;
+    const size_t layers = g_cvec.steered.size();
+    const bool has_add = mixed && g_s_host[layers + layer] != 0.0f;
+    cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(
+        R, t.dir, t.s, t.on, mixed ? 0 : g_cvec.mode, layer,
+        (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
+        inj, inj_ld, write ? 1 : 0,
+        has_add ? t.dir + layers * g_cvec.n_embd : nullptr,
+        has_add ? t.s + layers : nullptr);
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
 }
 
