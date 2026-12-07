@@ -21,6 +21,7 @@ ANSWER = HEADER + TEXT + "A newspaper." + END
 class Encoder:
     """The engine's encoder as the service sees it: each picture's rows, in the order it was given them."""
     in_engine = True
+    mode = "dynamic"
 
     def __init__(self, d: Path, rows: list[int]):
         self.dir, self.rows, self.seen = d, rows, []

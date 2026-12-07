@@ -281,6 +281,10 @@ public:
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
+    // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
+    int64_t disk_min_floor() const {
+        return o.conversation_cache_disk_min_tokens >= 0 ? o.conversation_cache_disk_min_tokens : disk_min_tokens();
+    }
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
     uint64_t disk_floor{};
@@ -353,6 +357,12 @@ public:
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
+        struct DecodeTiming {
+            basalt::core::DecodeHostTiming::AdaptStats adapt0;
+            int64_t rows{}, first_tokens{};
+            double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+        };
+        std::optional<DecodeTiming> decode_timing;
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
@@ -417,7 +427,8 @@ public:
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
-    /// the slot keeps it and its shortest one, as an admission leaves it (select_slot_checkpoints).
+    /// the slot keeps it, its shortest one and its turn end before it, as an admission leaves them
+    /// (select_slot_checkpoints).
     bool slot_turn_checkpoint(int b);
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }
@@ -452,6 +463,13 @@ public:
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);
+    /// Idle slot `b` keeps no conversation: its bookkeeping goes and its cells go back to the KV pool.
+    void drop_slot(int b);
+    /// At a request's end (no request works in a slot): an idle slot that keeps no conversation backs no KV. Every slot that
+    /// is not running, not cached and (slot 0, the solo session) holds neither a live conversation nor checkpoints is
+    /// dropped. Only conversations leave VRAM when the pool is short (pool_back), so cells that nothing keeps would hold
+    /// the pool for good, whichever way the request ended (finished, cancelled, refused, its restore failed).
+    void release_unheld_slots();
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while

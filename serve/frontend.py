@@ -1031,7 +1031,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
         raise ValueError(f"tool_choice: the request has no tool named {name!r}")
     if opening is not None:
         return tools, opening(name)
-    return tools, CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
+    return tools, CALL_START + (f"\n<function={name}>\n" if name else "\n")
 
 
 def _text_kinds(schema) -> tuple[bool, bool]:
@@ -1470,6 +1470,10 @@ class OutputParser(CodeTracker):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
+        # A call written inside the thinking ends it (Qwen's own parsers take one). Text the model goes on to write
+        # before its `</think>` is still its thinking, and that tag is not the answer's; the reply is past the thinking
+        # all the same (the state is "content"), so a turn that ends on its call is not closed and written again.
+        self.think_open = False      # a call ended the thinking before its `</think>`
         self.rtail = ""              # the last reasoning characters sent (the mention check's context)
         self.schemas = {t.get("name"): t for t in tools or []}
         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
@@ -1478,7 +1482,6 @@ class OutputParser(CodeTracker):
         self._reset_scan()
 
     trim_newlines = True        # newlines after </think> and before a call are not the answer's text (those after a call never are)
-    call_in_reasoning = True    # a call written inside the thinking ends it (Qwen's own parsers take one)
     think_close, call_open, call_close = THINK_END, CALL_START, CALL_END   # the tags as the fed text spells them
     # by_id: the tags are the Detokenizer's marks of control tokens, so each one is the model's token and text that
     # spells a tag is text: no tag is a mention (quoted or in code), a call opens on its tag and ends on the next close
@@ -1770,6 +1773,16 @@ class OutputParser(CodeTracker):
             return self.buf.find(self.call_close)
         return call_end(self.buf, final=final)
 
+    def _open_call(self, i: int) -> None:
+        """Enter the call whose opening tag is at self.buf[i]."""
+        self.buf = self.buf[i + len(self.call_open):]
+        self.state = "call"
+        self._call_has_end = self.call_close in self._buf
+        self._call_check = self._call_has_end
+        self._call_tail = _tail(self._buf, self.call_close)
+        self._call_open_tail = _tail(self._buf, self.call_open)
+        self._scan_tail = self._buf
+
     def feed(self, delta: str, *, final: bool = False) -> list[Event]:
         if self.state == "call":
             if delta:
@@ -1811,9 +1824,15 @@ class OutputParser(CodeTracker):
             self._buf += delta
         out: list[Event] = []
         while True:
-            if self.state == "reasoning":
+            if self.state == "reasoning" or (self.state == "content" and self.think_open):
+                if self.lead:                                   # newlines after the call
+                    stripped = self.buf.lstrip("\n")
+                    if not stripped:
+                        self.buf = ""
+                        return out
+                    self.buf, self.lead = stripped, False
                 i = self.buf.find(self.think_close)
-                c = self.buf.find(self.call_open) if self.call_in_reasoning else -1
+                c = self.buf.find(self.call_open)
                 if 0 <= c and (i < 0 or c < i):
                     # A call the model wrote inside its thinking ends the thinking, as Qwen's own parsers take one:
                     # at the start of a line, outside code, with the `\n<function=` behind it. A tag the thinking
@@ -1831,13 +1850,12 @@ class OutputParser(CodeTracker):
                         continue
                     if c:
                         out.append(self._reasoning(self.buf[:c]))
-                    self.buf = self.buf[c:]
-                    self.state, self.lead = "content", False     # the call is the answer's own text from here
+                    self.state, self.lead, self.think_open = "content", False, True
                     self._reset_track()
+                    self._open_call(c)
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (self.think_close, self.call_open) if self.call_in_reasoning
-                                      else (self.think_close,))
+                    keep = self._hold(self.buf, (self.think_close, self.call_open))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1855,7 +1873,7 @@ class OutputParser(CodeTracker):
                 if i:
                     out.append(self._reasoning(self.buf[:i]))
                 self.buf = self.buf[i + len(self.think_close):]
-                self.state, self.lead = "content", self.trim_newlines
+                self.state, self.lead, self.think_open = "content", self.trim_newlines, False
                 # The answer's own text starts here; a fence the thinking ended inside still holds it, so the
                 # answer's fence lines pair up as the model wrote them. `</think>` ends the thinking's last line: a
                 # closing fence written right before it ("```</think>") closes.
@@ -1902,13 +1920,7 @@ class OutputParser(CodeTracker):
                         continue
                 if i and (self.buf[:i].strip() or not self.trim_newlines):
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n") if self.trim_newlines else self.buf[:i])))
-                self.buf = self.buf[i + len(self.call_open):]
-                self.state = "call"
-                self._call_has_end = self.call_close in self._buf
-                self._call_check = self._call_has_end
-                self._call_tail = _tail(self._buf, self.call_close)
-                self._call_open_tail = _tail(self._buf, self.call_open)
-                self._scan_tail = self._buf
+                self._open_call(i)
             else:
                 i = self._call_end(final) if self._call_has_end and (final or self._call_check) else -1
                 if i < 0 and not final:
@@ -1934,7 +1946,7 @@ class OutputParser(CodeTracker):
                 try:
                     call = parse_tool_call(body, self.schemas.get(name))
                 except ValueError:
-                    out.append(Event("content", self.call_open + body + self.call_close))
+                    out.append(Event("reasoning" if self.think_open else "content", self.call_open + body + self.call_close))
                     self._reset_scan()
                     self.state, self.lead = "content", True
                     continue
@@ -1959,10 +1971,11 @@ class OutputParser(CodeTracker):
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == self.think_close:     # the output ends on a held tag: the thinking's end
-            self.buf, self.state = "", "content"
+        thinks = self.state == "reasoning" or (self.state == "content" and self.think_open)
+        if thinks and self.buf == self.think_close:     # the output ends on a held tag: the thinking's end
+            self.buf, self.state, self.think_open = "", "content", False
         if self.buf:
-            kind = {"reasoning": "reasoning", "content": "content"}.get(self.state, "content")
+            kind = "reasoning" if thinks else "content"
             text = self.buf if self.state != "call" else self.call_open + self.buf
             out.append(Event(kind, text))
             self.buf = ""

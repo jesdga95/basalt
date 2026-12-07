@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include <utility>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -24,7 +25,7 @@ void sort_small(int* v, int n, Less less) {
 }  // namespace
 
 void QfnSession::reset() {
-    cum_ = basalt::core::DraftCumAdapt{};
+    cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
@@ -290,7 +291,8 @@ int QfnSession::own_window(const float* chance, int n) const {
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
-    while (T < cap && T - 1 < n && basalt::core::draft_keep(chance, T - 1, solo_now() ? e_.solo_cum_.th() : cum_.th())) ++T;
+    const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
+    while (T < cap && T - 1 < n && cum.keep(chance, T - 1)) ++T;
     return T;
 }
 
@@ -348,6 +350,7 @@ uint64_t QfnSession::prompt_room_wanted(int64_t tokens) { return e_.read_room_wa
 void QfnSession::kv_room_take() { e_.room_take(); }
 
 int64_t QfnSession::kv_ceiling() { return e_.kv_ceiling(); }
+std::string QfnSession::take_vram_line() { return std::exchange(e_.vram_line_, std::string()); }
 
 size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 
@@ -418,6 +421,11 @@ Result QfnSession::round_begin(int running) {
     std::string err;
     if (!e_.round_begin(running, err)) return {Status::Error, err};
     return {};
+}
+
+basalt::core::DecodeHostTiming::AdaptStats QfnSession::decode_adapt_stats() const {
+    return {e_.adapt_in_bytes.load(std::memory_order_relaxed), e_.adapt_out_bytes.load(std::memory_order_relaxed),
+            e_.adapt_worker_ns.load(std::memory_order_relaxed)};
 }
 
 // ---- the engine's facts

@@ -31,21 +31,8 @@ int main() {
     }
     check(!plan_context(512, 1 << 20, 40 * gib, 12).error.empty(), "below the least refused");
     check(!plan_context(2 << 20, 1 << 20, 40 * gib, 12).error.empty(), "past the native maximum refused");
-    // VRAM reserve policy (#1165 follow-up): honour explicit --vram-reserve-mib; keep 1536 MiB single-card default
-    // and 512 MiB/card split default when the flag is omitted.
-    check(tier_vram_reserve_mib(0, false, 1) == kDefaultSingleCardReserveMib,
-          "reserve omitted, single card: 1536 MiB default");
-    check(tier_vram_reserve_mib(0, false, 2) == kDefaultSplitCardReserveMib,
-          "reserve omitted, split: 512 MiB/card default");
-    check(tier_vram_reserve_mib(256, true, 1) == 256 && tier_vram_reserve_mib(256, true, 2) == 256,
-          "reserve explicit 256 MiB: honoured on single and split");
-    check(tier_vram_reserve_mib(0, true, 1) == 0 && tier_vram_reserve_mib(0, true, 2) == 0,
-          "reserve explicit 0 MiB: honoured on single and split");
-    check(tier_vram_reserve_mib(2048, true, 1) == 2048 && tier_vram_reserve_mib(2048, true, 2) == 2048,
-          "reserve explicit > default: honoured");
-    check(tier_vram_reserve_mib(-64, true, 1) == 0 && tier_vram_reserve_mib(-64, true, 2) == 0,
-          "reserve explicit negative: clamped to 0");
-    check(tier_vram_reserve_mib(2048, false, 1) == 2048 && tier_vram_reserve_mib(2048, false, 2) == 2048,
-          "reserve omitted with higher caller floor: kept");
+    // the default spare by card count (an explicit --vram-reserve-mib is flag_rules_test's)
+    check(default_vram_reserve_mib(1) == kDefaultSingleCardReserveMib, "reserve omitted, single card: 1536 MiB default");
+    check(default_vram_reserve_mib(2) == kDefaultSplitCardReserveMib, "reserve omitted, split: 512 MiB/card default");
     return failures ? 1 : 0;
 }

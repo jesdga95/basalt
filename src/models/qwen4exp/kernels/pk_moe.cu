@@ -1,5 +1,6 @@
-// src/models/qwen4exp/kernels/pk_moe.cuh - see include/basalt/models/qwen4exp/kernels/pk_moe.hpp.  Included at the end of iq_kernels.cu, after
-// dec_moe.cuh: it runs that file's gate/up items (gu2::pair), SwiGLU (dm_swiglu_q8) and down items (dm_down_item).
+// src/models/qwen4exp/kernels/pk_moe.cu - see include/basalt/models/qwen4exp/kernels/pk_moe.hpp.  On dec_moe.cuh's device code: it runs that
+// file's gate/up items (gu2::pair), SwiGLU (dm_swiglu_q8) and down items (dm_down_item).
+#include "dec_moe_prelude.cuh"
 #include "basalt/models/qwen4exp/kernels/pk_moe.hpp"
 #include "basalt/log.hpp"
 

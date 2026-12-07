@@ -241,7 +241,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         for (size_t j = 0; j < owned_qsa(ss); ++j) {
             const auto& st = owned(ss, j);
             if (!z.dead) continue;
-            if (const auto status = cudaMemcpyAsync(st.idx_pooled + row * g.idx_key_dim, st.idx_dead, z.dead,
+            if (const auto status = cudaMemcpyAsync(st.idx_pooled + row * st.idx_pooled_stride, st.idx_dead, z.dead,
                                                     cudaMemcpyDeviceToDevice, nullptr); status != cudaSuccess) {
                 error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
                 return false;

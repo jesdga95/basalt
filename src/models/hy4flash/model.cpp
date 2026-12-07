@@ -1,5 +1,6 @@
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
 // the routed experts to RAM.
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
 
@@ -153,10 +154,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.diag_tier_frozen = flags_.diag_tier_frozen;
     s.route_tail_skip = flags_.route.tail_skip;
     s.route_prior = flags_.route.prior;
-    // When --vram-reserve-mib is omitted, adapter.cpp passes 0 (not the 700 MiB global option default), leaving only
-    // kModuleRoom (512 MiB) free — too tight on a single card for 41-layer graph capture + mmq scratch (#1165).
-    // Honour explicit --vram-reserve-mib as requested, and avoid stacking 1536 MiB on every card of a layer split.
-    s.vram_reserve_mib = ctxp::tier_vram_reserve_mib(flags_.vram_reserve_mib, flags_.vram_reserve_given, cards());
+    s.vram_reserve_mib = vram_reserve().mib;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
@@ -190,7 +188,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
     s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
-    s.host_cache_keep = engram_ ? engram_->ram_bytes() : 0;
+    s.host_cache_keep = engram_ ? core::held_ram_bytes(engram_->ram_bytes()) : 0;
     return s;
 }
 
@@ -373,6 +371,10 @@ std::string Hy4Model::gpu_report(int card) const {
     return p ? p->peer_report((size_t) card) : std::string();
 }
 
+program::VramReserve Hy4Model::vram_reserve() const {
+    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, ctxp::default_vram_reserve_mib(cards()), 0);
+}
+
 model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                              std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "hy4flash: no model path"};
@@ -533,10 +535,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
-        // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
-        // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
+        // Opened now so tier_spec() reserves its RAM; staged and held in attach(), once the expert tier's reads are in.
         if (req.ple_io == "ram") {
-            if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false))
+            if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false,
+                                   {core::hold_ram, core::release_ram}))
                 return {model::Status::Error, "hy4flash: " + err};
         } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
             return {model::Status::Error, "hy4flash: " + err};
@@ -567,10 +569,11 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         free_b = f;
         return true;
     };
+    if (r.ok()) program::log_vram_reserve("basalt hy4flash", vram_reserve());
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) ctxp::tier_vram_reserve_mib(req.vram_reserve_mib, req.vram_reserve_given, cards()) << 20) +
+        const uint64_t keep = ((uint64_t) vram_reserve().mib << 20) +
                               kPoolModuleRoom + kPoolPromptRoom;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
@@ -591,6 +594,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
+    batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;
 }
@@ -598,6 +602,15 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
 model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const core::OnDevice on(device_);
     std::string err;
+    // the table first: holding it takes memory on every card, which a tier's attach then reads as taken
+    if (engram_ && engram_->ram_bytes() > 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        engram_->lock_ram();
+        basalt::log::info("basalt hy4flash", "Engram table %.2f GiB %s (--ple-io ram) in %.1f s",
+                          (double) engram_->ram_bytes() / (double) kGiB,
+                          engram_->locked() ? "locked in RAM" : "loaded (not locked)",
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         OnDevice here(card_device((int) c));
@@ -606,14 +619,6 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
     if (dfly_) {   // the drafts' head screen, made from the head the reads placed
         OnDevice here(card_device(head_card()));
         if (!dfly_->pack_screen(nullptr, err)) return {model::Status::Error, "hy4flash: " + err};
-    }
-    if (engram_ && engram_->ram_bytes() > 0) {
-        const auto t0 = std::chrono::steady_clock::now();
-        engram_->lock_ram();
-        basalt::log::info("basalt hy4flash", "Engram table %.2f GiB %s (--ple-io ram) in %.1f s",
-                          (double) engram_->ram_bytes() / (double) kGiB,
-                          engram_->locked() ? "locked in RAM" : "loaded (not locked)",
-                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     return {};
 }

@@ -82,10 +82,10 @@ struct CommonOptions {
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
-    /// The model makes its slots from its KV pool (ModelAdapter::pool_slots): --max-running caps them.
+    /// A served start runs --max-running slots, 1 when unset (ModelAdapter::pooled_slots).
     int batch = 0;
-    /// --max-running N: the most requests a model whose slots come from its KV pool runs at once (vLLM's max_num_seqs;
-    /// 0: the model's own most, ModelAdapter::pool_slots)
+    /// --max-running N: the most requests a model that batches runs at once (vLLM's max_num_seqs; 0: unset, one). The
+    /// model sizes its batch windows and slot buffers from it (model::batch_window_rows).
     int max_running = 0;
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
     bool pool_affinity_given = false;    // --pool-affinity on the command line
@@ -160,11 +160,18 @@ struct CommonOptions {
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)
+    /// --serve: the disk tier stores only conversations of at least N tokens (-1 = the model's own floor)
+    int conversation_cache_disk_min_tokens = -1;
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation
     /// that leaves the session or the RAM cache, and every one the process holds when it ends, is written there and
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
     std::string conversation_cache_dir;
     int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
+    /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
+    /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
+    /// often it was reused and how long it has sat idle since)
+    enum class ConversationEviction { Lru, Value };
+    ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;

@@ -141,6 +141,7 @@ Every mode writes a version 2 file; its `hc8` section is computed from the file'
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -324,6 +325,12 @@ def splice_dense_i8(a) -> None:
 
 
 def splice_head_i8(a) -> None:
+    """See _splice_head_i8; the drafter's staged section file is removed however it ends."""
+    with contextlib.ExitStack() as stack:
+        _splice_head_i8(a, stack)
+
+
+def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
     """--splice BASE --out PACK with any of --head-i8 --checkpoint DIR, --hc-fp8 --checkpoint DIR and
     --drafter DIR: BASE (a qwen4exp pack, built from DIR) with the head_i8 section added (the output head as int8 rows
     rounded once from DIR's BF16 lm_head), the hc_fp8 section added (checkpoint.HcFp8) and the dflash2 section in place of BASE's (dflash2_attach.py's rounding of the
@@ -365,10 +372,10 @@ def splice_head_i8(a) -> None:
             else int(kv.get("qwen4exp.vocab_size", 0))
         drafter = DF.dflash2_record(dsrc, json.loads(dcfg.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
                                     int(kv["qwen4exp.block_count"]))
-        dtmp = tempfile.NamedTemporaryFile(dir=out.parent, prefix=".dflash2-", suffix=".bin")
+        dtmp = stack.enter_context(DF.staged_file(out.parent, ".dflash2-"))
         DF.write_section(dsrc, drafter["tensors"], dtmp)
-        dtmp.flush()
         drafter["bytes"] = dtmp.tell()
+        dtmp.close()   # the job reads it by name
         meta["dflash2"] = drafter
     partial, w = S.stage_pack(out)
     job = Job(w)
@@ -393,6 +400,80 @@ def splice_head_i8(a) -> None:
             meta["head_i8"] = hd.record()
         if hc is not None:
             meta["hc_fp8"] = hc.record()
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
+def splice_ple(a) -> None:
+    """--splice BASE --ple-q Q --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with its n-gram table
+    rounded again from DIR's stored values as Q rows. The other tensors of gguf keep their bytes (and, when the table keeps
+    its size, their offsets); meta.tensors and the conversion record follow the new table; every other section is copied
+    byte for byte."""
+    import multiprocessing
+    import checkpoint as C
+    src, out = Path(a.splice), Path(a.out)
+    if not src.is_file():
+        die(f"missing input: {src}")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    base = ModelFile(str(src))
+    meta = json.loads(base.read("meta"))
+    if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
+        die(f"{src} is no qwen4exp pack")
+    name = "per_layer_token_embd.weight"
+    tens = meta["tensors"]
+    t = tens.get(name)
+    if t is None:
+        die(f"{src} has no n-gram table")
+    try:
+        ck = C.Checkpoint(a.checkpoint)
+        ple = C.ple_table(ck, Q4.Spec.from_text_config(ck.text).ple_head_dim, quant=a.ple_q)
+    except (S.ConvertError, Q4.SpecError) as e:
+        die(str(e))
+    rec = [c for c in (meta.get("conversions") or {}).get("tensors") or [] if c.get("name") == name]
+    if len(rec) != 1:
+        die(f"{src}: meta.conversions has {len(rec)} records of {name}")
+    g_off, g_size = base.section("gguf")
+    order = sorted(tens, key=lambda n: tens[n]["offset"])
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with multiprocessing.Pool(a.workers) as pool:
+            print("writing sections:", flush=True)
+            for sec in base.names():
+                if sec == "meta":
+                    continue
+                off, size = base.section(sec)
+                if sec != "gguf":
+                    job.file(sec, src, off, size)
+                    if w.entries[-1][3] != base.sections[sec][2]:
+                        die(f"section {sec}: the copy's SHA-256 differs from {src}'s")
+                    continue
+                t0 = time.time()
+                parts = [Stream(ple.nbytes, ple.chunks(pool)) if n == name
+                         else (str(src), g_off + tens[n]["offset"], tens[n]["bytes"]) for n in order]
+                offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
+                if ple.nbytes == t["bytes"] and (w.entries[-1][2] != g_size
+                                                 or any(o != tens[n]["offset"] for n, o in zip(order, offs))):
+                    die("the new gguf section does not keep every tensor's offset and the section's size")
+                job._report("gguf", w.entries[-1][2], time.time() - t0)
+        for n, o in zip(order, offs):
+            tens[n]["offset"] = o
+        t.update(type=ple.type_name, type_id=ple.type_id, bytes=ple.nbytes)
+        rec[0].update(ple.conversion)
         job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -1068,7 +1149,7 @@ def from_checkpoint(a) -> None:
         # a Qwen4-MoE config may have no per-layer embeddings, or several layers with one n-gram table each
         ple_layers = sorted({int(m.group(1)) for k in ck.t for m in [re.match(r"model\.language_model\.layers\.(\d+)\.ple\.key_proj\.weight$", k)] if m})
         ple_dim = S.PLE_DIM if base is not None else Q4.Spec.from_text_config(ck.text).ple_head_dim
-        ples = [C.ple_table(ck, ple_dim, quant=a.ple_q, layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
+        ples = [C.ple_table(ck, ple_dim, quant=a.ple_q or "q8_0", layer=l if len(ple_layers) > 1 else None) for l in ple_layers]
         if len(ples) > 1 and base is not None:
             die("a BASE has one n-gram table")
         kv = C.model_kv(ck, 18 if q6k else 7, a.name)
@@ -1573,9 +1654,10 @@ def main():
                          "tensors' bytes and every other section is copied byte for byte")
     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
-    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
+    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"),
                     help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
-                         "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way)")
+                         "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way); "
+                         "with --splice PACK, --checkpoint DIR and --out: PACK with its table rounded again from DIR")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
     ap.add_argument("--checkpoint", metavar="DIR",
@@ -1630,6 +1712,12 @@ def main():
                 or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
             ap.error("--one-copy takes --splice and --out")
         splice_one_copy(a)
+        return
+    if a.splice and a.ple_q:
+        if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.one_copy or not a.checkpoint or not a.out or a.into \
+                or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
+            ap.error("--splice with --ple-q takes --checkpoint and --out")
+        splice_ple(a)
         return
     if a.splice and (a.head_i8 or a.drafter or a.hc_fp8):
         if a.dense_i8 or ((a.head_i8 or a.hc_fp8) and not a.checkpoint) or not a.out or a.into or a.undo_dir or a.roll_back \

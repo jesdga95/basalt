@@ -134,6 +134,18 @@ class Loading(unittest.TestCase):
         self.finish(t, out)
         self.assertTrue(ready.wait(5))
 
+    def test_a_start_reads_as_the_ngram_table_while_it_goes_into_ram(self):
+        """The engine's load status names what it loads now: the page, /v1/status and /health carry the table's figures."""
+        self.engine.load_status = {"kind": "ngram", "percent": 37, "gib": 7.5}
+        self.svc.start_load()
+        self.assertTrue(self.engine.entered.wait(5))
+        self.assertEqual(self.get("/metrics")["live"]["load"], {"kind": "ngram", "percent": 37, "gib": 7.5})
+        self.assertEqual(self.get("/v1/status")["load"], {"kind": "ngram", "percent": 37, "gib": 7.5})
+        self.assertEqual(self.get("/health")["percent"], 37)
+        self.engine.load_status = {"kind": "weights", "percent": 4, "gib": 0.9}      # the table is in: the weights' turn
+        self.assertEqual(self.get("/metrics")["live"]["load"], {"kind": "weights", "percent": 4, "gib": 0.9})
+        self.engine.go.set()
+
     def test_open_waits_for_the_load_and_fires_once(self):
         opened, ready = [], threading.Event()
         self.svc.on_loaded = ready.set
