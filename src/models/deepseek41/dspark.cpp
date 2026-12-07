@@ -14,6 +14,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
@@ -117,7 +118,8 @@ struct DsparkDrafter::Impl {
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *w1p = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *am_ws = nullptr,
-         *sample_ws = nullptr;
+         *sample_ws = nullptr, *vhead_scratch = nullptr, *own_vproxy = nullptr;
+    bool own_vproxy_packed = false;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     float *d_q_p = nullptr;
@@ -390,6 +392,13 @@ struct DsparkDrafter::Impl {
 
         // scratch
         const size_t V = (size_t) main.geo().n_vocab;
+        if (device != head_dev && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
+            const size_t pb = kernels::q6k_vproxy_bytes(kN, (int64_t) V);
+            if (pb > 0 && !alloc(&own_vproxy, pb)) {
+                own_vproxy = nullptr;
+                cudaGetLastError();
+            }
+        }
         float tab[kRopePairs];
         rope_freq_table(RopeParams{}, tab);
         if (!upload(tab, sizeof(tab), (void**) &freq)) return false;
@@ -419,6 +428,7 @@ struct DsparkDrafter::Impl {
              alloc(&sh_q1, kernels::native_q8_1_bytes(kN, kT)) && alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, kT)) &&
              alloc(&moe_hq, kernels::native_q8_1_bytes(kT * kUsed * kFF, 1)) &&
              alloc(&am_ws, argmax_workspace_bytes()) && alloc(&sample_ws, dspark_sample_workspace_bytes()) &&
+             alloc(&vhead_scratch, kernels::q6k_vhead_scratch_bytes()) &&
              buf(d_draw_meta, 1) && buf(d_q_ids, (size_t) kT * kDsparkQMax) && buf(d_q_p, (size_t) kT * kDsparkQMax) &&
              buf(ids, kT * kUsed) && buf(dmeta, kMetaInts) &&
              buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
@@ -580,7 +590,12 @@ struct DsparkDrafter::Impl {
     void run_head(int n, bool draw_stochastic) {
         const size_t V = (size_t) main.geo().n_vocab;
         kernels::native_quantize_q8_1(normed, xq, kN, n, st);
-        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+        const void* vp = own_vproxy ? own_vproxy : main.head_vproxy();
+        if (vp && vhead_scratch && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n)) {
+            kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_scratch, st);
+        } else {
+            kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+        }
         const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
         for (int i = 0; i < n; ++i) {
             dspark_markov_gather(w1, tok0 + i, w1p, st);
@@ -811,6 +826,10 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
                 err = "dspark draft: cannot upload draw meta";
                 return false;
             }
+        }
+        if (d.own_vproxy && !d.own_vproxy_packed) {
+            kernels::q6k_vproxy_pack(d.head.p, kN, (int64_t) d.main.geo().n_vocab, d.own_vproxy, d.st);
+            d.own_vproxy_packed = true;
         }
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
