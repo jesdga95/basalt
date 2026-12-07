@@ -1,0 +1,35 @@
+{
+  "submitter": "peterw",
+  "date": "2026-11-28",
+  "commit": "a391a3d7a1",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.7
+    }
+  ],
+  "ram_gib": 252,
+  "cpu": "AMD Ryzen Threadripper 3970X, 32 cores",
+  "ram_gbps": 73.4,
+  "os": "Linux",
+  "quant": "IQ2_XXS",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 1889.5,
+  "prefill_64k_tps": 2877.7,
+  "decode_tps": 158.7,
+  "decode_conv_tps": 97.0,
+  "decode_struct_tps": 190.8,
+  "decode_prose_tps": 96.0,
+  "accept_conv_pct": 73.3,
+  "accept_struct_pct": 99.9,
+  "accept_prose_pct": 59.8,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 4.9,
+  "draft_len_prose": 1.0,
+  "engine_args": "--gpu 0 --max-context 61709 --kv fp8"
+}

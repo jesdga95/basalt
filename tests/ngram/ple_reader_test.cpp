@@ -8,7 +8,7 @@
 // dedup slot mixed up shows as a mismatch rather than as plausible data.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/model_file.hpp"
-#include "basalt/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/direct_file.hpp"
 
@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -79,9 +80,9 @@ bool check_rows(ng::PleReader& rd, const std::vector<uint32_t>& rows, uint32_t n
     return true;
 }
 
-// row_bytes: ng::ROW_BYTES (90, IQ4_NL) is the production default; 110 (Q5_0) and 170 (Q8_0) are
-// run too, through the exact same generic row_bytes path -- nothing here is IQ4_NL-specific, so a second row
-// size is the correctness evidence for the generic path.
+// row_bytes: ng::ROW_BYTES (90, IQ4_NL) is the production default; 110 (Q5_0), 120 (Q5_1), 170 (Q8_0), 320 (BF16)
+// and 176 (a Q5_K deepseek41 Engram row) are run too, through the exact same generic row_bytes path -- nothing here
+// is IQ4_NL-specific, so a second row size is the correctness evidence for the generic path.
 int selftest(const std::string& dir, uint32_t rb) {
     const uint32_t N = 500000;                          // 45 MB: large enough for thousands of distinct pages
     const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
@@ -130,11 +131,40 @@ int selftest(const std::string& dir, uint32_t rb) {
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
     }
+    // uint64 wraparound bounds checks in open() and straddle-tail page deduplication
+    {
+        ng::PleReader rd;
+        std::string err;
+        const uint64_t wrap_rows = (~0ull / (uint64_t) rb) + 2;
+        CHECK(!rd.open(path, HEADER, wrap_rows, 8, 0, err, rb), "open() must reject n_rows * row_bytes uint64 wrap");
+        CHECK(!rd.open(path, ~0ull - 16, 1, 8, 0, err, rb), "open() must reject table_offset + bytes uint64 wrap");
+        CHECK(rd.open(path, HEADER, N, 8, 0, err, rb), "open for straddle dedup: %s", err.c_str());
+        uint32_t strad_r = 0;
+        for (uint32_t r = 0; r + 1 < N; ++r) {
+            const uint64_t a = HEADER + (uint64_t) r * rb;
+            if (a / 4096 != (a + rb - 1) / 4096) { strad_r = r; break; }
+        }
+        // strad_r straddles pages P and P+1; strad_r+1 starts on page P+1 -> only 2 unique pages must be read, not 3.
+        rd.reset_stats();
+        check_rows(rd, {strad_r, strad_r + 1}, N, rb, "straddle+next dedup");
+        CHECK(rd.stats().reads == 2, "straddling row + next-page row issued %llu reads (expected 2)",
+              (unsigned long long) rd.stats().reads);
+    }
     // fault injection: a 3 ms delay must be observed, and must not change the bytes
     {
         ng::PleReader rd;
         std::string err;
         CHECK(rd.open(path, HEADER, N, 16, 0, err, rb), "open: %s", err.c_str());
+        // ready(): false while a ticket's reads are held back, true once they are collected
+        rd.set_injected_delay_us(50000);
+        {
+            std::vector<uint32_t> held = {0, 1, 2, 3};
+            std::vector<uint8_t> out(held.size() * rb);
+            const auto th = rd.issue(held.data(), held.size(), out.data());
+            CHECK(!rd.ready(th), "a ticket with reads in flight reports ready");
+            CHECK(rd.collect(th, err), "held ticket: %s", err.c_str());
+            CHECK(rd.ready(th), "a collected ticket does not report ready");
+        }
         rd.set_injected_delay_us(3000);
         std::vector<uint32_t> rows(16);
         for (auto& r : rows) r = rng() % N;
@@ -347,10 +377,106 @@ int q8_decode_check() {
     return bad ? 1 : 0;
 }
 
+// A Q5_1 PLE row (5 blocks of {fp16 d, fp16 m, 4-byte qh, 16-byte qs}) decoded by the shared dequantizer against
+// a plain reference that assembles each code and the min term by hand, on random rows with finite d and m.
+// The code is 0..31 (no -16 offset) and the value is d * code + m; qh[j]'s bits are the high bits of element j and
+// element j+16, the split-half nibble layout.
+int q5_1_decode_check() {
+    std::mt19937 rng(13);
+    int bad = 0;
+    for (int t = 0; t < 2000; ++t) {
+        uint8_t row[k::PLE_ROW_BYTES_Q5_1];
+        for (auto& b : row) b = (uint8_t) rng();
+        for (int b = 0; b < k::PLE_HEAD_DIM / 32; ++b) {   // finite scales and mins only
+            const uint16_t d = (uint16_t) (0x2400 + (rng() % 0x1800));
+            const uint16_t m = (uint16_t) (0x2400 + (rng() % 0x1800));
+            std::memcpy(row + b * 24, &d, 2);
+            std::memcpy(row + b * 24 + 2, &m, 2);
+        }
+        float got[k::PLE_HEAD_DIM];
+        for (int b = 0; b < k::PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_1(row + b * 24, got + b * 32);
+        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+            const uint8_t* blk = row + (i / 32) * 24;
+            uint16_t hd, hm;
+            std::memcpy(&hd, blk, 2);
+            std::memcpy(&hm, blk + 2, 2);
+            const int e = (hd >> 10) & 31, man = hd & 1023;
+            const float d = (e == 0 ? std::ldexp((float) man, -24) : std::ldexp((float) (man + 1024), e - 25)) *
+                            ((hd & 0x8000) ? -1.0f : 1.0f);
+            const int em = (hm >> 10) & 31, mm = hm & 1023;
+            const float m = (em == 0 ? std::ldexp((float) mm, -24) : std::ldexp((float) (mm + 1024), em - 25)) *
+                            ((hm & 0x8000) ? -1.0f : 1.0f);
+            const int j = i % 32;
+            const uint8_t* qh = blk + 4;
+            const uint8_t* qs = blk + 8;
+            const uint32_t h = (uint32_t) qh[0] | ((uint32_t) qh[1] << 8) | ((uint32_t) qh[2] << 16) |
+                               ((uint32_t) qh[3] << 24);
+            const int hi = j < 16 ? (int) (qs[j] & 0x0F) | (int) (((h >> j) & 1u) << 4)
+                                  : (int) (qs[j - 16] >> 4) | (int) (((h >> j) & 1u) << 4);
+            const float want = (float) hi * d + m;
+            if (got[i] != want) ++bad;
+        }
+    }
+    std::printf("Q5_1 PLE row decode: %s\n", bad ? "FAILED" : "OK");
+    return bad ? 1 : 0;
+}
+
 template <class T> void put(std::vector<uint8_t>& b, T v) {
     const auto n = b.size();
     b.resize(n + sizeof(T));
     std::memcpy(b.data() + n, &v, sizeof(T));
+}
+
+// A BF16 PLE row (PLE_HEAD_DIM 16-bit values) decoded the way PleTable does - the bits shifted into an
+// f32 - against a reference that reads the sign, exponent and mantissa fields and builds the value.
+// BF16 is the high half of f32, so every pattern must match exactly, infinities and NaNs included.
+int bf16_decode_check() {
+    std::mt19937 rng(29);
+    int bad = 0;
+    for (int t = 0; t < 2000; ++t) {
+        uint16_t row[k::PLE_HEAD_DIM];
+        for (auto& v : row) v = (uint16_t) rng();
+        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+            const uint32_t w = (uint32_t) row[i] << 16;
+            float got;
+            std::memcpy(&got, &w, 4);
+            const int e = (row[i] >> 7) & 255, m = row[i] & 127;
+            const float sign = (row[i] & 0x8000) ? -1.0f : 1.0f;
+            if (e == 255) {                       // no mantissa is an infinity, any mantissa is a NaN
+                if (m == 0 ? !std::isinf(got) : !std::isnan(got)) ++bad;
+                continue;
+            }
+            const float want = sign * (e == 0 ? std::ldexp((float) m, -133)
+                                              : std::ldexp((float) (m + 128), e - 134));
+            if (got != want) ++bad;
+        }
+    }
+    std::printf("BF16 PLE row decode: %s\n", bad ? "FAILED" : "OK");
+    return bad ? 1 : 0;
+}
+
+// A one-tensor GGUF holding the n-gram table as N Q8_0 rows of random values.
+void write_q8_table(const std::string& path, uint32_t N, std::mt19937& rng) {
+    std::vector<uint8_t> b;
+    put<uint32_t>(b, 0x46554747u);   // "GGUF"
+    put<uint32_t>(b, 3);
+    put<uint64_t>(b, 1);             // tensors
+    put<uint64_t>(b, 0);             // metadata
+    const std::string name = "per_layer_token_embd.weight";
+    put<uint64_t>(b, name.size());
+    b.insert(b.end(), name.begin(), name.end());
+    put<uint32_t>(b, 2);
+    put<uint64_t>(b, k::PLE_HEAD_DIM);
+    put<uint64_t>(b, N);
+    put<uint32_t>(b, 8);             // Q8_0
+    put<uint64_t>(b, 0);
+    b.resize((b.size() + 31) / 32 * 32);
+    for (uint32_t r = 0; r < N; ++r)
+        for (int blk = 0; blk < k::PLE_HEAD_DIM / 32; ++blk) {
+            put<uint16_t>(b, (uint16_t) (0x2800 + rng() % 0x800));   // a finite scale
+            for (int i = 0; i < 32; ++i) put<uint8_t>(b, (uint8_t) rng());
+        }
+    std::ofstream(path, std::ios::binary).write((const char*) b.data(), (std::streamsize) b.size());
 }
 
 // PleTable::warm_rows on a synthetic one-tensor GGUF (Q8_0 rows): rows read ahead come back byte-identical to the
@@ -360,28 +486,7 @@ int warm_rows_check(const std::string& dir) {
     constexpr uint32_t N = 20000;
     const std::string path = dir + "/ple_warm_rows_selftest.gguf";
     std::mt19937 rng(5);
-    {
-        std::vector<uint8_t> b;
-        put<uint32_t>(b, 0x46554747u);   // "GGUF"
-        put<uint32_t>(b, 3);
-        put<uint64_t>(b, 1);             // tensors
-        put<uint64_t>(b, 0);             // metadata
-        const std::string name = "per_layer_token_embd.weight";
-        put<uint64_t>(b, name.size());
-        b.insert(b.end(), name.begin(), name.end());
-        put<uint32_t>(b, 2);
-        put<uint64_t>(b, k::PLE_HEAD_DIM);
-        put<uint64_t>(b, N);
-        put<uint32_t>(b, 8);             // Q8_0
-        put<uint64_t>(b, 0);
-        b.resize((b.size() + 31) / 32 * 32);
-        for (uint32_t r = 0; r < N; ++r)
-            for (int blk = 0; blk < k::PLE_HEAD_DIM / 32; ++blk) {
-                put<uint16_t>(b, (uint16_t) (0x2800 + rng() % 0x800));   // a finite scale
-                for (int i = 0; i < 32; ++i) put<uint8_t>(b, (uint8_t) rng());
-            }
-        std::ofstream(path, std::ios::binary).write((const char*) b.data(), (std::streamsize) b.size());
-    }
+    write_q8_table(path, N, rng);
     std::string err;
     k::PleTable mm, direct;
     k::PleIoOptions mo, dopt;
@@ -410,11 +515,177 @@ int warm_rows_check(const std::string& dir) {
     CHECK(now_us() - t0 >= 100000, "unwarmed rows were not read (%.0f us)", now_us() - t0);
     CHECK(mm.gather_rows(cold.data(), T, want.data(), err), "mmap gather: %s", err.c_str());
     CHECK(!std::memcmp(want.data(), got.data(), want.size() * sizeof(float)), "cold rows differ from the mapped table's");
+    // Mapped single-token prefetch_rows, issue + collect, gather, and out-of-range safety match Direct bit for bit.
+    direct.set_injected_delay_us(0);
+    uint32_t tok_rows[k::PLE_N_HEADS];
+    for (int h = 0; h < k::PLE_N_HEADS; ++h) tok_rows[h] = h == 15 ? N + 99u : (uint32_t) (rng() % N);
+    mm.prefetch_rows(tok_rows);
+    std::vector<float> mm_one(k::NG_N_EMBD, -1.f), mm_gath(k::NG_N_EMBD, -2.f), dir_one(k::NG_N_EMBD, -3.f);
+    CHECK(mm.issue(tok_rows) && mm.collect(mm_one.data(), err), "mmap issue/collect: %s", err.c_str());
+    mm.gather(tok_rows, mm_gath.data());
+    CHECK(direct.issue(tok_rows), "direct issue");
+    uint32_t bogus[k::PLE_N_HEADS] = {};
+    CHECK(!direct.issue(bogus), "second direct issue while pending must fail");
+    CHECK(direct.collect(dir_one.data(), err), "direct collect after rejected second issue: %s", err.c_str());
+    CHECK(!std::memcmp(mm_one.data(), dir_one.data(), mm_one.size() * sizeof(float)), "mmap issue/collect differs from direct");
+    CHECK(!std::memcmp(mm_gath.data(), dir_one.data(), mm_gath.size() * sizeof(float)), "mmap gather differs from direct");
     mm.close();
     direct.close();
     std::filesystem::remove(path);
     std::printf("PleTable::warm_rows: %s\n", g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;
+}
+
+// PleTable::prefetch_batch (a window's tokens as one reader request) on the synthetic table: gather_batch of the
+// window returns the mapped table's values whether the ring was empty, started with the window's tokens (prefetched
+// one by one, as drafted), held other tokens, held more tokens than the window, or the window is longer than the
+// ring; and the same beside a thread reading prompt chunks through gather_rows.
+int window_prefetch_check(const std::string& dir) {
+    constexpr uint32_t N = 50000;
+    const std::string path = dir + "/ple_window_prefetch_selftest.gguf";
+    std::mt19937 rng(9);
+    write_q8_table(path, N, rng);
+    const int fail0 = g_fail;
+    std::string err;
+    k::PleTable mm;
+    k::PleIoOptions mo;
+    mo.mode = k::PleIo::Mmap;
+    CHECK(mm.open(path, err, mo), "mmap open: %s", err.c_str());
+    auto rows_of = [&](size_t T) {
+        std::vector<uint32_t> r(T * k::PLE_N_HEADS);
+        for (auto& x : r) x = (rng() & 127) == 0 ? N + rng() % 9 : (uint32_t) (rng() % N);
+        return r;
+    };
+    auto same = [&](const std::vector<uint32_t>& rows, size_t T, const std::vector<float>& got, const char* what) {
+        std::vector<float> want(T * k::NG_N_EMBD);
+        std::string e;
+        CHECK(mm.gather_rows(rows.data(), T, want.data(), e), "mmap gather: %s", e.c_str());
+        CHECK(!std::memcmp(want.data(), got.data(), T * k::NG_N_EMBD * sizeof(float)), "%s (T=%zu) differs from the mapped table",
+              what, T);
+    };
+    for (uint64_t cache : {0ull, 1ull << 16}) {
+        k::PleTable direct;
+        k::PleIoOptions dopt;
+        dopt.cache_rows = cache;
+        CHECK(direct.open(path, err, dopt), "direct open: %s", err.c_str());
+        for (const int tokens : {1, 2, 3, 7, 16, 40, 64}) {
+            const size_t T = (size_t) tokens;
+            std::vector<float> got(T * k::NG_N_EMBD);
+            // the ring empty
+            std::vector<uint32_t> rows = rows_of(T);
+            direct.prefetch_batch(rows.data(), T);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window");
+            // the first tokens already prefetched one by one
+            rows = rows_of(T);
+            const size_t pre = (T + 1) / 2;
+            for (size_t t = 0; t < pre; ++t) direct.prefetch_rows(rows.data() + t * k::PLE_N_HEADS);
+            direct.prefetch_batch(rows.data(), T);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window after drafted tokens");
+            // other tokens in the ring
+            rows = rows_of(T);
+            const std::vector<uint32_t> other = rows_of(2);
+            direct.prefetch_rows(other.data());
+            direct.prefetch_rows(other.data() + k::PLE_N_HEADS);
+            direct.prefetch_batch(rows.data(), T);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window after other tokens");
+            // a window shorter than what was prefetched
+            if (T > 1) {
+                rows = rows_of(T);
+                direct.prefetch_batch(rows.data(), T);
+                CHECK(direct.gather_batch(rows.data(), T - 1, got.data(), err), "gather_batch: %s", err.c_str());
+                same(rows, T - 1, got, "shorter window");
+            }
+            // tokens prefetched one by one only
+            rows = rows_of(T);
+            for (size_t t = 0; t < std::min<size_t>(T, 16); ++t) direct.prefetch_rows(rows.data() + t * k::PLE_N_HEADS);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window of single-token prefetches");
+        }
+        {   // other tokens' reads still outstanding: the window's prefetch returns without waiting for them
+            const std::vector<uint32_t> other = rows_of(3), rows = rows_of(4);
+            std::vector<float> got(4 * k::NG_N_EMBD);
+            direct.set_injected_delay_us(200000);
+            for (size_t t = 0; t < 3; ++t) direct.prefetch_rows(other.data() + t * k::PLE_N_HEADS);
+            const double t0 = now_us();
+            direct.prefetch_batch(rows.data(), 4);
+            const double t_hint = now_us() - t0;
+            CHECK(t_hint < 50000, "prefetch_batch waited %.0f us for other tokens' reads", t_hint);
+            CHECK(direct.gather_batch(rows.data(), 4, got.data(), err), "gather_batch: %s", err.c_str());
+            direct.set_injected_delay_us(0);
+            same(rows, 4, got, "window after other tokens' outstanding reads");
+            // a partial match ([A, B] prefetched, window [A, C]) is not drained by the hint either
+            std::vector<uint32_t> ac = rows_of(2);
+            const std::vector<uint32_t> b = rows_of(1);
+            direct.set_injected_delay_us(200000);
+            direct.prefetch_rows(ac.data());
+            direct.prefetch_rows(b.data());
+            const double t1 = now_us();
+            direct.prefetch_batch(ac.data(), 2);
+            CHECK(now_us() - t1 < 50000, "prefetch_batch waited %.0f us on a partial match", now_us() - t1);
+            std::vector<float> got2(2 * k::NG_N_EMBD);
+            CHECK(direct.gather_batch(ac.data(), 2, got2.data(), err), "gather_batch: %s", err.c_str());
+            direct.set_injected_delay_us(0);
+            same(ac, 2, got2, "window after a partial match");
+        }
+        {   // longer than the ring: read by gather_batch itself
+            const size_t T = 65;
+            const std::vector<uint32_t> rows = rows_of(T);
+            std::vector<float> got(T * k::NG_N_EMBD);
+            direct.prefetch_batch(rows.data(), T);
+            CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
+            same(rows, T, got, "window longer than the ring");
+        }
+        {   // a decode thread beside a prompt thread
+            std::atomic<bool> stop{false};
+            std::atomic<uint64_t> n_dec{0}, n_pre{0};
+            std::mutex ref_mu;   // the mapped table's gather is not used concurrently
+            auto same_locked = [&](const std::vector<uint32_t>& rows, size_t T, const std::vector<float>& got, const char* what) {
+                std::lock_guard<std::mutex> lk(ref_mu);
+                same(rows, T, got, what);
+            };
+            std::thread dec([&] {
+                std::mt19937_64 r(3);
+                while (!stop.load()) {
+                    const size_t T = 1 + r() % 12;
+                    std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+                    for (auto& x : rows) x = (uint32_t) (r() % N);
+                    std::vector<float> got(T * k::NG_N_EMBD);
+                    std::string e;
+                    direct.prefetch_batch(rows.data(), T);
+                    if (!direct.gather_batch(rows.data(), T, got.data(), e)) { CHECK(false, "decode: %s", e.c_str()); break; }
+                    same_locked(rows, T, got, "decode beside a prompt");
+                    ++n_dec;
+                }
+            });
+            std::thread pre([&] {
+                std::mt19937_64 r(4);
+                while (!stop.load()) {
+                    const size_t T = 32 + r() % 96;
+                    std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+                    for (auto& x : rows) x = (uint32_t) (r() % N);
+                    std::vector<float> got(T * k::NG_N_EMBD);
+                    std::string e;
+                    if (!direct.gather_rows(rows.data(), T, got.data(), e)) { CHECK(false, "prompt: %s", e.c_str()); break; }
+                    same_locked(rows, T, got, "prompt beside a decode");
+                    ++n_pre;
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            stop.store(true);
+            dec.join();
+            pre.join();
+            CHECK(n_dec.load() > 0 && n_pre.load() > 0, "decode %llu, prompt %llu gathers", (unsigned long long) n_dec.load(),
+                  (unsigned long long) n_pre.load());
+        }
+        direct.close();
+    }
+    mm.close();
+    std::filesystem::remove(path);
+    std::printf("PleTable::prefetch_batch: %s\n", g_fail != fail0 ? "FAILED" : "OK");
+    return g_fail != fail0 ? 1 : 0;
 }
 
 }  // namespace
@@ -441,14 +712,21 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F] [--stress SECS]\n"); return 2; }
     }
     if (self) {
-        // ng::ROW_BYTES (90, IQ4_NL, production default), 110 (Q5_0) and 170 (Q8_0) rows through the
-        // same generic row_bytes path -- see the comment on selftest().
+        // ng::ROW_BYTES (90, IQ4_NL, production default), 110 (Q5_0), 120 (Q5_1), 170 (Q8_0), 320 (BF16) and 176
+        // (a Q5_K deepseek41 Engram row) through the same generic row_bytes path -- see the comment on selftest().
         const int r90 = selftest(dir, ng::ROW_BYTES);
         const int r110 = selftest(dir, k::PLE_ROW_BYTES_Q5_0);
+        const int r120 = selftest(dir, k::PLE_ROW_BYTES_Q5_1);
         const int r170 = selftest(dir, k::PLE_ROW_BYTES_Q8_0);
+        const int r320 = selftest(dir, k::PLE_ROW_BYTES_BF16);
+        const int r176 = selftest(dir, 176);
         const int q8 = q8_decode_check();
+        const int q5_1 = q5_1_decode_check();
+        const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
-        return r90 != 0 ? r90 : r110 != 0 ? r110 : r170 != 0 ? r170 : q8 != 0 ? q8 : warm;
+        const int window = window_prefetch_check(dir);
+        return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

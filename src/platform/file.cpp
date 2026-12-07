@@ -17,6 +17,9 @@
 #include <fcntl.h>    // _O_RDONLY, _O_BINARY
 #include <io.h>       // _wopen, _waccess, _close, _fileno, _get_osfhandle
 #include <sys/stat.h>  // _S_IREAD, _S_IWRITE
+#include <atomic>
+#include <mutex>
+#include <unordered_set>
 #else
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
 #include <sys/stat.h>  // ::stat
@@ -56,9 +59,6 @@ std::wstring to_wide_path(const std::string& utf8) {
     return L"\\\\?\\" + full;
 }
 
-namespace {
-/// The way back, for a path the OS names (its own module path, a resolved path, the temp directory). An empty
-/// result means the name could not be read or is not representable.
 std::string to_utf8(const wchar_t* w) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
     if (n <= 0) return std::string();
@@ -66,6 +66,46 @@ std::string to_utf8(const wchar_t* w) {
     WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
     s.pop_back();
     return s;
+}
+
+namespace {
+constexpr int kFastFdCap = 8192;
+std::atomic<uint64_t> overlapped_bits[kFastFdCap / 64]{};
+std::mutex overlapped_mu;
+std::unordered_set<int> overlapped_overflow;
+
+// Reusable manual-reset event per thread for synchronous overlapped ReadFile calls; ReadFile resets it on each call.
+struct ThreadEvent {
+    HANDLE h = nullptr;
+    ~ThreadEvent() {
+        if (h != nullptr) CloseHandle(h);
+    }
+    HANDLE get() {
+        if (h == nullptr) h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return h;
+    }
+};
+thread_local ThreadEvent tls_read_event;
+
+bool is_overlapped_fd(int fd) {
+    if (fd >= 0 && fd < kFastFdCap)
+        return ((overlapped_bits[fd >> 6].load(std::memory_order_acquire) >> (fd & 63)) & 1ull) != 0;
+    std::lock_guard<std::mutex> lock(overlapped_mu);
+    return overlapped_overflow.count(fd) != 0;
+}
+
+/// The CRT owns the handle once it has a descriptor. Reads on these handles each use their own event and offset.
+int overlapped_descriptor(HANDLE h) {
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+    if (fd < 0) { CloseHandle(h); return -1; }
+    if (fd < kFastFdCap) {
+        overlapped_bits[fd >> 6].fetch_or(1ull << (fd & 63), std::memory_order_release);
+    } else {
+        std::lock_guard<std::mutex> lock(overlapped_mu);
+        overlapped_overflow.insert(fd);
+    }
+    return fd;
 }
 
 /// This thread's handle for reading `fd`, valid until the read that asked for it is done. A handle opened without
@@ -90,11 +130,20 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode) {
 }
 
 int open_fd_utf8(const std::string& path) {
-    return _wopen(to_wide_path(path).c_str(), _O_RDONLY | _O_BINARY);
+    return overlapped_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
 }
 
 void close_fd(int fd) {
-    if (fd >= 0) _close(fd);
+    if (fd < 0) return;
+    if (fd < kFastFdCap) {
+        overlapped_bits[fd >> 6].fetch_and(~(1ull << (fd & 63)), std::memory_order_release);
+    } else {
+        std::lock_guard<std::mutex> lock(overlapped_mu);
+        overlapped_overflow.erase(fd);
+    }
+    _close(fd);
 }
 
 bool absolute_path(const std::string& path, std::string& out) {
@@ -138,31 +187,35 @@ std::string temp_dir() {
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     if (fd < 0) return -1;   // asking the CRT for a negative descriptor's handle stops the process here
+    const bool overlapped = is_overlapped_fd(fd);
     const HANDLE shared = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-    const HANDLE h = read_handle(shared);
+    const HANDLE h = overlapped ? shared : read_handle(shared);
     if (h == INVALID_HANDLE_VALUE) return -1;
     const DWORD want = (DWORD) (n < (size_t) (1ull << 30) ? n : (size_t) (1ull << 30));
     OVERLAPPED ov{};
     ov.Offset = (DWORD) (off & 0xFFFFFFFFull);
     ov.OffsetHigh = (DWORD) (off >> 32);
+    if (overlapped) {
+        ov.hEvent = tls_read_event.get();
+        if (ov.hEvent == nullptr) return -1;
+    }
+    struct Close {
+        HANDLE own;
+        ~Close() {
+            if (own != INVALID_HANDLE_VALUE) CloseHandle(own);
+        }
+    } close{h != shared ? h : INVALID_HANDLE_VALUE};
     DWORD got = 0;
     if (!ReadFile(h, dst, want, &got, &ov)) {
-        // A read that ran into the end of the file reports the bytes it did get as an error, so `got` stands.
-        // ERROR_IO_PENDING means the handle is an overlapped one: this thread has no other read outstanding on it,
-        // so waiting for that request is the whole of what a synchronous read would have done.
         const DWORD e = GetLastError();
         if (e == ERROR_IO_PENDING) {
             got = 0;
-            if (!GetOverlappedResult(h, &ov, &got, TRUE) && GetLastError() != ERROR_HANDLE_EOF) {
-                if (h != shared) CloseHandle(h);
+            if (!GetOverlappedResult(h, &ov, &got, TRUE) && GetLastError() != ERROR_HANDLE_EOF)
                 return -1;
-            }
         } else if (e != ERROR_HANDLE_EOF) {
-            if (h != shared) CloseHandle(h);
             return -1;
         }
     }
-    if (h != shared) CloseHandle(h);   // the read is done: the file is no longer this call's to hold open
     return (int64_t) got;
 }
 
@@ -192,19 +245,16 @@ void advise_dontneed(int fd, uint64_t off, uint64_t bytes) {
 }
 
 int open_unbuffered(int fd) {
-    // No unbuffered descriptor on this platform. A handle that bypasses the cache is opened by path with
-    // FILE_FLAG_NO_BUFFERING, and every read through it has to line up with the volume's sector size; what this call
-    // is given is a descriptor, and a name is not recoverable from it. The caller that gets -1 reads the same bytes
-    // through its mapping, which is the file cache doing the copy the unbuffered read would have saved.
-    (void) fd;
-    return -1;
+    if (fd < 0) return -1;
+    const HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    return overlapped_descriptor(ReOpenFile(original, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED));
 }
 
 int open_unbuffered(const std::string& path) {
-    // The same answer for the path form: those ranges are read through the file cache here, so a caller that gets -1
-    // opens the file ordinarily and the bytes arrive by the cached route.
-    (void) path;
-    return -1;
+    return overlapped_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr));
 }
 
 int open_write_utf8(const std::string& path) {
@@ -451,6 +501,16 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
         n -= (uint64_t) got;
     }
     return true;
+}
+
+std::string install_root() {
+    std::string dir = module_path();
+    for (int up = 0; up < 2; ++up) {   // the executable's name, then its directory
+        const size_t cut = dir.find_last_of("/\\");
+        if (cut == std::string::npos || cut == 0) return std::string();
+        dir.resize(cut);
+    }
+    return dir;
 }
 
 }  // namespace basalt::platform

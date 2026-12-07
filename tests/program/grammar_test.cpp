@@ -1,5 +1,6 @@
 // tests/program/grammar_test.cpp - GBNF parse, accept/reject, UTF-8 across tokens, clone/rewind, lazy triggers, and
 // the vocabulary mask against a token-by-token check. Ends with a timing line for allows() and fill_mask().
+#include "tool_form_fixture.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 
@@ -58,6 +59,83 @@ static void test_parse() {
     CHECK(!Grammar::parse("root ::= *", err));
     CHECK(!Grammar::parse("root ::= \"a\"{3", err));
     CHECK(Grammar::parse("# comment\nroot ::= \"a\" # tail\n", err));
+}
+
+static void test_left_recursion_and_utf8() {
+    std::string err;
+    // Diamond DAG of 34 levels must be checked in linear time (not 2^34 DFS)
+    {
+        std::string gbnf = "root ::= r0\n";
+        for (int i = 0; i < 34; ++i) {
+            gbnf += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " | r" + std::to_string(i + 1) + "\n";
+        }
+        gbnf += "r34 ::= \"a\"\n";
+        auto g = Grammar::parse(gbnf, err);
+        CHECK(g && full(g, "a") && !full(g, "b"));
+    }
+    // Transitive nullability indirect left recursion must be rejected
+    CHECK(!Grammar::parse("root ::= a\na ::= b a \"d\" | \"x\"\nb ::= c\nc ::= | \"y\"\n", err) &&
+          err.find("left recursion") != std::string::npos);
+    CHECK(!Grammar::parse("root ::= a\na ::= b c a \"d\" | \"x\"\nb ::= \"1\"?\nc ::= \"2\"?\n", err) &&
+          err.find("left recursion") != std::string::npos);
+    // Direct unguarded cycles must be rejected
+    CHECK(!Grammar::parse("root ::= root\n", err) && err.find("left recursion") != std::string::npos);
+    CHECK(!Grammar::parse("root ::= a\na ::= b\nb ::= a\n", err) && err.find("left recursion") != std::string::npos);
+    // Tail-recursive nullable loops (([x]*)* and ("" | "a")*) still parse and match
+    {
+        auto g1 = parse("root ::= ([x]*)*");
+        CHECK(g1 && full(g1, "") && full(g1, "x") && full(g1, "xx") && !full(g1, "y"));
+        auto g2 = parse("root ::= (\"\" | \"a\")*");
+        CHECK(g2 && full(g2, "") && full(g2, "a") && full(g2, "aa") && !full(g2, "b"));
+    }
+    // Inverted repetition bounds must be rejected without underflow/OOM
+    CHECK(!Grammar::parse("root ::= \"a\"{5,2}", err) && err.find("minimum") != std::string::npos);
+    CHECK(!Grammar::parse("root ::= [0-9]{16,15}", err));
+
+    // Overlong, surrogate, and >U+10FFFF UTF-8 must be rejected in Grammar::parse literals & classes
+    for (const char* bad : {"\xC0\xAF", "\xC1\xBF", "\xE0\x80\xAF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF",
+                            "\xF0\x80\x80\xAF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80"}) {
+        CHECK(!Grammar::parse(std::string("root ::= \"") + bad + "\"", err));
+        CHECK(!Grammar::parse(std::string("root ::= [") + bad + "]", err));
+    }
+    // Valid UTF-8 boundary sequences must parse and match
+    for (const char* good : {"\xC2\x80", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF"}) {
+        auto g = parse(std::string("root ::= \"") + good + "\"");
+        CHECK(g && full(g, good));
+    }
+    // Overlong UTF-8 sequences must be rejected by GrammarState::feed() (both whole and byte-by-byte)
+    auto any = parse("root ::= .+");
+    CHECK(any);
+    if (any) {
+        for (const char* bad : {"\xC0\xAF", "\xC1\xBF", "\xE0\x80\xAF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF",
+                                "\xF0\x80\x80\xAF", "\xF0\x8F\xBF\xBF", "\xF4\x90\x80\x80"}) {
+            GrammarState s(any);
+            CHECK(!s.allows(bad));
+            CHECK(!full(any, bad));
+        }
+        // Partial overlong/surrogate/>U+10FFFF prefixes must fail immediately on the 2nd byte
+        {
+            GrammarState s(any);
+            CHECK(s.accept("\xE0") && !s.allows("\x80") && !s.allows("\x9F") && s.accept("\xA0") && s.accept("\x80") && s.accepting());
+        }
+        {
+            GrammarState s(any);
+            CHECK(s.accept("\xED") && !s.allows("\xA0") && !s.allows("\xBF") && s.accept("\x9F") && s.accept("\xBF") && s.accepting());
+        }
+        {
+            GrammarState s(any);
+            CHECK(s.accept("\xF0") && !s.allows("\x80") && !s.allows("\x8F") && s.accept("\x90") && s.accept("\x80") &&
+                  s.accept("\x80") && s.accepting());
+        }
+        {
+            GrammarState s(any);
+            CHECK(s.accept("\xF4") && !s.allows("\x90") && !s.allows("\xBF") && s.accept("\x8F") && s.accept("\xBF") &&
+                  s.accept("\xBF") && s.accepting());
+        }
+        for (const char* good : {"\xC2\x80", "\xE0\xA0\x80", "\xED\x9F\xBF", "\xEE\x80\x80", "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF"}) {
+            CHECK(full(any, good));
+        }
+    }
 }
 
 static void test_basic() {
@@ -187,6 +265,92 @@ static void test_mask() {
     CHECK(mask[(size_t) eos] && mask[' ']);
 }
 
+// Lossless parity between fill_mask_view(), fill_mask(), wide_uniform walk(), and allows(), plus LRU cache eviction.
+static void test_mask_view_and_wide_uniform() {
+    std::vector<std::string> toks;
+    for (int i = 0; i < 256; ++i) toks.push_back(std::string(1, (char) i));
+    for (int b = 0x80; b <= 0x9F; ++b) toks.push_back(std::string("\xE0") + (char) b);
+    for (int b = 0xA0; b <= 0xBF; ++b) toks.push_back(std::string("\xED") + (char) b);
+    for (int b = 0x80; b <= 0x8F; ++b) toks.push_back(std::string("\xF0") + (char) b);
+    for (int b = 0x90; b <= 0xBF; ++b) toks.push_back(std::string("\xF4") + (char) b);
+    for (const char* s : {"\xC0\x80", "\xC0\xAF", "\xC1\xBF", "\xE0\x80\x80", "\xE0\x82\x80", "\xE0\x9F\xBF",
+                          "\xED\xA0\x80", "\xED\xBF\xBF", "\xF0\x80\x80\xAF", "\xF0\x80\x82\x80", "\xF0\x8F\xBF\xBF",
+                          "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+                          "\xC2\x80", "\xC3\xA9", "\xE0\xA0", "\xE0\xA0\x80", "\xED\x9F", "\xED\x9F\xBF",
+                          "\xEE\x80\x80", "\xE4\xB8", "\xE4\xB8\xAD", "\xF0\x90", "\xF0\x90\x80", "\xF0\x90\x80\x80",
+                          "\xF4\x8F", "\xF4\x8F\xBF\xBF", "\xF0\x9F\x98\x80", "abc", "\"x\"", "{", "}"}) {
+        toks.push_back(s);
+    }
+    const int32_t eos = (int32_t) toks.size();
+    toks.push_back("");
+    Vocab voc(toks, {eos});
+
+    auto check_view = [&](const GrammarState& s, bool check_allows, const char* label) {
+        std::vector<uint8_t> m_nocache, m_cache, scratch1, scratch2;
+        s.fill_mask(voc, m_nocache, false);
+        s.fill_mask(voc, m_cache, true);
+        const uint8_t* v_hit = s.fill_mask_view(voc, scratch1, true);
+        const uint8_t* v_nc = s.fill_mask_view(voc, scratch2, false);
+        CHECK(m_cache == m_nocache);
+        CHECK(std::vector<uint8_t>(v_hit, v_hit + voc.size()) == m_nocache);
+        CHECK(std::vector<uint8_t>(v_nc, v_nc + voc.size()) == m_nocache);
+        if (!check_allows) return;
+        int bad = 0;
+        for (size_t t = 0; t < voc.size(); ++t) {
+            const bool want = (int32_t) t == eos ? s.accepting() : (!voc.bytes((int32_t) t).empty() && s.allows(voc.bytes((int32_t) t)));
+            if ((m_nocache[t] != 0) != want) ++bad;
+        }
+        if (bad) std::printf("mask_view wide_uniform mismatch (%s): %d\n", label, bad);
+        CHECK(bad == 0);
+    };
+
+    // wide_uniform == true grammars: bit-exact parity against allows() across all valid & illegal UTF-8 tokens
+    auto g_any = parse("root ::= .+");
+    auto g_json = parse(kJson);
+    CHECK(g_any && g_any->wide_uniform());
+    CHECK(g_json && g_json->wide_uniform());
+    for (const char* pre : {"", "\xE0", "\xED", "\xF0", "\xF4", "\xF0\x90", "\xE4\xB8"}) {
+        GrammarState s(g_any);
+        CHECK(s.accept(pre));
+        check_view(s, true, "wide_uniform .+");
+    }
+    for (const char* pre : {"", "{", "{\"a\": \"", "{\"a\": \"\xE0", "{\"a\": \"\xED", "{\"a\": \"\xF0", "{\"a\": \"\xF4"}) {
+        GrammarState s(g_json);
+        CHECK(s.accept(pre));
+        check_view(s, true, "wide_uniform json");
+    }
+
+    // wide_uniform == false grammars: fill_mask_view matches fill_mask identically
+    auto g_not_e = parse("root ::= [^\\u00e9]+");
+    auto g_non_ascii = parse("root ::= [\\u0080-\\u08ff\\U00010000-\\U00010fff]+");
+    CHECK(g_not_e && !g_not_e->wide_uniform());
+    CHECK(g_non_ascii && !g_non_ascii->wide_uniform());
+    for (const char* pre : {"", "\xE0", "\xC3"}) {
+        GrammarState s(g_not_e);
+        CHECK(s.accept(pre));
+        check_view(s, false, "non_uniform not_e");
+    }
+    for (const char* pre : {"", "\xE0", "\xF0\x90"}) {
+        GrammarState s(g_non_ascii);
+        CHECK(s.accept(pre));
+        check_view(s, false, "non_uniform range");
+    }
+
+    // Cache-hit view returns direct cache pointer (not scratch) and survives >32 LRU evictions
+    auto g_chain = parse("root ::= [a-z]{40}");
+    CHECK(g_chain);
+    GrammarState st(g_chain);
+    for (int step = 0; step < 40; ++step) {
+        std::vector<uint8_t> sc1, sc2, nc;
+        const uint8_t* p1 = st.fill_mask_view(voc, sc1, true);
+        const uint8_t* p2 = st.fill_mask_view(voc, sc2, true);
+        CHECK(p1 == p2 && sc2.empty());   // second call hit cache without touching sc2
+        st.fill_mask(voc, nc, false);
+        CHECK(std::vector<uint8_t>(p2, p2 + voc.size()) == nc);
+        CHECK(st.accept("a"));
+    }
+}
+
 static void test_lazy() {
     auto g = parse("root ::= \"<c>\" [a-z]+ \"</c>\"");
     Triggers tr;
@@ -224,6 +388,28 @@ static void test_lazy() {
     size_t sum = 0;
     for (uint8_t m : mask) sum += m;
     CHECK(sum == voc.size());                     // inactive: nothing is masked
+    // Inactive lazy mask must reject tokens that fire a trigger and immediately violate the grammar.
+    std::vector<std::string> lv = {"<c>1", "<c>a", ">1", ">a", "<c", "hello", ""};
+    Vocab lvoc(lv, {6});
+    GrammarState lw(g, tr);
+    lw.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && mask[2] && mask[3] && mask[5]);
+    for (size_t id = 0; id < lvoc.size(); ++id) {
+        if (id == 6) continue;
+        CHECK((mask[id] != 0) == lw.allows(lvoc.bytes((int32_t) id), (int32_t) id));
+    }
+    CHECK(lw.accept("<c", 4) && !lw.active());
+    lw.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && !mask[2] && mask[3] && mask[5]);
+    for (size_t id = 0; id < lvoc.size(); ++id) {
+        if (id == 6) continue;
+        CHECK((mask[id] != 0) == lw.allows(lvoc.bytes((int32_t) id), (int32_t) id));
+    }
+    Triggers lt;
+    lt.tokens = {0, 1};
+    GrammarState lts(g, lt);
+    lts.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && mask[2] && mask[5]);
 }
 
 // <[id]> / !<[id]> references: matched by token id, in the mask and in accept.
@@ -312,6 +498,41 @@ static void test_patterns() {
     GrammarState c(r, rt);
     CHECK(!c.accept("g", 1) && !c.active());      // the trigger fires, the grammar wants token 5: refused, unchanged
     CHECK(c.accept("g", 5) && c.active() && c.accept("x") && c.accepting());
+    // bounded pattern after a long inactive prefix (past tail trim) still matches across token boundaries,
+    // preserves capture-group offsets and replayed token ids, and rolls back cleanly on failed fire
+    auto mg = parse("root ::= \"<|message_model|>\" [a-z]+ \"<|end|>\"");
+    Triggers mt;
+    mt.patterns = {"<\\|message_model\\|>[^<]"};
+    GrammarState ms(mg, mt);
+    for (int i = 0; i < 2000; ++i) CHECK(ms.accept("hello world ", 10) && !ms.active());
+    CHECK(ms.accept("<|message_model|>", 20) && !ms.active());
+    CHECK(!ms.accept("1", 21) && !ms.active());   // fires on "<|message_model|>1", grammar rejects '1', rolls back
+    CHECK(ms.accept("ab", 22) && ms.active());    // previous header piece survived rollback and matches now
+    CHECK(ms.accept("c<|end|>", 23) && !ms.active() && ms.accepting());
+    // capture group inside a bounded pattern after tail trim (lo > 0)
+    Triggers cap;
+    cap.patterns = {"pre_(<c>)"};
+    GrammarState cs(g, cap);
+    for (int i = 0; i < 400; ++i) CHECK(cs.accept("padding ", 1) && !cs.active());
+    CHECK(cs.accept("pre_<", 2) && !cs.active());
+    CHECK(cs.accept("c>xy", 3) && cs.active());
+    CHECK(cs.accept("</c>", 4) && !cs.active());
+    // token reference inside a bounded multi-token trigger after tail trim
+    auto rg = parse("root ::= <[5]> <[6]> \"z\"");
+    Triggers rgt;
+    rgt.patterns = {"ab"};
+    GrammarState rs(rg, rgt);
+    for (int i = 0; i < 400; ++i) CHECK(rs.accept("----", 1) && !rs.active());
+    CHECK(rs.accept("a", 5) && !rs.active());
+    CHECK(!rs.accept("b", 9) && !rs.active());    // wrong id for 'b': rolls back keeping token 5's 'a'
+    CHECK(rs.accept("b", 6) && rs.active() && rs.accept("z", 7) && !rs.active());
+    // word-boundary pattern stays unbounded (falls back to full scan)
+    auto cg = parse("root ::= \"call\" [a-z]+ \"!\"");
+    Triggers wb;
+    wb.patterns = {"\\bcall"};
+    GrammarState ws(cg, wb);
+    CHECK(ws.accept("xcall", 1) && !ws.active());
+    CHECK(ws.accept(" callq", 2) && ws.active() && ws.accept("!", 3) && !ws.active());
 }
 
 // A byte sequence split across tokens: a prefix is fine while some completion can match.
@@ -337,9 +558,106 @@ static void test_partial_utf8() {
     t.fill_mask(voc, mask);
     CHECK(mask[0xE2] && mask[257] && mask['a'] && !mask[0xA9] && !mask[0xFF]);
     CHECK(t.accept("\xE2\x82") && t.accept("\xAC") && t.accept("\xF0\x9F") && t.accept("\x98\x80") && t.accepting());
+    // the same stacks with a character half read give another mask, and the cached one for the whole state is not served
+    GrammarState w(any);
+    w.fill_mask(voc, mask);
+    CHECK(mask['a'] && mask[0xE2] && !mask[0xA9]);
+    CHECK(w.accept("\xE2"));
+    w.fill_mask(voc, mask);
+    CHECK(mask[0xA9] && !mask['a'] && !mask[0xE2]);
     // a continuation byte after a finished character, or a bad lead, is refused
     GrammarState u(any);
     CHECK(!u.accept("\x80") && !u.accept("\xC0\x80") && !u.accept("\xFF"));
+    // partial UTF-8 prefixes whose only completions are surrogates (0xED 0xA0..0xBF) or > U+10FFFF (0xF4 0x90..0xBF)
+    // must be rejected before the dead continuation byte so masked sampling cannot deadlock
+    CHECK(!u.allows("\xED\xA0") && !u.allows("\xED\xBF") && u.allows("\xED\x9F"));
+    CHECK(!u.allows("\xF4\x90") && !u.allows("\xF4\xBF") && u.allows("\xF4\x8F"));
+    // negated character class excluding a single non-ASCII code point (or a sub-range): lead bytes that still have
+    // valid unexcluded completions must be allowed across token boundaries and in fill_mask()
+    auto not_e = parse("root ::= [^\\u00e9]");
+    GrammarState ne(not_e);
+    CHECK(ne.allows("\xC3\xA0") && !ne.allows("\xC3\xA9"));
+    CHECK(ne.allows("\xC3"));
+    ne.fill_mask(voc, mask);
+    CHECK(mask[0xC3] && !mask[256]);
+    CHECK(ne.accept("\xC3") && !ne.allows("\xA9") && ne.accept("\xA0") && ne.accepting());
+    // negated class excluding C1 controls (0x80..0x9F): lead byte 0xC2 still allows 0xA0..0xBF
+    auto not_c1 = parse("root ::= [^\\x7f-\\u009f]");
+    GrammarState nc1(not_c1);
+    CHECK(nc1.allows("\xC2") && nc1.accept("\xC2") && !nc1.allows("\x80") && nc1.accept("\xA0") && nc1.accepting());
+    // negated class covering the entire range of lead byte 0xC3 (U+00C0..U+00FF) across two adjacent ranges must reject 0xC3
+    auto not_c3 = parse("root ::= [^\\u00c0-\\u00df\\u00e0-\\u00ff]");
+    GrammarState nc3(not_c3);
+    CHECK(!nc3.allows("\xC3") && nc3.allows("\xC2"));
+}
+
+// Bit-exact parity between walk() / fill_mask() and allows() across all 46 illegal UTF-8 continuation prefixes,
+// overlong, surrogate, >U+10FFFF, and boundary UTF-8 tokens on both wide_uniform and non-wide_uniform grammars.
+static void test_utf8_walk_parity() {
+    std::vector<std::string> toks;
+    for (int i = 0; i < 256; ++i) toks.push_back(std::string(1, (char) i));
+    // All 46 illegal 2-byte continuation prefixes & full overlong/surrogate/>U+10FFFF sequences
+    for (int b = 0x80; b <= 0x9F; ++b) toks.push_back(std::string("\xE0") + (char) b);
+    for (int b = 0xA0; b <= 0xBF; ++b) toks.push_back(std::string("\xED") + (char) b);
+    for (int b = 0x80; b <= 0x8F; ++b) toks.push_back(std::string("\xF0") + (char) b);
+    for (int b = 0x90; b <= 0xBF; ++b) toks.push_back(std::string("\xF4") + (char) b);
+    for (const char* s : {"\xC0\x80", "\xC0\xAF", "\xC1\xBF", "\xE0\x80\x80", "\xE0\x82\x80", "\xE0\x9F\xBF",
+                          "\xED\xA0\x80", "\xED\xBF\xBF", "\xF0\x80\x80\xAF", "\xF0\x80\x82\x80", "\xF0\x8F\xBF\xBF",
+                          "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+                          "\xC2\x80", "\xC3\xA9", "\xE0\xA0", "\xE0\xA0\x80", "\xED\x9F", "\xED\x9F\xBF",
+                          "\xEE\x80\x80", "\xE4\xB8", "\xE4\xB8\xAD", "\xF0\x90", "\xF0\x90\x80", "\xF0\x90\x80\x80",
+                          "\xF4\x8F", "\xF4\x8F\xBF\xBF", "\xF0\x9F\x98\x80", "abc", "\"x\"", "{", "}"}) {
+        toks.push_back(s);
+    }
+    const int32_t eos = (int32_t) toks.size();
+    toks.push_back("");
+    Vocab voc(toks, {eos});
+
+    auto check_state = [&](const GrammarState& s, const char* label) {
+        std::vector<uint8_t> m_nocache, m_cache;
+        s.fill_mask(voc, m_nocache, false);
+        s.fill_mask(voc, m_cache, true);
+        CHECK(m_cache == m_nocache);
+        int bad = 0;
+        for (size_t t = 0; t < voc.size(); ++t) {
+            const bool want = (int32_t) t == eos ? s.accepting() : (!voc.bytes((int32_t) t).empty() && s.allows(voc.bytes((int32_t) t)));
+            if ((m_nocache[t] != 0) != want) ++bad;
+        }
+        if (bad) std::printf("utf8 walk parity mismatch (%s): %d\n", label, bad);
+        CHECK(bad == 0);
+    };
+
+    // wide_uniform == true grammars
+    auto g_any = parse("root ::= .+");
+    auto g_json = parse(kJson);
+    CHECK(g_any && g_any->wide_uniform());
+    CHECK(g_json && g_json->wide_uniform());
+    for (const char* pre : {"", "\xE0", "\xED", "\xF0", "\xF4", "\xF0\x90", "\xE4\xB8"}) {
+        GrammarState s(g_any);
+        CHECK(s.accept(pre));
+        check_state(s, "wide_uniform .+");
+    }
+    for (const char* pre : {"", "{", "{\"a\": \"", "{\"a\": \"\xE0", "{\"a\": \"\xED", "{\"a\": \"\xF0", "{\"a\": \"\xF4"}) {
+        GrammarState s(g_json);
+        CHECK(s.accept(pre));
+        check_state(s, "wide_uniform json");
+    }
+
+    // wide_uniform == false grammars (distinct non-ASCII classes)
+    auto g_not_e = parse("root ::= [^\\u00e9]+");
+    auto g_non_ascii = parse("root ::= [\\u0080-\\u08ff\\U00010000-\\U00010fff]+");
+    CHECK(g_not_e && !g_not_e->wide_uniform());
+    CHECK(g_non_ascii && !g_non_ascii->wide_uniform());
+    for (const char* pre : {"", "\xE0", "\xED", "\xF0", "\xF4", "\xC3"}) {
+        GrammarState s(g_not_e);
+        CHECK(s.accept(pre));
+        check_state(s, "non_uniform not_e");
+    }
+    for (const char* pre : {"", "\xE0", "\xF0", "\xF0\x90"}) {
+        GrammarState s(g_non_ascii);
+        CHECK(s.accept(pre));
+        check_state(s, "non_uniform range");
+    }
 }
 
 static double now_us() {
@@ -445,17 +763,104 @@ static void bench() {
     }
 }
 
-int main() {
+static void test_forced_prefix_and_longest_match() {
+    // Vocab::longest_match: greedy longest match over DFS-preorder trie, excluding end tokens
+    {
+        std::vector<std::string> toks = {"a", "ab", "abcd", "c", "\xC3\xA9", ""};
+        Vocab voc(toks, {5});
+        size_t len = 99;
+        CHECK(voc.longest_match("", len) == -1 && len == 0);
+        CHECK(voc.longest_match("z", len) == -1 && len == 0);
+        CHECK(voc.longest_match("a", len) == 0 && len == 1);
+        CHECK(voc.longest_match("abc", len) == 1 && len == 2);     // "abcd" does not match; falls back to "ab"
+        CHECK(voc.longest_match("abcdx", len) == 2 && len == 4);
+        CHECK(voc.longest_match("\xC3\xA9z", len) == 4 && len == 2);
+    }
+    // Literal prefix, branch point, accepting stop, and immutability
+    {
+        auto g = parse(R"(root ::= "{\"key\":" [0-9]+ "}")");
+        GrammarState s(g);
+        CHECK(s.forced_prefix() == "{\"key\":");
+        CHECK(s.forced_prefix(3) == "{\"k");                       // respects max_bytes
+        CHECK(s.forced_prefix() == "{\"key\":");                   // state unchanged
+        CHECK(s.accept("{\"key\":"));
+        CHECK(s.forced_prefix().empty());                          // [0-9]+ is not a single codepoint
+        CHECK(s.accept("42"));
+        CHECK(s.forced_prefix().empty());                          // can continue with [0-9] OR "}"
+        CHECK(s.accept("}"));
+        CHECK(s.accepting() && s.forced_prefix().empty());         // accepting state stops immediately
+    }
+    // Common prefix across multiple alternatives (compressed FSM factoring)
+    {
+        auto g = parse(R"(root ::= "<function=search_web>" | "<function=search_docs>")");
+        GrammarState s(g);
+        CHECK(s.forced_prefix() == "<function=search_");
+        CHECK(s.accept("<function=search_w"));
+        CHECK(s.forced_prefix() == "eb>");
+    }
+    // Multi-byte UTF-8: never splits a codepoint at max_bytes; empty while mid-codepoint
+    {
+        auto g = parse("root ::= \"caf\xC3\xA9\" [0-9]");
+        GrammarState s(g);
+        CHECK(s.forced_prefix() == "caf\xC3\xA9");
+        CHECK(s.forced_prefix(4) == "caf");                        // 3 + 2 > 4: stops before U+00E9
+        CHECK(s.forced_prefix(5) == "caf\xC3\xA9");
+        CHECK(s.accept("caf\xC3"));
+        CHECK(s.forced_prefix().empty());                          // mid-UTF-8 codepoint
+        CHECK(s.accept("\xA9"));
+        CHECK(s.forced_prefix().empty());
+    }
+    // Infinite cyclic grammar is strictly bounded by max_bytes
+    {
+        auto g = parse("root ::= \"ab\" root");
+        GrammarState s(g);
+        CHECK(s.forced_prefix(7) == "abababa");
+    }
+    // Wildcard, negated class, optional, lazy inactive, and dead states return empty
+    {
+        CHECK(GrammarState(parse("root ::= . \"a\"")).forced_prefix().empty());
+        CHECK(GrammarState(parse("root ::= [^a] \"b\"")).forced_prefix().empty());
+        CHECK(GrammarState(parse("root ::= \"a\"?")).forced_prefix().empty());
+        Triggers tr;
+        tr.words = {"<go>"};
+        GrammarState lazy(parse("root ::= \"<go>ok\""), tr);
+        CHECK(!lazy.active() && lazy.forced_prefix().empty());
+        CHECK(lazy.accept("<go>") && lazy.active() && lazy.forced_prefix() == "ok");
+    }
+    // forced_token: exact <[id]> requirement (including shared token across alternatives)
+    {
+        auto g = parse("root ::= (<[42]> \"a\" | <[42]> \"b\") (<[7]> | <[8]>) !<[9]>");
+        GrammarState s(g);
+        int32_t tid = -1;
+        CHECK(s.forced_token(tid) && tid == 42);
+        CHECK(s.forced_prefix().empty());
+        CHECK(s.accept("", 42));
+        CHECK(!s.forced_token(tid));
+        CHECK(s.accept("a"));
+        CHECK(!s.forced_token(tid));                               // choice between 7 and 8
+        CHECK(s.accept("", 7));
+        CHECK(!s.forced_token(tid));                               // TokenNot is not uniquely forced
+        auto opt = parse("root ::= <[42]>?");
+        CHECK(!GrammarState(opt).forced_token(tid));               // accepting state is not forced
+    }
+}
+
+int run_grammar_test() {
+    set_test_tool_form();
     test_parse();
+    test_left_recursion_and_utf8();
     test_basic();
     test_json();
     test_utf8_tokens();
     test_clone_rewind();
     test_mask();
+    test_mask_view_and_wide_uniform();
     test_lazy();
     test_token_refs();
     test_patterns();
     test_partial_utf8();
+    test_utf8_walk_parity();
+    test_forced_prefix_and_longest_match();
     if (std::getenv("BASALT_GRAMMAR_BENCH")) bench();
     if (g_fail) { std::printf("grammar_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_test: ok\n");

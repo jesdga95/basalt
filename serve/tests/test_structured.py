@@ -51,7 +51,7 @@ class Structured(unittest.TestCase):
     def setUp(self):
         self.tok = ByteTokenizer()
         self.engine = MockEngine(self.tok, json.dumps(STORY), max_context=16384)
-        self.svc = Service(self.engine, self.tok, ChatTemplate(Path(__file__).resolve().parents[1] / "chat_template.jinja"),
+        self.svc = Service(self.engine, self.tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"),
                            grammar=True)
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -63,7 +63,7 @@ class Structured(unittest.TestCase):
     def chat(self, script=None, **kwargs):
         if script is not None:
             self.engine = self.svc.engine = MockEngine(self.tok, script, max_context=16384)
-        req = {"model": "qwen3.8-flash-next", "messages": [{"role": "system", "content": "Write a film plan."},
+        req = {"model": "basalt", "messages": [{"role": "system", "content": "Write a film plan."},
                             {"role": "user", "content": "Photobooth. 15 seconds."}],
                "response_format": FORMAT, "reasoning_effort": "none", **kwargs}
         return self.request("/v1/chat/completions", req)
@@ -72,7 +72,7 @@ class Structured(unittest.TestCase):
         code, reply = self.chat()
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(reply["choices"][0]["message"]["content"]), STORY)
-        self.assertEqual(self.engine.requests[-1][1]["_grammar"], {"kind": "json_schema", "schema": STORY_SCHEMA})
+        self.assertEqual(self.engine.requests[-1][1]["_grammar"], {"kind": "json_schema", "schema": STORY_SCHEMA, "think": False})
         self.assertNotIn("OUTPUT FORMAT REQUIREMENT", self.tok.decode(self.engine.last_prompt))
 
     def test_stream_with_reasoning(self):
@@ -93,7 +93,7 @@ class Structured(unittest.TestCase):
     def test_object_mode(self):
         code, reply = self.chat('{"answer":4}', response_format={"type": "json_object"})
         self.assertEqual(code, 200)
-        self.assertEqual(self.engine.requests[-1][1]["_grammar"], {"kind": "json_object"})
+        self.assertEqual(self.engine.requests[-1][1]["_grammar"], {"kind": "json_object", "think": False})
         # Plain text callers get no grammar.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
         self.assertIsNone(self.engine.requests[-1][1]["_grammar"])
@@ -127,7 +127,7 @@ class Structured(unittest.TestCase):
     def test_no_grammar_option_leaves_the_key_out(self):
         self.svc.grammar = False
         self.chat()
-        self.assertEqual(self.engine.requests[-1][1]["_grammar"], {"kind": "json_schema", "schema": STORY_SCHEMA})  # strict: true
+        self.assertEqual(self.engine.requests[-1][1]["_grammar"], {"kind": "json_schema", "schema": STORY_SCHEMA, "think": False})  # strict: true
         n = len(self.engine.requests)
         status, body = self.chat(response_format={"type": "json_object"})
         self.assertEqual(status, 400)

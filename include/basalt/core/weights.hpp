@@ -34,6 +34,8 @@
 
 namespace basalt::core {
 
+class LoadPlan;
+
 /// What the loader had to DO for a tensor, decided when the model file is built and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
 /// `source_type` with `values_fp16`, and getting that combination wrong yields a plausible tensor.
@@ -89,6 +91,13 @@ struct WeightRef {
     const void* native_data = nullptr;
     void* native_q8_1 = nullptr;
     int native_type = -1;
+    /// The int8 form of a projection (the pack's dense_i8 section, prefill/i8_gemm.hpp): codes [ne1][ne0], FP32 row
+    /// scales [ne1]; null when the pack has none for this tensor.
+    const void* i8 = nullptr;
+    const void* i8_scales = nullptr;
+    /// An E4M3 matrix (the pack's hc_fp8 rows, WeightTable::add_fp8): `data` holds the codes [ne1][ne0], this the BF16
+    /// row scales [ne1]; null for every other row.
+    const void* fp8_scales = nullptr;
     /// False when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
@@ -99,8 +108,7 @@ struct LoadReport {
     uint64_t arena_bytes = 0;
     size_t re_rounded = 0;        ///< tensors written as 16 bits out of a 32-bit container
     uint64_t bytes_saved = 0;     ///< what those conversions saved against the file
-    double read_ms = 0.0;
-    double upload_ms = 0.0;
+    double read_ms = 0.0;   ///< the whole read, conversion and copy
 };
 
 /// The ranges the dense index's rows refer to: the index and the byte ranges of its files, by the index's file id
@@ -136,14 +144,24 @@ public:
     /// because the failure mode otherwise is a device write past the end of the arena.
     /// With `skip`, the named tensors are not read: their rows keep their metadata with `data == nullptr` and
     /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
-    /// `report_progress == false` keeps a temporary load out of the startup progress lines.
+    /// `report_progress == false` keeps a temporary load out of the startup progress lines.  With `into` the reads are
+    /// queued there for the caller's pass instead (the rows are set; the bytes land when the pass runs).
     bool load(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
-              const std::set<std::string>* skip = nullptr, bool report_progress = true);
+              const std::set<std::string>* skip = nullptr, bool report_progress = true, LoadPlan* into = nullptr);
 
     const WeightRef* find(const std::string& name) const;
     /// Point a row at another device form that stands for the tensor (an 8-bit copy keyed by its own address,
     /// hc_fused.hpp's hc8_adopt); its readers resolve that form.  False when there is no such row.
     bool rebind(const std::string& name, const void* data);
+    /// Add a row the dense pool does not hold: an E4M3 matrix with its codes [ne1][ne0] at `codes` and its BF16 row
+    /// scales [ne1] at `scales` (WeightRef::fp8_scales), both on the table's device; both null: a row this device does
+    /// not hold (resident false).  False when the row exists.
+    bool add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales);
+    /// Attach a row's int8 form (WeightRef::i8).  False when there is no such row.
+    bool set_i8(const std::string& name, const void* codes, const void* scales);
+    /// Serve a row from a native matrix (WeightRef::native_data) of another form. False when there is no such row or it
+    /// already has one.
+    bool set_native(const std::string& name, const void* data, int type, void* q8_1_scratch);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

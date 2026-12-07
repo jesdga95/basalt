@@ -10,8 +10,11 @@
 //   <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>
 // where VALUE follows the declared type: raw text for strings (anything but a closing </parameter>), JSON otherwise.
 // The required parameters come in any order, each once (up to max_permute of them), then the optional ones in any order,
-// repeatable: the construction of llama.cpp's Qwen3-Coder parser.
+// repeatable: the construction of llama.cpp's Qwen3-Coder parser. A tool that declares no properties, or whose
+// additionalProperties is true or a schema, also takes the parameters it does not declare, after the declared ones.
 #pragma once
+
+#include "basalt/program/grammar/tool_form.hpp"
 
 #include <memory>
 #include <string>
@@ -25,7 +28,7 @@ std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err
 
 struct ToolGrammarOptions {
     size_t max_permute = 6;          ///< required parameters are permuted up to this many; more keep the declared order
-    bool multiple_calls = true;      ///< more than one <tool_call> block
+    bool multiple_calls = true;      ///< more than one call
     std::string answer_schema;       ///< a JSON schema: the root also takes one JSON value of it instead of calls
 };
 
@@ -33,19 +36,23 @@ struct ToolGrammarOptions {
 /// function:{...}} wrapper). Empty with `err` set on bad input or an empty list.
 std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err);
 
-/// The text that starts a tool call: the lazy trigger for tool_call_gbnf.
-inline const char* tool_call_trigger() { return "<tool_call>"; }
-
 /// What the engine needs for one request: the parsed grammar and when it starts.
 struct RequestGrammar {
     std::shared_ptr<const Grammar> grammar;   ///< null: nothing to enforce
     Triggers triggers;                        ///< empty: enforce from the first answer token
+    std::vector<std::string> call_names;      ///< the tools the reply may call, when the request lists them
+    bool must_call = false;                   ///< tool_choice "required": a block that opens must be a call
+    bool calls = true;                        ///< {"kind":"text"} without "calls": false: every block of the reply is text
+    bool think = true;                        ///< "think": false, the request's thinking is off
 };
 
 /// Builds the grammar from the request's "grammar" JSON object:
 ///   {"kind":"tools","tools":[<OpenAI tool objects>],"tool_choice":<as received>}   lazy, trigger "<tool_call>"
 ///   {"kind":"json_schema","schema":{...}}                                          from the first answer token
 ///   {"kind":"json_object"}                                                         any JSON object
+///   {"kind":"gbnf","bnf":"<grammar text>"}                                         as written, from the first answer token
+///   {"kind":"text","calls":bool}   no grammar; "calls": false makes every block of a reply of blocks a text block
+/// Any of them may say "think": false (the request's thinking is off).
 /// A json_schema or json_object request may carry "tools" too: from the first answer token, either tool calls or the
 /// JSON value. tool_choice "none" gives a null grammar; a named choice keeps only that tool. A null grammar with empty `err` is
 /// not an error; an unusable request sets `err`.

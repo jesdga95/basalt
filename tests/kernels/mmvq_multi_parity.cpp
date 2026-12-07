@@ -6,7 +6,7 @@
 //
 //     "true (default): the ncols == 1 layout, every column bitwise equal to a single-column call"
 //
-// and `include/basalt/core/verify.hpp` counts "multi-column MMVQ in exact mode" among the reasons the verify window
+// and `include/basalt/models/qwen4exp/decode/verify.hpp` counts "multi-column MMVQ in exact mode" among the reasons the verify window
 // produces what greedy decode would, bit for bit.  Nothing tested that sentence: `iq_parity` calls `native_mmvq`
 // with two columns and compares against a float64 reference at 2e-2, which cannot see a difference between one
 // column and T columns.
@@ -72,6 +72,7 @@ const Case CASES[] = {
     {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},        // Q4KBlock: half2 dm
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
     {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
+    {"Q6_K short", 14, 1280, 8187, 256, 210, {208, -1}},   // rows of 5 blocks, enough of them for the staged kernel
     {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
 };
@@ -478,6 +479,151 @@ int q80_section(cudaStream_t s) {
     return bad;
 }
 
+// ---- native_q8_0_mmvq_segments: row ranges of one matrix with their own inputs in one launch, bitwise against a
+// native_mmvq call per range, at Inkling 2's attention projection (q 6552 rows, k and v 1056 each, n_in 2304: the q range
+// ends inside a 16-row tile) and at T = 1..8 (every kernel the calls take: one-row, columns, multi, tensor cores)
+int q80_segments_section(cudaStream_t s) {
+    namespace k = basalt::kernels;
+    std::printf("\n=== Q8_0 segments ===\n");
+    constexpr int Q8_0 = 8, BYTES = 34, N_IN = 2304;
+    const int rows0[3] = {0, 6552, 7608}, nout[3] = {6552, 1056, 1056}, total = 8664;
+    const std::size_t wbytes = k::native_mmvq_weight_bytes(Q8_0, N_IN, total), row_bytes = wbytes / total;
+    const std::size_t qcol = k::native_q8_1_bytes(N_IN, 1);
+    std::mt19937 rng(777u);
+    std::vector<uint8_t> w(wbytes);
+    for (auto& v : w) v = (uint8_t) (rng() & 0xff);
+    for (std::size_t b = 0; b < wbytes / BYTES; ++b) {
+        const uint16_t h = sane_half(rng);
+        std::memcpy(&w[b * BYTES], &h, 2);
+    }
+    std::vector<float> x((std::size_t) 3 * 8 * N_IN);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (auto& v : x) v = nd(rng);
+    uint8_t *dw = nullptr, *dq = nullptr;
+    float *dx = nullptr, *ya = nullptr, *yb = nullptr;
+    const std::size_t ybytes = (std::size_t) 8 * total * 4;
+    if (!ck(cudaMalloc(&dw, wbytes), "malloc") || !ck(cudaMalloc(&dq, 3 * 8 * qcol), "malloc") ||
+        !ck(cudaMalloc(&dx, x.size() * 4), "malloc") || !ck(cudaMalloc(&ya, ybytes), "malloc") ||
+        !ck(cudaMalloc(&yb, ybytes), "malloc"))
+        return 1;
+    cudaMemcpy(dw, w.data(), wbytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    k::quantize_q8_1_rows(dx, 3 * 8, N_IN, dq, s);
+    int bad = 0;
+    for (int T = 1; T <= 8; ++T) {
+        cudaMemset(ya, 0xff, ybytes);
+        cudaMemset(yb, 0xfe, ybytes);
+        k::Q80Segments sg;
+        sg.n = 3;
+        std::size_t yoff = 0;
+        for (int i = 0; i < 3; ++i) {
+            sg.row0[i] = rows0[i];
+            sg.n_out[i] = nout[i];
+            sg.x[i] = dq + (std::size_t) i * 8 * qcol;
+            sg.y[i] = ya + yoff;
+            k::native_mmvq(Q8_0, dw + rows0[i] * row_bytes, sg.x[i], yb + yoff, N_IN, nout[i], T, s);
+            yoff += (std::size_t) T * nout[i];
+        }
+        k::native_q8_0_mmvq_segments(dw, sg, N_IN, T, s);
+        std::vector<float> a(yoff), b(yoff);
+        if (!ck(cudaStreamSynchronize(s), "segments") || !ck(cudaMemcpy(a.data(), ya, yoff * 4, cudaMemcpyDeviceToHost), "read") ||
+            !ck(cudaMemcpy(b.data(), yb, yoff * 4, cudaMemcpyDeviceToHost), "read"))
+            return bad + 1;
+        long long diff = 0, nonfinite = 0;
+        for (std::size_t i = 0; i < yoff; ++i) {
+            diff += std::memcmp(&a[i], &b[i], 4) != 0;
+            nonfinite += !std::isfinite(a[i]);
+        }
+        const bool ok = diff == 0 && nonfinite == 0;
+        bad += !ok;
+        std::printf("Q8_0 segments T=%d (6552 + 1056 + 1056 rows of %d): %lld of %zu differ from a call per range, %lld non-finite  %s\n",
+                    T, N_IN, diff, yoff, nonfinite, ok ? "ok" : "FAIL");
+    }
+    cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(ya); cudaFree(yb);
+    return bad;
+}
+
+// ---- native_q8_0_mmvq_heads: n_heads block-diagonal Q8_0 products in one launch, bitwise against a call per head at
+// the two per-head geometries GLM-5.3-Flash's MLA uses (k_b: 64 heads of 512 rows over 256 inputs, v_b: 64 heads of
+// 256 rows over 512), and head 0 against a float64 reference over the dequantized weights.
+int q80_heads_section(cudaStream_t s) {
+    namespace k = basalt::kernels;
+    std::printf("\n=== Q8_0 heads ===\n");
+    constexpr int Q8_0 = 8, BYTES = 34;
+    struct Geom { int n_in, n_out, heads; };
+    const Geom geoms[2] = {{256, 512, 64}, {512, 256, 64}};
+    int bad = 0;
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (const Geom& g : geoms) {
+        const std::size_t nodes = (std::size_t) g.n_out * g.heads;
+        const std::size_t wbytes = k::native_mmvq_weight_bytes(Q8_0, g.n_in, nodes);
+        const std::size_t row_bytes = wbytes / nodes;
+        std::vector<uint8_t> w(wbytes);
+        for (auto& v : w) v = (uint8_t) (rng() & 0xff);
+        for (std::size_t b = 0; b < wbytes / BYTES; ++b) {
+            const uint16_t h = sane_half(rng);
+            std::memcpy(&w[b * BYTES], &h, 2);
+        }
+        std::vector<float> x((std::size_t) g.heads * g.n_in);
+        for (auto& v : x) v = nd(rng);
+        uint8_t *dw = nullptr, *dq = nullptr;
+        float *dx = nullptr, *ya = nullptr, *yb = nullptr;
+        const std::size_t ybytes = nodes * 4, qbytes = k::native_q8_1_bytes(g.n_in, g.heads);
+        if (!ck(cudaMalloc(&dw, wbytes), "malloc") || !ck(cudaMalloc(&dq, qbytes), "malloc") ||
+            !ck(cudaMalloc(&dx, x.size() * 4), "malloc") || !ck(cudaMalloc(&ya, ybytes), "malloc") ||
+            !ck(cudaMalloc(&yb, ybytes), "malloc"))
+            return bad + 1;
+        cudaMemcpy(dw, w.data(), wbytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        k::quantize_q8_1_rows(dx, g.heads, g.n_in, dq, s);
+        cudaMemset(ya, 0xff, ybytes);
+        cudaMemset(yb, 0xfe, ybytes);
+        const std::size_t qrow = k::native_q8_1_bytes(g.n_in, 1);
+        for (int h = 0; h < g.heads; ++h)
+            k::native_mmvq(Q8_0, dw + (std::size_t) h * g.n_out * row_bytes, dq + (std::size_t) h * qrow,
+                           yb + (std::size_t) h * g.n_out, g.n_in, g.n_out, 1, s);
+        k::native_q8_0_mmvq_heads(dw, dq, ya, g.n_in, g.n_out, g.heads, s);
+        std::vector<float> a(nodes), b(nodes);
+        std::vector<uint8_t> xq(qrow);   // head 0's q8_1 row, so the reference dequantizes what the kernel read
+        if (!ck(cudaStreamSynchronize(s), "heads") ||
+            !ck(cudaMemcpy(a.data(), ya, ybytes, cudaMemcpyDeviceToHost), "read") ||
+            !ck(cudaMemcpy(b.data(), yb, ybytes, cudaMemcpyDeviceToHost), "read") ||
+            !ck(cudaMemcpy(xq.data(), dq, qrow, cudaMemcpyDeviceToHost), "read"))
+            return bad + 1;
+        long long diff = 0, nonfinite = 0;
+        for (std::size_t i = 0; i < nodes; ++i) {
+            diff += std::memcmp(&a[i], &b[i], 4) != 0;
+            nonfinite += !std::isfinite(a[i]);
+        }
+        // head 0 against the dequantized weights dotted with the dequantized activation, in double
+        double worst = 0, scale = 0;
+        for (int r = 0; r < g.n_out; ++r) {
+            const uint8_t* wr = w.data() + (std::size_t) r * row_bytes;
+            double ref = 0;
+            for (int b = 0; b < g.n_in / 32; ++b) {
+                const uint8_t* wb = wr + (std::size_t) b * BYTES;
+                const uint8_t* xb = &xq[(std::size_t) b * 36];
+                uint16_t hw, hx;
+                std::memcpy(&hw, wb, 2);
+                std::memcpy(&hx, xb, 2);
+                long long dot = 0;
+                for (int i = 0; i < 32; ++i) dot += (long long) (int8_t) wb[2 + i] * (int8_t) xb[4 + i];
+                ref += half_to_double(hw) * half_to_double(hx) * (double) dot;
+            }
+            worst = std::max(worst, std::fabs((double) a[(std::size_t) r] - ref));
+            scale = std::max(scale, std::fabs(ref));
+        }
+        const bool ok = diff == 0 && nonfinite == 0 && worst <= 1e-4 * (scale + 1e-30);
+        bad += !ok;
+        std::printf("Q8_0 heads n_in %d, %d x %d: %lld of %zu differ from a call per head, %lld non-finite, head 0 max "
+                    "abs err %.3e of %.3e  %s\n", g.n_in, g.n_out, g.heads, diff, nodes, nonfinite, worst, scale,
+                    ok ? "ok" : "FAIL");
+        cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(ya); cudaFree(yb);
+    }
+    return bad;
+}
+
 // The one-column Q8_0 kernel's time per call and its weight bytes' rate, at the shapes above (warm L2 excluded by
 // cycling through enough distinct weights).
 void bench_q80(cudaStream_t s) {
@@ -535,7 +681,7 @@ int main(int argc, char** argv) {
     const int bad_off = sweep(false, s, off);
     basalt::kernels::native_mmvq_set_multi_exact(true);   // back to the default
     const int bad_mma = mma_section(s);
-    const int bad_q80 = q80_section(s);
+    const int bad_q80 = q80_section(s) + q80_segments_section(s) + q80_heads_section(s);
     if (do_bench) { bench(s); bench_q80(s); }
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",
@@ -550,7 +696,7 @@ int main(int argc, char** argv) {
     }
     if (bad_q80 != 0) {
         std::printf("\nmmvq_multi_parity: FAILED. %d one-column Q8_0 case(s) differ from the two-column call or the "
-                    "float64 reference.\n", bad_q80);
+                    "float64 reference, or segmented launch(es) from a call per range.\n", bad_q80);
         return 1;
     }
     if (bad_mma != 0) {

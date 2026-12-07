@@ -1,0 +1,35 @@
+{
+  "submitter": "giveen",
+  "date": "2026-12-05",
+  "commit": "89c9403421",
+  "preset": "community-1",
+  "model": "Hy4-flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 475,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 49.0
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 69.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 2950.8,
+  "prefill_64k_tps": 3610.0,
+  "decode_tps": 92.7,
+  "decode_conv_tps": 66.7,
+  "decode_struct_tps": 104.6,
+  "decode_prose_tps": 70.0,
+  "accept_conv_pct": 73.1,
+  "accept_struct_pct": 98.6,
+  "accept_prose_pct": 58.4,
+  "draft_len_conv": 1.5,
+  "draft_len_struct": 5.3,
+  "draft_len_prose": 1.1,
+  "engine_args": "--gpu 0 --max-context 56544"
+}
