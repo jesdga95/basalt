@@ -657,10 +657,8 @@ private:
 
         EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
         // The Engram layers this run reaches, in layer order (the meta need not list them so), and the next one staged.
-        std::vector<size_t> eng_order;
-        for (size_t k = 0; k < en.layers.size(); ++k)
-            if (en.layers[k] >= 0 && en.layers[k] < n_run) eng_order.push_back(k);
-        std::sort(eng_order.begin(), eng_order.end(), [&](size_t a, size_t b) { return en.layers[a] < en.layers[b]; });
+        // Picture rows (`embd != nullptr`) skip Engram completely, so none are staged or timed.
+        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
         std::vector<uint8_t> staged(en.layers.size(), 0);
         const auto next_unstaged = [&]() {
             for (size_t i : eng_order)
@@ -797,30 +795,34 @@ private:
         }
         DS_CUDA(cudaStreamSynchronize(st_[0]));
         if (nc_ > 1) DS_CUDA(cudaStreamSynchronize(st_[1]));
+        auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {
+                (void) cudaGetLastError();   // best-effort telemetry must never leave a sticky CUDA error
+                return 0.f;
+            }
+            return ms;
+        };
         for (size_t i : eng_order) {   // the GPU's wait for each Engram layer's rows, from the marks at the layer
             const int c = m_.card_of(en.layers[i]);
             core::OnDevice there(dev_[(size_t) c]);
-            float ms = 0;
-            if (cudaEventElapsedTime(&ms, cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]) == cudaSuccess)
-                timing.wait += ms;
+            timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
         }
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
         {
-            float attn_ms = 0, ffn_ms = 0, all_ms = 0, t = 0;
+            float attn_ms = 0, ffn_ms = 0, all_ms = 0;
             for (int il = 0; il < n_run; ++il) {
-                cudaEventElapsedTime(&t, ev_[(size_t) il * 3], ev_[(size_t) il * 3 + 1]);
-                attn_ms += t;
-                cudaEventElapsedTime(&t, ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
-                ffn_ms += t;
+                attn_ms += elapsed_ms(ev_[(size_t) il * 3], ev_[(size_t) il * 3 + 1]);
+                ffn_ms += elapsed_ms(ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
             }
             // the whole is each card's span, end to end; events only time across one card's timeline
             const int last0 = std::min(n_run, nc_ > 1 ? xcut_ : n_run) - 1;
-            cudaEventElapsedTime(&all_ms, ev_.back(), ev_[(size_t) last0 * 3 + 2]);
+            all_ms = elapsed_ms(ev_.back(), ev_[(size_t) last0 * 3 + 2]);
             // the first layer also carries the one-time tier load; the rest scale to a whole pass
             float rest_ms = all_ms;
-            if (last0 > 0) cudaEventElapsedTime(&rest_ms, ev_[2], ev_[(size_t) last0 * 3 + 2]);
+            if (last0 > 0) rest_ms = elapsed_ms(ev_[2], ev_[(size_t) last0 * 3 + 2]);
             if (nc_ > 1 && n_run > xcut_) {
-                cudaEventElapsedTime(&t, ev_in_, ev_[(size_t) (n_run - 1) * 3 + 2]);
+                const float t = elapsed_ms(ev_in_, ev_[(size_t) (n_run - 1) * 3 + 2]);
                 all_ms += t;
                 rest_ms += t;
             }

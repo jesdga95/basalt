@@ -80,7 +80,7 @@ std::vector<Arr> arrays(const QsaState& st, const ModelGeometry& g) {
     else v = {{h ? st.host.k_pool : st.k_pool, code * 2, 0, 0}, {h ? st.host.v_pool : st.v_pool, code * 2, 0, 0}};
     for (Arr& a : v) { a.bytes = a.page * n; a.stride = a.page * mul; }
     const uint64_t row = (uint64_t) g.idx_key_dim * 4;
-    v.push_back({st.idx_pooled, row, row * (uint64_t) st.idx_pooled_rows, row});   // "page": one pooled row
+    v.push_back({st.idx_pooled, row, row * (uint64_t) st.idx_pooled_rows, (uint64_t) st.idx_pooled_stride * 4});   // "page": one pooled row
     v.push_back({st.idx_tail, 0, (uint64_t) (s.idx_block - 1) * row, 0});
     v.push_back({st.idx_dead, 0, row, 0});
     v.push_back({st.idx_block_pos, 0, 4, 0});

@@ -23,7 +23,6 @@ class CudaEncoder;
 
 namespace basalt::dense {
 
-constexpr int kWindow = 32;       // rows one session's decode window holds
 constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 8 rows
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
@@ -70,7 +69,7 @@ struct BatchTable {
     kernels::AttnBatchMeta ameta;
 };
 
-/// The decode window's scratch (kBatch rows).
+/// The decode window's scratch (Model::rows rows).
 struct WindowScratch {
     uint16_t* x = nullptr;                       // the residual rows, BF16 (every add in fp32, rounded once)
     float *xn = nullptr, *tmp = nullptr;
@@ -92,18 +91,18 @@ struct WindowScratch {
     // a batch window's: the packed GDN rows of the layer in hand (before they go to each session), its table
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta
-    // a window's GDN rows per layer until each session's commit ([layer][kBatch][...]): a session's rows start at its
+    // a window's GDN rows per layer until each session's commit ([layer][Model::rows][...]): a session's rows start at its
     // SessionState::rec_row (a window commits before the next one runs, so no session holds rows of its own)
     float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
     BatchTable* btab = nullptr;
-    kernels::AttnSegKv* attn_kv = nullptr;       // [kBatch][n_attn]: per-segment KV cache addresses uploaded in stage_batch
+    kernels::AttnSegKv* attn_kv = nullptr;       // [Model::rows][n_attn]: per-segment KV cache addresses uploaded in stage_batch
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
     float *bq = nullptr, *bk = nullptr, *bv = nullptr, *bqo = nullptr, *bao = nullptr, *dyn = nullptr, *bh = nullptr;
     float *battn = nullptr, *blp = nullptr, *bsel = nullptr;
     int32_t* bpos = nullptr;
 };
 
-/// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or kBatch rows (a decode window's).
+/// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or Model::rows (a decode window's).
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
 /// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
 /// With the KV pool: the device memory a slot's own window graphs take while it runs (one per window length it runs
@@ -157,8 +156,8 @@ using StagePtr = std::unique_ptr<Stage, StageDeleter>;
 /// The layer split's decode hand-off, page-locked and device-mapped: each card's window graph writes and reads its rows with
 /// kernels and raises the other card's flag (the host lowers both before a window).
 struct SplitHand {
-    uint16_t* fwd = nullptr;       ///< [kBatch][n_embd] BF16: the main card's residual after its last layer
-    uint16_t* ret = nullptr;       ///< [1 + taps][kBatch][n_embd] BF16: the second card's after the last layer, then after each tap
+    uint16_t* fwd = nullptr;       ///< [Model::rows][n_embd] BF16: the main card's residual after its last layer
+    uint16_t* ret = nullptr;       ///< [1 + taps][Model::rows][n_embd] BF16: the second card's after the last layer, then after each tap
     uint32_t* flag = nullptr;      ///< [0]: fwd is in; [1]: ret is in
     std::vector<int> taps;         ///< the block drafter's target layers on the second card, in order
     size_t first_tap = 0;          ///< the first of them among the drafter's target layers
@@ -172,7 +171,8 @@ public:
     Options o;
     Arena dec_arena, pre_arena, moe_arena, wmoe_arena;
     MoeScratch moe;                              // a prompt chunk's routed experts (kMoeTile rows)
-    MoeScratch wmoe;                             // a decode window's (kBatch rows): a chunk and windows may run at once
+    MoeScratch wmoe;                             // a decode window's (rows): a chunk and windows may run at once
+    int rows = kBatch;                           // rows a batch window holds: window_rows(o.sessions)
     WindowScratch ws;
     ChunkScratch cs;
     bool chunk_ready = false;
@@ -333,7 +333,7 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
                     std::string& err, const kernels::DraftTree* tree = nullptr);
 /// One window of S sessions as one batch: segment k is segs[k].T rows (tokens and pos3 [row][3] packed in segment order, at
-/// most kBatch rows in all) at cells segs[k].pos.. of its session; runs on the first session's stream. stage_batch puts the
+/// most Model::rows in all) at cells segs[k].pos.. of its session; runs on the first session's stream. stage_batch puts the
 /// rows' inputs, segment geometry and per-layer cache pointers on the card; batch_body launches the window from them into
 /// WindowScratch (capturable by shape alone, independent of which sessions are in the batch); forward_batch runs both on a
 /// layer split's cards, each card's graphs in its model's batch.
@@ -385,7 +385,7 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
 /// The block drafter's pass after `anchor` at `pos`: its picks for slots 1 .. block-1 into st.dids / st.dconf.
 /// The block is `width` rows (the drafter's block or wider, up to kWindow: one anchor, then mask tokens).
 bool block_draft(Model& m, SessionState& st, int32_t anchor, int64_t pos, int width, std::string& err);
-/// The same pass for S sessions at once (session k's block of widths[k] rows, at least the drafter's block, at most kBatch rows
+/// The same pass for S sessions at once (session k's block of widths[k] rows, at least the drafter's block, at most Model::rows
 /// in all), on `stream` (null: the first session's).
 bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchors, const int64_t* pos, const int* widths, int S,
                        std::string& err, cudaStream_t stream = nullptr);

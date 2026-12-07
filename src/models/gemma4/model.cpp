@@ -6,6 +6,7 @@
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -75,7 +76,8 @@ void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& 
     }
 }
 
-uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool pooled) {
+uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool pooled,
+                      int sessions) {
     const uint64_t E = (uint64_t) g.n_embd;
     const uint64_t qmax = (uint64_t) g.n_head * std::max(g.hd_swa, g.hd_full);
     const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4; };
@@ -83,12 +85,14 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
     const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
     size_t ws_p = 0, ws_t = 0;
     mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
-    // batch windows of kBatchRows rows (a pack with experts without the KV pool: kRows), and with the KV pool a decode
-    // window's rows for a short prompt piece read beside them (no head)
+    // batch windows of the sessions' rows (window_rows: up to kBatchRows, a pack with experts without the KV pool kRows),
+    // and with the KV pool a decode window's rows for a short prompt piece read beside them (no head); one session runs
+    // no batch window: neither their logits nor the scratch beside them
     const bool wide = pooled || !g.moe();
-    const uint64_t R = wide ? kBatchRows : kRows;
-    const uint64_t side = wide ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
-    return rowbuf(R) + experts(R) + attn + side + (ws_p + ws_t) * 4 + R * (uint64_t) g.n_vocab * 4 + 256 * kMiB +
+    const uint64_t R = (uint64_t) window_rows(sessions, wide);
+    const bool windows = sessions > 1;
+    const uint64_t side = wide && windows ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
+    return rowbuf(R) + experts(R) + attn + side + (ws_p + ws_t) * 4 + (windows ? R * (uint64_t) g.n_vocab * 4 : 0) + 256 * kMiB +
            PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
 }
 
@@ -415,7 +419,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t asked = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
+    const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, (int) (kCardSpare / kMiB), 0);
+    program::log_vram_reserve("basalt gemma4", reserve);
+    const uint64_t asked = (uint64_t) reserve.mib * kMiB;
     card_spare_ = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t spare = card_spare_ + vision_room;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
@@ -427,17 +433,17 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     pooled_ = req.kv_pool;
     pool_spare_ = spare;
     // (slots past the first are made in attach while the card has room for them)
-    const uint64_t need = pooled_ ? shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, pooled_) + spare + kSessionOwn +
+    const uint64_t need = pooled_ ? shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare + kSessionOwn +
                                         (session_bytes(g, want, kv_) - kSessionFixed)
-                                  : session_bytes(g, want, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, pooled_) + spare;
+                                  : session_bytes(g, want, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare;
     if (pooled_ && need > free_b)
         return fail("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB beside the weights for one " +
                     "conversation of the whole context, " + std::to_string(free_b >> 20) + " MiB are free (a smaller --max-context or --kv fp8)");
     if (!pooled_ && need + least > free_b) {
         const uint64_t per = (session_bytes(g, 2, kv_) - session_bytes(g, 1, kv_)) * n_sess +
-                             shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 2, kv_, mxfp8_experts_, pooled_) -
-                             shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 1, kv_, mxfp8_experts_, pooled_);
-        const uint64_t base = session_bytes(g, 0, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 0, kv_, mxfp8_experts_, pooled_) + spare + least;
+                             shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 2, kv_, mxfp8_experts_, pooled_, (int) n_sess) -
+                             shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 1, kv_, mxfp8_experts_, pooled_, (int) n_sess);
+        const uint64_t base = session_bytes(g, 0, kv_) * n_sess + shared_bytes(g, n_ff_pad_, mlp_nvfp4_, 0, kv_, mxfp8_experts_, pooled_, (int) n_sess) + spare + least;
         const int64_t fits = free_b > base ? (int64_t) ((free_b - base) / per) : 0;
         return fail("--max-context " + std::to_string(want) + " needs " + std::to_string((need + least) >> 20) +
                     " MiB beside the weights, " + std::to_string(free_b >> 20) + " MiB are free: at most about " + std::to_string(fits) +
@@ -530,7 +536,9 @@ uint64_t Gemma4Model::rings_bytes() const {
 
 bool Gemma4Model::experts_off() const { return experts_ && experts_->off_card(); }
 
-int Gemma4Model::window_rows() const { return (pooled_ || !pack_.geo.moe()) && !experts_off() ? kBatchRows : kRows; }
+int Gemma4Model::window_rows() const {
+    return gemma4::window_rows(sessions(), (pooled_ || !pack_.geo.moe()) && !experts_off());
+}
 
 uint64_t Gemma4Model::pool_room() const {
     size_t free_b = 0, total_b = 0;

@@ -50,6 +50,24 @@ A video takes up to 12,288 merged tokens over all its frames by default (the vid
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.
 
+## Settings
+
+Given on the command line or in a config file ([configuration](../configuration/index.md)):
+
+| Setting | What it does here |
+| --- | --- |
+| `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
+| `--kv` | `fp16` (default) or `int8` (recommended). `nvfp4`, `q4_0`, `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
+| `--max-context` | Default 8,192, up to 1,048,576. |
+| `--drafter`, `--spec` | `dflash2` (the default on one card) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
+| `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
+| `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
+| `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
+
+```sh
+bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple-io ram --vision dynamic
+```
+
 ## Memory and cards
 
 - **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read from the SSD as they
@@ -58,8 +76,14 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
   ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv int8` (recommended) or fp16.
-- **Slots:** up to 64 requests run at once with no setting, each slot's cells and recurrent state from the KV pool
-  ([running](../running.md#concurrent-requests); `--max-running` caps them).
+- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
+  from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
+  and are admitted as the pool has room.
+- **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
+  (up to 8) take the same flags as there; neither is measured on this model. With several cards the MTP drafts: the DFlash 2
+  drafter does not run with a layer split, and `--drafter dflash2` asks for it in the modes that allow it. The server's
+  `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
+  per card ([GPUs](../configuration/gpus.md#request-pooling)).
 
 ## Drafting
 

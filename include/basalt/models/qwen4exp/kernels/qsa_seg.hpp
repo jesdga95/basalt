@@ -47,7 +47,8 @@ struct QsaSegSlot {
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
-    int32_t max_cells = 0, pad = 0;
+    int32_t max_cells = 0;
+    int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;

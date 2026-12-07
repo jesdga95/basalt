@@ -219,12 +219,17 @@ bool Runtime::slot_turn_checkpoint(int b) {
         return true;
     }
     c.used = ++check_clock;
-    // the slot's shortest checkpoint stays (a system prompt other requests may share); its longest gives way to this one
-    if (sl.checks.size() > 1) {
-        size_t longest = 0;
+    // the slot's shortest checkpoint stays (a system prompt other requests may share), and so do its latest turn ends
+    // (conv_cache::kSlotCheckpoints in all, as an admission leaves them: select_slot_checkpoints); its oldest turn end
+    // gives way to this one
+    while (sl.checks.size() >= basalt::program::conv_cache::kSlotCheckpoints) {
+        size_t root = 0;
         for (size_t i = 1; i < sl.checks.size(); ++i)
-            if (sl.checks[i].ids.size() > sl.checks[longest].ids.size()) longest = i;
-        sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) longest);
+            if (sl.checks[i].ids.size() < sl.checks[root].ids.size()) root = i;
+        size_t oldest = root == 0 ? 1 : 0;
+        for (size_t i = 0; i < sl.checks.size(); ++i)
+            if (i != root && sl.checks[i].ids.size() < sl.checks[oldest].ids.size()) oldest = i;
+        sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
     sl.checks.push_back(std::move(c));
     trim_check_pool();

@@ -196,7 +196,7 @@ class PoolRouting(Base):
                                         ("end", "A"), ("end", "A replica"), ("start", "B")])
         self.assertEqual(self.get("/metrics?model=A")[1]["totals"]["requests"], 2)
 
-    def test_session_follows_last_replica_until_load_gap_is_two(self):
+    def test_session_follows_its_replica_and_spreads_when_full(self):
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]
 
@@ -207,16 +207,16 @@ class PoolRouting(Base):
 
         busy = join()
         first = join("conversation")
-        self.assertIs(first.replica, replica)
+        self.assertIs(first.replica, replica)   # the primary is busy, the replica idle: the session starts there
         self.router.leave(busy)
-        second = join("conversation")
-        self.assertIs(second.replica, replica)  # preferred GPU has one extra request
-        spill = join("conversation")
-        self.assertIs(spill.replica, primary)  # preferred GPU has two extra requests
-        for turn in (first, second, spill):
+        spread = join("conversation")
+        self.assertIs(spread.replica, primary)  # the replica is full and the primary idle: the turn spreads
+        queued = join("conversation")
+        self.assertIs(queued.replica, primary)  # both full: the queue on the warm cache keeps the session
+        for turn in (first, spread, queued):
             self.router.leave(turn)
         followup = join("conversation")
-        self.assertIs(followup.replica, primary)
+        self.assertIs(followup.replica, primary)  # idle again: the session stays where its cache is
         self.router.leave(followup)
 
     def test_anonymous_followup_uses_longest_prompt_prefix(self):
@@ -239,16 +239,38 @@ class PoolRouting(Base):
         self.assertIs(first.replica, primary)
         for turn in (other, busy, more, first):
             self.router.leave(turn)
-        # Two in flight on the primary are enough to spill to the other card.
+        # A full primary with an idle sibling spreads the turn instead of stacking the queue.
         other = join("Independent question about coral reefs.")
         first = join(shared + "Explain the rings of Saturn.")
+        self.assertIs(first.replica, replica)  # the primary is full and the replica idle: the turn spreads
         seed = join(shared + "Explain the rings of Saturn. How old are they?")
-        self.assertIs(seed.replica, replica)
+        self.assertIs(seed.replica, primary)  # both full: the longest shared prefix is on the primary
         for turn in (other, first, seed):
             self.router.leave(turn)
         followup = join(shared + "Explain the rings of Saturn. How old are they? How do we know?")
-        self.assertIs(followup.replica, replica)
+        self.assertIs(followup.replica, primary)  # idle again: the prefix stays with the replica that grew it
         self.router.leave(followup)
+
+    def test_replica_with_room_keeps_its_requests(self):
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 3, 3   # replicas that serve three requests at once
+
+        def join(session):
+            turn = self.router.join(primary, generation=True, session=session)
+            self.assertTrue(self.router.wait(turn, 5))
+            return turn
+
+        first = join("conversation")
+        self.assertIs(first.replica, primary)
+        second = join("conversation")
+        self.assertIs(second.replica, primary)   # one slot taken, two free: the warm replica keeps the session
+        third = join("conversation")
+        self.assertIs(third.replica, primary)    # two taken, one free: still the warm replica
+        fourth = join("conversation")
+        self.assertIs(fourth.replica, replica)   # full now and the sibling idle: the turn spreads
+        for turn in (first, second, third, fourth):
+            self.router.leave(turn)
 
     def test_partial_load_is_released_and_retried(self):
         self.engines["A replica"].fail = "replica failed"

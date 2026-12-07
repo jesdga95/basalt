@@ -38,7 +38,7 @@ BASE = ["--spec", "7", "--max-context", "8192"]
 PINNED = ["--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
 # --slots: drafting and the prompt and conversation caches off, so every run starts from the prompt alone
 SLOTS = 4
-BASE_SLOTS = ["--batch", str(SLOTS), "--spec", "0", "--max-context", "8192", "--prompt-cache", "0",
+BASE_SLOTS = ["--max-running", str(SLOTS), "--spec", "0", "--max-context", "8192", "--prompt-cache", "0",
               "--conversation-cache-mib", "0", "--short-read", "0"]
 
 
