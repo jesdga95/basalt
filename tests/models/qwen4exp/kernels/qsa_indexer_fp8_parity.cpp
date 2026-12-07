@@ -52,7 +52,9 @@ int g_fail = 0;
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
-template <typename T> T* dalloc(size_t n) {
+template <typename T> T* dalloc(size_t n) {   // the +256 slack follows the siblings; nothing relies on it -
+                                              // up()/down() are sized exactly and the pooled comparisons cover
+                                              // the whole logical region plus the guard row
     T* p = nullptr;
     ck(cudaMalloc(&p, n * sizeof(T) + 256), "malloc");
     ck(cudaMemset(p, 0, n * sizeof(T) + 256), "memset");
@@ -81,7 +83,9 @@ constexpr float kF32Canary = 2.5e33f;   // no RMS-normed pooled key, and none of
                                         // can take this value: an untouched FP32 element (the edge dead's
                                         // saturation probes reach only 1e30, and a spare row legitimately
                                         // holds a copy of whatever the dead key was seeded with)
-constexpr uint8_t kU8Canary = 0xA5;   // an untouched code byte
+constexpr uint8_t kU8Canary = 0x7f;   // an untouched code byte: the positive NaN payload, a code the writers'
+                                      // SATFINITE E4M3 encode never emits for the finite inputs the contract
+                                      // guarantees - so even a one-element stray write cannot look like a canary
 constexpr float EPS = 1e-6f;
 
 const k::QsaShapes S_ = k::qsa_real_shapes();
@@ -99,23 +103,29 @@ std::vector<uint8_t> expect8(const std::vector<float>& rows) {
     return w;
 }
 
-// one side's per-sequence indexer state (the fp8 side's `pooled` floats stay a canary the writer must not touch)
+// one side's per-sequence indexer state (the fp8 side's `pooled` floats stay a canary the writer must not touch;
+// setting BOTH `pooled` and `pooled_fp8` on an fp8 side is deliberate - the engine's buffers contract says
+// "exactly one of the two", and the canary is how the harness pins that the writer really never touches the
+// fp32 rows; the kernels dispatch solely on pooled_fp8 != nullptr)
 struct Side {
     float* tail = nullptr;      // (R-1)*ID fp32, the raw tail
     float* dead = nullptr;      // ID fp32, the spare key
-    float* pooled = nullptr;    // (mc/R+2)*ps: the FP32 rows (fp32 mode) or the write-protection canary (fp8)
-    uint8_t* pooled8 = nullptr; // (mc/R+2)*ps: the E4M3 rows (fp8 mode)
+    float* pooled = nullptr;    // (mc/R+3)*ps: the FP32 rows (fp32 mode) or the write-protection canary (fp8);
+                                // the engine's row count plus one trailing guard row
+    uint8_t* pooled8 = nullptr; // (mc/R+3)*ps: the E4M3 rows (fp8 mode), same guard row
     float* snap = nullptr;      // (R-1)*ID: the commits' tail snapshot / the fused post's pre-window snapshot
     int32_t* bpos = nullptr;
     k::QsaIndexerBuffers bufs;
     int64_t mc = 0, ps = 0;
+    size_t prows = 0;           // the allocation's row count: mc/R + 2 engine rows + the guard
 };
 
 Side make_side(int64_t mc, int64_t ps, bool fp8) {
     Side s;
     s.mc = mc;
     s.ps = ps;
-    const size_t rows = (size_t) (mc / R + 2) * (size_t) ps;
+    s.prows = (size_t) (mc / R + 3);   // the engine's mc/R + 2 rows plus one guard row a writer may not touch
+    const size_t rows = s.prows * (size_t) ps;
     s.tail = dalloc<float>((size_t) TS);
     s.dead = dalloc<float>((size_t) ID);
     s.pooled = dalloc<float>(rows);
@@ -134,7 +144,7 @@ Side make_side(int64_t mc, int64_t ps, bool fp8) {
 }
 
 void seed_side(Side& s, const std::vector<float>& tail_h, const std::vector<float>& dead_h) {
-    const size_t n = (size_t) (s.mc / R + 2) * (size_t) s.ps;
+    const size_t n = s.prows * (size_t) s.ps;
     up(s.tail, tail_h);
     up(s.dead, dead_h);
     up(s.snap, tail_h);                       // the restore paths start from the same pre-window tail
@@ -169,7 +179,7 @@ RunOut run_one(bool fp8, int64_t mc, int64_t ps, const std::vector<float>& tail_
     seed_side(s, tail_h, dead_h);
     drive(s, cs);
     ck(cudaStreamSynchronize(cs), "run sync");
-    const size_t n = (size_t) (mc / R + 2) * (size_t) ps;
+    const size_t n = s.prows * (size_t) ps;
     RunOut o;
     if (fp8) {
         o.codes = down<uint8_t>(s.pooled8, n);
@@ -187,10 +197,11 @@ RunOut run_one(bool fp8, int64_t mc, int64_t ps, const std::vector<float>& tail_
 }
 
 // both modes over the same seeded state and the same drive: the fp8 bytes must be the host codec applied to the
-// fp32 run's own rows, the fp32 regions must keep their float bits, and the fp32 pooled rows must be untouched
+// fp32 run's own rows, the fp32 regions must keep their float bits, and the fp32 pooled rows must be untouched.
+// expect_writes trips the wholesale-skipped-write false pass (all sides at their canary seed agree bitwise)
 RunOut run_pair(const char* label, int64_t mc, int64_t ps, const std::vector<float>& tail_h,
                 const std::vector<float>& dead_h, const std::function<void(const Side&, cudaStream_t)>& drive,
-                cudaStream_t cs) {
+                cudaStream_t cs, bool expect_writes = true) {
     const RunOut f = run_one(false, mc, ps, tail_h, dead_h, drive, cs);
     RunOut o = run_one(true, mc, ps, tail_h, dead_h, drive, cs);
     o.oracle = expect8(f.rows);
@@ -198,6 +209,11 @@ RunOut run_pair(const char* label, int64_t mc, int64_t ps, const std::vector<flo
     for (size_t i = 0; i < o.oracle.size(); ++i) bad += o.codes[i] != o.oracle[i];
     bad += ndiff(o.dead, f.dead) + ndiff(o.tail, f.tail) + ndiff(o.snap, f.snap) + ndiff(o.bpos, f.bpos);
     require(label, bad == 0, std::to_string(bad) + " of " + std::to_string(o.oracle.size()) + " bytes/words wrong");
+    size_t wrote = 0;
+    for (const uint8_t c : o.codes) wrote += c != kU8Canary;
+    require((std::string(label) + (expect_writes ? ", wrote into the coded rows" : ", wrote nothing")).c_str(),
+            expect_writes ? wrote > 0 : wrote == 0,
+            expect_writes ? "every byte is the canary" : "the coded rows moved without a completion");
     return o;
 }
 
@@ -347,17 +363,11 @@ int main(int argc, char** argv) {
     auto batch_case = [&](const char* label, int64_t n, int64_t p0, int32_t base, int64_t ps, bool expect_writes,
                           const std::vector<float>& th, const std::vector<float>& dh,
                           const std::vector<float>& raws) {
-        const RunOut b = run_pair(label, MC1, ps, th, dh, batch(n, p0, base, raws, MC1), cs);
+        run_pair(label, MC1, ps, th, dh, batch(n, p0, base, raws, MC1), cs, expect_writes);
         std::vector<int32_t> cells((size_t) n);
         for (int64_t i = 0; i < n; ++i) cells[(size_t) i] = (int32_t) (p0 + i);
         pair_vs((label + std::string(", vs sequential appends")).c_str(), MC1, ps, th, dh,
                 batch(n, p0, base, raws, MC1), seq(cells, base, raws, 0, MC1), cs);
-        size_t wrote = 0;
-        for (const uint8_t c : b.codes) wrote += c != kU8Canary;
-        if (expect_writes) require((label + std::string(", wrote something")).c_str(), wrote > 0, "all bytes are the canary");
-        else   // no completion inside the window and no spare: the pooled rows must stay untouched (tail fp32 only)
-            require((label + std::string(", wrote nothing (tail fp32 only)")).c_str(), wrote == 0,
-                    "the pooled rows moved without a completion");
     };
     batch_case("batch: first + blocks 0..2 (n = 12)", 12, 0, 100, ID, true, tail_h, dead_h,
                randvec(rng, 12 * (size_t) ID, 2.0f));
@@ -420,6 +430,8 @@ int main(int argc, char** argv) {
         };
         commit_case("commit_layers: cells 0..7, blocks 0..1", iota32(8), 0, tail_h, dead_h);
         commit_case("commit_layers: cells 4..11 with offset +23", iota32(8, 4), 23, tail_h, dead_h);
+        commit_case("commit_layers: padded rows skipped (-1, the partial-keep staging)",
+                    std::vector<int32_t>{0, 1, 2, 3, -1, -1, -1, -1}, 0, tail_h, dead_h);
         {
             std::vector<float> edge_dead = dead_h;
             const std::vector<float> ev = edge_values();
@@ -448,7 +460,8 @@ int main(int argc, char** argv) {
         };
         const auto seg_drive = [&](bool fp8) {
             up(d_raw, raws);
-            std::vector<int32_t> pos((size_t) NSLOT * POS_STRIDE, -1), rp(9 * (size_t) POS_STRIDE, 0);
+            // rope_pos is row-keyed (stride 1): one entry per batch token, 4 + 5 = 9
+            std::vector<int32_t> pos((size_t) NSLOT * POS_STRIDE, -1), rp((size_t) (slot_first[1] + slot_len[1]), 0);
             for (int i = 0; i < (int) NSLOT; ++i)
                 for (int t = 0; t < slot_len[i]; ++t) {
                     pos[(size_t) i * POS_STRIDE + t] = slot_cells[i][(size_t) t];
@@ -544,8 +557,16 @@ int main(int argc, char** argv) {
                 const Side& s = fp8 ? s8[i] : sf[i];
                 bad += ndiff(ad[i], down<float>(s.dead, (size_t) ID)) + ndiff(at[i], down<float>(s.tail, (size_t) TS)) +
                        ndiff(as[i], down<float>(s.snap, (size_t) TS)) + ndiff(ab[i], down<int32_t>(s.bpos, 1));
-                if (fp8) bad += ndiff(a8[i], down<uint8_t>(s.pooled8, nrows));
-                else bad += ndiff(ar[i], down<float>(s.pooled, nrows));
+                if (fp8) {
+                    bad += ndiff(a8[i], down<uint8_t>(s.pooled8, nrows));
+                    for (float f : ar[i]) bad += f != kF32Canary;   // the fp32 rows the writer must never touch
+                } else {
+                    bad += ndiff(ar[i], down<float>(s.pooled, nrows));
+                }
+                if (fp8)   // the guard row past the engine's layout stays canary (a stray write would land there)
+                    for (uint8_t c : down<uint8_t>(s.pooled8 + nrows, (size_t) ID)) bad += c != kU8Canary;
+                else
+                    for (float f : down<float>(s.pooled + nrows, (size_t) ID)) bad += f != kF32Canary;
             }
             if (fp8) {   // and the fp8 seg bytes against the fp32 seg run, coded by the host oracle
                 reseed();
@@ -576,10 +597,11 @@ int main(int argc, char** argv) {
         seed_side(ff, tail_h, dead_h);
         seed_side(n8, tail_h, dead_h);
         const std::vector<int> ns = {1, 3, 2, 4, 1, 1, 5, 8, 7, 2, 6, 3, 1, 4, 8, 2, 2, 3};
-        const auto fused_args = [&](const Side& s, int len, bool with_off) {
+        const auto fused_args = [&](const Side& s, int len, bool with_off, int pos_stride = 1) {
             k::QsaDecKvPost a;
-            a.pos_k = with_off ? d_rp : nullptr;      // [len][1] with pos_stride 1: the rows' rotary positions
-            a.pos_stride = 1;
+            a.pos_k = with_off ? d_rp : nullptr;      // the rows' rotary positions: [len][1] at stride 1, or the
+                                                      // engine's own [len][n_kv] table via pos_stride 0
+            a.pos_stride = pos_stride;
             a.steps = d_steps;                        // each row's cell at kStepPos
             a.idx_raw = d_raw;
             a.idx_k_norm = d_gamma;
@@ -629,17 +651,64 @@ int main(int argc, char** argv) {
                 bad += ndiff(codes, ref);
                 bad += ndiff(down<float>(f8.dead, (size_t) ID), down<float>(ff.dead, (size_t) ID)) +
                        ndiff(down<float>(f8.tail, (size_t) TS), down<float>(ff.tail, (size_t) TS)) +
+                       ndiff(down<float>(f8.tail, (size_t) TS), down<float>(n8.tail, (size_t) TS)) +
+                       ndiff(down<float>(f8.dead, (size_t) ID), down<float>(n8.dead, (size_t) ID)) +
                        ndiff(down<float>(f8.snap, (size_t) TS), down<float>(ff.snap, (size_t) TS)) +
                        ndiff(down<float>(f8.snap, (size_t) TS), down<float>(n8.snap, (size_t) TS)) +
                        ndiff(down<int32_t>(f8.bpos, 1), down<int32_t>(ff.bpos, 1)) +
                        ndiff(down<int32_t>(f8.bpos, 1), down<int32_t>(n8.bpos, 1));
-                for (size_t i = 0; i < rows.size(); ++i) bad += rows[i] != kF32Canary && codes[i] != code8(rows[i]);
                 p += n;
                 ++windows;
             }
         }
-        require("fused post: 36 windows (spare at 0, every phase, offsets) vs oracle and native", bad == 0,
-                std::to_string(bad) + " bytes/words wrong");
+        require("fused post: 36 windows (spare at 0, every phase, offsets) vs oracle and native", bad == 0 && windows == 36,
+                std::to_string(bad) + " bytes/words wrong, " + std::to_string(windows) + " windows");
+
+        // one window on the engine's own pos_stride = 0: kv_post_args() leaves it defaulted and the kernel
+        // resolves the [n][n_kv] table's stride as n_kv (2 here), reading column 0
+        {
+            const int n = 3;
+            const int off = 11;
+            const std::vector<float> raws = randvec(rng, (size_t) n * ID, 2.0f);
+            up(d_raw, raws);
+            std::vector<int32_t> stp((size_t) n * k::kStepCount, 0), rp((size_t) n * 2);
+            for (int t = 0; t < n; ++t) {
+                stp[(size_t) t * k::kStepCount + k::kStepPos] = (int32_t) p + t;
+                rp[(size_t) 2 * t] = rp[(size_t) 2 * t + 1] = (int32_t) p + t + off;
+            }
+            up(d_steps, stp);
+            up(d_rp, rp);
+            k::qsa_dec_kv_post(fused_args(f8, n, true, 0), n, S_, sc, cs);
+            k::qsa_dec_kv_post(fused_args(ff, n, true, 0), n, S_, sc, cs);
+            ck(cudaMemcpyAsync(n8.snap, n8.tail, (size_t) TS * 4, cudaMemcpyDeviceToDevice, cs), "ref snap");
+            for (int t = 0; t < n; ++t)
+                k::native_qsa_indexer_append(d_raw + (size_t) t * ID, d_steps + (size_t) t * k::kStepCount,
+                                             0, d_gamma, EPS, n8.bufs, S_, MC5, sc, cs, d_rp + 2 * t);
+            ck(cudaStreamSynchronize(cs), "stride0 sync");
+            const size_t nrows5 = (size_t) (MC5 / R + 2) * (size_t) ID;
+            const std::vector<uint8_t> codes = down<uint8_t>(f8.pooled8, nrows5);
+            const std::vector<float> rows = down<float>(ff.pooled, nrows5);
+            const std::vector<uint8_t> ref = down<uint8_t>(n8.pooled8, nrows5);
+            long long bad0 = ndiff(codes, expect8(rows)) + ndiff(codes, ref) +
+                             ndiff(down<float>(f8.tail, (size_t) TS), down<float>(ff.tail, (size_t) TS)) +
+                             ndiff(down<float>(f8.tail, (size_t) TS), down<float>(n8.tail, (size_t) TS)) +
+                             ndiff(down<float>(f8.dead, (size_t) ID), down<float>(ff.dead, (size_t) ID)) +
+                             ndiff(down<float>(f8.dead, (size_t) ID), down<float>(n8.dead, (size_t) ID)) +
+                             ndiff(down<int32_t>(f8.bpos, 1), down<int32_t>(ff.bpos, 1)) +
+                             ndiff(down<int32_t>(f8.bpos, 1), down<int32_t>(n8.bpos, 1));
+            require("fused post: a pos_stride = 0 window (the engine's [n][n_kv] fallback) agrees", bad0 == 0,
+                    std::to_string(bad0) + " bytes/words wrong");
+        }
+        {   // the fp8 sides' fp32 rows never moved, and the guard row past the engine's layout is untouched
+            long long bad1 = 0;
+            for (const Side* s : {&f8, &n8}) {
+                for (float f : down<float>(s->pooled, s->prows * (size_t) s->ps)) bad1 += f != kF32Canary;
+                for (uint8_t c : down<uint8_t>(s->pooled8 + (size_t) (MC5 / R + 2) * ID, (size_t) ID))
+                    bad1 += c != kU8Canary;
+            }
+            require("fused post: the fp8 sides' fp32 rows and the guard row stayed canary", bad1 == 0,
+                    std::to_string(bad1) + " words/bytes moved");
+        }
         free_side(f8);
         free_side(ff);
         free_side(n8);
@@ -701,15 +770,15 @@ int main(int argc, char** argv) {
             const std::vector<float> raws = randvec(rng, 8 * (size_t) ID, 2.0f);
             const RunOut o = run_pair("read-back source run (cells 0..7)", MC7, ps, tail_h, dead_h,
                                       seq(iota32(8), 100, raws, 0, MC7), cs);
-            const size_t nrows = (size_t) (MC7 / R + 2) * (size_t) ps;
-            uint8_t* d_wr = dalloc<uint8_t>(nrows);      // the writer's bytes
-            uint8_t* d_or = dalloc<uint8_t>(nrows);      // the oracle's bytes
-            float* d_rec = dalloc<float>(nrows);         // FP32 rows of the oracle bytes, decoded
+            const size_t rn = o.codes.size();            // the run's full region: the engine's rows + the guard row
+            uint8_t* d_wr = dalloc<uint8_t>(rn);         // the writer's bytes
+            uint8_t* d_or = dalloc<uint8_t>(rn);         // the oracle's bytes
+            float* d_rec = dalloc<float>(rn);            // FP32 rows of the oracle bytes, decoded
             float* d_dead7 = dalloc<float>((size_t) ID);
             up(d_wr, o.codes);
             up(d_or, o.oracle);
             {
-                std::vector<float> rec(nrows, 0.0f);
+                std::vector<float> rec(rn, 0.0f);
                 for (size_t i = 0; i < o.oracle.size(); ++i) rec[i] = decode8(o.oracle[i]);
                 up(d_rec, rec);
             }
@@ -717,12 +786,14 @@ int main(int argc, char** argv) {
             float* d_q = dalloc<float>(2 * (size_t) S_.idx_n_head * ID);
             up(d_q, randvec(rng, 2 * (size_t) S_.idx_n_head * ID, 1.0f));
             int32_t* d_st7 = dalloc<int32_t>(2 * k::kStepCount);
-            float* d_a = dalloc<float>(2 * nrows);
-            float* d_b = dalloc<float>(2 * nrows);
-            float* d_c = dalloc<float>(2 * nrows);
+            const int32_t maxb = (int32_t) (MC7 / R + 2);   // the engine's max_blocks: the pooled rows themselves
+            float* d_a = dalloc<float>(2 * (size_t) maxb);
+            float* d_b = dalloc<float>(2 * (size_t) maxb);
+            float* d_c = dalloc<float>(2 * (size_t) maxb);
             for (int cfg = 0; cfg < 3; ++cfg) {
-                // cfg 0: rows 0..1 coded + dead as the spare; cfg 1: the spare row scored AS a block (synthetic
-                // but in-contract: b <= n_bid reads pooled row b through the codes); cfg 2: the rg decode entry
+                // cfg 0: rows 0..1 coded + dead as the spare; cfg 1: n_bid one past the coded rows, so the reader
+                // decodes the written spare row as a regular block b < n_bid (the engine itself takes block n_bid
+                // from the fp32 dead key, which cfg 0 already covers); cfg 2: the rg decode entry
                 const int32_t nkv = cfg == 1 ? 3 * R : 2 * R;
                 const int32_t nbid = cfg == 1 ? 3 : 2;
                 const int nq = cfg == 2 ? 2 : 1;
@@ -734,15 +805,15 @@ int main(int argc, char** argv) {
                 }
                 up(d_st7, st);
                 const auto read = [&](float* out, const void* fp8, const float* f32) {
-                    k::qsa_block_scores(reinterpret_cast<const float*>(f32), ps, d_dead7, d_q, d_st7, nq, nrows, S_,
+                    k::qsa_block_scores(reinterpret_cast<const float*>(f32), ps, d_dead7, d_q, d_st7, nq, maxb, S_,
                                         out, cs, active, false, static_cast<const uint8_t*>(fp8));
                     ck(cudaStreamSynchronize(cs), "scores sync");
                 };
                 read(d_a, d_wr, nullptr);            // the FP8 reader over the DEVICE-WRITTEN bytes
                 read(d_b, d_or, nullptr);            // the FP8 reader over the oracle bytes
                 read(d_c, nullptr, d_rec);           // the FP32 reader over the decoded oracle values
-                const auto va = down<float>(d_a, (size_t) nq * nrows), vb = down<float>(d_b, (size_t) nq * nrows),
-                           vc = down<float>(d_c, (size_t) nq * nrows);
+                const auto va = down<float>(d_a, (size_t) nq * maxb), vb = down<float>(d_b, (size_t) nq * maxb),
+                           vc = down<float>(d_c, (size_t) nq * maxb);
                 long long d1 = ndiff(va, vb), d2 = ndiff(va, vc), nz = 0;
                 for (const float v : va) nz += v != 0.0f;
                 char label[96];
