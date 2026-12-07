@@ -132,8 +132,9 @@ Off while it loops (two or more passes):
 | The lazy GDN commit | Off: it defers commits by physical layer, which the visits share. |
 | The prompt path's routing snapshot and next-layer routing guess | Off: both assume each layer runs once, in order. |
 
-The expert tiers place the pack's profile at start, which was measured without the adapter and so does not weigh the
-core's extra visits; the adaptive tier and `--expert-profile-save` count every visit's routing.
+The expert tiers place the pack's profile at start, which was measured without the adapter. The adaptive tier and
+`--expert-profile-save` count every visit's routing, a core layer's lookups weighing its visits^-0.75 each as Inkling's
+card copies do: more in all than a layer run once, less per visit.
 
 ## Speed
 
