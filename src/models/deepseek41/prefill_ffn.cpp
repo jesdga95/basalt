@@ -14,12 +14,14 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -74,7 +76,7 @@ ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t*
 class Impl final : public PrefillFfn {
 public:
     Impl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), card_(card), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     ~Impl() override {
         core::OnDevice here(device_);
         stop_prefetch();
@@ -130,6 +132,10 @@ public:
         ok = ok && dev(gu_, R * 2 * ff * 4);
         ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
              dev(bnd_all_, bnd_cap * 4);
+        if (ok && m_.loop_active() && card_ == m_.head_card()) {
+            const int r = std::max(m_.loop_adapter()->lora_rank(), 1);
+            ok = dev(lora_sc_, (size_t) kSharedRows * (size_t) r * sizeof(float));
+        }
         ok = ok && pin(h_ids_, E * 4);
         for (int i = 0; i < 2; ++i) {
             ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
@@ -188,6 +194,19 @@ public:
         }
         run_layers_ = (int) tokens.size();
         layer_tokens_ = tokens;
+        ahead_started_ = false;
+        ahead_sched_.clear();
+        const int n_end = tier_lo_ + run_layers_;
+        if (m_.loop_active() && card_ == m_.head_card() && n_end > m_.loop_adapter()->core_start()) {
+            const DsLoopAdapter& la = *m_.loop_adapter();
+            const int cs = la.core_start(), ce = std::min(la.core_end(), n_end), np = la.passes();
+            for (int il = tier_lo_; il < cs; ++il) ahead_sched_.push_back(il - tier_lo_);
+            for (int p = 0; p < np; ++p)
+                for (int il = cs; il < ce; ++il) ahead_sched_.push_back(il - tier_lo_);
+            for (int il = ce; il < n_end; ++il) ahead_sched_.push_back(il - tier_lo_);
+        } else {
+            for (int l = 0; l < run_layers_; ++l) ahead_sched_.push_back(l);
+        }
     }
 
     void prepare_routed(int il, int T, const int32_t* ids, void* stream) override {
@@ -200,15 +219,16 @@ public:
         cudaEventRecord(ids_ev_out_, ids_st_);
         ids_staged_layer_ = il;
         ids_staged_tokens_ = T;
-        if (il == tier_lo_) {
+        if (!ahead_started_) {
+            ahead_started_ = true;
             stop_prefetch();
             ahead_ = false;
             ahead_primed_ = true;
-            if (tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+            if (tier_ && !ahead_sched_.empty() && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
                 ahead_ = start_ahead();
                 if (ahead_) {
                     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-                    const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) run_layers_ * G);
+                    const int64_t target = std::min<int64_t>(prefillp::kAheadSlots, (int64_t) ahead_sched_.size() * G);
                     std::string ignored;
                     while (issued_ < target) {
                         if (!issue_next(ignored)) break;
@@ -236,10 +256,11 @@ public:
             tier_ = ops_.expert_tier(terr);
             if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
         }
-        if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
+        if (!ahead_started_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
+            ahead_started_ = true;
             stop_prefetch();
             ahead_ = false;
-            if (tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+            if (tier_ && !ahead_sched_.empty() && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
         }
         ahead_primed_ = false;
         if (ahead_) return routed_ahead(il, T, x, ids, w, out, st, err);
@@ -419,20 +440,48 @@ public:
         }
         float* sg = gu_;
         float* su = gu_ + (size_t) kSharedRows * nf;
+        const DsLayerLoRA* ll = (loop_lora_ && m_.loop_adapter()) ? m_.loop_adapter()->lora_for(il) : nullptr;
         // the three dense products over sub-chunks of kSharedRows tokens
         for (int t0 = 0; t0 < T; t0 += kSharedRows) {
             const int nc = std::min(kSharedRows, T - t0);
+            const float* xt = x + (size_t) t0 * n;
+            float* ot = out + (size_t) t0 * n;
             const int32_t b[2] = {0, nc};
             put_words(b, sbnd_, 2, stream);
-            mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
+            mmq::quantize(xt, nullptr, xq1_, gt->type, n, n, nc, stream);
             dense(gt, nf, n, xq1_, nc, sg, stream);
-            if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
+            if (ll && ll->sh_w1.valid() &&
+                !ds41_lora_add(xt, n, sg, nf, ll->sh_w1.a, ll->sh_w1.b_eff, ll->sh_w1.in_dim, ll->sh_w1.out_dim,
+                               ll->sh_w1.rank, nc, lora_sc_, stream)) {
+                err = "deepseek41: prefill sh_w1 lora launch failed";
+                return false;
+            }
+            if (up->type != gt->type) mmq::quantize(xt, nullptr, xq1_, up->type, n, n, nc, stream);
             dense(up, nf, n, xq1_, nc, su, stream);
-            mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-            dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+            if (ll && ll->sh_w3.valid() &&
+                !ds41_lora_add(xt, n, su, nf, ll->sh_w3.a, ll->sh_w3.b_eff, ll->sh_w3.in_dim, ll->sh_w3.out_dim,
+                               ll->sh_w3.rank, nc, lora_sc_, stream)) {
+                err = "deepseek41: prefill sh_w3 lora launch failed";
+                return false;
+            }
+            if (ll && ll->sh_w2.valid()) {
+                kernels::swiglu_clamped(sg, su, g_.clamp_shexp[(size_t) il], sg, 1, nf * nc, nf * nc, stream);
+                mmq::quantize(sg, nullptr, xq2_, dn->type, nf, nf, nc, stream);
+                dense(dn, n, nf, xq2_, nc, ot, stream);
+                if (!ds41_lora_add(sg, nf, ot, n, ll->sh_w2.a, ll->sh_w2.b_eff, ll->sh_w2.in_dim, ll->sh_w2.out_dim,
+                                   ll->sh_w2.rank, nc, lora_sc_, stream)) {
+                    err = "deepseek41: prefill sh_w2 lora launch failed";
+                    return false;
+                }
+            } else {
+                mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+                dense(dn, n, nf, xq2_, nc, ot, stream);
+            }
         }
         return true;
     }
+
+    void set_loop_lora(bool active) override { loop_lora_ = active; }
 
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override {
         split_share_ = share;
@@ -739,19 +788,21 @@ private:
     // the pinned ring. Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy
     // out of it is done. The card's layers, in its order: l is the tier's index too.
     bool start_ahead() {
-        const int nl = run_layers_;
+        const int ns = (int) ahead_sched_.size();
+        if (ns <= 0) return false;
         plan_peer();
-        pf_idx_.assign((size_t) nl, std::vector<int32_t>((size_t) g_.n_expert, -1));
-        pf_list_.assign((size_t) nl, {});
-        pf_base_.assign((size_t) nl + 1, 0);
-        for (int l = 0; l < nl; ++l) {
+        pf_idx_.assign((size_t) ns, std::vector<int32_t>((size_t) g_.n_expert, -1));
+        pf_list_.assign((size_t) ns, {});
+        pf_base_.assign((size_t) ns + 1, 0);
+        for (int s = 0; s < ns; ++s) {
+            const int l = ahead_sched_[(size_t) s];
             for (int e = 0; e < g_.n_expert; ++e) {
                 const core::ExpertTier::Source src = tier_->locate(l, e);
                 if (src.dev || src.pinned || src.peer) continue;
-                pf_idx_[(size_t) l][(size_t) e] = (int32_t) pf_list_[(size_t) l].size();
-                pf_list_[(size_t) l].push_back(e);
+                pf_idx_[(size_t) s][(size_t) e] = (int32_t) pf_list_[(size_t) s].size();
+                pf_list_[(size_t) s].push_back(e);
             }
-            pf_base_[(size_t) l + 1] = pf_base_[(size_t) l] + (int64_t) pf_list_[(size_t) l].size();
+            pf_base_[(size_t) s + 1] = pf_base_[(size_t) s] + (int64_t) pf_list_[(size_t) s].size();
         }
         pf_on_ = false;
         const PromptHost& host = m_.prompt_host();
@@ -769,9 +820,9 @@ private:
         issued_ = consumed_ = 0;
         if (pf_base_.back() > 0) {
             pf_on_ = true;
-            pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
+            pf_th_ = std::thread([this, ns] { prefetch_loop(ns); });
         }
-        prepare_peer(tier_lo_);
+        prepare_peer(tier_lo_ + ahead_sched_[0]);
         return true;
     }
 
@@ -838,7 +889,8 @@ private:
     bool issue_next(std::string& err) {
         namespace mmq = basalt::prefill::mmq;
         const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
-        const int l = (int) (issued_ / G), g = (int) (issued_ % G);   // the card's layer, in its order
+        const int s = (int) (issued_ / G), g = (int) (issued_ % G);   // scheduled execution step (loop-aware)
+        const int l = ahead_sched_[(size_t) s];
         Stage& D = dstage_[issued_ % prefillp::kAheadSlots];
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
         const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
@@ -847,7 +899,7 @@ private:
         int64_t last = -1;   // the group's last ring piece
         if (pf_on_)
             for (int q = 0; q < kStageExperts && g * kStageExperts + q < g_.n_expert; ++q)
-                if (const int32_t i = pf_idx_[(size_t) l][(size_t) (g * kStageExperts + q)]; i >= 0) last = pf_base_[(size_t) l] + i;
+                if (const int32_t i = pf_idx_[(size_t) s][(size_t) (g * kStageExperts + q)]; i >= 0) last = pf_base_[(size_t) s] + i;
         if (last >= 0 && !wait_ready(last, err)) return false;
         cudaEventSynchronize(D.copied);
         cudaStreamWaitEvent(copy_, D.done, 0);
@@ -875,7 +927,7 @@ private:
                 D.h_w_gu[q] = dst;
                 D.h_w_dn[q] = dst + L.down_off;
             } else {
-                const int64_t seq = pf_base_[(size_t) l] + pf_idx_[(size_t) l][(size_t) e];
+                const int64_t seq = pf_base_[(size_t) s] + pf_idx_[(size_t) s][(size_t) e];
                 cudaMemcpyAsync(dst, ring_ + (size_t) (seq % ring_pieces_) * slot_, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
                 D.h_w_gu[q] = dst;
                 D.h_w_dn[q] = dst + L.down_off;
@@ -923,7 +975,12 @@ private:
             cudaStreamSynchronize(st);
             basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
         }
-        const int buf = il & 1;
+        const int step_s = (int) (consumed_ / G);
+        if (step_s >= (int) ahead_sched_.size() || ahead_sched_[(size_t) step_s] != il - tier_lo_) {
+            err = "deepseek41: prefill ahead schedule desynchronized at layer " + std::to_string(il);
+            return false;
+        }
+        const int buf = step_s & 1;
         cudaEventSynchronize(h_done_[buf]);
         int32_t* const map_h = h_map_[buf];
         int32_t* const tok_h = h_tok_[buf];
@@ -956,7 +1013,7 @@ private:
         if (tok_n > 0) cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
         int64_t end = 0;
         if (!peer.empty() && !start_peer(il, T, x, by, peer, (int64_t) tok_n, end, map_h, st, err)) return false;
-        if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
+        if (step_s + 1 < (int) ahead_sched_.size()) prepare_peer(tier_lo_ + ahead_sched_[(size_t) (step_s + 1)]);
 
         const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                                mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
@@ -1036,15 +1093,15 @@ private:
             }
             cudaEventRecord(D.done, st);
             ++consumed_;
-            while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
+            while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) ahead_sched_.size() * G))
                 if (!issue_next(err)) return false;
         }
         if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
         cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
         cudaEventRecord(h_done_[buf], st);
         weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
-        if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
-            stop_prefetch();                                       // read of it queued for the other card's turn
+        if (m_.cards() > 1 && step_s == (int) ahead_sched_.size() - 1) {   // the pinned ring is shared: this card leaves no
+            stop_prefetch();                                              // read of it queued for the other card's turn
             cudaStreamSynchronize(copy_);
         }
         return true;
@@ -1062,12 +1119,13 @@ private:
         pf_on_ = false;
     }
 
-    void prefetch_loop(int nl) {
-        for (int l = 0; l < nl; ++l) {
+    void prefetch_loop(int ns) {
+        for (int s = 0; s < ns; ++s) {
+            const int l = ahead_sched_[(size_t) s];
             const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
-            const std::vector<int>& list = pf_list_[(size_t) l];
+            const std::vector<int>& list = pf_list_[(size_t) s];
             for (size_t i0 = 0; i0 < list.size();) {
-                const int64_t s0 = pf_base_[(size_t) l] + (int64_t) i0;
+                const int64_t s0 = pf_base_[(size_t) s] + (int64_t) i0;
                 int64_t room = 0;
                 {
                     std::unique_lock<std::mutex> lk(pf_mu_);
@@ -1076,7 +1134,7 @@ private:
                     room = pf_released_ + ring_pieces_ - s0;
                 }
                 const size_t i1 = std::min(list.size(), i0 + (size_t) room);
-                auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) l] + (int64_t) i) % ring_pieces_) * slot_; };
+                auto at = [&](size_t i) { return ring_ + (size_t) ((pf_base_[(size_t) s] + (int64_t) i) % ring_pieces_) * slot_; };
                 std::atomic<bool> ok{true};
                 std::atomic<size_t> next{i0};
                 auto worker = [&] {
@@ -1091,7 +1149,7 @@ private:
                 for (std::thread& t : th) t.join();
                 std::lock_guard<std::mutex> lk(pf_mu_);
                 if (!ok) pf_failed_ = true;
-                pf_ready_ = pf_base_[(size_t) l] + (int64_t) i1;
+                pf_ready_ = pf_base_[(size_t) s] + (int64_t) i1;
                 pf_cv_.notify_all();
                 i0 = i1;
             }
@@ -1154,8 +1212,9 @@ private:
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
     uint64_t launch_ = 0;
-    bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
+    bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false, ahead_started_ = false;
     int run_layers_ = 0;
+    std::vector<int> ahead_sched_;                  // [step] tier-relative layer indices in execution order (loop-aware)
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
     int64_t issued_ = 0, consumed_ = 0;
@@ -1175,8 +1234,11 @@ private:
     std::vector<std::vector<int>> pf_list_;
     std::vector<int64_t> pf_base_;             // [layer] the ring order's first piece of the layer
     int cap_;
+    const int card_;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
+    bool loop_lora_ = false;
+    float* lora_sc_ = nullptr;
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;

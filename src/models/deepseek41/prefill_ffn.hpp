@@ -51,6 +51,8 @@ public:
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
+    /// Enables/disables shared-expert LoRA deltas for subsequent shared() calls.
+    virtual void set_loop_lora(bool active) { (void) active; }
     /// Attaches an optional temporary split-mode PeerShare borrowing the idle partner GPU during --gpu-mode split
     /// prompts. Pass nullptr to detach; the share must outlive any routed() calls while attached.
     virtual void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) {

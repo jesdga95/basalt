@@ -13,6 +13,7 @@
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/attn_dense.hpp"
+#include "models/deepseek41/loop_adapter.hpp"
 #include "models/deepseek41/model.hpp"
 
 #include <cuda_runtime.h>
@@ -106,6 +107,10 @@ public:
             f.dev = nullptr;
             ok = ok && alloc(&f.dev, z.fixed) && cudaMallocHost((void**) &f.host, z.fixed) == cudaSuccess;
         }
+        if (ok && m_.loop_active()) {
+            const int r = std::max(m_.loop_adapter()->lora_rank(), 1);
+            ok = alloc(&lora_sc_, (size_t) S * kAttnGroups * (size_t) r * sizeof(float));
+        }
         if (ok) {
             mmq::iota(ident_, (int64_t) S, nullptr);
             cudaDeviceSynchronize();
@@ -143,7 +148,21 @@ public:
         return true;
     }
 
+    void set_loop_state(int pass, bool lora_active) override {
+        loop_pass_ = pass;
+        loop_lora_ = lora_active;
+    }
+
 private:
+    uint8_t* active_ring(int il) const {
+        if (loop_pass_ >= 1 && c_.pass_ring && (size_t) loop_pass_ < c_.pass_ring->size() &&
+            (size_t) il < (*c_.pass_ring)[(size_t) loop_pass_].size() && (*c_.pass_ring)[(size_t) loop_pass_][(size_t) il])
+            return (*c_.pass_ring)[(size_t) loop_pass_][(size_t) il];
+        return (*c_.ring)[(size_t) il];
+    }
+    const DsLayerLoRA* active_lora(int il) const {
+        return loop_lora_ && m_.loop_adapter() ? m_.loop_adapter()->lora_for(il) : nullptr;
+    }
     // positions, window bounds and visible compressed rows of the whole chunk
     void upload_positions(int64_t pos0, int T, cudaStream_t st) {
         if (pos_live_) cudaEventSynchronize(pos_copied_);
@@ -224,13 +243,32 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
+        const DsLayerLoRA* ll = active_lora(il);
         mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
+        if (ll && ll->wkv.valid() &&
+            !ds41_lora_add(x, kAttnEmbd, kvraw_, kLatent, ll->wkv.a, ll->wkv.b_eff, ll->wkv.in_dim, ll->wkv.out_dim,
+                           ll->wkv.rank, S, lora_sc_, stream)) {
+            err = "deepseek41: prefill wkv lora launch failed";
+            return false;
+        }
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        if (ll && ll->wq_a.valid() &&
+            !ds41_lora_add(x, kAttnEmbd, qr_, kAttnQRank, ll->wq_a.a, ll->wq_a.b_eff, ll->wq_a.in_dim, ll->wq_a.out_dim,
+                           ll->wq_a.rank, S, lora_sc_, stream)) {
+            err = "deepseek41: prefill wq_a lora launch failed";
+            return false;
+        }
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        if (ll && ll->wq_b.valid() &&
+            !ds41_lora_add(qr_, kAttnQRank, q_, kAttnHeads * kAttnHeadDim, ll->wq_b.a, ll->wq_b.b_eff, ll->wq_b.in_dim,
+                           ll->wq_b.out_dim, ll->wq_b.rank, S, lora_sc_, stream)) {
+            err = "deepseek41: prefill wq_b lora launch failed";
+            return false;
+        }
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
@@ -259,9 +297,22 @@ private:
         p.max_rows = S;
         p.dst = oa_;
         p.ld_dst = kAttnOutRank;
+        const DsLayerLoRA* ll = active_lora(il);
         ctx_.run(p, stream);
+        if (ll && ll->wo_a.valid() &&
+            !ds41_grouped_wo_a_lora_add(attn_, oa_, ll->wo_a.a, ll->wo_a.b_eff, ll->wo_a.n_groups, ll->wo_a.group_in,
+                                        ll->wo_a.group_out, ll->wo_a.rank, S, lora_sc_, stream)) {
+            err = "deepseek41: prefill wo_a lora launch failed";
+            return false;
+        }
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        if (ll && ll->wo_b.valid() &&
+            !ds41_lora_add(oa_, kAttnGroups * kAttnOutRank, out, kAttnEmbd, ll->wo_b.a, ll->wo_b.b_eff, ll->wo_b.in_dim,
+                           ll->wo_b.out_dim, ll->wo_b.rank, S, lora_sc_, stream)) {
+            err = "deepseek41: prefill wo_b lora launch failed";
+            return false;
+        }
         return true;
     }
 
@@ -308,7 +359,7 @@ private:
         const int32_t *d_pos = d_pos_ + s0, *d_start = d_start_ + s0, *d_n = d_n_ + s0;
         const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + s0 : nullptr;
         const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
-        uint8_t* ring = (*c_.ring)[(size_t) il];
+        uint8_t* ring = active_ring(il);
 
         const int64_t lo = std::max<int64_t>(0, p0 - (kWindow - 1));
         window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), c_.format, stream);
@@ -401,6 +452,9 @@ private:
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
+    float* lora_sc_ = nullptr;
+    int loop_pass_ = 0;
+    bool loop_lora_ = false;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;
     cudaEvent_t pos_copied_ = nullptr;
     bool pos_live_ = false;

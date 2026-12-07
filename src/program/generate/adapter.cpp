@@ -466,6 +466,39 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.kv_resident = o.kv_resident;
         lreq.kv_pool = o.kv_pool;
         lreq.diag_rows = o.diag_rows;
+        lreq.loop_adapter = o.loop_adapter;
+        lreq.loop_passes = o.loop_passes;
+        lreq.loop_cd_omega = o.loop_cd_omega;
+        if (!o.loop_adapter.empty()) {
+            int32_t te_id = -1;
+            {
+                std::vector<uint8_t> vtext;
+                basalt::core::Json vocab;
+                std::string verr;
+                if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vtext, verr) &&
+                    basalt::core::parse_json((const char*) vtext.data(), vtext.size(), vocab, verr)) {
+                    if (const basalt::core::Json* tv = vocab.get("</think>");
+                        tv != nullptr && tv->type == basalt::core::Json::Type::Int && !tv->neg) {
+                        te_id = (int32_t) tv->u64();
+                    }
+                }
+            }
+            if (te_id < 0) {
+                if (const basalt::MetaValue* toks = model_gguf.get("tokenizer.ggml.tokens"); toks && !toks->items.empty()) {
+                    for (size_t i = 0; i < toks->items.size(); ++i)
+                        if (toks->items[i].s == "</think>") { te_id = (int32_t) i; break; }
+                }
+            }
+            if (te_id < 0) {
+                if (const basalt::core::Json* gk = model_file.meta().get("gguf_kv")) {
+                    if (const basalt::core::Json* toks = gk->get("tokenizer.ggml.tokens"); toks && toks->is_array()) {
+                        for (size_t i = 0; i < toks->items.size(); ++i)
+                            if (toks->items[i].s == "</think>") { te_id = (int32_t) i; break; }
+                    }
+                }
+            }
+            lreq.loop_think_end_id = te_id;
+        }
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
         if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part as the model reports it

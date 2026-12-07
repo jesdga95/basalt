@@ -19,6 +19,7 @@
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -119,6 +120,10 @@ struct LoadRequest {
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    std::string loop_adapter;         ///< --loop-adapter FILE|DIR: opt-in recurrent-depth loop adapter (empty = off)
+    int loop_passes = 0;              ///< --loop-passes N (default 2 when loop_adapter is set)
+    float loop_cd_omega = 0.0f;       ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
+    int32_t loop_think_end_id = -1;   ///< token id of "</think>" if found in pack vocabulary (-1 = none)
 };
 
 struct DecodeRequest {
