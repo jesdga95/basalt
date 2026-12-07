@@ -102,8 +102,10 @@ frames decode on the CPU.
   expert's swiglu-down at 1024 columns: all twenty-two of its narrow-window comparisons differ from the same rows of the 32-wide
   window, fused (T=1,2,3) and unfused (T=1,3,4,8) alike, while at 512 columns every one of them is bitwise equal. Up to three columns
   the int8-row form runs its own gemv kernel and beyond that a chain whose tile is picked by how its blocks fill the card
-  (`src/kernels/cuda/native_mmvq.cu:2983`, `:2835`), so the wide reference depends on the machine's SM count and the narrow runs do
-  not. Neither side is weighed against an exact value, so which is wrong, if either, is not measured here.
+  (`src/kernels/cuda/native_mmvq.cu:2983`, `:2835`). The wide run is the wrong side of it: at 1024 columns its 32-wide window leaves
+  the output at zeros, with no error from either launch, where the same rows at 1, 3, 4 and 8 columns come out as they do at every
+  other shape. The tile the SM count picks for the wide run here is one a card with more than 64 of them never takes, and it is the
+  one that answers nothing.
 
 ## Building on Windows
 
