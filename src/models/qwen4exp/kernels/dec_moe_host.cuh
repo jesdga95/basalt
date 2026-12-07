@@ -375,26 +375,6 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream) {
     return true;
 }
 
-// cooperative: the grid is resident at once (the down items wait on other blocks' gate/up items)
-template<typename F>
-void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, const block_q8_1* xq, NativeExpertLayout L,
-                    float* gate, float* up, float* out, unsigned int* sync) {
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3((unsigned) blocks);
-    cfg.blockDim = dim3(kDmThreads);
-    cfg.stream = (cudaStream_t) stream;
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeCooperative;
-    at[0].val.cooperative = 1;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dec_moe_vram: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
-}
-
 size_t dec_moe_vram_scratch_bytes(int n_ff) {
     return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kDmCap * (n_ff / 32) * sizeof(block_q8_1) + 256;
 }
@@ -444,16 +424,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
             basalt::log::error("basalt", "dec_moe_vram: the TMA kernel does not take formats %d / %d", L.gu_type, L.d_type);
             std::exit(1);
         }
-        switch (L.gu_type * 100 + L.d_type) {
-#define DM_T(TG, TD) case TG * 100 + TD: \
-            blocks = dm_vram_tma_blocks<TG, TD>(); \
-            if (blocks > 0) dm_vram_launch(dm_vram_tma_kernel<TG, TD>, blocks, stream, plan, (const block_q8_1*) xq, L, \
-                                           gate, up, out, sync); \
-            break;
-            DM_PAIRS(DM_T)
-#undef DM_T
-            default: break;
-        }
+        blocks = dm_vram_pair_launch(L, true, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
         if (blocks <= 0) {
             basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
             std::exit(1);
@@ -463,16 +434,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
     }
 #endif  // the TMA path
     if (kind == 1) { basalt::log::error("basalt", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
-    switch (L.gu_type * 100 + L.d_type) {
-#define DM_V(TG, TD) case TG * 100 + TD: \
-        blocks = dm_vram_blocks<TG, TD>(); \
-        if (blocks > 0) dm_vram_launch(dm_vram_kernel<TG, TD>, blocks, stream, plan, (const block_q8_1*) xq, L, gate, \
-                                       up, out, sync); \
-        break;
-        DM_PAIRS(DM_V)
-#undef DM_V
-        default: break;
-    }
+    blocks = dm_vram_pair_launch(L, false, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
     if (blocks <= 0) {
         basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
         std::exit(1);
