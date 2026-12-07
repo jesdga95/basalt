@@ -70,6 +70,9 @@ public:
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool && o.gpu_mode != "split"; }
+    // a split reads its prompts between the decode windows: its prefill and its batch forward share both cards' scratch
+    // and streams, so a chunk cannot read beside a window
+    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode != "split"; }
     // one architecture for every size: the pack's experts and layer count name it
     // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
@@ -89,11 +92,6 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (o.gpu_mode == "split") {
-            if (o.max_running > 1) {
-                basalt::log::error("basalt gemma4", "gpu-mode split takes one running session");
-                return 2;
-            }
-            o.batch = 0;
             if (!o.kv_pool) {
                 // each card's caches always come from that card's KV pool: a split has no fixed per-slot caches
                 basalt::log::error("basalt gemma4", "--kv-pool off: a layer split backs each card's caches from that card's KV pool");

@@ -52,6 +52,8 @@ public:
     void issue_copies();
     /// At the window's end (before its sync): the choices' log to the host, for the next begin_window.
     void end_window(int rows, cudaStream_t stream);
+    /// A window whose layers did not run: its choices are not taken up (the next begin_window promotes nothing).
+    void abort_window();
     /// Before a prompt: every queued copy lands and the tables follow (the prompt reads the places as they are).
     bool prompt_begin(cudaStream_t stream, std::string& err);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.

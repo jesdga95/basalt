@@ -156,9 +156,16 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
     if (!tier) return true;
     if (!m.experts(card_)->prompt_begin(st, err)) return false;
     // every copy lands (the promotions the last window queued too); with experts off the card, the copies beside the
-    // homes give the staging its room
+    // homes give the staging its room. past began_, a failure unwinds through end(): the staging goes back and the tier
+    // grows again, so a read that fails leaves no resource behind for the read after it
     const int stage = m.stage_experts(card_);
     if (stage > 0) tier->shrink();
+    began_ = true;
+    struct Unwind {
+        PromptPath& p;
+        bool ok = false;
+        ~Unwind() { if (!ok) p.end(); }
+    } unwind{*this};
     tier->settle();
     const int NE = g.n_expert;
     const int lo = m.tier_lo(card_), n_loc = m.tier_n(card_);
@@ -170,7 +177,6 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         most = std::max(most, n);
     }
     if (most > stage) {
-        if (stage > 0) tier->grow();
         err = "the prompt's staging holds " + std::to_string(stage) + " experts a layer, a layer has " +
               std::to_string(most) + " off the card";
         return false;
@@ -179,15 +185,19 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
         const size_t bytes = 2 * (size_t) most * m.stage_slot(card_) + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
+        staging_ = nullptr;
+        if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess) {
             cudaGetLastError();
             staging_ = nullptr;
-            if (stage > 0) tier->grow();
+            err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
+            return false;
+        }
+        if (cudaMemset(staging_, 0, bytes) != cudaSuccess) {
+            cudaGetLastError();
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
         }
     }
-    began_ = true;
     std::vector<unsigned long long> tab((size_t) g.n_layers * NE);
     for (int l = lo; l < lo + n_loc; ++l) {
         int k = 0;
@@ -207,6 +217,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    unwind.ok = true;
     return true;
 }
 

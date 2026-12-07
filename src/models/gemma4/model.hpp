@@ -110,8 +110,13 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     /// The assistant drafter; null without one in the pack or with --spec below 2.
     const DrafterWeights* drafter() const { return drafter_.get(); }
-    /// What the sessions share (session.cpp's Shared): made by the first, gone with the last.
-    std::weak_ptr<void>& shared() { return shared_; }
+    /// What the sessions share, one per card of a layer split (session.cpp's Shared): the first session makes them and
+    /// the last session's exit frees them. Card 0 holds the batch logits, card 1 the drafter's tap.
+    std::weak_ptr<void>& shared(int card = 0) { return shared_[(size_t) card]; }
+    /// A split's pinned host staging, shared by the sessions (one window or prompt chunk crosses at a time): the cut
+    /// hand-off (the residual rows, the packed activations, the tokens and positions) and a prompt chunk's rows.
+    void* cut_stage() const { return cut_stage_; }
+    void* prompt_stage() const { return prompt_stage_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
     ImageEncoder& encoder() const { return vis_; }
     /// [vision] The sessions' prompt path (session.cpp's shared scratch registers it, null once it is gone): its buffers are
@@ -162,7 +167,11 @@ private:
     mutable PromptPath* prompt_ = nullptr;
     bool parked_ = false;
     uint64_t card_spare_ = 0;   ///< the free VRAM the plan keeps beside the caches
-    ExpertRoom expert_room() const;
+    ExpertRoom expert_room(int card) const;
+    /// The device bytes a slot keeps beside the pool on `card` (its draw/log-probability buffers, and the drafter's).
+    uint64_t slot_own_bytes(int card) const;
+    /// Whether every card's pool would still hold one conversation with one more slot made.
+    bool slot_room() const;
     /// The tier descriptor of `card`: the MoE layers it covers, its own device in a split, the shared CPU pool.
     core::ExpertTierSpec tier_spec(int card, const model::LoadRequest& req) const;
     /// Sizes `card`'s homes from what it has left (`need` is what the card keeps beside the tier) and queues its experts'
@@ -210,7 +219,9 @@ private:
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
-    std::weak_ptr<void> shared_;
+    std::array<std::weak_ptr<void>, 2> shared_;
+    void* cut_stage_ = nullptr;      ///< a split's pinned cut hand-off, shared by both cards' sessions
+    void* prompt_stage_ = nullptr;   ///< a split's pinned prompt-chunk rows, the first card's for the second
     std::unique_ptr<DrafterWeights> drafter_;
     mutable ImageEncoder vis_;   // [vision]
 };
@@ -223,7 +234,7 @@ std::unique_ptr<model::ModelSession> make_session(Gemma4Model& model, std::strin
 uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool pooled,
-                      int sessions);
+                      bool beside, bool head, int sessions);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets);
 
