@@ -47,7 +47,7 @@ struct KvVramRoom {
     int64_t planned, usable;
 };
 
-/// Signed room after the reserve and headroom; live VRAM can only lower it.
+/// Signed room after the reserve and headroom: the plan, unless live VRAM is more than 256 MiB below it.
 KvVramRoom kv_budget_room(int64_t budget, int64_t tracked_bytes, int64_t reserve, int64_t live_free);
 
 /// The elastic KV's ceiling: the cells the sessions can hold together when each in turn backs what it can of `spare`

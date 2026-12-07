@@ -100,8 +100,13 @@ int main() {
         CHECK(calm.planned == 6 * mib && calm.usable == calm.planned && jitter.usable == calm.usable);
         const auto cut = [&](int64_t room) { return (38 * mib - room + gran - 1) / gran; };
         CHECK(cut(calm.usable) == cut(jitter.usable));
-        const auto pressure = kv_budget_room(budget, now, reserve, reserve - mib);
-        CHECK(pressure.planned == calm.planned && pressure.usable == -mib);
+        // A live room a few dozen MiB below the plan (an untracked transient) still gets the plan's cut.
+        const auto shy = kv_budget_room(budget, now, reserve, reserve - 40 * mib);
+        const auto shy2 = kv_budget_room(budget, now, reserve, reserve - 40 * mib + 3000);
+        CHECK(shy.usable == calm.planned && shy2.usable == shy.usable);
+        // Far below the plan the live room wins.
+        const auto pressure = kv_budget_room(budget, now, reserve, reserve - 300 * mib);
+        CHECK(pressure.planned == calm.planned && pressure.usable == -300 * mib);
         CHECK(cut(pressure.usable) > cut(calm.usable));
         CHECK(kv_budget_room(budget, now, reserve, 0).usable == -reserve);
     }

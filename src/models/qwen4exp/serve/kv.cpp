@@ -24,7 +24,7 @@ int64_t QfnEngine::tracked_kv_vram() const {
 int64_t QfnEngine::kv_vram_room(int64_t live_free, int64_t reserve) const {
     if (!repro_kv_budget_) return live_free - reserve;
     const auto room = basalt::program::kv_budget_room(*repro_kv_budget_, tracked_kv_vram(), reserve, live_free);
-    if (room.usable < room.planned && !repro_kv_pressure_noted_) {
+    if (room.usable < room.planned && !repro_kv_pressure_noted_) {   // the live room overrode the plan
         repro_kv_pressure_noted_ = true;
         basalt::log::warn("basalt serve", "reproducible elastic KV: live room %lld bytes below plan (live %lld bytes)",
                           (long long) (room.planned - room.usable), (long long) room.usable);
