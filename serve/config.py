@@ -123,10 +123,10 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
             return ["--vision", vision_mode(value)]
         except ValueError as e:
             raise ValueError(f"{where}.{key}: {e}") from None
-    if name == "vision-exe":                           # custom vision executable path
+    if name == "vision-exe":                           # custom vision executable path: a string, so the error names the key
         if not isinstance(value, str):
             raise ValueError(f"{where}.{key}: expected a string path")
-        return []  # not a command-line flag; stored in ModelEntry.vision_exe
+        return [flag, value]
     if name == "answer-room":                          # auto, or a whole number of tokens as a number or a string
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             raise ValueError(f'{where}.{key}: "auto" or a whole number of tokens (0 = none), not {value!r}')
