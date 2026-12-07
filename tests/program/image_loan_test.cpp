@@ -83,6 +83,28 @@ int main() {
         // no unbacked cells: no tail
         CHECK(kv_tail_bytes(0, 700 * mib, 112 * mib, gran) == 0);
     }
+    // Stable placements share a budget even when the driver reports slightly different room.
+    {
+        constexpr int64_t mib = 1 << 20, tracked = 10 * 1024 * mib, reserve = 812 * mib, gran = 2 * mib;
+        const int64_t budget = kv_startup_budget(603 * mib, tracked);
+        CHECK(budget == tracked + 576 * mib);
+        CHECK(kv_startup_budget(603 * mib + 1024, tracked) == budget);
+        CHECK(kv_startup_budget(608 * mib, tracked) == budget + 32 * mib);
+        const auto before = kv_budget_room(budget, tracked, reserve, 603 * mib);
+        CHECK(before.planned == -236 * mib && before.usable == before.planned);
+
+        // A 38 MiB KV grow followed by a 280 MiB cache give-back leaves room for a regrow.
+        const int64_t now = tracked + 38 * mib - 280 * mib;
+        const auto calm = kv_budget_room(budget, now, reserve, reserve + 8 * mib);
+        const auto jitter = kv_budget_room(budget, now, reserve, reserve + 9 * mib + 1024);
+        CHECK(calm.planned == 6 * mib && calm.usable == calm.planned && jitter.usable == calm.usable);
+        const auto cut = [&](int64_t room) { return (38 * mib - room + gran - 1) / gran; };
+        CHECK(cut(calm.usable) == cut(jitter.usable));
+        const auto pressure = kv_budget_room(budget, now, reserve, reserve - mib);
+        CHECK(pressure.planned == calm.planned && pressure.usable == -mib);
+        CHECK(cut(pressure.usable) > cut(calm.usable));
+        CHECK(kv_budget_room(budget, now, reserve, 0).usable == -reserve);
+    }
     // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context
     {
         const auto linear = [](const std::vector<int64_t>& backed) {

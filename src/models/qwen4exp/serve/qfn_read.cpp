@@ -58,6 +58,7 @@ void QfnRead::free_own(PfPart& p) {
     const basalt::core::OnDevice on(p.dev);
     (void) cudaDeviceSynchronize();
     (void) cudaFree(p.own);
+    if (rt_.repro_kv_budget_ && p.cache == &rt_.xcache) rt_.repro_prompt_bytes_.store(0);
     p.own = nullptr;
     p.own_bytes = 0;
     p.own_now = false;
@@ -208,6 +209,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 if (kept) {
                     p.own = ptr;
                     p.own_bytes = need;
+                    if (rt_.repro_kv_budget_ && p.cache == &rt_.xcache) rt_.repro_prompt_bytes_.store(need);
                     basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
                                          "GiB of memory of its own and lends no cache slot",
                                       (double) need / 1073741824.0);

@@ -186,6 +186,19 @@ int QfnEngine::serve() {
     warm_solo_graphs();
     warm_batch_graphs();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    if (o.reproducible && kv_floor > 0 && xcache.segmented()) {
+        const basalt::core::OnDevice on_main(0);
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            free_b = 0;
+            basalt::log::warn("basalt serve", "reproducible elastic KV: startup free VRAM query failed, budgeting zero free bytes");
+        }
+        const int64_t tracked = tracked_kv_vram();
+        repro_kv_budget_ = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
+        basalt::log::info("basalt serve", "reproducible elastic KV: %lld MiB free in the startup budget",
+                          (long long) ((*repro_kv_budget_ - tracked) >> 20));
+    }
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;
