@@ -1550,7 +1550,8 @@ def from_exl3(a) -> None:
             if a.name:
                 kv["general.name"] = a.name
             meta = exl3_meta(base_meta)
-            meta["name"] = a.name or f"Qwen3.8-Flash-Next EXL3-{ck.quant.get('bits', '?')}bpw"
+            model = kv.get("general.name") or base_meta.get("name") or ck.dir.name   # BASE is a pack of the same model
+            meta["name"] = a.name or f"{model} EXL3-{ck.quant.get('bits', '?')}bpw"
             meta["sources"] = [{"path": p.name, "size": p.stat().st_size,
                                 "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
                                for p in ck.shards + ([ngram.path] if ngram is not None else [])]

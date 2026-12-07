@@ -657,7 +657,7 @@ class FromExl3Test(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def base(self, name="base.basalt", table=None, bias=None, extra=None):
+    def base(self, name="base.basalt", table=None, bias=None, extra=None, gguf_kv=None):
         """A BASE pack with the fake dense tensors, a table (bytes, tensor entry) and, if given, a head bias."""
         table = table or (self.rng.integers(0, 256, NG_ROWS * BASE_ROW_BYTES, dtype=np.uint8).tobytes(), NG_ENTRY)
         parts = [bytes([i.fill]) * i.nbytes for i in DENSE.values()]
@@ -684,7 +684,7 @@ class FromExl3Test(unittest.TestCase):
                                           "offset": offs[E.NGRAM_BIAS_NAME]}
         if extra:   # a tensor the checkpoint has no counterpart of
             tensors[extra] = tensors[E.NGRAM_NAME]
-        kv = {**NG_KV, "m.embedding_length": 256, "m.expert_feed_forward_length": 128}
+        kv = {**NG_KV, "m.embedding_length": 256, "m.expert_feed_forward_length": 128, **(gguf_kv or {})}
         w.add_bytes("meta", json.dumps({"format": 2, "name": "base", "gguf_kv": kv, "tensors": tensors}).encode())
         w.close()
         return path
@@ -736,6 +736,13 @@ class FromExl3Test(unittest.TestCase):
         self.assertEqual([s["path"] for s in meta["sources"]], ["model-00001-of-00001.safetensors", E.NGRAM_FILE])
         self.assertEqual(ModelFile(str(out)).names(), ModelFile(str(base)).names())
         self.assertEqual(ModelFile(str(out)).read("tokenizer"), b"tokens")
+
+    def test_the_pack_is_named_after_the_bases_model(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        out, _ = self.convert(self.base(gguf_kv={"general.name": "Model"}))
+        self.assertEqual(self.read(out)[0]["name"], "Model EXL3-3.68bpw")
+        out, _ = self.convert(self.base(name="unnamed.basalt"), out="unnamed-out.basalt")   # no general.name: BASE's own name
+        self.assertEqual(self.read(out)[0]["name"], "base EXL3-3.68bpw")
 
     def test_ngram_from_base_keeps_the_base_table_and_ignores_the_file(self):
         make_ngram(self.ck / E.NGRAM_FILE, k=3)
