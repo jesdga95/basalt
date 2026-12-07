@@ -621,7 +621,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     // the layers' pooled indexer keys, a row of each layer every page (two spare rows of each past the last)
                     const bool pooled_rows = s.page_size == s.idx_block;
                     if (pooled_rows) {
-                        const uint64_t prow = (uint64_t) s.idx_dim * 4 * (uint64_t) grp->layers;
+                        const uint64_t prow = (uint64_t) s.idx_dim * (g_idx_fp8 ? 1 : 4) * (uint64_t) grp->layers;
                         stride.push_back(prow);
                         tails.push_back(2 * prow);
                     }

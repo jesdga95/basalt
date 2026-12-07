@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "nvfp4_oracle.hpp"   // the host E4M3 codec: e4m3_magnitude_code is kv4_e4m3_code's arithmetic (checked against the codebook search by kv_nvfp4_parity)
 
 #include <cuda_runtime.h>
 
@@ -130,6 +131,76 @@ int main(int argc, char** argv) {
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
     }
 
+    {   // --indexer-fp8: the pooled keys as plain E4M3 codes (kv4_e4m3_code, SATFINITE +-448 - not the NVFP4
+        // per-16-scale format; one byte per pooled value, no scale).  The FP8 readers decode first
+        // (qsa_pooled_row4<true>: kv4_e4m3_value per byte) and the arithmetic is untouched - so against an FP32
+        // pool holding the decoded values both template instantiations must come out bit for bit the same, the
+        // decode entry (rg kernel <NQ, true>) and the generic kernel (<true>) alike, and within the same double
+        // bound of a CPU reference over the decoded values.  The tail `dead` key stays FP32 throughout.
+        std::vector<uint8_t> pooled8((size_t) MAXB * ID);
+        std::vector<float> recoded((size_t) MAXB * ID);
+        for (size_t i = 0; i < pooled.size(); ++i) {
+            const uint32_t cd = nvfp4::e4m3_magnitude_code(pooled[i]) | (std::signbit(pooled[i]) ? 0x80u : 0u);
+            pooled8[i] = (uint8_t) cd;
+            recoded[i] = (float) nvfp4::e4m3_value(cd);   // exact, and what the intrinsic decodes the byte back to
+        }
+        uint8_t* d_pooled8 = dalloc<uint8_t>(pooled8.size());
+        float* d_recoded = dalloc<float>(recoded.size());
+        float* d_c = dalloc<float>((size_t) 16 * MAXB);
+        up(d_pooled8, pooled8);
+        up(d_recoded, recoded);
+        for (const Case& c : cases) {
+            std::vector<float> q((size_t) c.nq * IQ * ID);
+            for (auto& x : q) x = nd(rng);
+            std::vector<int32_t> steps((size_t) c.nq * k::kStepCount, 0);
+            for (int i = 0; i < c.nq; ++i) {
+                steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
+                steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
+                steps[i * k::kStepCount + k::kStepWidth] = 1;
+            }
+            up(d_q, q);
+            up(d_steps, steps);
+            const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
+            ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
+            ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
+            ck(cudaMemset(d_c, 0, (size_t) c.nq * MAXB * 4), "z");
+            k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_a, st, -1, true,
+                                d_pooled8);   // the decode entry's FP8 instantiation (block_scores_rg_kernel<NQ, true>)
+            k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active, false,
+                                d_pooled8);   // the generic kernel's FP8 instantiation
+            k::qsa_block_scores(d_recoded, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_c, st, active, false);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto fp8_rg = down(d_a, (size_t) c.nq * MAXB), fp8 = down(d_b, (size_t) c.nq * MAXB),
+                       fp32 = down(d_c, (size_t) c.nq * MAXB);
+            const bool rg_same = std::memcmp(fp8_rg.data(), fp8.data(), fp8.size() * 4) == 0;
+            const bool fp32_same = std::memcmp(fp8.data(), fp32.data(), fp32.size() * 4) == 0;
+            double max_abs = 0, max_rel = 0;
+            for (int i = 0; i < c.nq; ++i)
+                for (int b = 0; b <= c.nbid[i]; ++b) {
+                    const float* key = b == c.nbid[i] ? dead.data() : recoded.data() + (size_t) b * ID;
+                    double sc = 0;
+                    for (int h = 0; h < IQ; ++h) {
+                        double d = 0;
+                        for (int j = 0; j < ID; ++j) d += (double) key[j] * q[((size_t) i * IQ + h) * ID + j];
+                        sc += d > 0 ? d : 0;
+                    }
+                    if (b == c.nbid[i] && c.nkv[i] % R != 0) sc += 1e9;
+                    const double got = fp8[(size_t) i * MAXB + b];
+                    max_abs = std::max(max_abs, std::fabs(got - sc));
+                    max_rel = std::max(max_rel, std::fabs(got - sc) / std::max(1.0, std::fabs(sc)));
+                }
+            const bool ok = rg_same && fp32_same && max_rel < 1e-5;
+            g_fail += !ok;
+            std::printf("%-30s fp8 keys: decode entry vs generic %s, FP8 vs FP32 reader on the decoded values %s; "
+                        "vs CPU double over the decoded rows: max |d| %.3g, max rel %.3g  %s\n", c.label,
+                        rg_same ? "bitwise" : "DIFFERS", fp32_same ? "bitwise" : "DIFFERS", max_abs, max_rel,
+                        ok ? "ok" : "FAIL");
+        }
+        cudaFree(d_c);
+        cudaFree(d_pooled8);
+        cudaFree(d_recoded);
+    }
+
     {   // the segment entry: rows on two slots with different keys and lengths, against the reference kernel per slot
         const int nq = 6;
         std::vector<float> pooled2((size_t) MAXB * ID), dead2(ID);
@@ -175,6 +246,42 @@ int main(int argc, char** argv) {
         }
         g_fail += !same;
         std::printf("%-30s segment vs reference: %s  %s\n", "6 rows on 2 slots", same ? "bitwise" : "DIFFERS", same ? "ok" : "FAIL");
+        {   // the seg kernel's FP8 instantiation: the two slots' pooled keys as E4M3 codes, bitwise the per-row
+            // FP8 reference kernel on each row's slot's codes
+            std::vector<uint8_t> p8((size_t) MAXB * ID), p8_2((size_t) MAXB * ID);
+            for (size_t i = 0; i < pooled.size(); ++i)
+                p8[i] = (uint8_t) (nvfp4::e4m3_magnitude_code(pooled[i]) | (std::signbit(pooled[i]) ? 0x80u : 0u));
+            for (size_t i = 0; i < pooled2.size(); ++i)
+                p8_2[i] = (uint8_t) (nvfp4::e4m3_magnitude_code(pooled2[i]) | (std::signbit(pooled2[i]) ? 0x80u : 0u));
+            uint8_t *d_p8 = dalloc<uint8_t>(p8.size()), *d_p8_2 = dalloc<uint8_t>(p8_2.size());
+            up(d_p8, p8);
+            up(d_p8_2, p8_2);
+            slots[0].pooled_fp8 = d_p8;
+            slots[1].pooled_fp8 = d_p8_2;
+            ck(cudaMemcpy(d_slots, slots, sizeof slots, cudaMemcpyHostToDevice), "slots fp8");
+            ck(cudaMemset(d_a, 0, (size_t) nq * MAXB * 4), "z");
+            k::qsa_block_scores_seg(tab, d_q, d_steps, nq, MAXB, S_, d_a, st, true, d_p8);   // non-null: <true>
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto got8 = down(d_a, (size_t) nq * MAXB);
+            bool same8 = true;
+            for (int i = 0; i < nq; ++i) {   // one FP8 reference call per row: its slot's codes, its own count
+                ck(cudaMemset(d_b, 0, (size_t) MAXB * 4), "z");
+                k::qsa_block_scores(slots[rows[i].slot].pooled, (int64_t) ID, slots[rows[i].slot].dead,
+                                    d_q + (size_t) i * IQ * ID, d_steps + i * k::kStepCount, 1, MAXB, S_, d_b, st,
+                                    nkv[i] / R + 1, false, slots[rows[i].slot].pooled_fp8);
+                ck(cudaStreamSynchronize(st), "sync");
+                const auto ref8 = down(d_b, (size_t) MAXB);
+                same8 = same8 && std::memcmp(got8.data() + (size_t) i * MAXB, ref8.data(), (size_t) MAXB * 4) == 0;
+            }
+            g_fail += !same8;
+            std::printf("%-30s segment fp8 vs reference: %s  %s\n", "6 rows on 2 slots",
+                        same8 ? "bitwise" : "DIFFERS", same8 ? "ok" : "FAIL");
+            slots[0].pooled_fp8 = nullptr;   // the bench below scores the FP32 rows again
+            slots[1].pooled_fp8 = nullptr;
+            ck(cudaMemcpy(d_slots, slots, sizeof slots, cudaMemcpyHostToDevice), "slots fp8 restore");
+            cudaFree(d_p8);
+            cudaFree(d_p8_2);
+        }
         {
             const size_t flush_n = 256u << 20;
             char* flush = dalloc<char>(flush_n);
