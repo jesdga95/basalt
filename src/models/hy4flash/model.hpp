@@ -10,6 +10,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/pack.hpp"
@@ -91,6 +92,8 @@ public:
     const std::string& path() const { return path_; }
     /// The pack, opened read-only through the file cache.
     int fd() const { return fd_; }
+    /// What --vram-reserve-mib comes to here (the default spare follows the card count; a split's cut is known only later).
+    program::VramReserve vram_reserve() const;
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kBatchRows.
     int batch_rows() const { return window_rows(sessions()); }

@@ -147,51 +147,6 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
     rank_out = rank;
 }
 
-// The staged share (a card without peers): of the layer's distinct CPU misses (an entry of kind -1 that is its expert's
-// first such entry), the last stage_k[m] in routing order whose blob has a host-RAM address go to kind 1 with every
-// entry of theirs (m: the layer's distinct CPU misses).  Every thread of the block calls it; q is kDmCap words of
-// block scratch.  The ring's kinds and the staged copy (dm_stage_kernel) make the same split from the same ids and
-// residency.
-__device__ void dm_stage_split(const DmRouteArgs& a, const int32_t* s_ids, int32_t* s_kind, int n, int tid, int32_t* q) {
-    if (a.stage_src == nullptr) return;
-    const bool in = tid < n;
-    const int32_t e = in ? s_ids[tid] : -1;
-    const bool miss = in && s_kind[tid] < 0 && e >= 0 && e < a.n_expert;
-    bool first = miss;
-    for (int j = 0; first && j < tid; ++j)
-        if (s_ids[j] == e && s_kind[j] < 0) first = false;
-    if (tid < kDmCap) q[tid] = first;
-    __syncthreads();
-    int m = 0;
-    for (int j = 0; j < n; ++j) m += q[j];
-    const int k = a.stage_k[m];
-    if (k <= 0) {
-        __syncthreads();
-        return;
-    }
-    bool el = first && a.stage_src[e] != 0ull;
-    for (int j = 0; el && j < n; ++j)   // a group holds one entry per token
-        if (j != tid && s_ids[j] == e && j / a.k == tid / a.k) el = false;
-    __syncthreads();
-    if (tid < kDmCap) q[tid] = el;
-    __syncthreads();
-    bool st = false;
-    if (el) {
-        int after = 0;
-        for (int j = tid + 1; j < n; ++j) after += q[j];
-        st = after < k;
-    }
-    __syncthreads();
-    if (tid < kDmCap) q[tid] = st;
-    __syncthreads();
-    bool staged = false;
-    for (int j = 0; miss && j < n; ++j)
-        if (q[j] && s_ids[j] == e) staged = true;
-    __syncthreads();
-    if (staged) s_kind[tid] = 1;
-    __syncthreads();
-}
-
 // The tier of expert e from CUDA0's and the peer's residency rows res0 / res1 (global or shared memory; res1 null: no
 // peer) and the further peers' rows: CUDA0, the peer, a further peer (3 + q) or the CPU pool (-1).
 __device__ __forceinline__ int dm_tier_rows(const DmRouteArgs& a, const int32_t* res0, const int32_t* res1, int32_t e) {
@@ -272,7 +227,6 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
         if (pe && rank >= a.peer_cap) r_kind[tid] = -1;
         __syncthreads();
     }
-    dm_stage_split(a, r_ids, r_kind, n, tid, r_pf);
     if (tid < n) {
         if (r_kind[tid] < 0) atomicAdd(&r_cnt[0], 1);
         else if (r_kind[tid] == 2) atomicAdd(&r_cnt[1], 1);
@@ -1092,13 +1046,14 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 }
 
 #define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8)
+#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(14) X(13)
 #define DM_PAIRS(X) \
     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
-    X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8)   // IQ3_S / IQ4_XS gate/up, Q8_0 down
+    X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
+    X(12, 14) X(13, 14) X(14, 14) X(12, 13) X(23, 13)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 

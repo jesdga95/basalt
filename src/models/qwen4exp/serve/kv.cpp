@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
@@ -103,6 +104,10 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
     }
     if (moved > 0 && cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
         e = std::string("moving experts out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (!basalt::core::cuda_checkpoint("moving experts out of the cache's tail")) {
+        e = "moving experts out of the cache's tail: the device reported an error";
         return false;
     }
     const std::string ram_note = from_ram > 0 ? std::to_string(from_ram) + " from RAM, " : std::string();
@@ -288,10 +293,11 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     };
     int64_t room = read_room();
     if (!shrink && add > room) { e.clear(); return false; }
-    // Slots running together keep every expert resident: the zero-doorbell windows hold a batch's whole draft rows, and one
-    // expert out of VRAM puts them back on the host-planned windows (kVerifyHostMaxT rows, no drafts at width). A grow past
-    // the free room waits instead (the pool preempts the newest slots, as for any refused fit); a lone slot's cells still
-    // take the cache's tail, so the longest context holds.
+    // Slots running together prefer to keep every expert resident: one expert out of VRAM puts the
+    // zero-doorbell windows back on host-planned rows. A grow past the free room first takes the
+    // most cells that fit without evicting; if even `min_cells` does not fit beside other slots'
+    // cells, clamp to `min_cells` and fall through to the shrink loop rather than refusing while
+    // the cache still has slots above its floor.
     if (add > room && o.batch > 1 && ver.zero_doorbell() && xcache.segmented() && xcache.slots() >= (int64_t) host_res.size()) {
         // a pool slot's grow asks for as many cells again as it holds: where the room is short, the most cells on the 256-cell
         // grid that fit it, down to the `min_cells` the slot needs now
@@ -306,10 +312,20 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
             add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         }
         if (const int others = add > room ? resident_peers(s) : 0; others > 0) {
-            kv_short = true;
-            e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV would take experts out of VRAM beside " +
-                std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";
-            return false;
+            // Back only what the slot needs now, so one step evicts the least it can.
+            if (min_cells > 0 && min_cells < cells) {
+                cells = min_cells;
+                add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+            }
+            int who = -1;
+            for (int b = 0; b < o.batch; ++b)
+                if (&slot_state(b) == &s) { who = b; break; }
+            const std::string who_s = who >= 0 ? "slot " + std::to_string(who) : std::string("a session");
+            basalt::log::info("basalt serve",
+                              "elastic KV: %s grows +%lld MiB past %lld MiB free beside %d other slots' cells; "
+                              "taking the cache's tail toward its %lld-slot floor",
+                              who_s.c_str(), (long long) (add >> 20), (long long) std::max<int64_t>(0, room) >> 20,
+                              others, (long long) cache_floor_slots());
         }
     }
 

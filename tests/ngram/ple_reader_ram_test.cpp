@@ -1,6 +1,6 @@
 // tests/ngram/ple_reader_ram_test.cpp - CPU unit test for PleReader::open_ram (--ple-io ram):
 // byte-for-byte parity with Direct reads across misaligned rows, straddles, duplicates, out-of-range
-// zero-fill, empty tickets, concurrent issue/collect, mode switching, RAM accounting and error paths.
+// zero-fill, empty tickets, concurrent issue/collect, mode switching, RAM accounting, the hold and error paths.
 #include "basalt/ngram/ple_reader.hpp"
 
 #include <atomic>
@@ -31,6 +31,29 @@ int g_fail = 0;
     } while (0)
 
 constexpr uint64_t kHeader = 192;   // misaligned offset so rows straddle 4 KiB pages
+
+// The hold a reader is opened with here: it records what it was asked to hold and to let go, and refuses on demand.
+struct Held {
+    void* region = nullptr;
+    uint64_t bytes = 0;
+    int holds = 0, releases = 0;
+    bool refuse = false;
+} g_held;
+bool test_hold(void* region, uint64_t bytes, std::string& note) {
+    ++g_held.holds;
+    if (g_held.refuse) {
+        note = "refused by the test";
+        return false;
+    }
+    g_held.region = region;
+    g_held.bytes = bytes;
+    return true;
+}
+void test_release(void* region, uint64_t bytes) {
+    ++g_held.releases;
+    CHECK(region == g_held.region && bytes == g_held.bytes, "release of a region that was not held");
+}
+const ng::RamHold kHold{test_hold, test_release};
 
 void expected_row(uint32_t row, uint32_t rb, uint8_t* out) {
     for (uint32_t b = 0; b < rb; ++b) out[b] = (uint8_t) ((row * 2654435761u + b * 97u) >> 7);
@@ -107,8 +130,11 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     std::vector<uint8_t> direct_bytes;
     check_batch(rd, probe, n_rows, rb, &direct_bytes, "direct");
 
+    g_held = Held{};
     for (bool lock : {false, true}) {
-        CHECK(rd.open_ram(spath, kHeader, n_rows, err, rb, lock), "rb=%u lock=%d: open_ram: %s", rb, (int) lock, err.c_str());
+        const int held_before = g_held.holds;
+        CHECK(rd.open_ram(spath, kHeader, n_rows, err, rb, lock, kHold), "rb=%u lock=%d: open_ram: %s", rb, (int) lock, err.c_str());
+        CHECK(g_held.releases == held_before, "rb=%u lock=%d: a reopen must let go of what was held", rb, (int) lock);
         CHECK(rd.is_open(), "rb=%u lock=%d: is_open", rb, (int) lock);
         CHECK(rd.row_bytes() == rb, "rb=%u lock=%d: row_bytes", rb, (int) lock);
         CHECK(rd.ram_bytes() == expected_bytes, "rb=%u lock=%d: ram_bytes=%llu want=%llu", rb, (int) lock,
@@ -122,6 +148,12 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
             rd.lock_ram();
         }
         CHECK(rd.ram_staged(), "rb=%u lock=%d: expected anonymous THP staging", rb, (int) lock);
+        // The staged table is held once, whole, from its first row (a region on large pages needs no hold).
+        CHECK(rd.locked(), "rb=%u lock=%d: the staged table must be held", rb, (int) lock);
+        CHECK(g_held.holds - held_before <= 1, "rb=%u lock=%d: held %d times", rb, (int) lock, g_held.holds - held_before);
+        if (g_held.holds - held_before == 1)
+            CHECK(g_held.region == rd.ram_data() && g_held.bytes >= expected_bytes,
+                  "rb=%u lock=%d: the hold got another range than the table", rb, (int) lock);
 
         // Keep-alive calls are safe no-ops in RAM mode.
         rd.set_keepalive(40.0, 60.0);
@@ -181,6 +213,7 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     // Reopen in Direct mode directly from RAM mode without explicit close().
     CHECK(rd.open(spath, kHeader, n_rows, 8, 64, err, rb), "rb=%u: direct reopen: %s", rb, err.c_str());
     CHECK(rd.ram_bytes() == 0 && !rd.locked() && !rd.ram_staged(), "rb=%u: direct reopen state", rb);
+    CHECK(g_held.releases == g_held.holds, "rb=%u: a reopen must let go of what was held", rb);
     check_batch(rd, probe, n_rows, rb, nullptr, "direct reopen");
 
     rd.close();
@@ -217,14 +250,17 @@ void test_aligned_huge_and_lazy(const std::filesystem::path& dir) {
     std::string err;
 
     // 1. Aligned offset + > 4 MiB + non-4 KiB tail with immediate lock=true.
-    CHECK(rd.open_ram(path.string(), kAlignedOff, kRows, err, kRb, /*lock=*/true),
+    CHECK(rd.open_ram(path.string(), kAlignedOff, kRows, err, kRb, /*lock=*/true, kHold),
           "aligned 4 MiB: open_ram(lock=true): %s", err.c_str());
     CHECK(rd.ram_staged(), "aligned 4 MiB: expected anonymous THP staging");
     CHECK(rd.ram_bytes() == (uint64_t) kRows * kRb, "aligned 4 MiB: ram_bytes");
     check_batch(rd, probe, kRows, kRb, nullptr, "aligned 4 MiB lock=true");
 
-    // 2. Lazy staging on concurrent issue() when caller skips lock_ram(), followed by lock_ram().
-    CHECK(rd.open_ram(path.string(), kAlignedOff, kRows, err, kRb, /*lock=*/false),
+    // 2. Lazy staging on concurrent issue() when caller skips lock_ram(), followed by lock_ram(): staging alone holds
+    // nothing.
+    rd.close();
+    g_held = Held{};
+    CHECK(rd.open_ram(path.string(), kAlignedOff, kRows, err, kRb, /*lock=*/false, kHold),
           "aligned 4 MiB: open_ram(lock=false): %s", err.c_str());
     CHECK(!rd.ram_staged() && !rd.locked(), "aligned 4 MiB: deferred state before first issue");
     std::atomic<int> bad{0};
@@ -237,14 +273,30 @@ void test_aligned_huge_and_lazy(const std::filesystem::path& dir) {
     for (auto& t : th) t.join();
     CHECK(bad.load() == 0, "aligned 4 MiB: lazy concurrent issue failed");
     CHECK(rd.ram_staged(), "aligned 4 MiB: expected staged after lazy issue");
+    CHECK(g_held.holds == 0 && !rd.locked(), "aligned 4 MiB: a lazy stage must not hold");
     rd.lock_ram();
+    CHECK(rd.locked(), "aligned 4 MiB: held after deferred lock_ram");
     check_batch(rd, probe, kRows, kRb, nullptr, "aligned 4 MiB after deferred lock_ram");
 
-    // 3. Zero-row table.
-    CHECK(rd.open_ram(path.string(), kAlignedOff, 0, err, kRb, /*lock=*/true), "zero-row: open_ram: %s", err.c_str());
+    // 3. A hold that is refused leaves the table staged, readable and not locked, with nothing to let go.
+    rd.close();
+    g_held = Held{};
+    g_held.refuse = true;
+    CHECK(rd.open_ram(path.string(), kAlignedOff, kRows, err, kRb, /*lock=*/true, kHold),
+          "refused hold: open_ram: %s", err.c_str());
+    if (g_held.holds == 1) CHECK(!rd.locked(), "refused hold: the table must not read as locked");
+    CHECK(rd.ram_staged(), "refused hold: the table stays staged");
+    check_batch(rd, probe, kRows, kRb, nullptr, "refused hold");
+    rd.close();
+    CHECK(g_held.releases == 0, "refused hold: nothing was held, nothing is let go");
+
+    // 4. Zero-row table.
+    g_held = Held{};
+    CHECK(rd.open_ram(path.string(), kAlignedOff, 0, err, kRb, /*lock=*/true, kHold), "zero-row: open_ram: %s", err.c_str());
     CHECK(rd.is_open() && rd.ram_bytes() == 0 && !rd.ram_staged() && !rd.locked(), "zero-row: state");
     check_batch(rd, {0, 5}, 0, kRb, nullptr, "zero-row out-of-range");
     rd.close();
+    CHECK(g_held.holds == 0 && g_held.releases == 0, "zero-row: nothing to hold");
 }
 
 // Exercises the multi-worker parallel streaming path across multiple 16 MiB chunks plus a non-4 KiB tail.
@@ -277,13 +329,13 @@ void test_parallel_multichunk(const std::filesystem::path& dir) {
     };
     ng::PleReader rd;
     std::string err;
-    CHECK(rd.open_ram(path.string(), kAlignedOff, kRows, err, kRb, /*lock=*/true),
+    CHECK(rd.open_ram(path.string(), kAlignedOff, kRows, err, kRb, /*lock=*/true, kHold),
           "parallel 34 MiB: open_ram: %s", err.c_str());
     CHECK(rd.ram_staged() && rd.ram_bytes() == (uint64_t) kRows * kRb, "parallel 34 MiB: state");
     check_batch(rd, probe, kRows, kRb, nullptr, "parallel 34 MiB aligned");
 
     // Also exercise unaligned offset across multiple 16 MiB chunks (parallel buffered + advise_dontneed path).
-    CHECK(rd.open_ram(path.string(), kAlignedOff + 144, kRows - 1, err, kRb, /*lock=*/false),
+    CHECK(rd.open_ram(path.string(), kAlignedOff + 144, kRows - 1, err, kRb, /*lock=*/false, kHold),
           "parallel 34 MiB unaligned: open_ram: %s", err.c_str());
     rd.lock_ram();
     CHECK(rd.ram_staged() && rd.ram_bytes() == (uint64_t) (kRows - 1) * kRb, "parallel 34 MiB unaligned: state");
@@ -314,20 +366,20 @@ void test_errors(const std::filesystem::path& dir) {
     ng::PleReader rd;
     std::string err;
 
-    CHECK(!rd.open_ram((dir / "does_not_exist_ple_ram.bin").string(), 0, 1, err, 96, false) && !err.empty(),
+    CHECK(!rd.open_ram((dir / "does_not_exist_ple_ram.bin").string(), 0, 1, err, 96, false, kHold) && !err.empty(),
           "missing file must fail");
     CHECK(!rd.is_open() && rd.ram_bytes() == 0, "failed open leaves reader closed");
 
     err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader, 16, err, 0, false) && !err.empty(), "row_bytes == 0 must fail");
+    CHECK(!rd.open_ram(path.string(), kHeader, 16, err, 0, false, kHold) && !err.empty(), "row_bytes == 0 must fail");
     err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader, 16, err, ng::PAGE + 1, false) && !err.empty(), "row_bytes > PAGE must fail");
+    CHECK(!rd.open_ram(path.string(), kHeader, 16, err, ng::PAGE + 1, false, kHold) && !err.empty(), "row_bytes > PAGE must fail");
     err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader, UINT64_MAX / 96 + 1, err, 96, false) && !err.empty(), "n_rows overflow must fail");
+    CHECK(!rd.open_ram(path.string(), kHeader, UINT64_MAX / 96 + 1, err, 96, false, kHold) && !err.empty(), "n_rows overflow must fail");
     err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader, 17, err, 96, false) && !err.empty(), "table past EOF must fail");
+    CHECK(!rd.open_ram(path.string(), kHeader, 17, err, 96, false, kHold) && !err.empty(), "table past EOF must fail");
     err.clear();
-    CHECK(!rd.open_ram(path.string(), kHeader + 16 * 96 + 1, 0, err, 96, false) && !err.empty(), "offset past EOF must fail");
+    CHECK(!rd.open_ram(path.string(), kHeader + 16 * 96 + 1, 0, err, 96, false, kHold) && !err.empty(), "offset past EOF must fail");
 }
 
 }  // namespace

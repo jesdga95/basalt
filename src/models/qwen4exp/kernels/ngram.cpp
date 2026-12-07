@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
@@ -359,7 +360,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open_ram(gguf_path, table_offset, n_rows, err, impl_->rb, /*lock=*/true)) {
+        if (!impl_->reader.open_ram(gguf_path, table_offset, n_rows, err, impl_->rb, /*lock=*/true,
+                                    {core::hold_ram, core::release_ram})) {
             close();
             return false;
         }
@@ -454,6 +456,7 @@ bool PleTable::host_view(PleHostView& v) const {
     if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
     static const Mul1BySum cb;
     v.data = impl_->data;
+    v.device = impl_->locked ? core::held_ram_device(impl_->data) : nullptr;
     v.n_rows = impl_->n_rows;
     v.row_bytes = impl_->rb;
     v.hd = impl_->hd;
