@@ -396,10 +396,16 @@ public:
                              const std::string& subject) {
         if (!disk.enabled() || positions < disk_min_tokens()) return false;
         uint64_t stream_bytes = 0;
+        const auto t0 = Clock::now();
         if (stream_park_idle(b, ids, imgs, cks, cvec, positions, subject, stream_bytes) != StreamPark::streamed)
             return false;
         ++stream_parked;
         stream_park_bytes += stream_bytes;
+        // The one line that says which writer streamed it: the idle paths log their own "left VRAM" line, and without
+        // this a standby or outgoing copy that went in streamed shows up only as a counter, unattributable afterwards.
+        basalt::log::info("basalt serve", "%s went to the disk tier streamed: %.0f MiB through one block slot in %lld ms",
+                          subject.c_str(), (double) stream_bytes / 1048576.0,
+                          (long long) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
         report_conversations();
         return true;
     }
