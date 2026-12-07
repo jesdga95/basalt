@@ -216,6 +216,8 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
+set(_qwen4exp_kernel_stack_bytes 640)
+target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4EXP_KERNEL_STACK_BYTES=${_qwen4exp_kernel_stack_bytes})
 if(BUILD_TESTING)
   add_executable(qwen4exp_slot_read_test tests/models/qwen4exp/serve/slot_read_test.cpp)
   target_include_directories(qwen4exp_slot_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1137,6 +1139,11 @@ if(BUILD_TESTING AND NOT WIN32)
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
   basalt_cpu_test(NAME list_flags_test COMMAND basalt --list-flags)
   set_tests_properties(list_flags_test PROPERTIES PASS_REGULAR_EXPRESSION "(^|\n)--list-flags\r?\n")
+  if(BASALT_MODELS STREQUAL "qwen4exp" AND EXISTS "${CUDAToolkit_BIN_DIR}/cuobjdump")
+    basalt_cpu_test(NAME qwen4exp_kernel_stack COMMAND ${CMAKE_COMMAND}
+      "-DCUOBJDUMP=${CUDAToolkit_BIN_DIR}/cuobjdump" "-DBINARY=$<TARGET_FILE:basalt>"
+      "-DLIMIT=${_qwen4exp_kernel_stack_bytes}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake")
+  endif()
 endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})

@@ -47,6 +47,7 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
+    size_t kernel_stack_limit_bytes() const override { return BASALT_QWEN4EXP_KERNEL_STACK_BYTES; }
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive)
     program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 0, true}; }
