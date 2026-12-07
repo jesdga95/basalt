@@ -23,9 +23,10 @@
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
   --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
-                     (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A
-                     tensor with a section of its own (the Engram table) whose shard stops after its header is copied
-                     from BASE's section of the same tensor
+                     (BASE's vocabulary must be the GGUF's; an unused id may be [PADn] in one and <|reserved_token_n|> in
+                     the other); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A tensor with a section of its own
+                     (the Engram table) whose shard stops after its header is copied from BASE's section of the same
+                     tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
@@ -164,6 +165,8 @@ import qwen4moe_spec as Q4  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, append_section, undo_append  # noqa: E402
 
 FINGERPRINT_BYTES = 64 << 20
+
+MTP_LAYER_SECTIONS = ("mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout")
 
 QWEN = A.for_architecture("qwen4exp")
 
@@ -882,6 +885,24 @@ def source_paths(given) -> list[Path]:
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
 
+def mtp_lost_matrices(base: ModelFile, base_meta: dict) -> list[str]:
+    """The MTP layer's hyper-connection matrices BASE holds only in hc_fp8 (a --one-copy pack strips them from mtp/dense),
+    which --sections-from does not copy: without them the MTP layer cannot run."""
+    fp8 = (base_meta.get("hc_fp8") or {}).get("tensors") or {}
+    if not fp8 or "mtp/dense.index" not in base.sections:
+        return []
+    have = {"mtp." + n for n in H._dense_rows(base.read("mtp/dense.index").decode("utf-8"))}
+    return sorted(n for n in fp8 if n.startswith("mtp.") and n not in have)
+
+
+def same_tokens(a, b) -> bool:
+    """Two token lists of one vocabulary: equal, except that an unused id may be `[PADn]` in one (llama.cpp's name) and
+    `<|reserved_token_n|>` in the other (tiktoken_tokenizer.py's, as in a pack built from the Qwen4 checkpoint)."""
+    if a is None or b is None or len(a) != len(b):
+        return a == b
+    return all(x == y or {x, y} == {f"[PAD{i}]", f"<|reserved_token_{i}|>"} for i, (x, y) in enumerate(zip(a, b)))
+
+
 def convert(a) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -964,8 +985,8 @@ def convert(a) -> None:
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
-            if base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens") != kv.get("tokenizer.ggml.tokens"):
-                die(f"{a.sections_from}s vocabulary differs from the GGUFs; its drafter and vision sections would not fit")
+            if not same_tokens(base_meta.get("gguf_kv", {}).get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.tokens")):
+                die(f"{a.sections_from}'s vocabulary differs from the GGUF's; its drafter and vision sections would not fit")
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
@@ -1036,10 +1057,18 @@ def convert(a) -> None:
                     job.file(section, src, off, size)
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
+            mtp_lost = mtp_lost_matrices(base, base_meta) if base is not None and mtp_gguf is None else []
             if base is not None:
                 prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
+                if mtp_lost:
+                    print(f"note: {a.sections_from}'s MTP layer keeps its hyper-connection matrices only in hc_fp8 (a --one-copy "
+                          "pack), which is not copied: left out; mtp/draft_vocab is copied", flush=True)
                 for name in base.names():
-                    if name != "vision/text_vocab" and (name == "dfly" or name.startswith(prefixes)):
+                    if mtp_lost and name in MTP_LAYER_SECTIONS:
+                        continue
+                    # the block drafters (hy4flash's DFly 2, qwen4exp's DFlash 2) read the model's own hidden states and
+                    # tokens, so a pack of the same model takes them as they are
+                    if name != "vision/text_vocab" and (name in ("dfly", "dflash2") or name.startswith(prefixes)):
                         off, size = base.section(name)
                         job.file(name, a.sections_from, off, size)
                         if not dry and w.entries[-1][3] != base.sections[name][2]:
@@ -1112,10 +1141,13 @@ def convert(a) -> None:
                 **({"dspark": dspark_record(dspark)} if dspark else {}),
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
+                **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
             }
+            if mtp_lost:
+                meta["mtp"] = None   # the MTP layer was left out
             if mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
-                               "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
+                               "sections": list(MTP_LAYER_SECTIONS),
                                "dense_shapes": {n: [int(d) for d in model.where[n][1].shape] for n in model.where if in_mtp(n)
                                                 and not S.is_expert(n)},
                                "experts": {"layers": m_experts.layers, "gate_type_id": m_experts.layout[0][1],
@@ -1550,7 +1582,8 @@ def from_exl3(a) -> None:
             if a.name:
                 kv["general.name"] = a.name
             meta = exl3_meta(base_meta)
-            meta["name"] = a.name or f"Qwen3.8-Flash-Next EXL3-{ck.quant.get('bits', '?')}bpw"
+            model = kv.get("general.name") or base_meta.get("name") or ck.dir.name   # BASE is a pack of the same model
+            meta["name"] = a.name or f"{model} EXL3-{ck.quant.get('bits', '?')}bpw"
             meta["sources"] = [{"path": p.name, "size": p.stat().st_size,
                                 "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
                                for p in ck.shards + ([ngram.path] if ngram is not None else [])]

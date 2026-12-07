@@ -1216,6 +1216,10 @@ bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint6
 
 // ---------------------------------------------------------------------------------------------------- host regions
 
+#if !defined(_WIN32)
+std::string commit_headroom_note() { return {}; }
+#endif
+
 #if defined(_WIN32)
 namespace {
 // A size in GiB, for the notes that have to say how big something was.
@@ -1225,9 +1229,10 @@ std::string gib_size(uint64_t bytes) {
     return buf;
 }
 
-// What the OS could still commit, for the note that has to say why the arena did not fit.  The commit charge is the
-// sum of RAM and the page file, so its free part is the headroom the arena has to fit into.  Empty when the OS
-// gives no reading.
+}  // namespace
+
+// The commit charge is the sum of RAM and the page file, so its free part is the headroom an allocation has to fit
+// into.
 std::string commit_headroom_note() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
@@ -1236,7 +1241,6 @@ std::string commit_headroom_note() {
            gib_size((uint64_t) ms.ullTotalPageFile) + " (RAM plus page file), " +
            gib_size((uint64_t) ms.ullTotalPhys) + " of RAM";
 }
-}  // namespace
 
 
 static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,

@@ -73,9 +73,10 @@ basalt::model::Result QfnEngine::probe_env(basalt::program::ProbeEnv& penv) {
 
 bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // Every peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
-    // checkpoint would map the copy into every context again on restore); WAKE registers it again while
-    // all caches refill from the ranges already back.  A tier or a registration that cannot come back
-    // fails WAKE: the server then starts the engine again.
+    // checkpoint would map the copy into every context again on restore), once every card is idle: nothing queued
+    // may still read the copy, and an error a card holds fails the SLEEP here instead of the WAKE after it.  WAKE
+    // registers the copy again while all caches refill from the ranges already back.  A tier or a registration
+    // that cannot come back fails WAKE: the server then starts the engine again.
     if (!finish_loan_return(true, verr)) return false;
     std::string reply, uerr;
     const auto tp = Clock::now();
@@ -99,7 +100,7 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && src.complement_ready()) {
+    if (down && verr.empty() && cards_idle("SLEEP", verr) && src.complement_ready()) {
         const auto tu = Clock::now();
         if (src.unpin_complement(uerr))
             basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
