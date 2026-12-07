@@ -25,6 +25,12 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& state, const Mo
 // the image's buffers; the blocks themselves stream device-to-slot-to-disk.  The metadata describes the whole extent.
 bool conversation_kv_save_tail(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                int64_t tail_from, int64_t upto, bool include_index, std::string& error);
+// The same tail taken from an image already in hand rather than out of a device state: the buffers' cells
+// [tail_from, extent) and the whole extent's metadata, byte for byte what save_tail of that state writes.  A layer
+// whose cells the seam cannot read from a pool - a batch-spec draft's, kept in the drafter's store - is captured
+// whole by its owner and cut here.
+bool conversation_kv_tail_from_image(ConversationKv& tail, const ConversationKv& whole, int64_t tail_from,
+                                     std::string& error);
 // The restore side's mirror: writes the cells [tail_from, upto) - the small remainder that rode in the conversation
 // file - back into the device from the image's buffers; the caller streams the blocks themselves slot-to-device.
 // Write-only, like the block seam: the resident refill a restored conversation needs is the caller's, once every
@@ -49,10 +55,13 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
                              int64_t upto, bool include_index, std::string& error);
 
 // One K/V layer of a parked conversation for a streamed block: its device state and whether its attention carries an
-// indexer - the QSA layers do, the draft layer's does not, so its image holds no pooled rows.
+// indexer - the QSA layers do, the draft layer's does not, so its image holds no pooled rows.  A layer whose cells do
+// not sit in a pool the seam can read - a batch-spec draft's, which lives in the drafter's own K/V store - carries
+// `image` (the whole layer, buffers in this file's order) and no state: its block is a copy, not a transfer.
 struct ConversationKvLayer {
     const QsaState* state = nullptr;
     bool index = false;
+    const ConversationKv* image = nullptr;
 };
 
 // The D2H half of a streamed park: fills `slot` with the cells [cell_start, cell_start + cell_count) of every layer -

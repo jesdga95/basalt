@@ -302,6 +302,46 @@ bool conversation_kv_save_tail(ConversationKv& image, const QsaState& st, const 
     return true;
 }
 
+// The tail of a layer already captured whole: the same `unit` arithmetic save_tail uses, over the image's buffers
+// instead of the pools', so the two agree byte for byte on the cells [tail_from, extent) and on the whole extent's
+// metadata (which is what the store's tail sections and the reader's extent check are cut against).
+bool conversation_kv_tail_from_image(ConversationKv& tail, const ConversationKv& whole, int64_t tail_from,
+                                     std::string& error) {
+    if (tail_from < 0 || tail_from > whole.cells) {
+        error = "conversation snapshot: tail start past the K/V extent";
+        return false;
+    }
+    tail.format = whole.format;
+    tail.cells = whole.cells;
+    tail.heads = whole.heads;
+    tail.head_dim = whole.head_dim;
+    tail.page_size = whole.page_size;
+    tail.pooled_rows = whole.pooled_rows;
+    tail.idx_dim = whole.idx_dim;
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    const std::array<const ConversationBuffer*, 5> src = {&whole.k, &whole.v, &whole.k_scale, &whole.v_scale,
+                                                          &whole.pooled};
+    const std::array<ConversationBuffer*, 5> dst = {&tail.k, &tail.v, &tail.k_scale, &tail.v_scale, &tail.pooled};
+    for (size_t i = 0; i < dst.size(); ++i) {
+        const int64_t rows = i == 4 ? whole.pooled_rows : whole.cells;
+        const size_t total = src[i]->size();
+        const uint64_t unit = rows > 0 ? (uint64_t) total / (uint64_t) rows : 0;
+        const uint64_t base = unit * (uint64_t) (i == 4 ? tail_from / ib : tail_from);
+        const uint64_t n = base < total ? (uint64_t) total - base : 0;
+        dst[i]->resize_for_overwrite(n);
+        if (!n) continue;
+        const ConversationBuffer* from = src[i];
+        if (!dst[i]->visit(0, n, [&](uint8_t* p, size_t got, size_t at) {
+                return from->visit(base + at, got, [&](const uint8_t* q, size_t m, size_t) {
+                    if (m != got) { error = "conversation snapshot: tail run does not line up"; return false; }
+                    std::memcpy(p, q, m);
+                    return true;
+                });
+            })) return false;
+    }
+    return true;
+}
+
 // The restore side's mirror of conversation_kv_save_tail: the tail's buffers - the cells [tail_from, upto), the small
 // remainder that rode in the conversation file - go back into the device's pools.  The blocks themselves the caller
 // streams slot-to-device through conversation_kv_block_restore.  Write-only, like that seam: the metadata describes
@@ -518,6 +558,38 @@ bool stream_kv_block(uint8_t* slot, const ConversationKvLayer* layers, size_t n_
     }
     uint64_t off = 0;
     for (size_t i = 0; i < n_layers; ++i) {
+        if (layers[i].image) {
+            // A host-resident layer (a batch-spec draft's, which its owner captured whole out of the drafter's K/V
+            // store): its buffers already hold the cells in this file's order, so its block slice is a copy.  The
+            // rates are the same ones the whole-image save of those bytes gives, so the slot lays out identically.
+            if (to_dev) { error = "conversation block: a host-resident layer is not restored through the seam"; return false; }
+            const ConversationKv& img = *layers[i].image;
+            if (cell_start + cell_count > img.cells) {
+                error = "conversation block: the cell range runs past the K/V extent";
+                return false;
+            }
+            const std::array<const ConversationBuffer*, 5> bufs = {&img.k, &img.v, &img.k_scale, &img.v_scale,
+                                                                   &img.pooled};
+            for (int k = 0; k < 5; ++k) {
+                const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+                const uint64_t count = k < 4 ? (uint64_t) cell_count : (uint64_t) (cell_count / ib);
+                const uint64_t n = unit * count;
+                const uint64_t at = unit * (uint64_t) (k < 4 ? cell_start : cell_start / ib);
+                if (n) {
+                    if (at + n > bufs[k]->size()) {
+                        error = "conversation block: the layer's image is shorter than its rates";
+                        return false;
+                    }
+                    const ConversationBuffer* from = bufs[k];
+                    if (!from->visit(at, n, [&](const uint8_t* p, size_t m, size_t o) {
+                            std::memcpy(slot + off + (o - at), p, m);
+                            return true;
+                        })) return false;
+                }
+                off += n;
+            }
+            continue;
+        }
         const QsaState& st = *layers[i].state;
         Layout l{};
         if (!layout(st, g, upto, layers[i].index, l, error)) return false;

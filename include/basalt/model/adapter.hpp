@@ -366,10 +366,13 @@ public:
     /// per pooled row, and `blocks` (the shape of core::StreamBlockSource) a source the store draws each block through,
     /// device-to-slot.  `block_cells` is the store's K/V cells per block file, so the tail starts at a block boundary
     /// and each block is cut at it.  The caller has synchronized the device; the store reads a slot after its draw.
+    /// `whole_bytes` returns what the model must itself hold in host RAM for the duration of the write: nil for a model
+    /// whose layers all stream out of device pools, one layer's bytes for a batch-spec draft's, which lives in the
+    /// drafter's K/V store and is drawn there.  The caller pays for it at its RAM gate.
     virtual Result save_cells_streaming(std::vector<core::ConversationKv>& kv, std::vector<core::ConversationRate>& rates,
                                         std::function<bool(int64_t, uint8_t*, uint64_t, std::string&)>& blocks,
-                                        int64_t positions, int64_t block_cells) {
-        (void) kv; (void) rates; (void) blocks; (void) positions; (void) block_cells;
+                                        int64_t positions, int64_t block_cells, uint64_t& whole_bytes) {
+        (void) kv; (void) rates; (void) blocks; (void) positions; (void) block_cells; (void) whole_bytes;
         return {Status::NotImplemented, "this model keeps no cells"};
     }
     /// The streaming sibling of restore_cells(): puts a parked conversation's K/V back from the disk tier without
