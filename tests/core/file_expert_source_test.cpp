@@ -781,6 +781,12 @@ void test_ssd_expert_cache() {
     require(source.ssd_expert_cache_bytes() == 0 && source.ssd_expert_cache_evictions() == 0,
             "a disabled SSD cache still tracked or evicted");
 
+    // `--drop-expert-pages` works without the cache: `release` drops an untracked blob's pages too, and a later read
+    // of it comes back from the file
+    source.set_drop_expert_pages(true);
+    require(source.release(2, 0) == blob, "release did not drop the pages of an untracked blob");
+    touch(2, 0);
+
     // headroom alone, with the machine far from its floor: nothing is dropped
     source.set_ssd_expert_cache(0, 64 * 1024);
     touch(2, 0);

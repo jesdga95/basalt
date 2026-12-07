@@ -1725,15 +1725,16 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
         (void) drop_ssd_expert_locked(layer, expert, true);
         drop_pages = drop_expert_pages_;
     }
-    // drop pages for this blob range (safe even if not tracked as SSD-cached)
-    if (base_ == nullptr) return 0;
-    const uint64_t off = layer_offsets_[(size_t) layer] + (uint64_t) expert * bytes;
+    // Drop the pages of this blob's range (safe even if it is not tracked as SSD-cached).  The place comes from
+    // `mapped_blob`, the accessor `file_extent` uses, so a range outside the mapping is refused here rather than
+    // handed to the unmap and the fadvise at a recomputed stride.
+    const uint8_t* b = mapped_blob(layer, expert);
+    if (b == nullptr) return 0;
+    const uint64_t off = (uint64_t) (b - base_);
     const bool dropped = basalt::platform::drop_mapped_view(base_, mapped_bytes_, off, bytes);
     if (drop_pages && fd_ >= 0) basalt::platform::advise_dontneed(fd_, file_off_ + off, bytes);
     return dropped ? bytes : 0;
 }
-
-
 
 void FileExpertSource::set_ssd_expert_cache(uint64_t budget_bytes, uint64_t headroom_bytes) {
     {
@@ -1783,10 +1784,12 @@ uint64_t FileExpertSource::drop_ssd_expert_locked(int64_t layer, int64_t expert,
     }
     if (forget || base_ == nullptr) return bytes;
     const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
-    const uint64_t off = layer_offsets_[(size_t) layer] + (uint64_t) expert * blob_bytes;
+    const uint8_t* b = mapped_blob(layer, expert);
+    if (b == nullptr) return bytes;   // no pages mapped for this blob; its node is already gone
+    const uint64_t off = (uint64_t) (b - base_);
     (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, off, blob_bytes);
-    // The hint after the unmap takes the clean pages out of the file cache too; the comment above records what it
-    // bought (16384/16384 resident before it, 0/16384 after, on ext4).
+    // The hint after the drop takes the clean pages out of the file cache too, so the OS keeps only what the engine
+    // still counts; the next use re-reads them from the file.
     if (drop_expert_pages_ && fd_ >= 0) basalt::platform::advise_dontneed(fd_, file_off_ + off, blob_bytes);
     ssd_cache_evictions_.fetch_add(1, std::memory_order_relaxed);
     return bytes;
@@ -1847,7 +1850,6 @@ void FileExpertSource::note_file_expert(int64_t layer, int64_t expert) {
     if (ssd_cache_headroom_ != 0 && (++ssd_cache_headroom_tick_ & 31u) == 0)
         evict_ssd_cache_headroom_locked();
 }
-
 
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
