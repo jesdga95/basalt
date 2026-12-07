@@ -411,7 +411,7 @@ int main(int argc, char** argv) {
         for (auto& v : x) v = nd(rng);
         std::vector<uint16_t> xh(x.size()), xo(x.size());
         for (size_t i = 0; i < x.size(); ++i) xh[i] = f16_bits(x[i]);
-        for (size_t i = 0; i < x.size(); ++i) { __half hv; std::memcpy(&hv, &xh[i], 2); x[i] = __half2float(hv); }
+        for (size_t i = 0; i < x.size(); ++i) { __half_raw r; r.x = xh[i]; x[i] = __half2float(__half(r)); }
         xr = x;
         for (int64_t r = 0; r < rows; ++r) cpu::hadamard_rotate(xr.data() + r * w, (int) w, 128, nullptr);
         uint16_t* d = nullptr;
@@ -422,7 +422,7 @@ int main(int argc, char** argv) {
         CK(cudaStreamSynchronize(s));
         cudaFree(d);
         std::vector<float> xf(x.size());
-        for (size_t i = 0; i < xf.size(); ++i) { __half hv; std::memcpy(&hv, &xo[i], 2); xf[i] = __half2float(hv); }
+        for (size_t i = 0; i < xf.size(); ++i) { __half_raw r; r.x = xo[i]; xf[i] = __half2float(__half(r)); }
         std::printf("hadamard_rows_f16 over %lld rows vs cpu float rotation: rel %.2e\n", (long long) rows, rel(xf, xr));
         if (!(rel(xf, xr) < 2e-3)) ++failures;
     }
