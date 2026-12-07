@@ -26,6 +26,27 @@ Each pack's sections, inputs and converter command are on the page for its model
 
 Sections, the DSpark drafter and how to attach it: [DeepSeek packs](model-file/deepseek.md#deepseek-pack).
 
+## Gyro pack
+
+A Gyro GGUF stores its routed experts in a block-Hadamard-rotated basis: the encoder replaced each expert weight `W`
+by `W * diag(s) * H_b^T` per block of `b` input columns, with `H_b` the normalized Sylvester-Walsh-Hadamard matrix and
+`s` a +/-1 sign vector. The weights are the APR trellis formats (types 144-149: `TQ2_T`, `TQK6`, `TQK7`, `TQP5`, `TQP6`
+and `TQP7` - a Gyro-M pack uses `TQ2_T` on every layer, a Gyro-L pack `TQK6` gate/up and `TQK7` down), so a folded expert
+is not readable as it sits.
+
+Since `H_b` is orthonormal and symmetric, `W x = W' (H_b (s * x))`: every activation that enters a folded weight - the
+gate/up input `x` and the down input `h` - goes through `H_b (s * x)` before it is quantized, on every path (CPU and
+GPU, decode and prompt). The pack carries the transform in `experts.hadamard`, which the converter writes from the
+source's `prism.hadamard.*` metadata, and its `experts.layout` is version 8, which says the experts are folded. A pack
+with one and not the other is refused at start, as is a block that does not divide an input it would rotate: a path
+that cannot apply the rotation refuses the pack rather than run the weights in the wrong basis.
+
+Nothing else changes - convert a Gyro shard exactly like any other:
+
+```sh
+python3 tools/convert/convert.py --gguf GYRO-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out GYRO.basalt
+```
+
 ## DeepSeek NVFP4 pack
 
 Built from NVIDIA's checkpoint: [DeepSeek packs](model-file/deepseek.md#deepseek-nvfp4-pack).

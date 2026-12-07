@@ -9,16 +9,19 @@ The current version. The engine refuses version 1 files and names
 [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), which writes a version 2 file from a version 1 file without a
 download or any re-quantizing.
 
-- **Contains:** `meta`, `tokenizer/*`, `dense`, `dense.index`, `experts`, `experts.layout`, `gguf`, `mtp/*`, `hc8`,
+- **Contains:** `meta`, `tokenizer/*`, `dense`, `dense.index`, `experts`, `experts.layout`,
+  `experts.hadamard` (optional, only when the routed experts are Hadamard-folded), `gguf`, `mtp/*`, `hc8`,
   `dspark/gguf`, `vision/*`.
 - **Added `hc8`, now required:** the int8 copies of the hyper-connection matrices the decode reads, so a
   start reads them as they are and skips reading and quantizing the BF16 matrices.
 - **Removed `profile`:** the expert profile decides which experts start in VRAM. It is placement policy that improves
   independently of the weights, so it moved to the engine (`data/profiles`), where a better profile needs no new file.
-- **`experts.layout` v7, no version change:** a layer whose gate and up rows differ in type (Unsloth's UD-IQ1_S: IQ2_S gate
-  and IQ2_XXS up on one layer) gives the up type as a sixth column under an `# experts v7` header. The converter writes v7
-  only for such a model; every other pack keeps v5 (GGUF) or v6 (NVFP4). An engine from before v7 refuses a v7 pack and asks
-  for an update.
+- **`experts.layout` v7 and v8, no version change:** a layer whose gate and up rows differ in type (Unsloth's UD-IQ1_S: IQ2_S gate
+  and IQ2_XXS up on one layer) gives the up type as a sixth column under an `# experts v7` header. A pack whose experts are
+  Hadamard-folded (the Gyro files: the APR trellis formats, types 144-149, rotated into a block-Hadamard basis) writes the
+  same columns under an `# experts v8` header and ships `experts.hadamard`, the transform its activations go through; a pack
+  with one and not the other is refused. The converter writes v8 only for a folded model and v7 only for a mixed one; every
+  other pack keeps v5 (GGUF) or v6 (NVFP4). An engine from before those versions refuses such a pack and asks for an update.
 - **EXL3 expert types, no version change:** `experts.layout` v5 types `160 + 2K`
   (K = 1 to 8, 1.5, 2.5, 3.5; [model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them
   refuses such a pack as an expert format it has no kernels for.
