@@ -98,7 +98,9 @@ void refusals() {
     check(load(layout(5, blob, ""), 2, 512, err), "a v5 layout loads" + (err.empty() ? "" : ": " + err));
     check(load(layout(3, blob, " 100 200 300 shard.gguf"), 2, 512, err),
           "columns past the fifth are ignored" + (err.empty() ? "" : ": " + err));
-    check(!load(layout(9, blob, ""), 2, 512, err) && err.find("v9") != std::string::npos, "v9 is refused");
+    // The engine reads up to the current version; anything past it must be refused, not half-parsed.
+    check(!load(layout(9, blob, ""), 2, 512, err) && err.find("v9") != std::string::npos,
+          "a layout newer than this engine reads is refused");
     // NVFP4: the blob carries a 16-byte FP32 scale tail after down, counted in the blob size
     basalt::kernels::cpu::NativeFmt nv;
     check(basalt::kernels::cpu::native_fmt(40, 40, 2560, 640, nv, err) && nv.tail == 16 &&
