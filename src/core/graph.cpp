@@ -1,7 +1,8 @@
 // src/core/graph.cpp - the GraphRegistry implementation.
 #include "basalt/core/graph.hpp"
+#include "basalt/core/window_clock.hpp"
 
-#include <immintrin.h>
+#include "basalt/platform/compiler.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -25,6 +26,7 @@ CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
         exec_ = o.exec_;
         done_ = o.done_;
         nodes_ = o.nodes_;
+        status_ = o.status_;
         o.graph_ = nullptr;
         o.exec_ = nullptr;
         o.done_ = nullptr;
@@ -47,33 +49,35 @@ void CapturedGraph::reset() {
 bool CapturedGraph::begin(void* stream, std::string& err) {
     if (graph_ || exec_) { err = "begin: this CapturedGraph is already recorded"; return false; }
     const cudaError_t e = cudaStreamBeginCapture((cudaStream_t) stream, cudaStreamCaptureModeThreadLocal);
-    if (e != cudaSuccess) return fail(err, "cudaStreamBeginCapture", e);
+    if (e != cudaSuccess) { status_ = e; return fail(err, "cudaStreamBeginCapture", e); }
     return true;
 }
 
 bool CapturedGraph::end(void* stream, std::string& err) {
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
-    if (e != cudaSuccess) { graph_ = nullptr; return fail(err, "cudaStreamEndCapture", e); }
+    if (e != cudaSuccess) { graph_ = nullptr; status_ = e; return fail(err, "cudaStreamEndCapture", e); }
 
     nodes_ = 0;
     e = cudaGraphGetNodes(graph_, nullptr, &nodes_);
-    if (e != cudaSuccess) return fail(err, "cudaGraphGetNodes", e);
+    if (e != cudaSuccess) { status_ = e; reset(); return fail(err, "cudaGraphGetNodes", e); }
     // A capture that recorded NOTHING is a wiring mistake, and a graph that replays nothing produces no error
     // and no output - the silent kind of failure this project keeps paying for.
     if (nodes_ == 0) { err = "end: the capture recorded ZERO nodes - the body launched nothing"; reset(); return false; }
 
     e = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
-    if (e != cudaSuccess) return fail(err, "cudaGraphInstantiate", e);
+    if (e != cudaSuccess) { status_ = e; reset(); return fail(err, "cudaGraphInstantiate", e); }
 
     // The completion event is recorded ONCE and reused: `launch` records it again after each replay, which is
     // what makes `wait_ms` a query rather than a sync.
     e = cudaEventCreateWithFlags(&done_, cudaEventDisableTiming);
-    if (e != cudaSuccess) return fail(err, "cudaEventCreateWithFlags", e);
+    if (e != cudaSuccess) { status_ = e; reset(); return fail(err, "cudaEventCreateWithFlags", e); }
     return true;
 }
 
 bool CapturedGraph::launch(void* stream, std::string& err) const {
     if (!exec_) { err = "launch: not recorded"; return false; }
+    // replay only: a capture goes through begin/end with the launches of its body, never through here
+    window_clock::Timer t(window_clock::Part::launch);
     cudaError_t e = cudaGraphLaunch(exec_, (cudaStream_t) stream);
     if (e != cudaSuccess) return fail(err, "cudaGraphLaunch", e);
     e = cudaEventRecord(done_, (cudaStream_t) stream);
@@ -91,13 +95,15 @@ bool CapturedGraph::wait_ms(int timeout_ms) const {
     // The deadline is a REAL CLOCK, not a count of pause instructions: `_mm_pause` is a few cycles, so
     // counting pauses as microseconds would make the timeout tens of times longer than the caller asked for -
     // a timeout that does not time out is worse than none, because it reports a hang as a pass.
+    // the host-blocking wait of this class is this spin on the event query: timed as gpu_wait for its whole span
+    window_clock::Timer t(window_clock::Part::gpu_wait);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
         const cudaError_t q = cudaEventQuery(done_);
         if (q == cudaSuccess) return true;
         if (q != cudaErrorNotReady) return false;   // a real error, not "not finished"
         if (std::chrono::steady_clock::now() >= deadline) return false;
-        for (int i = 0; i < 64; ++i) _mm_pause();
+        for (int i = 0; i < 64; ++i) basalt::platform::cpu_relax();
     }
 }
 

@@ -61,9 +61,29 @@ public:
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
               uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+    /// Opens the table for RAM residency (`--ple-io ram`) instead of per-lookup SSD reads. Validates the file bounds;
+    /// with `lock` true, stages and locks the table immediately via `lock_ram()`. With `lock` false, defers allocation
+    /// and staging until `lock_ram()` (or the first `issue()`) so callers can account for `ram_bytes()` while sizing
+    /// other host tiers before claiming physical RAM.
+    bool open_ram(const std::string& path, uint64_t table_offset, uint64_t n_rows, std::string& err,
+                  uint32_t row_bytes = ROW_BYTES, bool lock = true);
+    /// Stages the table sequentially into 2 MiB-aligned anonymous memory (`platform::alloc_region`, hugetlb / THP via
+    /// `MADV_HUGEPAGE` where the kernel defrag policy allows, reading unbuffered where supported so the OS page cache
+    /// is not doubled) and locks it in RAM afterwards so anonymous huge pages stay locked and eligible for 2 MiB PMDs.
+    /// Falls back to a read-only file mapping if anonymous allocation fails. Idempotent; no-op in direct mode.
+    void lock_ram();
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
+    /// Whether `lock_ram` locked every page of the table in RAM. False in direct mode or when locking was incomplete.
+    bool locked() const;
+    /// Whether RAM mode staged the table into an anonymous huge-page/THP region (false in direct mode, before staging
+    /// runs, or when allocation fell back to a read-only file mapping).
+    bool ram_staged() const;
+    /// Pointer to row 0 of the RAM-resident table (nullptr in direct mode, when closed, or before staging runs).
+    const uint8_t* ram_data() const;
+    /// Table bytes held in RAM by `open_ram` (0 in direct mode or when closed).
+    uint64_t ram_bytes() const;
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
@@ -71,6 +91,9 @@ public:
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);
+    /// Whether every row of the ticket has landed, without waiting: `collect` would return at once. True for a ticket
+    /// the reader does not know and while a read has failed, so the `collect` that follows reports either.
+    bool ready(Ticket t) const;
 
     /// Keep the SSD awake while the table is in use (call after `open`): when no read has
     /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`
@@ -84,7 +107,7 @@ public:
     /// the window from `set_keepalive` still finds the SSD awake at the first request.
     void rearm_keepalive();
 
-    /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than
+    /// Fault injection for tests: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.
     void set_injected_delay_us(double delay_us);
 
@@ -100,5 +123,9 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+/// Asks the OS to start bringing `rows[0..count)` of a mapped table `[base, base + n_rows * row_bytes)` into memory in
+/// bounded batches, so scattered row reads do not fault one page at a time. Out-of-range rows are skipped.
+void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count);
 
 }  // namespace basalt::ngram

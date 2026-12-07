@@ -16,7 +16,6 @@
 // turn ends; the checkpoints a stride inside a long prompt and older turn ends are not written.
 #include "basalt/core/conversation_store.hpp"
 
-#include "basalt/kernels/qsa.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
@@ -88,7 +87,19 @@ struct Section {
 static_assert(sizeof(Section) == 96, "a fixed section record");
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
-uint64_t blocks_of(uint64_t bytes) { return (bytes + kBlock - 1) / kBlock; }
+uint64_t blocks_of(uint64_t bytes) { return bytes == 0 ? 0 : (bytes - 1) / kBlock + 1; }
+
+bool add_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (b > std::numeric_limits<uint64_t>::max() - a) return false;
+    out = a + b;
+    return true;
+}
+
+bool mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    out = a * b;
+    return true;
+}
 
 constexpr uint64_t P1 = 11400714785074694791ull, P2 = 14029467366897019727ull, P3 = 1609587929392839161ull,
                    P4 = 9650029242287828579ull, P5 = 2870177450012600261ull;
@@ -144,6 +155,13 @@ std::vector<ConversationImageKey> imgs_below(const std::vector<ConversationImage
     return v;
 }
 
+size_t count_imgs_below(const std::vector<ConversationImageKey>& all, int64_t tokens) {
+    size_t n = 0;
+    for (const auto& k : all)
+        if (k.start < tokens) ++n;
+    return n;
+}
+
 std::string conversation_name(uint64_t identity, uint64_t key) { return hex16(identity) + "-" + hex16(key) + kExt; }
 std::string part_name(uint64_t identity, char kind, uint64_t key) {
     return hex16(identity) + "-" + kind + hex16(key) + kExt;
@@ -195,7 +213,7 @@ Section& add_kv(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, const Conver
 }
 
 void add_state(Srcs& v, const ConversationCheckpoint& c, uint32_t index) {
-    const CheckpointBytes* f[5] = {&c.gdn, &c.ple, &c.tails, &c.dead, &c.block_pos};
+    const CheckpointBytes* f[5] = {&c.state_a, &c.state_b, &c.state_c, &c.state_d, &c.state_e};
     for (int k = 0; k < 5; ++k) {
         const CheckpointBytes* b = f[k];
         add(v, kGdn + k, index, b->size(), [b](uint64_t o, uint8_t* d, uint64_t n) { std::memcpy(d, b->data() + o, n); },
@@ -334,6 +352,7 @@ struct ConversationStore::Job {
 };
 
 struct ConversationStore::Entry {
+    uint64_t id = 0;                          ///< monotonic entry identity (stable across vector erasures)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
     bool mine = true;                         ///< written under this identity (others count for the budget only)
@@ -369,15 +388,26 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
     if (std::memcmp(h.magic, kMagic, sizeof kMagic) != 0 || h.version != kConversationFormat || h.header_bytes != kAlign ||
         conversation_store_hash(&z, sizeof z, 7) != h.header_hash) { error = "not a conversation file"; return false; }
     const bool conv = h.file_kind == kConversationFile;
+    const uint64_t max_imgs = file_bytes / sizeof(ConversationImageKey);
+    const uint64_t max_blocks = file_bytes / 8;
     if (h.file_bytes != file_bytes || h.n_sections == 0 || h.n_sections > 100000 || h.file_kind > kStateFile ||
         h.table_offset != kAlign || h.table_bytes != (uint64_t) h.n_sections * sizeof(Section) ||
         h.hash_offset != align_up(h.table_offset + h.table_bytes, kAlign) || h.hash_count > file_bytes / 8 ||
-        (conv && (h.n_ids <= 0 || h.n_ids > (int64_t) (file_bytes / 4))) || h.n_imgs < 0 || h.n_checks < 0 ||
-        h.n_kv < 0 || h.n_blocks < 0 || h.block_cells < 0) {
+        (conv && (h.n_ids <= 0 || (uint64_t) h.n_ids > file_bytes / 4)) ||
+        h.n_imgs < 0 || (uint64_t) h.n_imgs > max_imgs ||
+        h.n_checks < 0 || (uint64_t) h.n_checks > h.n_sections ||
+        h.n_kv < 0 || (uint64_t) h.n_kv > h.n_sections ||
+        h.n_blocks < 0 || (uint64_t) h.n_blocks > max_blocks || h.block_cells < 0) {
         error = "inconsistent header";
         return false;
     }
-    const uint64_t meta_end = align_up(h.hash_offset + h.hash_count * 8, kAlign);
+    uint64_t hash_end = 0;
+    if (!add_u64(h.hash_offset, h.hash_count * 8, hash_end) || hash_end > file_bytes ||
+        hash_end > std::numeric_limits<uint64_t>::max() - (kAlign - 1)) {
+        error = "truncated file";
+        return false;
+    }
+    const uint64_t meta_end = align_up(hash_end, kAlign);
     if (meta_end > file_bytes) { error = "truncated file"; return false; }
     const uint64_t span = meta_end - kAlign;
     Aligned meta(span);
@@ -394,6 +424,7 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
     uint64_t at = meta_end, next_hash = 0;
     for (const Section& s : table) {
         if (s.offset % kAlign || s.offset < at || s.bytes > file_bytes || s.offset > file_bytes - s.bytes ||
+            s.offset + s.bytes > std::numeric_limits<uint64_t>::max() - (kAlign - 1) ||
             s.first_hash != next_hash || blocks_of(s.bytes) > h.hash_count - next_hash) {
             error = "inconsistent section table";
             return false;
@@ -540,6 +571,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             continue;
         }
         auto e = std::make_unique<Entry>();
+        e->id = ++next_id_;
         e->name = f.name;
         e->bytes = f.bytes;
         e->used = ++clock_;
@@ -654,11 +686,11 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
                 if (im.start >= len) continue;
                 if (j == e.imgs.size() || !(e.imgs[j++] == im)) return false;
             }
-            return j == imgs_below(e.imgs, len).size();
+            return j == count_imgs_below(e.imgs, len);
         };
         auto consider = [&](int64_t len) {
             if (usable(len) && (len > best.tokens || (len == best.tokens && e.used > best_used))) {
-                best = {i, len};
+                best = {i, len, e.id};
                 best_used = e.used;
             }
         };
@@ -700,28 +732,44 @@ Cut plan_cut(const std::vector<int64_t>& checks, int64_t tokens) {
     return c;
 }
 
-// bytes of a K/V buffer for `cells` cells (data and scales scale with the cells; pooled rows with the indexer blocks)
-uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cells, int64_t cells, int64_t rows,
-                       int64_t idx_dim) {
-    if (kind == kPooled) return rows > 0 ? (uint64_t) rows * (uint64_t) idx_dim * sizeof(float) : 0;
+// bytes of a K/V buffer for `cells` cells (data and scales scale with the cells; pooled rows with the stored row width)
+uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cells, int64_t stored_rows, int64_t cells,
+                       int64_t rows) {
+    if (kind == kPooled) return stored_rows > 0 && rows > 0 ? stored / (uint64_t) stored_rows * (uint64_t) rows : 0;
     if (stored_cells <= 0) return 0;
     return stored / (uint64_t) stored_cells * (uint64_t) cells;
 }
 
 }  // namespace
 
+ConversationStore::Entry* ConversationStore::find_entry_locked(const Match& m) const {
+    if (m.entry_id == 0) return nullptr;
+    if (m.index < entries_.size() && entries_[m.index]->id == m.entry_id) return entries_[m.index].get();
+    for (const auto& e : entries_)
+        if (e->id == m.entry_id) return e.get();
+    return nullptr;
+}
+
 uint64_t ConversationStore::load_bytes(const Match& m) const {
+    if (m.tokens <= 0) return 0;
     std::lock_guard<std::mutex> lk(mu_);
-    if (m.index >= entries_.size()) return 0;
-    const Entry& e = *entries_[m.index];
+    const Entry* ep = find_entry_locked(m);
+    if (ep == nullptr) return 0;
+    const Entry& e = *ep;
     if (e.job) return e.job->image.bytes();   // an upper bound for a copy out of the queue
     uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
     for (const Section& s : e.table) {
         if (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive) state += s.bytes;
         if (s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
-            const int64_t cells = std::min<int64_t>(m.tokens + 4, s.meta[5]);
-            n += (s.meta[0] + s.meta[1] + s.meta[2] + s.meta[3]) * (uint64_t) cells +
-                 (uint64_t) s.meta[4] * (uint64_t) (cells / std::max<int64_t>(1, basalt::kernels::qsa_real_shapes().idx_block) + 1);
+            if (s.meta[0] < 0 || s.meta[1] < 0 || s.meta[2] < 0 || s.meta[3] < 0 || s.meta[4] < 0 || s.meta[5] < 0)
+                continue;
+            const int64_t limit = m.tokens <= std::numeric_limits<int64_t>::max() - 4
+                                      ? m.tokens + 4
+                                      : std::numeric_limits<int64_t>::max();
+            const int64_t cells = std::max<int64_t>(0, std::min<int64_t>(limit, s.meta[5]));
+            const uint64_t per_cell = (uint64_t) s.meta[0] + (uint64_t) s.meta[1] + (uint64_t) s.meta[2] + (uint64_t) s.meta[3];
+            n += per_cell * (uint64_t) cells +
+                 (uint64_t) s.meta[4] * (uint64_t) (cells / std::max<int64_t>(1, row_cells_) + 1);
         }
     }
     if (state == 0)   // stored as of a checkpoint: its state file's size
@@ -744,8 +792,9 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     std::vector<uint8_t> kinds;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (m.index >= entries_.size() || m.tokens <= 0) { error = "conversation store: no such entry"; return false; }
-        Entry& e = *entries_[m.index];
+        Entry* ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
+        if (ep == nullptr) { error = "conversation store: no such entry"; return false; }
+        Entry& e = *ep;
         e.used = ++clock_;
         job = e.job;
         name = e.name;
@@ -775,7 +824,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (P != n_ids && cut.live < 0) { error = "conversation store: no state at the match"; return false; }
         const ConversationCheckpoint& state = cut.live < 0 ? src.live : src.checkpoints[(size_t) cut.live];
         auto copy_state = [&](const ConversationCheckpoint& from, ConversationCheckpoint& to) {
-            to.gdn = from.gdn; to.ple = from.ple; to.tails = from.tails; to.dead = from.dead; to.block_pos = from.block_pos;
+            to.state_a = from.state_a; to.state_b = from.state_b; to.state_c = from.state_c; to.state_d = from.state_d; to.state_e = from.state_e;
         };
         copy_state(state, img.live);
         img.geometry = src.geometry;
@@ -795,18 +844,22 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             copy_state(state, at);
             img.checkpoints.push_back(std::move(at));
         }
-        const auto& shapes = basalt::kernels::qsa_real_shapes();
+        const int64_t ib = std::max<int64_t>(1, row_cells_);
         for (const ConversationKv& kv : src.kv) {
             ConversationKv k;
             k.format = kv.format; k.heads = kv.heads; k.head_dim = kv.head_dim; k.page_size = kv.page_size;
             k.idx_dim = kv.idx_dim;
+            if (kv.page_size > 0 && P > std::numeric_limits<int64_t>::max() - (kv.page_size - 1)) {
+                error = "conversation store: K/V cell count overflows";
+                return false;
+            }
             k.cells = kv.page_size > 0 ? (P + kv.page_size - 1) / kv.page_size * kv.page_size : 0;
-            k.pooled_rows = kv.pooled_rows > 0 ? P / shapes.idx_block + 1 : 0;
+            k.pooled_rows = kv.pooled_rows > 0 ? P / ib + 1 : 0;
             const ConversationBuffer* from[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
             ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
             for (int b = 0; b < 5; ++b) {
-                const uint64_t n = kv_part_bytes((uint32_t) (kK + b), from[b]->size(), kv.cells, k.cells,
-                                                 k.pooled_rows, kv.idx_dim);
+                const uint64_t n = kv_part_bytes((uint32_t) (kK + b), from[b]->size(), kv.cells, kv.pooled_rows,
+                                                 k.cells, k.pooled_rows);
                 if (n > from[b]->size()) { error = "conversation store: K/V shorter than the match"; return false; }
                 to[b]->resize_for_overwrite(n);
                 to[b]->visit(0, n, [&](uint8_t* p, size_t c, size_t at) { return from[b]->read(p, at, c); });
@@ -832,15 +885,30 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         for (auto& f : opened) f.rf->close();
         error = "conversation store: " + name + ": " + why;
         std::lock_guard<std::mutex> lk(mu_);
+        std::string bad_part;
         if (bad != SIZE_MAX && bad > 0 && bad < opened.size()) {
-            // a block or state file that does not check out goes; every conversation that refers to it fails its read
-            basalt::platform::remove_file(dir_ + "/" + opened[bad].name);
-            parts_.erase(opened[bad].name);
-            error += " (" + opened[bad].name + ")";
+            // a block or state file that does not check out goes, along with every on-disk entry referencing it
+            bad_part = opened[bad].name;
+            basalt::platform::remove_file(dir_ + "/" + bad_part);
+            parts_.erase(bad_part);
+            error += " (" + bad_part + ")";
         }
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (entries_[i]->name == name && !entries_[i]->job) { drop_locked(i); break; }
-        ++stats_.dropped;
+        bool dropped_self = false;
+        for (size_t i = 0; i < entries_.size();) {
+            const Entry& e = *entries_[i];
+            const bool is_self = e.name == name && !e.job;
+            const bool uses_bad = !bad_part.empty() && !e.job &&
+                                  std::find(e.refs.begin(), e.refs.end(), bad_part) != e.refs.end();
+            if (is_self || uses_bad) {
+                if (is_self) dropped_self = true;
+                drop_locked(i);
+                ++stats_.dropped;
+                continue;
+            }
+            ++i;
+        }
+        if (!dropped_self) ++stats_.dropped;
+        gc_locked(0);
         return false;
     };
     auto open_file = [&](const std::string& fname, uint32_t kind, uint64_t key) -> bool {
@@ -888,44 +956,56 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     std::vector<Part> parts;
     auto state_field = [](ConversationCheckpoint& c, uint32_t kind) -> CheckpointBytes& {
         switch (kind) {
-            case kGdn: return c.gdn;
-            case kPle: return c.ple;
-            case kTails: return c.tails;
-            case kDead: return c.dead;
-            default: return c.block_pos;
+            case kGdn: return c.state_a;
+            case kPle: return c.state_b;
+            case kTails: return c.state_c;
+            case kDead: return c.state_d;
+            default: return c.state_e;
         }
     };
-    auto read_state = [&](size_t file, uint32_t index, ConversationCheckpoint& c) {
+    auto read_state = [&](size_t file, uint32_t index, ConversationCheckpoint& c) -> bool {
+        uint8_t seen = 0;
         for (const Section& s : opened[file].tab) {
             if (s.kind < kGdn || s.kind > kBlockPos || s.index != index) continue;
+            const uint8_t bit = (uint8_t) (1u << (s.kind - kGdn));
+            if (seen & bit) return false;
+            seen |= bit;
             CheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
             parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) { std::memcpy(d.data() + o, p, n); }});
         }
+        return true;
     };
     if (cut.live < 0) {
         bool live = false;
         for (const Section& s : opened[0].tab) live = live || (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive);
         if (!live) return fail("no state at the match", SIZE_MAX);
-        read_state(0, kLive, img.live);
+        if (!read_state(0, kLive, img.live)) return fail("duplicate state section", SIZE_MAX);
     }
     else {
         if (!open_part('s', check_keys[(size_t) cut.live], checks[(size_t) cut.live], checks[(size_t) cut.live]))
             return fail(error, opened.size() - 1);
-        read_state(opened.size() - 1, 0, img.live);
+        if (!read_state(opened.size() - 1, 0, img.live)) return fail("duplicate state section", opened.size() - 1);
     }
     if (cut.root >= 0) {
         if (!open_part('s', check_keys[(size_t) cut.root], checks[(size_t) cut.root], checks[(size_t) cut.root]))
             return fail(error, opened.size() - 1);
-        read_state(opened.size() - 1, 0, root);
+        if (!read_state(opened.size() - 1, 0, root)) return fail("duplicate state section", opened.size() - 1);
     }
     // the K/V: each layer's shapes and rates, then its bytes from the blocks below the tail and from the tail
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t B = h.block_cells;
+    if (h.n_blocks > 0) {
+        if (B <= 0) return fail("blocks of no size", SIZE_MAX);
+        if (B % ib != 0 || (int64_t) blocks.size() != h.n_blocks) return fail("inconsistent blocks", SIZE_MAX);
+        if (h.n_blocks > std::numeric_limits<int64_t>::max() / B) return fail("inconsistent blocks", SIZE_MAX);
+    }
+    const int64_t tail_from = h.n_blocks > 0 ? h.n_blocks * B : 0;
+    if (tail_from > h.n_ids || (size_t) h.n_ids != all_ids.size()) return fail("inconsistent blocks", SIZE_MAX);
     img.kv.resize((size_t) h.n_kv);
     std::vector<int64_t> kv_cells((size_t) h.n_kv, -1), kv_rows((size_t) h.n_kv, -1);
     std::vector<Rate> rates((size_t) h.n_kv);
     std::vector<uint8_t> rated((size_t) h.n_kv, 0);
-    const auto& shapes = basalt::kernels::qsa_real_shapes();
-    const int64_t B = h.block_cells, tail_from = h.n_blocks * h.block_cells;
     for (const Section& s : opened[0].tab) {
         if (s.kind == kKvHead) {
             if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
@@ -934,12 +1014,17 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             k.heads = s.meta[2]; k.head_dim = s.meta[3]; k.page_size = s.meta[4]; k.idx_dim = s.meta[6];
             kv_cells[s.index] = s.meta[1];
             kv_rows[s.index] = s.meta[5];
-            if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0) return fail("bad K/V extents", SIZE_MAX);
+            if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0 ||
+                P > std::numeric_limits<int64_t>::max() - (k.page_size - 1)) {
+                return fail("bad K/V extents", SIZE_MAX);
+            }
             k.cells = (P + k.page_size - 1) / k.page_size * k.page_size;
-            k.pooled_rows = s.meta[5] > 0 ? P / shapes.idx_block + 1 : 0;
+            k.pooled_rows = s.meta[5] > 0 ? P / ib + 1 : 0;
             if (k.cells > s.meta[1] || k.pooled_rows > s.meta[5]) return fail("K/V shorter than the match", SIZE_MAX);
         } else if (s.kind == kKvRate) {
             if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
+            if (s.meta[0] < 0 || s.meta[1] < 0 || s.meta[2] < 0 || s.meta[3] < 0 || s.meta[4] < 0)
+                return fail("bad K/V rates", SIZE_MAX);
             Rate& r = rates[s.index];
             for (int b = 0; b < 4; ++b) r.cell[b] = (uint64_t) s.meta[b];
             r.row = (uint64_t) s.meta[4];
@@ -948,17 +1033,21 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     }
     for (int64_t i = 0; i < h.n_kv; ++i)
         if (kv_cells[(size_t) i] < 0 || !rated[(size_t) i]) return fail("a K/V layer without its shapes", SIZE_MAX);
-    if (B <= 0 && h.n_blocks > 0) return fail("blocks of no size", SIZE_MAX);
-    if (h.n_blocks > 0 && (B % shapes.idx_block != 0 || (int64_t) blocks.size() != h.n_blocks))
-        return fail("inconsistent blocks", SIZE_MAX);
-    // the destination of each layer's buffer, sized for the match
+    // Compute destination buffer sizes and validate every block/tail section before allocating K/V buffers.
     std::vector<std::array<ConversationBuffer*, 5>> dsts((size_t) h.n_kv);
+    std::vector<std::array<uint64_t, 5>> want_bytes((size_t) h.n_kv);
+    std::vector<std::array<uint64_t, 5>> covered_bytes((size_t) h.n_kv);
     for (int64_t i = 0; i < h.n_kv; ++i) {
         ConversationKv& k = img.kv[(size_t) i];
         const Rate& r = rates[(size_t) i];
         dsts[(size_t) i] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
-        for (int b = 0; b < 4; ++b) dsts[(size_t) i][(size_t) b]->resize_for_overwrite(r.cell[b] * (uint64_t) k.cells);
-        k.pooled.resize_for_overwrite(r.row * (uint64_t) k.pooled_rows);
+        covered_bytes[(size_t) i] = {0, 0, 0, 0, 0};
+        for (int b = 0; b < 4; ++b) {
+            if (!mul_u64(r.cell[b], (uint64_t) k.cells, want_bytes[(size_t) i][(size_t) b]))
+                return fail("K/V size overflows", SIZE_MAX);
+        }
+        if (!mul_u64(r.row, (uint64_t) k.pooled_rows, want_bytes[(size_t) i][4]))
+            return fail("K/V size overflows", SIZE_MAX);
     }
     // `kind`'s bytes of layer `i` in [from_unit, to_unit) (cells, or pooled rows) of the destination: the start of a
     // section of `file` that begins at unit `from_unit`
@@ -966,10 +1055,17 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         const Rate& r = rates[(size_t) i];
         const uint64_t unit = kind < 4 ? r.cell[kind] : r.row;
         if (to_unit <= from_unit || unit == 0) return true;
-        const uint64_t need = (uint64_t) (to_unit - from_unit) * unit;
-        if (need > s.bytes) return false;
+        uint64_t need = 0, base = 0;
+        if (!mul_u64((uint64_t) (to_unit - from_unit), unit, need) ||
+            !mul_u64((uint64_t) from_unit, unit, base) || need > s.bytes) {
+            return false;
+        }
+        const uint64_t total = want_bytes[(size_t) i][(size_t) kind];
+        if (base > total || need > total - base) return false;
+        uint64_t next_covered = 0;
+        if (!add_u64(covered_bytes[(size_t) i][(size_t) kind], need, next_covered) || next_covered > total) return false;
+        covered_bytes[(size_t) i][(size_t) kind] = next_covered;
         ConversationBuffer* d = dsts[(size_t) i][(size_t) kind];
-        const uint64_t base = (uint64_t) from_unit * unit;
         parts.push_back({file, &s, need, [d, base](uint64_t o, const uint8_t* p, uint64_t c) {
                              d->visit(base + o, c, [&](uint8_t* q, size_t m2, size_t at) {
                                  std::memcpy(q, p + (at - base - o), m2);
@@ -978,7 +1074,6 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
                          }});
         return true;
     };
-    const int64_t ib = std::max<int64_t>(1, shapes.idx_block);
     for (int64_t b = 0; b < h.n_blocks; ++b) {
         // whether the match reaches into this block (cells, or the pooled row past the last whole one)
         const int64_t c0 = b * B;
@@ -992,28 +1087,45 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         const size_t file = opened.size() - 1;
         const Opened& f = opened[file];
         if (f.h.n_kv != h.n_kv || f.h.block_cells != B) return fail("a block of another shape", file);
+        std::vector<uint8_t> seen_block((size_t) h.n_kv, 0);
         for (const Section& s : f.tab) {
             if (s.kind < kK || s.kind > kPooled || s.index >= (uint32_t) h.n_kv) return fail("a block of another shape", file);
             const int64_t i = s.index;
             const int kind = (int) (s.kind - kK);
+            const uint8_t bit = (uint8_t) (1u << kind);
+            if (seen_block[(size_t) i] & bit) return fail("a block of another shape", file);
+            seen_block[(size_t) i] |= bit;
             const ConversationKv& k = img.kv[(size_t) i];
             const Rate& r = rates[(size_t) i];
-            const bool ok = kind < 4 ? s.bytes == r.cell[kind] * (uint64_t) B &&
-                                           take(file, s, i, kind, c0, std::min<int64_t>(k.cells, c0 + B))
-                                     : s.bytes == r.row * (uint64_t) (B / ib) &&
-                                           take(file, s, i, kind, c0 / ib, std::min<int64_t>(k.pooled_rows, (c0 + B) / ib));
+            uint64_t expect = 0;
+            const bool expect_ok = kind < 4 ? mul_u64(r.cell[kind], (uint64_t) B, expect)
+                                            : mul_u64(r.row, (uint64_t) (B / ib), expect);
+            const bool ok = expect_ok && s.bytes == expect &&
+                            (kind < 4 ? take(file, s, i, kind, c0, std::min<int64_t>(k.cells, c0 + B))
+                                      : take(file, s, i, kind, c0 / ib, std::min<int64_t>(k.pooled_rows, (c0 + B) / ib)));
             if (!ok) return fail("a block of another shape", file);
         }
     }
+    std::vector<uint8_t> seen_tail((size_t) h.n_kv, 0);
     for (const Section& s : opened[0].tab) {
         if (s.kind < kK || s.kind > kPooled) continue;
         if (s.index >= (uint32_t) h.n_kv) return fail("K/V data before its layer", SIZE_MAX);
         const int64_t i = s.index;
         const int kind = (int) (s.kind - kK);
+        const uint8_t bit = (uint8_t) (1u << kind);
+        if (seen_tail[(size_t) i] & bit) return fail("K/V sizes do not line up", SIZE_MAX);
+        seen_tail[(size_t) i] |= bit;
         const ConversationKv& k = img.kv[(size_t) i];
         const bool ok = kind < 4 ? take(0, s, i, kind, tail_from, k.cells) : take(0, s, i, kind, tail_from / ib, k.pooled_rows);
         if (!ok) return fail("K/V sizes do not line up", SIZE_MAX);
     }
+    for (int64_t i = 0; i < h.n_kv; ++i)
+        for (int kind = 0; kind < 5; ++kind)
+            if (covered_bytes[(size_t) i][(size_t) kind] != want_bytes[(size_t) i][(size_t) kind])
+                return fail("K/V sections do not cover the match", SIZE_MAX);
+    for (int64_t i = 0; i < h.n_kv; ++i)
+        for (int kind = 0; kind < 5; ++kind)
+            dsts[(size_t) i][(size_t) kind]->resize_for_overwrite(want_bytes[(size_t) i][(size_t) kind]);
     uint64_t read = 0;
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
@@ -1029,8 +1141,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     if (cut.live >= 0) {
         at.ids = img.live.ids;
         at.imgs = img.live.imgs;
-        at.gdn = img.live.gdn; at.ple = img.live.ple; at.tails = img.live.tails; at.dead = img.live.dead;
-        at.block_pos = img.live.block_pos;
+        at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
+        at.state_e = img.live.state_e;
         img.checkpoints.push_back(std::move(at));
     }
     out = std::move(img);
@@ -1079,15 +1191,15 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     if (deepest >= 2 && deepest < image.live.ids.size() && image.live.ids.size() - deepest <= (size_t) kLiveSlack) {
         image.live.ids.resize(deepest);
         image.live.imgs = imgs_below(image.live.imgs, (int64_t) deepest);
-        image.live.gdn = {};
-        image.live.ple = {};
-        image.live.tails = {};
-        image.live.dead = {};
-        image.live.block_pos = {};
+        image.live.state_a = {};
+        image.live.state_b = {};
+        image.live.state_c = {};
+        image.live.state_d = {};
+        image.live.state_e = {};
     }
     const uint64_t bytes = image.bytes();
     std::lock_guard<std::mutex> lk(mu_);
-    if (queue_bytes_ + bytes > queue_cap) return false;
+    if (bytes > queue_cap || queue_bytes_ + writing_bytes_ > queue_cap - bytes) return false;
     auto job = std::make_shared<Job>();
     job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
     job->name = conversation_name(identity_, job->key);
@@ -1102,11 +1214,11 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     };
     for (size_t i = 0; i < entries_.size();) {
         Entry& e = *entries_[i];
-        int64_t deepest = 0;
-        for (int64_t c : e.checks) deepest = std::max(deepest, c);
+        int64_t entry_deepest = 0;
+        for (int64_t c : e.checks) entry_deepest = std::max(entry_deepest, c);
         const bool same = e.mine && e.key == job->key;
-        const bool superseded = e.mine && e.cvec == image.cvec && deepest > 0 && held(e.ids, deepest) &&
-                                imgs_below(e.imgs, deepest) == imgs_below(image.live.imgs, deepest);
+        const bool superseded = e.mine && e.cvec == image.cvec && entry_deepest > 0 && held(e.ids, entry_deepest) &&
+                                imgs_below(e.imgs, entry_deepest) == imgs_below(image.live.imgs, entry_deepest);
         if (same || superseded) {
             if (!same) ++stats_.dropped;
             drop_locked(i);   // its block and state files stay until the writer has used them for this one
@@ -1116,6 +1228,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     }
     job->image = std::move(image);
     auto e = std::make_unique<Entry>();
+    e->id = ++next_id_;
     e->name = job->name;
     e->key = job->key;
     e->bytes = bytes;
@@ -1172,7 +1285,8 @@ void ConversationStore::gc_locked(int64_t min_age) {
 void ConversationStore::evict_locked() {
     auto total = [&]() {
         uint64_t t = 0;
-        for (const auto& e : entries_) t += e->bytes;
+        for (const auto& e : entries_)
+            if (!e->job) t += e->bytes;
         for (const auto& [n, p] : parts_) t += p.bytes;
         return t;
     };
@@ -1200,13 +1314,16 @@ void ConversationStore::writer() {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
             if (queue_.empty()) return;   // stop_ with nothing left
-            job = queue_.front();
+            job = std::move(queue_.front());
+            queue_.pop_front();
+            queue_bytes_ -= job->bytes;
+            writing_bytes_ = job->bytes;
             busy_ = true;
         }
         std::string why;
         uint64_t wrote = 0, whole = 0;
         const uint64_t free_bytes = basalt::platform::disk_free_bytes(dir_);
-        const bool room = free_bytes >= job->bytes + kSpaceFloor;
+        const bool room = free_bytes >= kSpaceFloor && job->bytes <= free_bytes - kSpaceFloor;
         const bool ok = room && write_job(*job, wrote, whole, why);
         if (!room)
             basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, not written (%.1f GiB "
@@ -1215,10 +1332,7 @@ void ConversationStore::writer() {
         else if (!ok)
             basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
         std::lock_guard<std::mutex> lk(mu_);
-        if (!queue_.empty() && queue_.front() == job) {
-            queue_.pop_front();
-            queue_bytes_ -= job->bytes;
-        }
+        writing_bytes_ = 0;
         busy_ = false;
         stats_.written_bytes += wrote;
         Entry* mine = nullptr;
@@ -1265,8 +1379,7 @@ void ConversationStore::writer() {
 bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error) {
     const SavedConversation& img = job.image;
     const int64_t n_ids = (int64_t) img.live.ids.size();
-    const auto& shapes = basalt::kernels::qsa_real_shapes();
-    const int64_t ib = std::max<int64_t>(1, shapes.idx_block);
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
     // each layer's bytes per cell and per pooled row; whole blocks need every layer's buffers to divide evenly
     std::vector<Rate> rates(img.kv.size());
     bool blocky = !img.kv.empty() && kBlockCells % ib == 0;
@@ -1449,7 +1562,37 @@ ConversationStore::Stats ConversationStore::stats() const {
 
 uint64_t ConversationStore::queued_bytes() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return queue_bytes_;
+    return queue_bytes_ + writing_bytes_;
+}
+
+bool ConversationStore::fits(uint64_t bytes) const {
+    if (!open_) return false;
+    const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
+    const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
+                      bytes <= free_bytes - kSpaceFloor - queued;
+    if (!room && !full_said_.exchange(true))
+        basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "
+                          "to disk until it has room (%.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
+                          (double) kSpaceFloor / 1073741824.0);
+    else if (room && full_said_.exchange(false))
+        basalt::log::info("basalt serve", "conversation cache: %s has room again", dir_.c_str());
+    return room;
+}
+
+uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
+    uint64_t h = seed, size = 0;
+    basalt::platform::file_size(path, size);
+    h = conversation_store_hash(&size, sizeof size, h);
+    const int fd = basalt::platform::open_fd_utf8(path);
+    std::vector<uint8_t> buf((size_t) 64 << 10);
+    const uint64_t n = std::min<uint64_t>(buf.size(), size);
+    for (int i = 0; i < 16 && fd >= 0 && n > 0; ++i) {
+        const uint64_t off = (size - n) / 15 * (uint64_t) i;
+        if (!basalt::platform::pread_all(fd, buf.data(), n, off)) break;
+        h = conversation_store_hash(buf.data(), (size_t) n, h);
+    }
+    basalt::platform::close_fd(fd);
+    return h;
 }
 
 }  // namespace basalt::core

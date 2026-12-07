@@ -1,0 +1,729 @@
+// src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
+#include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
+#include "models/deepseek41/model.hpp"
+
+#include "basalt/artifact/dequant.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
+#include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/session.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+namespace basalt::models::deepseek41 {
+
+namespace {
+
+// copies a decode window may claim per row (a window's rows route to mostly different experts)
+constexpr int kClaimsPerRow = 128;
+// tokens after which the lookup counts that choose the main card's victims halve: the experts that recur over hundreds of
+// tokens keep their slots through runs of experts that come once (core::ExpertTierSpec::victim_half_life; a prompt clears
+// the counts, session.cpp)
+constexpr int kVictimHalfLife = 256;
+// how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
+constexpr int kAdmitMargin = 2;
+
+// ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
+
+// what a card holds for a forward's row buffers and state whatever its layers (the prompt path halves its chunk until
+// the buffers fit, so this is the floor a run needs, not what it spends)
+constexpr uint64_t kSplitPromptFloor = 1ull << 30;
+
+// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
+// this much beside them whatever the session count.
+constexpr uint64_t kDrafterScratch = 1ull << 30;
+
+// The drafter's MXFP4 block geometry (dspark_kernels.hpp).
+constexpr int kMxfp4 = 39;
+constexpr uint64_t kMxfp4BlockElems = 32;
+constexpr uint64_t kMxfp4BlockBytes = 17;
+constexpr uint64_t kMxfp4Pad = 16;
+
+/// The layer `name` belongs to ("blk.<l>.*"), -1 for a global tensor.
+int tensor_layer(const std::string& name) {
+    if (name.compare(0, 4, "blk.") != 0) return -1;
+    size_t i = 4;
+    int l = 0;
+    while (i < name.size() && name[i] >= '0' && name[i] <= '9') l = l * 10 + (name[i++] - '0');
+    return i < name.size() && name[i] == '.' && i > 4 ? l : -1;
+}
+
+/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+    if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
+    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
+    return widen ? t.bytes * 2 : t.bytes;
+}
+
+/// The device bytes of the layer's window ring and compressed caches at `positions` (ops_kernels.cpp's allocations).
+uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFormat f) {
+    uint64_t bytes = (uint64_t) kWindowSlots * (uint64_t) win_row_bytes(f);   // its window ring
+    const int ratio = g.compress_ratio[(size_t) il];
+    if (ratio == 0) return bytes;
+    if (ctxp::owns_cache(il, ratio)) {   // the caches, the compressor's partial-group state and its workspace
+        const uint64_t rows = ctxp::cache_rows(positions, ratio);
+        bytes += rows * (ctxp::latent_row_bytes(f) + ctxp::index_row_bytes(f));
+        bytes += 2ull * (uint64_t) ratio * kLatent * 4 + compress_workspace_bytes();
+    }
+    return bytes;
+}
+
+/// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
+/// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
+/// it and padded as dspark.cpp allocates it.
+bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
+    bytes = 0;
+    if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
+    const std::string ranking = profile_dir.empty() ? std::string()
+        : profile_dir + "/deepseek41-" + std::to_string(pack.geo.n_layers) + "x" + std::to_string(pack.geo.n_expert) + "-dspark.prof";
+    uint64_t rbytes = 0;
+    const int keep = draft_experts > 0 && !ranking.empty() && platform::file_size(ranking, rbytes) && rbytes > 0 ? draft_experts : 0;
+    try {
+        GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
+        for (const TensorInfo& t : g.tensors()) {
+            uint64_t b = t.type == kMxfp4 ? t.elements() / kMxfp4BlockElems * kMxfp4BlockBytes : tensor_payload_bytes(t);
+            if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
+                b = b / t.shape.back() * (uint64_t) keep;
+            bytes += b + (t.type == kMxfp4 ? kMxfp4Pad : 0);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("the drafter's section: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+DsModel::~DsModel() {
+    for (auto& [name, t] : dev_) {
+        if (!t.ptr) continue;
+        core::OnDevice here(t.device);
+        cudaFree(t.ptr);
+    }
+    if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
+    if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
+}
+
+bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+    // dense tensors to the device; the token embedding and the Engram table stay in the file
+    uint64_t total = 0;
+    const int dense_file = plan.file_fd(embd_fd_);
+    for (const auto& [name, t] : pack_.tensors) {
+        if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
+        DevTensor d;
+        d.type = t.type;
+        d.bytes = t.bytes;
+        d.shape = t.shape;
+        // the router reads its gate as F32; BF16 widens exactly (the compressor and indexer kernels read BF16)
+        const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
+        if (widen) {
+            d.type = 0;
+            d.bytes = t.bytes * 2;
+        }
+        // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
+        const int tl = tensor_layer(name);
+        d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
+        core::OnDevice here(d.device);
+        if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
+            err = "out of device memory loading " + name;
+            return false;
+        }
+        core::LoadItem it;
+        it.file = dense_file;
+        it.off = t.offset;
+        it.bytes = t.bytes;
+        it.dev = d.ptr;
+        it.device = d.device;
+        it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+        plan.add(it);
+        total += d.bytes;
+        dev_.emplace(name, std::move(d));
+    }
+    basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
+                 (double) total / (1024.0 * 1024.0 * 1024.0));
+
+    if (pack_.engram.present) {
+        engram_ = std::make_unique<ngram::PleReader>();
+        const EngramInfo& e = pack_.engram;
+        // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
+        // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
+        if (ple_ram) {
+            if (!engram_->open_ram(path_, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false)) return false;
+        } else if (!engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int64_t DsModel::ctxp_default() { return ctxp::kLegacyContext; }
+
+static std::vector<int> cache_ratios(const Geometry& g) {
+    std::vector<int> ratios;
+    for (int il = 0; il < g.n_layers; ++il)
+        if (ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+    return ratios;
+}
+
+uint64_t DsModel::context_bytes() const { return ctxp::context_bytes(context(), cache_ratios(pack_.geo), cache_format_); }
+
+uint64_t DsModel::context_bytes(int card) const {
+    const Geometry& g = pack_.geo;
+    std::vector<int> ratios;
+    for (int il = 0; il < g.n_layers; ++il)
+        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+    return ctxp::context_bytes(context(), ratios, cache_format_);
+}
+
+int64_t DsModel::keep_positions(int64_t backed) const {
+    return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
+}
+
+int64_t DsModel::keep_positions(int64_t backed, int card) const {
+    const Geometry& g = pack_.geo;
+    std::vector<int> ratios;
+    for (int il = 0; il < g.n_layers; ++il)
+        if (card_of(il) == card && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+    return prefillp::keep_positions(backed, ratios, cache_format_);
+}
+
+core::ExpertTierSpec DsModel::tier_spec(int card) const {
+    const Geometry& g = pack_.geo;
+    const int lo = tier_lo_[(size_t) card], n = tier_n_[(size_t) card];
+    core::ExpertTierSpec s;
+    s.area = "basalt deepseek41";
+    s.name = "deepseek41";
+    s.n_layers = n;
+    s.n_expert = g.n_expert;
+    s.top_k = g.n_used;
+    s.n_embd = g.n_embd;
+    s.n_ff = g.n_ff_exp;
+    for (int l = lo; l < lo + n; ++l) {
+        const ExpertLayer& e = pack_.experts[(size_t) l];
+        s.layers.push_back({e.gu_type, e.d_type, e.offset, e.blob_bytes, g.clamp_exp[(size_t) l]});
+        s.share_stride = std::max<uint64_t>(s.share_stride, staged_stride(e));
+    }
+    s.path = path_;
+    s.fd = experts_fd();
+    s.range = pack_.experts_range;
+    if (cards() == 1) {
+        s.gpus = gpus_;
+    } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
+        s.gpus.mode = program::GpuMode::One;
+        s.gpus.cards.push_back({});
+        s.gpus.cards.back().device = card_device(card);
+    }
+    s.diag_tier_ram = diag_tier_ram_;
+    s.diag_tier_vram = diag_tier_vram_;
+    s.diag_tier_frozen = tiers_.diag_tier_frozen;
+    s.route_tail_skip = tiers_.route.tail_skip;
+    s.route_prior = tiers_.route.prior;
+    s.vram_reserve_mib = tiers_.vram_reserve_mib;
+    s.peer_reserve_mib = tiers_.peer_reserve_mib;
+    s.expert_cache = tiers_.expert_cache;
+    s.resident_budget = tiers_.resident_budget;
+    if (cards() == 1) {
+        s.pool_workers = tiers_.pool_workers;
+    } else {   // one CPU worker budget for the split: the machine's full count in ONE pool both tiers join
+        const kernels::cpu::PoolAffinity aff =
+            tiers_.pool_affinity_given ? tiers_.pool_affinity : kernels::cpu::PoolAffinity::All;
+        if (!split_pool_)   // the tier specs come in card order; the first one's pool is the shared one
+            split_pool_ = std::make_shared<kernels::cpu::ExpertPool>(
+                kernels::cpu::start_pool_workers(tiers_.pool_workers, tiers_.pool_affinity_given, aff), aff);
+        s.shared_pool = split_pool_;
+    }
+    s.pool_affinity = tiers_.pool_affinity;
+    s.pool_affinity_given = tiers_.pool_affinity_given;
+    // the profile ranks the 40 layers; a split card's tier holds a slice of them and takes its slice of the ranking
+    s.expert_profile = tiers_.expert_profile;
+    if (cards() > 1) {
+        s.profile_layers = g.n_layers;
+        s.profile_layer_lo = lo;
+    }
+    s.claims_per_row = kClaimsPerRow;
+    s.victim_half_life = kVictimHalfLife;
+    s.admit_margin = kAdmitMargin;
+    s.ring_pieces = prefillp::kRingPieces;
+    s.share_max_tokens = prefillp::kMaxChunk;
+    // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
+    // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
+    // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's
+    // tier sizes its homes beside what the first pinned. Both cards hold back Engram RAM (locked only in attach(),
+    // after both tiers size) and both can open the shared prompt ring if either keeps experts in the file; warm_token_table
+    // runs only once every card's tier reports 0 file-backed experts.
+    if (card == 0) {
+        s.host.open = [this](std::string& err) {
+            if (tiers_.vision && !vision_blas().open(err)) return false;
+            return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
+        };
+        s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
+    }
+    s.host.set_ring = [this](int pieces, std::string& err) {
+        if (pieces <= prompt_host_.ring_pieces) return true;
+        return prompt_host_.set_ring(pieces, err);
+    };
+    s.host.ram_only = [this, card] {
+        split_ram_only_mask_ |= (1u << card);
+        const uint32_t all = (1u << cards()) - 1u;
+        if ((split_ram_only_mask_ & all) == all) warm_token_table();
+    };
+    s.host_cache_keep = engram_ ? engram_->ram_bytes() : 0;
+    return s;
+}
+
+prefillp::Dims DsModel::prompt_dims() const {
+    const Geometry& g = pack_.geo;
+    prefillp::Dims d;
+    d.n_embd = g.n_embd;
+    d.n_used = g.n_used;
+    d.n_expert = g.n_expert;
+    d.n_ff_exp = g.n_ff_exp;
+    d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
+    d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
+    for (const ExpertLayer& e : pack_.experts) {
+        d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
+    }
+    d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
+    d.attn_token_bytes = attn_batch_token_bytes();
+    return d;
+}
+
+bool DsModel::resolve_context(int64_t requested, std::string& err) {
+    const Geometry& g = pack_.geo;
+    std::string note;
+    // the context: refused when its caches would take more than half of what the weights leave; with a split, per card, and
+    // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)
+    if (cards() == 2 && !gpus_.diag_same) {
+        int64_t least = 0;
+        for (int c = 0; c < 2; ++c) {
+            std::vector<int> ratios;
+            for (int il = 0; il < g.n_layers; ++il)
+                if (card_of(il) == c && ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
+            core::OnDevice here(card_device(c));
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (!core::device_memory(-1, free_b, total_b, why)) {
+                err = "deepseek41: cannot query the free device memory: " + why;
+                return false;
+            }
+            const ctxp::Plan p = ctxp::plan_context(requested, g.context_length, free_b, ratios, cache_format_);
+            if (!p.error.empty()) {
+                err = "deepseek41: card " + std::to_string(c) + ": " + p.error;
+                return false;
+            }
+            if (!p.note.empty()) basalt::log::info("basalt deepseek41", "card %d: %s", c, p.note.c_str());
+            least = least == 0 ? p.context : std::min(least, p.context);
+        }
+        ctx_ = least;
+    } else {
+        const std::vector<int> ratios = cache_ratios(g);
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        if (!core::device_memory(-1, free_b, total_b, why)) {
+            err = "deepseek41: cannot query the free device memory: " + why;
+            return false;
+        }
+        const ctxp::Plan p = ctxp::plan_context(requested, g.context_length, free_b, ratios, cache_format_);
+        if (!p.error.empty()) {
+            err = "deepseek41: " + p.error;
+            return false;
+        }
+        ctx_ = p.context;
+        note = p.note;
+    }
+    if (ctx_ < ctxp::kMinContext) {
+        err = "deepseek41: the context the cards agree on is below " + std::to_string(ctxp::kMinContext) + " tokens";
+        return false;
+    }
+    const uint64_t full = context_bytes();
+    core::LoadProgress::kv(core::LoadProgress::cuda(0), ctxp::context_bytes(0, cache_ratios(g), cache_format_), ctx_, "",
+                           full);
+    basalt::log::info("basalt deepseek41", "context %lld tokens (caches of a full context: %.2f GiB, --kv %s)%s%s%s", (long long) ctx_,
+                 (double) full / (1024.0 * 1024.0 * 1024.0), cache_format_ == CacheFormat::Fp8 ? "fp8" : "fp16",
+                 cards() > 1 ? " (per card where they stand)" : "",
+                 note.empty() ? "" : "; ", note.c_str());
+    return true;
+}
+
+const DevTensor* DsModel::tensor(const std::string& name) const {
+    auto it = dev_.find(name);
+    return it == dev_.end() ? nullptr : &it->second;
+}
+
+bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
+    const TensorRef* t = pack_.find("token_embd.weight");
+    if (!t || (t->type != 14 && t->type != 13 && t->type != 8) || t->shape.size() != 2) {
+        err = "token_embd.weight is missing or not Q5_K, Q6_K or Q8_0";
+        return false;
+    }
+    const uint64_t n_embd = t->shape[0];
+    if (token < 0 || (uint64_t) token >= t->shape[1]) {
+        err = "token id out of range";
+        return false;
+    }
+    const bool q8 = t->type == 8;
+    const uint64_t q5_block = 176;
+    const uint64_t row_bytes = q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
+    std::vector<uint8_t> row(row_bytes);
+    if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
+        err = "cannot read the embedding row";
+        return false;
+    }
+    if (q8) {
+        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row.data() + b * 34, out + b * 32);
+    } else if (t->type == 13) {
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row.data() + b * q5_block, out + b * 256);
+    } else {
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row.data() + b * 210, out + b * 256);
+    }
+    return true;
+}
+
+void DsModel::warm_token_table() const {
+    if (const TensorRef* t = pack_.find("token_embd.weight")) platform::advise_willneed(embd_fd_, t->offset, t->bytes);
+}
+
+bool DsModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {
+    if (pack_.vision.empty() || pack_.vision.bytes == 0) {
+        err = "this pack carries no vision projector (convert with --mmproj)";
+        return false;
+    }
+    return mp.open(pack_.vision, err, "deepseek41v");
+}
+
+model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
+    const Geometry& g = pack_.geo;
+    // the cut is planned at the context the run will size: --max-context, or the shared default; a layer's ring and caches
+    // count for one conversation (the slots beside it take theirs from each card's KV pool as they run)
+    const int64_t want = req_ && req_->max_context > 0 ? req_->max_context : ctxp_default();
+    model::SplitSpec s;
+    for (int l = 0; l < g.n_layers; ++l) {
+        uint64_t bytes = 0;
+        for (const auto& [name, t] : pack_.tensors)
+            if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+        bytes += layer_cache_bytes(g, l, want, cache_format_);
+        s.layer.push_back(bytes);
+    }
+    // what each card holds whatever its layers: the head side's global tensors, the decode indexer workspace,
+    // the drafter on its card, and the prompt buffers' floor on both
+    uint64_t head_side = 0;
+    uint64_t card0_side = 0;
+    for (const auto& [name, t] : pack_.tensors)
+        if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
+            head_side += tensor_dev_bytes(name, t);
+    const uint64_t ws_bytes = ctxp::workspace_bytes(want);
+    split_dsp_head_ = split_dsp_card0_ = 0;
+    if (req_ && req_->draft && !pack_.dspark.empty()) {
+        uint64_t dsp = 0;
+        std::string derr;
+        if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
+            // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark.cpp)
+            split_dsp_head_ = dsp + kDrafterScratch;
+            const TensorRef* ow = pack_.find("output.weight");
+            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
+            if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
+                req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
+                card0_side += split_dsp_card0_;
+            } else if (req_->drafter_device < 0 ||
+                       (c.cards.size() == 2 && req_->drafter_device == c.cards[1].device)) {
+                head_side += split_dsp_head_;
+            }
+        } else
+            basalt::log::warn("basalt deepseek41", "the drafter's bytes cannot be counted: %s", derr.c_str());
+    }
+    s.fixed = {kSplitPromptFloor + ws_bytes + card0_side, kSplitPromptFloor + ws_bytes + head_side};
+    split_room_.clear();
+    uint64_t room_total = 0;
+    for (const model::GpuCards::Card& card : c.cards) {
+        core::OnDevice here(card.device);
+        size_t free_b = 0, total_b = 0;
+        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        split_room_.push_back(r);
+        room_total += r;
+    }
+    s.room = split_room_;
+    split_spec_ = s;   // mandatory non-expert bytes: split_place validates snapped cuts against these, not optional experts
+    // Weight each routed-expert layer by its share of both cards' leftover expert VRAM for automatic cuts:
+    // otherwise head_side (head + drafter) exceeds half the non-expert bytes and leaves card 1 with zero layers.
+    uint64_t base_total = s.fixed[0] + s.fixed[1];
+    int n_moe = 0;
+    for (int l = 0; l < g.n_layers; ++l) {
+        base_total += s.layer[(size_t) l];
+        if ((size_t) l < pack_.experts.size() && pack_.experts[(size_t) l].blob_bytes > 0) ++n_moe;
+    }
+    if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && n_moe > 0 && room_total > base_total) {
+        const uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
+        for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
+            const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
+            if (full_e > 0) s.layer[(size_t) l] += std::min(per_moe, full_e);
+        }
+    }
+    return s;
+}
+
+bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
+    const Geometry& g = pack_.geo;
+    const int wanted = cut.first[1];
+    // A layer reads its kv source's and index source's caches through device pointers (ops_kernels.cpp), which stand on
+    // the card that runs the layer that owns them: the only cuts whose cards read nothing across are the kv-source
+    // layers themselves (context_policy.hpp's split_cuts).
+    const std::vector<int> cuts = ctxp::split_cuts(g.n_layers);
+    if (cuts.empty()) {   // a pack that ends at its last cache layer cannot divide between cards at all
+        err = "gpu-mode split: " + std::to_string(g.n_layers) + " layers leave no cut between the cache layers";
+        return false;
+    }
+    // What each card would hold at a cut, from the spec split_spec kept; `fits` compares that with the room the cards had.
+    const auto count = [&](int at, uint64_t need[2]) {
+        need[0] = split_spec_.fixed.empty() ? 0 : split_spec_.fixed[0];
+        need[1] = split_spec_.fixed.size() < 2 ? 0 : split_spec_.fixed[1];
+        for (int l = 0; l < g.n_layers; ++l) need[l >= at] += split_spec_.layer[(size_t) l];
+    };
+    const bool same_dev = gpus_.diag_same || (devices.size() > 1 && devices[0] == devices[1]);
+    const auto fits = [&](const uint64_t need[2]) {
+        if (same_dev) return split_room_.empty() || need[0] + need[1] <= split_room_[0];
+        for (int c = 0; c < 2; ++c)
+            if (c < (int) split_room_.size() && need[c] > split_room_[(size_t) c]) return false;
+        return true;
+    };
+    // The approved cut stands when it is a valid boundary; else the snap tries the boundaries nearest to it (equal
+    // distance: the smaller first) and takes the first whose re-count fits both cards' room.
+    std::vector<int> order = cuts;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const int da = std::abs(a - wanted), db = std::abs(b - wanted);
+        return da != db ? da < db : a < b;
+    });
+    int cut_l = wanted;
+    uint64_t need[2] = {0, 0};
+    bool counted = false;   // `need` counts the bytes for cut_l, as this cut sees them
+    if (std::find(cuts.begin(), cuts.end(), wanted) == cuts.end()) {
+        cut_l = order.front();   // no byte was counted to choose between them: the nearest boundary
+        if (!split_spec_.layer.empty()) {   // the driver approved its cut against its own bytes: re-count the snapped ones
+            for (int at : order) {
+                count(at, need);
+                if (!fits(need)) continue;
+                cut_l = at;
+                counted = true;
+                break;
+            }
+            if (!counted) {   // no boundary fits: the nearest one gives the refusal its numbers
+                cut_l = order.front();
+                count(cut_l, need);
+                for (int c = 0; c < 2; ++c)
+                    if (c < (int) split_room_.size() && need[c] > split_room_[(size_t) c]) {
+                        err = "gpu-mode split: no cut between the cache layers fits both cards: before layer " +
+                              std::to_string(cut_l) + ", card " + std::to_string(c) + " holds " + model::gib(need[c]) +
+                              " and has only " + model::gib(split_room_[(size_t) c]);
+                        return false;
+                    }
+            }
+        }
+    }
+    if (cut_l != wanted)
+        basalt::log::info("basalt deepseek41", "layer split: the cut moved from layer %d to %d: every card runs the layers that read its own caches",
+                          wanted, cut_l);
+    // The drafter's card: honors explicit --drafter-device when set; otherwise the head card shares its output matrix
+    // in place, and card 0 can take it with a copy when that leaves the larger expert slots per layer on the bottleneck
+    // card. `count` gives the mandatory non-expert bytes for both snapped and unsnapped cuts consistently.
+    count(cut_l, need);
+    const bool forced_card0 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
+                              req_->drafter_device == devices[0] && req_->drafter_device != devices[1];
+    const bool forced_card1 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
+                              req_->drafter_device == devices[1];
+    const bool forced_other = req_ && req_->drafter_device >= 0 && !forced_card0 && !forced_card1;
+    const uint64_t base_no_drafter[2] = {
+        forced_card0 && need[0] > split_dsp_card0_ ? need[0] - split_dsp_card0_ : need[0],
+        (!forced_card0 && !forced_other && need[1] > split_dsp_head_) ? need[1] - split_dsp_head_ : need[1],
+    };
+    uint64_t expert_slot_bytes[2] = {0, 0};
+    for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l)
+        expert_slot_bytes[l >= cut_l] += pack_.experts[(size_t) l].blob_bytes;
+    const uint64_t room[2] = {split_room_.size() > 0 ? split_room_[0] : 0,
+                              split_room_.size() > 1 ? split_room_[1] : 0};
+    if (forced_card0)
+        drafter_card_ = 0;
+    else if (forced_card1 || forced_other)
+        drafter_card_ = 1;
+    else
+        drafter_card_ = ctxp::choose_drafter_card(room, base_no_drafter, expert_slot_bytes, split_dsp_head_, split_dsp_card0_,
+                                                  same_dev);
+    split_need_ = {base_no_drafter[0], base_no_drafter[1]};
+    if (!forced_other && split_dsp_head_ > 0) {
+        if (drafter_card_ == 0) split_need_[0] += split_dsp_card0_;
+        else split_need_[1] += split_dsp_head_;
+    }
+    cut_ = cut_l;
+    second_ = devices.size() > 1 ? devices[1] : -1;
+    tier_lo_[0] = 0;
+    tier_n_[0] = cut_l;
+    tier_lo_[1] = cut_l;
+    tier_n_[1] = g.n_layers - cut_l;
+    basalt::log::info("basalt deepseek41", "layer split: layers 0..%d on CUDA%d, %d..%d with the head on CUDA%d", cut_ - 1,
+                      device_, cut_, g.n_layers - 1, second_);
+    if (split_dsp_head_ > 0)
+        basalt::log::info("basalt deepseek41", "drafter card %d (%.2f GiB beside it)", drafter_card_,
+                          (double) (drafter_card_ == 0 ? split_dsp_card0_ : split_dsp_head_) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
+std::string DsModel::split_part(size_t card) const {
+    if (card >= split_need_.size()) return {};
+    const std::string tail = drafter_card_ == 0 ? (card == 0 ? ", drafter" : ", head")
+                                                : (card == 0 ? "" : ", head and drafter");
+    return "with their experts and caches (" + model::gib(split_need_[card]) + ")" + tail;
+}
+
+std::string DsModel::gpu_report(int card) const {
+    if (card < 0) return {};
+    if (cut_ > 0) {
+        if (card > 1) return {};
+        const int lo = card == 0 ? 0 : cut_;
+        const int hi = card == 0 ? cut_ - 1 : pack_.geo.n_layers - 1;
+        const std::string part = split_part((size_t) card);
+        return "layers " + std::to_string(lo) + "-" + std::to_string(hi) + (part.empty() ? "" : ", " + part);
+    }
+    auto* p = peer();
+    return p ? p->peer_report((size_t) card) : std::string();
+}
+
+model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
+                            std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
+    if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
+        return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
+    std::string err;
+    if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
+    path_ = req.paths.front();
+    cudaGetDevice(&device_);
+    const Geometry& g = pack_.geo;
+    desc_.arch = "deepseek41";
+    desc_.n_layers = g.n_layers;
+    desc_.n_embd = g.n_embd;
+    desc_.n_vocab = g.n_vocab;
+    desc_.n_expert = g.n_expert;
+    desc_.n_expert_used = g.n_used;
+    desc_.n_ff_exp = g.n_ff_exp;
+    desc_.n_expert_shared = g.n_shared;
+    desc_.context_length = g.context_length;
+    // the grouped kernels take every layer's routed pair: refuse an unsupported pack at load, not at the first token
+    for (int l = 0; l < g.n_layers; ++l) {
+        const ExpertLayer& e = pack_.experts[(size_t) l];
+        if (!basalt::kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
+            err = "layer " + std::to_string(l) + ": no grouped expert kernels for gate/up " +
+                  std::string(basalt::ggml_type_name((uint32_t) e.gu_type)) + " (" + std::to_string(e.gu_type) +
+                  "), down " + std::string(basalt::ggml_type_name((uint32_t) e.d_type)) + " (" + std::to_string(e.d_type) + ")";
+            return {model::Status::Error, "deepseek41: " + err};
+        }
+        desc_.expert_gate_up_type.push_back(e.gu_type);
+        desc_.expert_down_type.push_back(e.d_type);
+    }
+    embd_fd_ = platform::open_fd_utf8(path_);
+    experts_fd_ = platform::open_fd_utf8(path_);
+    if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + path_};
+    CacheFormat fmt = CacheFormat::Fp8;
+    if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
+    set_cache_format(fmt);
+    set_diag_dump(req.diag_dump);
+    set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
+    set_tiers(req);
+    gpus_ = req.gpus;
+    drafter_card_ = 0;
+    split_dsp_head_ = split_dsp_card0_ = 0;
+    split_need_.clear();
+    split_room_.clear();
+    split_spec_ = {};
+    tier_lo_ = {0, 0};
+    tier_n_ = {g.n_layers, g.n_layers};
+    // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
+    req_ = &req;
+    const bool split_ok = split_open(req.gpus, err);
+    req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
+    if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
+    if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
+    // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
+    // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
+    // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
+    // the pool's budget
+    planning_ = &reads;
+    model::Result r;
+    {
+        std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);
+        if (!s) r = {model::Status::Error, err};
+        else sessions.push_back(std::move(s));
+    }
+    // the KV pool: what the weights and the session leave each card above the reserve and one long chunk's prompt
+    // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
+    // way to the caches as they grow
+    const auto card_free = [&](int c, uint64_t& free_b) {
+        core::OnDevice here(card_device(c));
+        uint64_t total_b = 0;
+        std::string why;
+        if (core::device_memory(-1, free_b, total_b, why)) return true;
+        r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
+        return false;
+    };
+    for (int c = 0; r.ok() && c < cards(); ++c) {
+        uint64_t free_b = 0;
+        if (!card_free(c, free_b)) break;
+        const uint64_t keep = ((uint64_t) std::max<int64_t>(tiers_.vram_reserve_mib, 0) << 20) +
+                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
+    }
+    if (r.ok()) r = sessions.front()->prepare();
+    std::array<uint64_t, 2> before{};
+    for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
+    for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
+        std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);
+        if (!s) r = {model::Status::Error, err};
+        else sessions.push_back(std::move(s));
+    }
+    for (int c = 0; r.ok() && c < cards() && sessions.size() > 1; ++c) {   // the slots' buffers out of the pool's budget
+        uint64_t after = 0;
+        if (!card_free(c, after)) break;
+        core::KvPool& p = kv_pool_[(size_t) c].pool;
+        const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
+        p.set_budget(p.budget() > took ? p.budget() - took : 0);
+    }
+    planning_ = nullptr;
+    return r;
+}
+
+model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
+    std::string err;
+    for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
+        if (!shared_tier_[c].tier) continue;
+        core::OnDevice here(card_device((int) c));
+        if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+    }
+    if (engram_ && engram_->ram_bytes() > 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        engram_->lock_ram();
+        basalt::log::info("basalt deepseek41", "Engram table %.2f GiB %s (--ple-io ram) in %.1f s",
+                          (double) engram_->ram_bytes() / (1024.0 * 1024.0 * 1024.0),
+                          engram_->locked() ? "locked in RAM" : "loaded (not locked)",
+                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    return {};
+}
+
+model::PeerHooks* DsModel::peer() const { return cut_ > 0 ? nullptr : shared_tier_[0].tier.get(); }
+
+
+}  // namespace basalt::models::deepseek41

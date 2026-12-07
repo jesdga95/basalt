@@ -8,8 +8,8 @@
 // because gguf-py cannot represent type 42 / Q2_0). It must:
 //   * mmap the file and parse header, metadata KV (ALL value types incl. arrays), tensor directory
 //   * be multi-shard aware (split.* keys)
-//   * carry an architecture guard: general.architecture == "qwen4exp" and the compiled-in constants
-//     must match, refusing with a precise error otherwise
+//   * expose general.architecture; the model adapter registry (basalt/model/adapter.hpp) decides
+//     which architectures are accepted
 //   * have no ggml dependency
 //
 // This file is the reader plus a `--check` mode that validates it the way the Python one is
@@ -86,6 +86,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "IQ4_XS";
     case 24:
         return "I8";
+    case 29:
+        return "IQ1_M";
     case 30:
         return "BF16";
     case 34:
@@ -100,6 +102,52 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q1_0";
     case 42:
         return "Q2_0";
+    case 44:
+        return "F8_E4M3";
+    case 45:
+        return "NVFP4_PLANES";
+    case 46:
+        return "MXFP8";
+    // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
+    case 162:
+        return "EXL3_1";
+    case 163:
+        return "EXL3_1_5";
+    case 164:
+        return "EXL3_2";
+    case 165:
+        return "EXL3_2_5";
+    case 166:
+        return "EXL3_3";
+    case 167:
+        return "EXL3_3_5";
+    case 168:
+        return "EXL3_4";
+    case 170:
+        return "EXL3_5";
+    case 172:
+        return "EXL3_6";
+    case 174:
+        return "EXL3_7";
+    case 176:
+        return "EXL3_8";
+    // EXL3 n-gram rows (kernels/ngram.hpp): 180 + K
+    case 181:
+        return "EXL3R_1";
+    case 182:
+        return "EXL3R_2";
+    case 183:
+        return "EXL3R_3";
+    case 184:
+        return "EXL3R_4";
+    case 185:
+        return "EXL3R_5";
+    case 186:
+        return "EXL3R_6";
+    case 187:
+        return "EXL3R_7";
+    case 188:
+        return "EXL3R_8";
     default:
         return "?";
     }
@@ -161,6 +209,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 210;
         return true;
+    case 15:   // Q8_K
+        elems = 256;
+        bytes = 292;
+        return true;
     case 16:
         elems = 256;
         bytes = 66;
@@ -172,6 +224,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 18:
         elems = 256;
         bytes = 98;
+        return true;
+    case 19:   // IQ1_S
+        elems = 256;
+        bytes = 50;
         return true;
     case 20:
         elems = 32;
@@ -197,6 +253,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 1;
         bytes = 1;
         return true;
+    case 39:   // MXFP4: 1 E8M0 scale + 16 packed E2M1 bytes per 32 values
+        elems = 32;
+        bytes = 17;
+        return true;
     case 40:   // NVFP4
         elems = 64;
         bytes = 36;
@@ -204,6 +264,22 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 42:
         elems = 64;
         bytes = 18;
+        return true;
+    case 44:   // F8_E4M3: one E4M3 code per value, its FP32 tensor scale a separate `<name>.scale`
+        elems = 1;
+        bytes = 1;
+        return true;
+    case 45:   // NVFP4_PLANES: NVFP4 as a code plane then tiled scales (kernels/nvfp4_planes.hpp), 36 bytes per 64 values
+        elems = 64;
+        bytes = 36;
+        return true;
+    case 46:   // MXFP8: 128 values in four 32-value sub-blocks (4 UE8M0 scales + 128 E4M3 codes)
+        elems = 128;
+        bytes = 132;
+        return true;
+    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
+        elems = 160;
+        bytes = 2 + 20 * (int) (t - 180);
         return true;
     default:
         return false;
@@ -229,7 +305,11 @@ class Cursor {
 public:
     Cursor(const uint8_t* base, size_t size) : base_(base), size_(size) {}
     void need(size_t n) const {
-        if (pos_ + n > size_) throw std::runtime_error("GGUF: unexpected end of file in header");
+        if (n > size_ - pos_) throw std::runtime_error("GGUF: unexpected end of file in header");
+    }
+    void skip(uint64_t n) {
+        if (n > (uint64_t) (size_ - pos_)) throw std::runtime_error("GGUF: unexpected end of file in header");
+        pos_ += (size_t) n;
     }
     template <class T> T read() {
         need(sizeof(T));
@@ -240,9 +320,9 @@ public:
     }
     std::string str() {
         const uint64_t n = read<uint64_t>();
-        need((size_t)n);
-        std::string s(reinterpret_cast<const char*>(base_ + pos_), (size_t)n);
-        pos_ += (size_t)n;
+        if (n > (uint64_t) (size_ - pos_)) throw std::runtime_error("GGUF: unexpected end of file in header");
+        std::string s(reinterpret_cast<const char*>(base_ + pos_), (size_t) n);
+        pos_ += (size_t) n;
         return s;
     }
     size_t pos() const { return pos_; }
@@ -264,8 +344,50 @@ struct MetaValue {
     uint64_t count = 0;
     std::vector<MetaValue> items;
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
-    double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
+    double num() const {
+        if (type == MetaType::F32 || type == MetaType::F64) return f;
+        if (type == MetaType::I8 || type == MetaType::I16 || type == MetaType::I32 || type == MetaType::I64)
+            return (double) (int64_t) u;
+        return (double) u;
+    }
 };
+
+inline void skip_value(Cursor& c, MetaType t, int depth = 0) {
+    if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
+    switch (t) {
+    case MetaType::U8:
+    case MetaType::I8:
+    case MetaType::BOOL:
+        c.skip(1);
+        break;
+    case MetaType::U16:
+    case MetaType::I16:
+        c.skip(2);
+        break;
+    case MetaType::U32:
+    case MetaType::I32:
+    case MetaType::F32:
+        c.skip(4);
+        break;
+    case MetaType::U64:
+    case MetaType::I64:
+    case MetaType::F64:
+        c.skip(8);
+        break;
+    case MetaType::STRING:
+        c.skip(c.read<uint64_t>());
+        break;
+    case MetaType::ARRAY: {
+        const MetaType elem = (MetaType) c.read<uint32_t>();
+        const uint64_t count = c.read<uint64_t>();
+        if (count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
+        for (uint64_t i = 0; i < count; ++i) skip_value(c, elem, depth + 1);
+        break;
+    }
+    default:
+        throw std::runtime_error("GGUF: unknown metadata value type");
+    }
+}
 
 inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
@@ -317,8 +439,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
         v.items.reserve((size_t)std::min<uint64_t>(v.count, 64));
         for (uint64_t i = 0; i < v.count; ++i) {
-            MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < 64) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
+            if (i < 64) v.items.push_back(read_value(c, v.elem, depth + 1)); // keep a sample; the count is what matters
+            else skip_value(c, v.elem, depth + 1);
         }
         break;
     }
@@ -348,6 +470,11 @@ inline void gguf_register_virtual(const std::string& path, std::shared_ptr<const
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path) : path_(path) {
+        try { open(); }
+        catch (...) { close(); throw; }
+    }
+    /// A GGUF stored whole inside a larger file: `bytes` bytes at `offset`.
+    GgufFile(const std::string& path, uint64_t offset, uint64_t bytes) : path_(path), range_off_(offset), range_bytes_(bytes) {
         try { open(); }
         catch (...) { close(); throw; }
     }
@@ -392,6 +519,13 @@ private:
         map_ = std::move(*m);
         base_ = map_.data();
         size_ = map_.size();
+        if (range_bytes_) {
+            if (range_off_ > size_ || range_bytes_ > size_ - range_off_) throw std::runtime_error("GGUF: range past the end of " + path_);
+            base_ += range_off_;
+            size_ = range_bytes_;
+            parse();
+            return;
+        }
         const auto& reg = gguf_virtual_registry();
         const auto it = reg.find(path_);
         if (it != reg.end()) {
@@ -419,12 +553,16 @@ private:
             throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
         const uint64_t n_tensors = c.read<uint64_t>();
         const uint64_t n_kv = c.read<uint64_t>();
+        if (n_kv > (size_ - c.pos()) / 13)
+            throw std::runtime_error("GGUF: unexpected end of file in metadata");
 
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
             meta_.emplace(std::move(key), read_value(c, t));
         }
+        if (n_tensors > (size_ - c.pos()) / 32)
+            throw std::runtime_error("GGUF: unexpected end of file in tensor directory");
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
         // duplicate would silently win by position.  Refuse the file at open instead, naming both.
@@ -443,16 +581,25 @@ private:
             tensors_.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment"))
+        if (const MetaValue* a = get("general.alignment")) {
+            if (a->type == MetaType::I8 || a->type == MetaType::I16 || a->type == MetaType::I32 || a->type == MetaType::I64) {
+                if ((int64_t) a->u <= 0) throw std::runtime_error("GGUF: invalid general.alignment");
+            }
             if (a->u) align = a->u;
+        }
         alignment_ = align;
-        data_start_ = (c.pos() + align - 1) / align * align;
+        const uint64_t pos = c.pos();
+        const uint64_t rem = pos % align;
+        if (rem != 0 && align - rem > size_ - pos)
+            throw std::runtime_error("GGUF: data section starts past EOF");
+        data_start_ = rem == 0 ? pos : pos + (align - rem);
         if (data_start_ > size_) throw std::runtime_error("GGUF: data section starts past EOF");
     }
 
     std::string path_;
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
+    uint64_t range_off_ = 0, range_bytes_ = 0;
     uint32_t version_ = 0;
     platform::MappedFile map_;
     bool virtual_ = false;
@@ -478,7 +625,7 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // The shards of one model (basalt::gguf_split_paths), opened together; tensors are looked up across all of them.
 // Split-key validation is a property of the
 // model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and the
-// qwen4exp keys) in its FIRST shard only, and the later shards just declare split.count / split.no /
+// model keys) in its FIRST shard only, and the later shards just declare split.count / split.no /
 // split.tensors.count.  Unsloth's UD-Q4_K_XL is the extreme case: shard 1 holds the metadata and no tensor at
 // all, and output.weight, token_embd.weight and the PLE table live in shard 2.  So the architecture is checked
 // on `meta()` and a tensor is read from the shard that holds it.
@@ -558,38 +705,5 @@ private:
     std::vector<std::unique_ptr<GgufFile>> shards_;
     std::map<std::string, std::pair<size_t, const TensorInfo*>> index_;
 };
-
-// ---- architecture guard. The engine is specialised to ONE model; anything else must be
-// refused with a precise error rather than silently mis-run.
-struct Qwen4ExpGuard {
-    uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
-             head_count_kv = 2;   // 0 = presence-only: pruned variants (GSQ-RCO Coder) legitimately ship
-                                  // fewer experts than the canonical 512; the graph reads the true value
-};
-
-inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {
-    const MetaValue* arch = g.get("general.architecture");
-    if (!arch) return "missing general.architecture";
-    if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
-    struct Req {
-        const char* key;
-        uint64_t want;
-    };
-    const Req reqs[] = {
-        {"qwen4exp.block_count", want.block_count},
-        {"qwen4exp.embedding_length", want.hidden},
-        {"qwen4exp.expert_count", want.experts},
-        {"qwen4exp.expert_used_count", want.experts_used},
-        {"qwen4exp.attention.head_count", want.head_count},
-        {"qwen4exp.attention.head_count_kv", want.head_count_kv},
-    };
-    for (const auto& r : reqs) {
-        const MetaValue* v = g.get(r.key);
-        if (!v) return std::string("missing ") + r.key;
-        if (r.want && v->u != r.want)
-            return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
-    }
-    return {}; // empty == ok
-}
 
 } // namespace basalt

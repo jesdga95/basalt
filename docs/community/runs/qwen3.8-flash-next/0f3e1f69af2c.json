@@ -1,0 +1,34 @@
+{
+  "submitter": "andreazauli",
+  "date": "2026-12-04",
+  "commit": "9085245e02",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.2
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 16 cores",
+  "ram_gbps": 87.0,
+  "os": "Linux",
+  "quant": "IQ1_S",
+  "kv": "int8",
+  "prefill_16k_tps": 2075.6,
+  "prefill_64k_tps": 2121.0,
+  "decode_tps": 121.5,
+  "decode_conv_tps": 77.4,
+  "decode_struct_tps": 152.3,
+  "decode_prose_tps": 70.7,
+  "accept_conv_pct": 65.4,
+  "accept_struct_pct": 96.0,
+  "accept_prose_pct": 61.2,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 6.6,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

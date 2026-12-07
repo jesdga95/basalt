@@ -7,7 +7,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
-from serve.config import build_parser, parse_settings
+from serve.config import build_parser, model_settings
 from serve.engine.mock import MockEngine
 from serve.engine.slots import AdmissionQueue
 from serve.frontend import ChatTemplate
@@ -52,7 +52,7 @@ class Slots(unittest.TestCase):
         self.engine = self.Engine(tok, ["t</think>\n\n" + scripts[w] for w in words], batch=n or self.N, delay_s=delay,
                                  route=lambda ids: next((i for i, w in enumerate(words)
                                                          if w.encode() in bytes(x & 255 for x in ids)), 0), **kw)
-        self.svc = Service(self.engine, tok, ChatTemplate(TEMPLATE))
+        self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
         self.httpd = serve(self.svc, port=0)
         self.port = self.httpd.server_address[1]
         self.addCleanup(self.httpd.server_close)
@@ -69,7 +69,7 @@ class Slots(unittest.TestCase):
             return json.loads(r.read())
 
     def chat(self, word, **extra):
-        out = self.post("/v1/chat/completions", {"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": word}],
+        out = self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": word}],
                                                  "max_tokens": 200, **extra})
         return out["choices"][0]["message"]["content"]
 
@@ -113,7 +113,7 @@ class Concurrent(Slots):
     def test_openai_and_anthropic_run_together(self):
         self.start({"red": "Red answer.", "blue": "Blue answer."})
         def anth():
-            out = self.post("/v1/messages", {"model": "qwen3.8-flash-next", "max_tokens": 200,
+            out = self.post("/v1/messages", {"model": "basalt", "max_tokens": 200,
                                              "messages": [{"role": "user", "content": "blue"}]})
             return "".join(b.get("text", "") for b in out["content"])
         ts, res = self.run_all([lambda: self.chat("red"), anth])
@@ -159,7 +159,8 @@ class Concurrent(Slots):
 
     def test_stop_strings_are_per_request(self):
         self.start({"alpha": "keep going STOP and more text", "beta": "keep going STOP and more text"})
-        ts, res = self.run_all([lambda: self.chat("alpha", stop=["STOP"]), lambda: self.chat("beta")])
+        ts, res = self.run_all([lambda: self.chat("alpha", stop=["STOP"], max_tokens=400),
+                                lambda: self.chat("beta", max_tokens=400)])
         for t in ts:
             t.join(10)
         self.assertEqual(res[0].strip(), "keep going")
@@ -169,7 +170,7 @@ class Concurrent(Slots):
 class Drafting(MockEngine):
     """The mock engine with a DONE line's draft counts, as ProcessEngine keeps them."""
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
         try:
             yield from super().generate(ids, max_new, sampling, cancel, embeddings)
         finally:
@@ -187,15 +188,15 @@ class SlotRows(Slots):
 
     def test_each_slot_names_its_request(self):
         self.start({"go": "word " * 80}, delay=0.03)
-        ts, _ = self.run_all([lambda: self.chat("go a", model="qwen3.8-flash-next"),
-                              lambda: self.post("/v1/messages", {"model": "qwen3.8-flash-next", "max_tokens": 200,
+        ts, _ = self.run_all([lambda: self.chat("go a", model="basalt"),
+                              lambda: self.post("/v1/messages", {"model": "basalt", "max_tokens": 200,
                                                                  "messages": [{"role": "user", "content": "go b"}]})])
         self.wait_for(lambda: sum(r["state"] == "decoding" and r["generated"] > 0 for r in self.get("/slots")) == 2,
                       "both decoding")
         rows = self.get("/slots")
         busy = [r for r in rows if r["is_processing"]]
         self.assertEqual(sorted(r["id"] for r in busy), sorted(set(r["id"] for r in busy)))
-        self.assertEqual(sorted((r["api"], r["model"]) for r in busy), [("anthropic", "qwen3.8-flash-next"), ("openai", "qwen3.8-flash-next")])
+        self.assertEqual(sorted((r["api"], r["model"]) for r in busy), [("anthropic", "basalt"), ("openai", "basalt")])
         for r in busy:
             self.assertEqual(r["state"], "decoding")
             self.assertEqual(r["max_tokens"], 200)
@@ -224,7 +225,7 @@ class SlotRows(Slots):
 
     def test_a_slot_reads_before_it_decodes(self):
         self.start({"go": "word " * 5}, delay=0.2)
-        ts, _ = self.run_all([lambda: self.chat("go slowly")])
+        ts, _ = self.run_all([lambda: self.chat("go slowly", max_tokens=400)])
         reading = self.busy_rows(1, "one slot busy")[0]
         self.assertEqual((reading["state"], reading["generated"]), ("prefill", 0))
         self.assertGreater(reading["prompt_tokens"], 0)
@@ -249,8 +250,8 @@ class SlotRows(Slots):
         self.start({"go": "word " * 60}, n=2, delay=0.03)
         ts = []
         for i, kind in enumerate(("openai", "anthropic", "openai", "anthropic")):
-            job = (lambda i=i: self.chat(f"go {i}", model="qwen3.8-flash-next", max_tokens=80)) if kind == "openai" else \
-                  (lambda i=i: self.post("/v1/messages", {"model": "qwen3.8-flash-next", "max_tokens": 80,
+            job = (lambda i=i: self.chat(f"go {i}", model="basalt", max_tokens=80)) if kind == "openai" else \
+                  (lambda i=i: self.post("/v1/messages", {"model": "basalt", "max_tokens": 80,
                                                           "messages": [{"role": "user", "content": f"go {i}"}]}))
             t, _ = self.run_all([job])
             ts += t
@@ -260,7 +261,7 @@ class SlotRows(Slots):
         live = self.get("/metrics")["live"]
         self.assertEqual(live["queued"], 2)
         q = live["queue"]
-        self.assertEqual([(w["api"], w["model"]) for w in q], [("openai", "qwen3.8-flash-next"), ("anthropic", "qwen3.8-flash-next")])
+        self.assertEqual([(w["api"], w["model"]) for w in q], [("openai", "basalt"), ("anthropic", "basalt")])
         for w in q:
             self.assertEqual(set(w), {"api", "model", "prompt_tokens", "waited_s"})
             self.assertGreater(w["prompt_tokens"], 0)
@@ -275,7 +276,7 @@ class SlotRows(Slots):
 class Leaving(Slots):
     def stream(self, word):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
-        body = json.dumps({"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": word}], "max_tokens": 200, "stream": True})
+        body = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": word}], "max_tokens": 200, "stream": True})
         s.sendall((f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                    f"Content-Length: {len(body)}\r\n\r\n{body}").encode())
         return s
@@ -314,47 +315,41 @@ class Admission(unittest.TestCase):
         q.leave(a)
         self.assertTrue(q.may_go(b))
 
-    def test_overtaking_is_bounded(self):
-        q = AdmissionQueue(overtake_max=2)
+    def test_no_overtaking(self):
+        q = AdmissionQueue()
         head = q.join()
         rest = [q.join() for _ in range(3)]
-        self.assertEqual([q.may_go(w, hit=True) for w in rest], [True, True, False])
-        self.assertFalse(q.may_go(rest[0]))             # without a hit it still waits its turn
+        self.assertEqual([q.may_go(w) for w in rest], [False, False, False])
         self.assertTrue(q.may_go(head))
 
 
-class ParallelOption(unittest.TestCase):
+class MaxRunningOption(unittest.TestCase):
     def parse(self, *argv):
-        return parse_settings(build_parser(), list(argv))
+        return model_settings(build_parser(), list(argv))[0]
 
-    def test_default_is_one_and_adds_no_engine_flag(self):
+    def test_default_adds_no_engine_flag(self):
         a, _, file_engine, cli_engine = self.parse("--mock-engine")
-        self.assertFalse(a.parallel)
-        self.assertNotIn("--batch", file_engine + cli_engine)
-        _, _, _, cli_engine = self.parse("--mock-engine", "--parallel", "1")
-        self.assertNotIn("--batch", cli_engine)
+        self.assertFalse(a.max_running)
+        self.assertNotIn("--max-running", file_engine + cli_engine)
 
-    def test_maps_to_the_engine_batch(self):
-        _, _, _, cli_engine = self.parse("--mock-engine", "--parallel", "4")
-        self.assertEqual(cli_engine[:2], ["--batch", "4"])
+    def test_maps_to_its_engine_flag(self):
+        _, _, _, cli_engine = self.parse("--mock-engine", "--max-running", "8")
+        self.assertEqual(cli_engine[:2], ["--max-running", "8"])
 
     def test_range(self):
-        for bad in ("0", "9", "x"):
+        for bad in ("0", "65", "x"):
             with self.assertRaises(SystemExit):
-                self.parse("--mock-engine", "--parallel", bad)
+                self.parse("--mock-engine", "--max-running", bad)
 
-    def test_config_file_server_section(self):
+    def test_config_file_model_entry(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "c.json"
-            p.write_text(json.dumps({"server": {"parallel": 3}}))
+            p.write_text(json.dumps({"models": [{"model": "m", "max-running": 3}]}))
             a, _, file_engine, cli_engine = self.parse("--config", str(p))
-            self.assertEqual((a.parallel, file_engine[:2], "--batch" in cli_engine), (3, ["--batch", "3"], False))
-            _, _, file_engine, cli_engine = self.parse("--config", str(p), "--parallel", "2")
-            self.assertEqual(cli_engine[:2], ["--batch", "2"])
-            p.write_text(json.dumps({"server": {"parallel": 3}, "engine": {"batch": 2}}))
-            with self.assertRaises(ValueError):
-                self.parse("--config", str(p))
+            self.assertEqual((a.max_running, file_engine[:2], "--max-running" in cli_engine), (3, ["--max-running", "3"], False))
+            _, _, file_engine, cli_engine = self.parse("--config", str(p), "--max-running", "2")
+            self.assertEqual(cli_engine[:2], ["--max-running", "2"])
 
 
 if __name__ == "__main__":

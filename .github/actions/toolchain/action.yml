@@ -1,0 +1,101 @@
+name: toolchain
+description: CUDA 13 toolkit, the MSVC environment on Windows and the ccache cache, as the build jobs of ci and release use them.
+
+inputs:
+  cuda-version:
+    description: The CUDA toolkit version to install on Windows (Linux installs the 13.0 packages).
+    required: true
+  cache-key:
+    description: The job's ccache cache key (the runner's architecture is appended).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare CUDA directory (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo mkdir -p /usr/local/cuda-13.0
+        sudo chown "$USER:$USER" /usr/local/cuda-13.0
+
+    - name: Cache CUDA toolkit (Linux)
+      id: cuda-linux-cache
+      if: runner.os == 'Linux'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /usr/local/cuda-13.0
+        key: cuda-linux-${{ runner.arch }}-${{ inputs.cuda-version }}-v2
+
+    - name: CUDA toolkit (Linux)
+      if: runner.os == 'Linux' && steps.cuda-linux-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        # the toolkit's Arm64 Linux packages are NVIDIA's "sbsa" repository
+        repo=x86_64; [ "$(uname -m)" = aarch64 ] && repo=sbsa
+        wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/$repo/cuda-keyring_1.1-1_all.deb"
+        sudo dpkg -i cuda-keyring_1.1-1_all.deb
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends ninja-build \
+          cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-cccl-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0
+
+    - name: Configure CUDA environment (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v ninja >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+        fi
+        echo /usr/local/cuda-13.0/lib64 | sudo tee /etc/ld.so.conf.d/cuda-13-0.conf >/dev/null
+        sudo ldconfig
+        echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
+        echo CUDA_PATH=/usr/local/cuda-13.0 >> "$GITHUB_ENV"
+
+    - name: Cache CUDA toolkit (Windows)
+      id: cuda-win-cache
+      if: runner.os == 'Windows'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA
+        key: cuda-win-${{ inputs.cuda-version }}-v1
+
+    - name: CUDA toolkit (Windows)
+      if: runner.os == 'Windows' && steps.cuda-win-cache.outputs.cache-hit != 'true'
+      uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+      with:
+        cuda: ${{ inputs.cuda-version }}
+        method: network
+        sub-packages: '["nvcc", "cudart", "crt", "nvvm", "cublas_dev", "nvrtc_dev"]'
+        use-github-cache: true
+
+    - name: Configure cached CUDA environment (Windows)
+      if: runner.os == 'Windows' && steps.cuda-win-cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        ver="${{ inputs.cuda-version }}"
+        maj_min="${ver%.*}"
+        cuda_dir="C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v${maj_min}"
+        echo "CUDA_PATH=${cuda_dir}" >> "$GITHUB_ENV"
+        echo "CUDA_PATH_V${maj_min/./_}=${cuda_dir}" >> "$GITHUB_ENV"
+        echo "${cuda_dir}\\bin" >> "$GITHUB_PATH"
+
+    - name: MSVC environment
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      with:
+        arch: x64
+
+    - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+      with:
+        # One key a job. The action saves under <key>-<timestamp> and restores the newest cache whose name starts with
+        # <key>-, so a build starts from the last saved build's objects whatever has changed since. The key ends in
+        # the architecture so that no job's key is the start of another's (ubuntu-24.04, ubuntu-24.04-arm).
+        key: ${{ inputs.cache-key }}-${{ runner.arch }}
+        max-size: 2G
+        # objects no build has used for three days leave the cache before it is saved: a cache holds what the current
+        # builds compile, and the twelve caches a push saves stay far below the repository's cache quota
+        evict-old-files: 3d
+        # only main, the nightly run and releases save: a pull request restores main's cache and saves none, so pull
+        # requests can't fill the repository's cache quota and evict the caches every build restores from
+        save: ${{ github.event_name != 'pull_request' }}

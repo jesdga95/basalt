@@ -31,7 +31,7 @@ class ChunkedBody(unittest.TestCase):
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = MockEngine(tok, "hello there", max_context=4096)
-        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
         cls.httpd = serve(cls.svc, port=0)
         cls.port = cls.httpd.server_address[1]
 
@@ -58,7 +58,7 @@ class ChunkedBody(unittest.TestCase):
     def chat(self, extra: bytes, body: bytes, path: bytes = b"/v1/chat/completions"):
         return self.send(path + b" HTTP/1.1" + CRLF + b"Content-Type: application/json" + CRLF + extra, body)
 
-    REQ = json.dumps({"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}).encode()
+    REQ = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}).encode()
 
     def test_a_chunked_chat_request_is_read(self):
         status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, chunked(self.REQ))
@@ -74,9 +74,23 @@ class ChunkedBody(unittest.TestCase):
         status, body = self.chat(b"Content-Length: %d" % len(self.REQ) + CRLF, self.REQ)
         self.assertEqual(status, 200, body)
 
+    def test_a_short_content_length_body_is_rejected_even_when_it_is_valid_json(self):
+        status, body = self.chat(b"Content-Length: %d" % (len(self.REQ) + 10) + CRLF, self.REQ)
+        self.assertEqual(status, 400, body)
+        self.assertIn("Content-Length", body["error"]["message"])
+
+    def test_chunked_trailers_require_a_blank_line_within_the_limit(self):
+        for trailers, status in ((b"X-Trailer: 1" + CRLF, 400), (b"", 400),
+                                 ((b"X-Trailer: 1" + CRLF) * 65 + CRLF, 400),
+                                 ((b"X-Trailer: 1" + CRLF) * 64 + CRLF, 200)):
+            with self.subTest(status=status, length=len(trailers)):
+                body = chunked(self.REQ)[:-len(CRLF)] + trailers
+                code, got = self.chat(b"Transfer-Encoding: chunked" + CRLF, body)
+                self.assertEqual(code, status, got)
+
     def test_every_body_route_reads_chunked(self):
         for path in (b"/v1/messages", b"/v1/messages/count_tokens", b"/v1/responses"):
-            body = json.dumps({"model": "qwen3.8-flash-next", "max_tokens": 8, "input": "hi",
+            body = json.dumps({"model": "basalt", "max_tokens": 8, "input": "hi",
                                "messages": [{"role": "user", "content": "hi"}]}).encode()
             with self.subTest(path=path):
                 status, got = self.chat(b"Transfer-Encoding: chunked" + CRLF, chunked(body), path)
@@ -92,24 +106,35 @@ class ChunkedBody(unittest.TestCase):
         self.assertEqual(status, 400, body)
 
     def test_an_oversized_chunked_body_is_a_413_and_is_never_allocated(self):
-        old = handler.BODY_MAX
-        handler.BODY_MAX = 1000
+        old = self.svc.max_payload
+        self.svc.max_payload = 1000
         try:
             status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, b"FFFFFFFF" + CRLF)   # announces 4 GiB
             self.assertEqual(status, 413, body)
             status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, chunked(b"x" * 3000, size=500))
             self.assertEqual(status, 413, body)
         finally:
-            handler.BODY_MAX = old
+            self.svc.max_payload = old
 
     def test_an_oversized_content_length_body_is_a_413(self):
-        old = handler.BODY_MAX
-        handler.BODY_MAX = 1000
+        old = self.svc.max_payload
+        self.svc.max_payload = 1000
         try:
             status, body = self.chat(b"Content-Length: 5000" + CRLF, b"{}")
             self.assertEqual(status, 413, body)
         finally:
-            handler.BODY_MAX = old
+            self.svc.max_payload = old
+
+    def test_the_body_cap_defaults_to_256_mib_and_the_413_names_a_custom_one(self):
+        self.assertEqual(self.svc.max_payload, 256 << 20)
+        old = self.svc.max_payload
+        self.svc.max_payload = 3 << 20
+        try:
+            status, body = self.chat(b"Content-Length: " + str(4 << 20).encode() + CRLF, b"{}")
+            self.assertEqual(status, 413, body)
+            self.assertIn("larger than 3 MiB", body["error"]["message"])
+        finally:
+            self.svc.max_payload = old
 
     def test_a_bad_content_length_is_a_400(self):
         for value in (b"abc", b"-5"):
