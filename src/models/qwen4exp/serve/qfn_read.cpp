@@ -306,6 +306,8 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
+            // the chunk's rows before its tail are not committed: the drafts attend from the tail on
+            if (nt < T) rt_.dflash2.forget_before(rt_.df_read_sess, p0 + T - nt);
             if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
         }
         if (progress_) progress_(p0 + T);
