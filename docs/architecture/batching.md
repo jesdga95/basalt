@@ -45,7 +45,7 @@ convolution a search.
 
 Positions and tokens are staged on the card per row, so a captured graph replays at any positions. The segment table
 (which rows belong to which session, and each session's cache addresses) is fixed per composition: the sessions and their
-row counts. A model captures one graph per composition and keeps the most recently used ones.
+row counts. A model captures one graph per composition and keeps the most recently used ones: 16 a slot of the start, up to 128 (`BatchShared::graph_cap`), which is what a start that charges for the graphs sets aside.
 
 ### Scheduling slots x draft rows
 

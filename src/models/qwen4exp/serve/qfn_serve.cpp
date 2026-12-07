@@ -174,6 +174,7 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
 
 int QfnEngine::serve() {
     const int n = std::max(o.batch, 1);
+    slot_shared.set_slots(n);
     basalt::model::Started started;
     started.model = std::make_unique<QfnModel>(n_vocab, g.n_embd, g.n_layers);
     for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<QfnSession>(*this, b));

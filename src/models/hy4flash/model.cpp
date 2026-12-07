@@ -594,6 +594,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
     }
+    batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
     return r;
 }
