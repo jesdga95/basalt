@@ -4,6 +4,17 @@
 
 namespace basalt::program::serve {
 
+void FirstTokenTiming::log() const {
+    double total = 0;
+    for (const double phase_ms : ms) total += phase_ms;
+    basalt::log::info("basalt serve", "to the first token %.0f ms: wait %.1f, match %.1f, ram %.1f, disk %.1f, "
+                      "kv %.1f, park %.1f, restore %.1f, adapt %.1f, ple %.1f, windows %.1f (%lld), commit %.1f, "
+                      "mtp %.1f, checkpoint %.1f, batched %.1f, refill %.1f, other %.1f; decode setup %.1f, first window %.1f",
+                      total, ms[Wait], ms[Match], ms[Ram], ms[Disk], ms[Kv], ms[Park], ms[Restore], ms[Adapt], ms[Ple],
+                      ms[Windows], (long long) prompt_windows, ms[Commit], ms[Mtp], ms[Checkpoint], ms[Batched],
+                      ms[Refill], ms[Other], ms[Prep], ms[First]);
+}
+
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
 // count, so that share is said beside it
 void Runtime::log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded) {
@@ -174,6 +185,9 @@ Flow Request::complete() {
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
+            sl.first_token_timing = std::move(first_token_timing);
+            if (sl.first_token_timing && !sl.first_token_timing->emitted)
+                sl.first_token_timing->mark(FirstTokenTiming::Prep, sl.t0);
             sl.sum_prompt = prompt_txt;
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
@@ -233,6 +247,7 @@ Flow Request::complete() {
         runtime_.solo_idle_busy = runtime_.busy_now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
+        if (first_token_timing && first_token_timing->emitted) first_token_timing->log();
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
                           prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");

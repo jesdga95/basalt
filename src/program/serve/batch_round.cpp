@@ -320,7 +320,6 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
 
 // The tokens go out: the write itself is timed for the gap warning's emit.
 void Runtime::slot_window_emit(int b, SlotWin& w) {
-    (void) b;
     if (w.reading || w.emitted) return;
     w.emitted = true;
     double emit_ms_w = 0;
@@ -329,6 +328,15 @@ void Runtime::slot_window_emit(int b, SlotWin& w) {
         if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
     }
     gap_emit_ms += emit_ms_w;
+    auto& timing = bs[(size_t) b].first_token_timing;
+    if (timing && !timing->emitted && !w.line.empty()) {
+        const auto now = Clock::now();
+        // The first token can follow deferred prompt windows and time waiting for a batch round.
+        if (w.round0 >= timing->last && w.round0 <= now)
+            timing->mark(FirstTokenTiming::Other, w.round0);
+        timing->mark(FirstTokenTiming::First, now);
+        timing->emitted = true;
+    }
 }
 
 // The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
@@ -338,10 +346,19 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
     if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
+        auto& timing = sl.first_token_timing;
+        if (timing && !timing->emitted) {
+            const auto now = Clock::now();
+            if (w.round0 >= timing->last && w.round0 <= now)
+                timing->mark(FirstTokenTiming::Other, w.round0);
+            timing->mark(FirstTokenTiming::Windows, now);
+            ++timing->prompt_windows;
+        }
         if (sl.pend.empty() && sl.pend_check && !slot_turn_checkpoint(b)) {
             std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
             return false;
         }
+        if (timing && !timing->emitted) timing->mark(FirstTokenTiming::Checkpoint, Clock::now());
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
     }
@@ -451,6 +468,7 @@ void Runtime::end_slot(int b, const char* fin) {
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded);
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
         const double all_ms = sl.sum_ms + ms;
+        if (sl.first_token_timing && sl.first_token_timing->emitted) sl.first_token_timing->log();
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
                           sl.sum_prompt.c_str(), (long long) sl.produced, all_ms, all_ms > 0 ? 1000.0 * sl.produced / all_ms : 0.0,
                           (long long) (sl.sum_drafts_accepted + sl.drafts_accepted), (long long) (sl.sum_drafts_offered + sl.drafts_offered),
@@ -467,6 +485,7 @@ void Runtime::end_slot(int b, const char* fin) {
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();
+    sl.first_token_timing.reset();
 }
 
 void Runtime::drop_slot(int b) {

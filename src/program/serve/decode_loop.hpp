@@ -15,6 +15,7 @@ namespace basalt::program::serve {
 template <class B>
 Flow Request::decode_loop(B& b) {
     constexpr bool kSpec = B::kSpeculates;
+    mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = b.decode_begin(); flow != Flow::proceed) return flow;
     p = fold_p0;
     x = (int32_t) ids[(size_t) fold_p0];
@@ -33,6 +34,7 @@ Flow Request::decode_loop(B& b) {
     finish = "length";
     b.decode_state_begin();
     d0 = Clock::now();
+    if (first_token_timing) first_token_timing->mark(FirstTokenTiming::Prep, d0);
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
 
@@ -247,6 +249,10 @@ Flow Request::decode_loop(B& b) {
             }
             std::fflush(stdout);
             emitted = Clock::now();
+            if (first_win && produced_n > 0 && first_token_timing) {
+                first_token_timing->mark(FirstTokenTiming::First, emitted);
+                first_token_timing->emitted = true;
+            }
         };
         b.count_round();
         const int64_t sent0 = produced_n;
