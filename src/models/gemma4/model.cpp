@@ -1,4 +1,4 @@
-// src/models/gemma4/model.cpp - loads a Gemma 4 pack: the dense weights to the main card, the embedding to mapped host
+// src/models/gemma4/model.cpp - loads a Gemma 4 pack: the dense weights to their layer's card, the embedding to mapped host
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
 #include "models/gemma4/model.hpp"
@@ -9,10 +9,12 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
@@ -100,6 +102,51 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
 
 Gemma4Model::Gemma4Model() = default;
 
+model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
+    model::SplitSpec s;
+    const Geometry& g = pack_.geo;
+    const int64_t want = planning_->max_context > 0 ? planning_->max_context : kDefaultContext;
+    const uint64_t reserve = planning_->vram_reserve_mib > 0 ? (uint64_t) planning_->vram_reserve_mib * kMiB : kCardSpare;
+    const uint64_t scratch = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, false, false, 1);
+    s.layer.resize((size_t) g.n_layers);
+    for (int l = 0; l < g.n_layers; ++l) {
+        uint64_t bytes = layer_cache_bytes(g, l, want, kv_);
+        const std::string prefix = "blk." + std::to_string(l) + ".";
+        auto it = pack_.tensors.lower_bound(prefix);
+        while (it != pack_.tensors.end() && it->first.rfind(prefix, 0) == 0) {
+            bytes += it->second.bytes;
+            ++it;
+        }
+        s.layer[(size_t) l] = bytes;
+    }
+    uint64_t head = 0, tail = 0;
+    for (const auto& [name, tensor] : pack_.tensors)
+        if (name == "output_norm.weight") tail += tensor.bytes;
+        else if (name.rfind("assistant.", 0) == 0) {
+            if (planning_->spec >= 2) tail += tensor.bytes;
+        }
+        else if (name.rfind("blk.", 0) != 0 && name != "token_embd.weight" && name.rfind("assistant.", 0) != 0)
+            head += tensor.bytes;
+    s.fixed = {scratch + kSessionFixed + (uint64_t) kRows * g.n_vocab * 4 + head + reserve,
+               scratch + kSessionFixed + tail + reserve};
+    for (const auto& card : cards.cards) s.room.push_back(core::card_free_bytes(card.device));
+    return s;
+}
+
+bool Gemma4Model::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
+    if (cut.first.size() != 2 || cut.first[1] <= 0 || cut.first[1] >= pack_.geo.n_layers || devices.size() != 2) {
+        err = "the layer split needs two nonempty parts";
+        return false;
+    }
+    cut_ = cut.first[1];
+    second_ = devices[1];
+    return true;
+}
+
+std::string Gemma4Model::split_part(size_t card) const {
+    return card == 0 ? "head and logits" : "last layers";
+}
+
 ExpertRoom Gemma4Model::expert_room() const {
     ExpertRoom r;
     for (const ExpertLayer& el : pack_.experts) {
@@ -175,7 +222,10 @@ Gemma4Model::~Gemma4Model() {
     tier_.reset();
     if (clear_stream_) cudaStreamDestroy(clear_stream_);
     if (tier_rows_) cudaFreeHost(tier_rows_);
-    for (void* p : dev_) cudaFree(p);
+    for (auto [device, p] : dev_) {
+        core::OnDevice here(device);
+        cudaFree(p);
+    }
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
@@ -183,7 +233,7 @@ Gemma4Model::~Gemma4Model() {
 void* Gemma4Model::device_buf(uint64_t bytes) {
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-    dev_.push_back(p);
+    dev_.push_back({weight_device_, p});
     return p;
 }
 
@@ -203,7 +253,7 @@ float* Gemma4Model::small(const std::string& name, uint64_t floats, core::LoadPl
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = weight_device_;
     reads.add(it);
     return static_cast<float*>(p);
 }
@@ -231,7 +281,7 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    it.device = weight_device_;
     reads.add(it);
     m.w = static_cast<uint8_t*>(p);
     m.rows = rows;
@@ -250,8 +300,27 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "gemma4: " + err};
     flags_ = req;
     cudaGetDevice(&device_);
+    weight_device_ = device_;
     kv_ = req.kv == "fp8" ? KvType::F8 : KvType::F16;
     const Geometry& g = pack_.geo;
+    const TensorRef* first_down = pack_.find("blk.0.ffn_down.weight");
+    if (!first_down || first_down->shape.size() != 2)
+        return {model::Status::Error, "gemma4: blk.0.ffn_down.weight is missing"};
+    n_ff_pad_ = (int64_t) first_down->shape[0];
+    mlp_nvfp4_ = first_down->type == kTypeNvfp4Planes;
+    if (n_ff_pad_ < g.n_ff || n_ff_pad_ % 128)
+        return {model::Status::Error, "gemma4: the MLP's padded width is not a multiple of 128 at least its width"};
+    if (mlp_nvfp4_ && (n_ff_pad_ % 256 || g.n_embd % 256))
+        return {model::Status::Error, "gemma4: an NVFP4 MLP whose widths are not multiples of 256"};
+    if (req.gpus.mode == program::GpuMode::Split) {
+        if (g.moe() || req.sessions > 1)
+            return {model::Status::Error,
+                    "gemma4: layer split currently takes a dense pack and one session"};
+        planning_ = &req;
+        const bool ok = split_open(req.gpus, err);
+        planning_ = nullptr;
+        if (!ok) return {model::Status::Error, "gemma4: " + err};
+    }
     desc_.arch = "gemma4";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -279,18 +348,35 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
-        core::MappedTable embd;
-        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",
-                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
-            return fail(err);
-        embd_host_ = static_cast<uint16_t*>(embd.host);
-        embd_dev_ = static_cast<uint16_t*>(embd.dev);
+        if (split()) {
+            if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
+                return fail("cannot pin the split's token embedding");
+            if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess)
+                return fail("cannot map the token embedding");
+            {
+                core::OnDevice here(card_device(1));
+                if (cudaHostGetDevicePointer((void**) &embd_second_, embd_host_, 0) != cudaSuccess)
+                    return fail("cannot map the token embedding on the second card");
+            }
+            it.host = reinterpret_cast<uint8_t*>(embd_host_);
+        } else {
+            core::MappedTable embd;
+            if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",
+                                            [&](uint64_t b) { return device_buf(b); }, embd, err))
+                return fail(err);
+            embd_host_ = static_cast<uint16_t*>(embd.host);
+            embd_dev_ = static_cast<uint16_t*>(embd.dev);
+        }
         reads.add(it);
     }
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
-    const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
-    mlp_nvfp4_ = down0 && down0->type == kTypeNvfp4Planes;
-    if (!(output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err))) return fail(err);
+    {
+        weight_device_ = card_device(split() ? 1 : 0);
+        core::OnDevice here(weight_device_);
+        output_norm_ = small("output_norm.weight", (uint64_t) E, reads, file, err);
+    }
+    weight_device_ = device_;
+    if (!output_norm_) return fail(err);
     {   // the router input's unweighted norm
         std::vector<float> one((size_t) E, 1.f);
         if (!(ones_ = (float*) device_buf((uint64_t) E * 4)) ||
@@ -299,34 +385,36 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     }
     // the rotary tables of the two layer kinds, for the longest context the model takes
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    for (int kind = 0; kind < 2; ++kind) {
-        const int l = (int) (std::find(g.swa.begin(), g.swa.end(), kind == 0) - g.swa.begin()) % g.n_layers;
-        const LayerShape sh = g.shape(l);
-        std::vector<float> lo(rope_lo_floats(sh.hd)), hi(rope_hi_floats(sh.hd, want));
-        rope_tables(sh.hd, sh.rot, kind == 0 ? g.rope_base_swa : g.rope_base, want, lo.data(), hi.data());
-        float* dl = (float*) device_buf(lo.size() * 4);
-        float* dh = (float*) device_buf(hi.size() * 4);
-        if (!dl || !dh || core::device_copy(dl, lo.data(), lo.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-            core::device_copy(dh, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
-            return fail("out of device memory for the rotary tables");
-        (kind == 0 ? rope_swa_ : rope_full_) = {dl, dh};
+    for (int card = 0; card < (split() ? 2 : 1); ++card) {
+        weight_device_ = card_device(card);
+        core::OnDevice here(weight_device_);
+        for (int kind = 0; kind < 2; ++kind) {
+            const int l = (int) (std::find(g.swa.begin(), g.swa.end(), kind == 0) - g.swa.begin()) % g.n_layers;
+            const LayerShape sh = g.shape(l);
+            std::vector<float> lo(rope_lo_floats(sh.hd)), hi(rope_hi_floats(sh.hd, want));
+            rope_tables(sh.hd, sh.rot, kind == 0 ? g.rope_base_swa : g.rope_base, want, lo.data(), hi.data());
+            float* dl = (float*) device_buf(lo.size() * 4);
+            float* dh = (float*) device_buf(hi.size() * 4);
+            if (!dl || !dh || core::device_copy(dl, lo.data(), lo.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                core::device_copy(dh, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("out of device memory for the rotary tables");
+            (kind == 0 ? rope_swa_[card] : rope_full_[card]) = {dl, dh};
+        }
     }
-    {
-        const TensorRef* t = pack_.find("blk.0.ffn_down.weight");
-        if (!t || t->shape.size() != 2) return fail("blk.0.ffn_down.weight is missing");
-        n_ff_pad_ = (int64_t) t->shape[0];
-        if (n_ff_pad_ < g.n_ff || n_ff_pad_ % 128) return fail("the MLP's padded width is not a multiple of 128 at least its width");
-        if (mlp_nvfp4_ && (n_ff_pad_ % 256 || E % 256))   // the prompt's FP4 products take K in multiples of 256
-            return fail("an NVFP4 MLP whose widths are not multiples of 256");
-    }
-
+    weight_device_ = device_;
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
+    if (split()) {
+        cut_norm_ = small("blk." + std::to_string(cut_) + ".attn_norm.weight", (uint64_t) E, reads, file, err);
+        if (!cut_norm_) return fail(err);
+    }
     for (int l = 0; l < g.n_layers; ++l) {
+        weight_device_ = card_device(card_of(l));
+        core::OnDevice here(weight_device_);
         LayerWeights& w = layers_[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
         w.sh = g.shape(l);
-        w.rope = w.sh.window > 0 ? rope_swa_ : rope_full_;
+        w.rope = w.sh.window > 0 ? rope_swa_[card_of(l)] : rope_full_[card_of(l)];
         const uint64_t before = weight_bytes_;
         const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd, kd = (int64_t) w.sh.n_kv * w.sh.hd;
         auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
@@ -360,9 +448,12 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         w.d_type = el.d_type;
         w.blob_bytes = el.blob_bytes;
     }
+    weight_device_ = device_;
 
     // the assistant drafter, when the pack has one and the verify window drafts
     if (req.spec >= 2 && g.drafter.present) {
+        weight_device_ = card_device(split() ? 1 : 0);
+        core::OnDevice here(weight_device_);
         const DrafterGeometry& dg = g.drafter;
         auto d = std::make_unique<DrafterWeights>();
         const int64_t DE = dg.n_embd;
@@ -385,7 +476,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             if (w.source < 0) return fail("the drafter reads a kind of layer the model does not have");
             w.sh = g.shape(w.source);
             w.sh.n_head = dg.n_head;
-            w.rope = sw ? rope_swa_ : rope_full_;
+            w.rope = sw ? rope_swa_[split() ? 1 : 0] : rope_full_[split() ? 1 : 0];
             const std::string b = "assistant.blk." + std::to_string(l) + ".";
             const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;
             auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
@@ -399,6 +490,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             d->layers.push_back(w);
         }
         drafter_ = std::move(d);
+        weight_device_ = device_;
     }
 
     // [vision] the image encoder staged before the context is sized; it keeps none of the card: a request's pictures borrow
@@ -425,6 +517,30 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    if (split()) {
+        ctx_ = want;
+        pooled_ = false;
+        const uint64_t reserve = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
+        card_spare_ = reserve > vision_modules ? reserve - vision_modules : 0;
+        const uint64_t scratch = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, false, false, 1);
+        for (int card = 0; card < 2; ++card) {
+            core::OnDevice here(card_device(card));
+            size_t free_b = 0, total_b = 0;
+            basalt::core::gpu_mem_info(&free_b, &total_b);
+            uint64_t need = scratch + kSessionFixed + reserve;
+            if (card == 0) need += vision_room;
+            if (card == 0) need += (uint64_t) kRows * g.n_vocab * 4;
+            for (int l = 0; l < g.n_layers; ++l)
+                if (card_of(l) == card) need += layer_cache_bytes(g, l, want, kv_);
+            if (free_b < need)
+                return fail("gpu-mode split: card " + std::to_string(card) + " needs " + std::to_string(need >> 20) +
+                            " MiB for its caches and scratch after the weights, " + std::to_string(free_b >> 20) +
+                            " MiB are free (lower --max-context or use --kv fp8)");
+        }
+        basalt::log::info("basalt gemma4", "weights: dense layer split at %d of %d; context %lld, %s KV", cut_, g.n_layers,
+                          (long long) ctx_, kv_ == KvType::F8 ? "fp8" : "fp16");
+        return {};
+    }
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);

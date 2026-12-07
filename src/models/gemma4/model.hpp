@@ -1,4 +1,4 @@
-// src/models/gemma4/model.hpp - a loaded Gemma 4 pack: every weight on the main card (the projections FP8 E4M3 with a
+// src/models/gemma4/model.hpp - a loaded Gemma 4 pack: dense weights on the main card or their layer's split card (the projections FP8 E4M3 with a
 // scale per matrix, or the MLP's NVFP4 planes, the experts of a layer in one run of NVFP4 blobs, the head FP8 rows with a
 // scale per row), the token embedding in mapped host memory.
 #pragma once
@@ -6,6 +6,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/split_hooks.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::gemma4 {
@@ -74,7 +76,7 @@ struct DrafterWeights {
 class PromptPath;
 class TierExperts;
 
-class Gemma4Model final : public model::LoadedModel {
+class Gemma4Model final : public model::LoadedModel, public model::SplitHooks {
 public:
     Gemma4Model();
     ~Gemma4Model() override;
@@ -83,12 +85,18 @@ public:
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
+    std::string gpu_report(int card) const override { return split() ? split_report((size_t) card) : std::string(); }
+    bool split() const { return cut_ > 0; }
+    int cut() const { return cut_; }
+    int card_of(int layer) const { return split() && layer >= cut_ ? 1 : 0; }
+    int card_device(int card) const { return card == 1 && second_ >= 0 ? second_ : device_; }
+    const float* cut_norm() const { return cut_norm_; }
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
+    const uint16_t* embedding(int card = 0) const { return card == 1 ? embd_second_ : embd_dev_; }   ///< BF16 [n_vocab][n_embd]
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
@@ -117,9 +125,9 @@ public:
     /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
     /// its conversation grows, its rings and logits while it holds one.
     bool pooled() const { return pooled_; }
-    /// Each layer's projection bytes on the card (the server's weight map of a dense pack).
+    /// Each layer's projection bytes (the server's weight map of a dense pack).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
-    uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
+    uint64_t weight_bytes() const { return weight_bytes_; }   ///< projection and head bytes across the cards
     uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
     bool embedding_in_ram() const { return embd_host_ != nullptr; }
     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
@@ -138,6 +146,9 @@ public:
     uint64_t rings_bytes() const;
 
 private:
+    model::SplitSpec split_spec(const model::GpuCards& cards) const override;
+    bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
+    std::string split_part(size_t card) const override;
     bool mxfp8_experts_ = false;
     // [vision] the image encoder's lender: the prompt path's buffers go back to the driver while pictures are read
     bool lend_room(uint64_t bytes, std::string& err);
@@ -167,13 +178,17 @@ private:
     model::ModelDesc desc_;
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
-    std::vector<void*> dev_;                 ///< every device allocation, freed with the model
+    std::vector<std::pair<int, void*>> dev_;  ///< allocations and the devices that own them
     uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
     uint16_t* embd_dev_ = nullptr;
+    uint16_t* embd_second_ = nullptr;
     Mat head_;
     float* output_norm_ = nullptr;
     float* ones_ = nullptr;
-    RopeTab rope_swa_, rope_full_;
+    RopeTab rope_swa_[2], rope_full_[2];
+    const float* cut_norm_ = nullptr;
+    int cut_ = 0, second_ = -1, weight_device_ = 0;
+    const model::LoadRequest* planning_ = nullptr;
     int64_t n_ff_pad_ = 0;
     bool mlp_nvfp4_ = false;
     uint64_t weight_bytes_ = 0;              ///< the card's projection and head bytes

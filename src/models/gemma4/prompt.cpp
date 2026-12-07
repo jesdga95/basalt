@@ -2,6 +2,7 @@
 #include "models/gemma4/prompt.hpp"
 
 #include "basalt/model/beside.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -85,6 +86,7 @@ uint64_t PromptPath::bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, 
 }
 
 PromptPath::~PromptPath() {
+    core::OnDevice here(device_);
     end();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
@@ -97,6 +99,7 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
+    cudaGetDevice(&device_);
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -233,20 +236,30 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
-void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+                       int last_layer) {
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
     embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
-    layers(rows, pos0, false, caches, st, paced);
+    layers(rows, pos0, false, caches, st, paced, 0, last_layer);
 }
 
-void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
+void PromptPath::chunk_suffix(const int32_t* tokens, int rows, int64_t pos0, const float* input, int first_layer,
+                              const std::vector<SegKv>& caches, cudaStream_t st, bool span) {
+    stage(tokens, rows, pos0, st);
+    cudaMemcpyAsync(x_, input, (size_t) rows * m_->geo().n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
+    layers(rows, pos0, span, caches, st, false, first_layer);
+}
+
+void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st,
+                         int last_layer) {
     stage(nullptr, rows, pos0, st);
     cudaMemcpyAsync(x_, emb, (size_t) rows * m_->geo().n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
-    layers(rows, pos0, true, caches, st);
+    layers(rows, pos0, true, caches, st, false, 0, last_layer);
 }
 
-void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+                        int first_layer, int last_layer) {
     const Gemma4Model& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
@@ -256,7 +269,8 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     if (staging_)
         for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
     constexpr int kSlice = 4;   // layers a paced slice launches
-    for (int l = 0; l < g.n_layers; ++l) {
+    if (last_layer < 0) last_layer = g.n_layers;
+    for (int l = first_layer; l < last_layer; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);   // the slice before the last has run

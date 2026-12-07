@@ -81,6 +81,7 @@ the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof
   layers' buffers, one filling while the other is read), whose room the copies beside the homes give up for the prompt.
 
 The sliding layers' rings are a fixed size; the full layers' cells grow with `--max-context`, up to the models' 262,144.
+
 Served on one card, every pack backs its slots' caches from the KV pool ([continuous batching](../architecture/continuous.md)):
 the pool keeps room for one conversation of the whole context, the 26B A4B's expert tier takes what that leaves, and its
 batch windows hold 16 rows a slot up to 64 while every expert is on the card (16 when some are in RAM, whose prompt chunks read
@@ -100,6 +101,15 @@ The 31B's weights do not fit a 16 GB card.
 
 With `--vision dynamic` the image encoder keeps no card memory beside the caches: its kernels' few MiB come out of the
 card's spare, and vision on or off give the same context.
+
+## Cards
+
+The dense 12B and 31B accept `--gpu 0,1 --gpu-mode split`. The cut follows the cards' available VRAM or `--gpu-share`:
+each card holds its layers and KV caches. The first card holds the embedding and output head; a prompt chunk or decode
+window crosses the cut once, and a decode window's final rows return to the first card for the head. Split currently runs
+one session, turns KV pooling and automatic drafting off, and does not take the 26B A4B's experts. With an explicit
+`--spec N` of at least 2, the assistant drafter runs on the second card beside the last layers it reads. With
+`--vision dynamic`, the image encoder runs on the first card; each picture's embeddings cross the split once during prefill.
 
 ## Chat
 

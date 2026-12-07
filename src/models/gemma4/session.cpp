@@ -40,6 +40,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::gemma4 {
@@ -58,6 +59,7 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 // read beside the batch windows (on the reading thread).  One session runs no batch window and reads nothing beside one:
 // it has neither `side` nor the batch logits.
 struct Shared {
+    int device = 0;
     int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
     float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][qmax] / [R][kmax]
@@ -80,10 +82,12 @@ struct Shared {
     const Gemma4Model* owner = nullptr;   // registered the prompt path as the image encoder's lender
     std::vector<void*> bufs;
     ~Shared() {
+        core::OnDevice here(device);
         if (owner) owner->set_prompt(nullptr);
         for (void* p : bufs) cudaFree(p);
     }
     bool init(const Gemma4Model& m, int rows, bool main, std::string& err) {
+        cudaGetDevice(&device);
         R = rows;
         const Geometry& g = m.geo();
         const int64_t E = g.n_embd, F = m.n_ff_pad();
@@ -136,10 +140,12 @@ struct Shared {
             err = "out of device memory for the forward's scratch";
             return false;
         }
-        if (!main) return true;
+        if (!main && !m.split()) return true;
         if (!prompt.init(m, err)) return false;
-        owner = &m;
-        m.set_prompt(&prompt);
+        if (!m.split()) {
+            owner = &m;
+            m.set_prompt(&prompt);
+        }
         if (m.pooled() && m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
             side = std::make_unique<Shared>();
             if (!side->init(m, kRows, false, err)) return false;
@@ -171,19 +177,41 @@ class Session final : public model::BatchSession {
 public:
     explicit Session(Gemma4Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
-        if (stream_) cudaStreamSynchronize(stream_);
+        set_card(0);
+        if (main_stream_) cudaStreamSynchronize(main_stream_);
+        if (second_stream_) {
+            core::OnDevice here(m_.card_device(1));
+            cudaStreamSynchronize(second_stream_);
+            ds_.graphs.clear();
+        }
         graphs_.clear();
-        for (void* p : bufs_) cudaFree(p);
+        split_sh_.reset();
+        for (auto [device, p] : bufs_) {
+            core::OnDevice here(device);
+            cudaFree(p);
+        }
         for (void* p : pinned_) cudaFreeHost(p);
         for (cudaEvent_t e : stage_ev_)
             if (e) cudaEventDestroy(e);
-        if (stream_) cudaStreamDestroy(stream_);
+        if (second_stream_) {
+            core::OnDevice here(m_.card_device(1));
+            cudaStreamDestroy(second_stream_);
+        }
+        if (main_stream_) cudaStreamDestroy(main_stream_);
     }
 
     bool init(std::string& err) {
         if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
             err = "cannot create a stream";
             return false;
+        }
+        main_stream_ = stream_;
+        if (m_.split()) {
+            core::OnDevice here(m_.card_device(1));
+            if (cudaStreamCreateWithFlags(&second_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+                err = "cannot create the second card's stream";
+                return false;
+            }
         }
         bool ok = true;
         caches_.assign((size_t) g_.n_layers, SegKv{});
@@ -225,6 +253,7 @@ public:
             return p;
         };
         for (int l = 0; l < g_.n_layers; ++l) {
+            core::OnDevice here(m_.card_device(m_.card_of(l)));
             const LayerShape s = g_.shape(l);
             SegKv& c = caches_[(size_t) l];
             c.cap = s.window > 0 ? (int64_t) s.window + kChunk : m_.context();
@@ -248,6 +277,8 @@ public:
             m_.set_least(pooled_.least_backing());
         }
         if (const DrafterWeights* dw = m_.drafter()) {
+            std::optional<core::OnDevice> here;
+            if (m_.split()) here.emplace(m_.card_device(1));
             tap_ = (float*) (pooled ? carve(tap_bytes) : alloc(tap_bytes, ok));
             const int64_t E = g_.n_embd, DE = dw->n_embd, F = dw->n_ff_pad;
             int64_t qmax = 0;
@@ -285,6 +316,24 @@ public:
             m_.shared() = sh_;
         }
         x_ = sh_.get();
+        if (m_.split()) {
+            {
+                core::OnDevice here(m_.card_device(1));
+                split_sh_ = std::make_shared<Shared>();
+                if (!split_sh_->init(m_, kRows, false, err)) return false;
+            }
+            const size_t bytes = (size_t) kRows * g_.n_embd * 4 + wg::act_bytes(g_.n_embd) + 2 * (size_t) kRows * 4;
+            if (cudaMallocHost((void**) &cut_h_, bytes) != cudaSuccess) {
+                err = "cannot allocate the layer split's staging";
+                return false;
+            }
+            pinned_.push_back(cut_h_);
+            if (cudaMallocHost((void**) &prompt_h_, (size_t) kChunk * g_.n_embd * 4) != cudaSuccess) {
+                err = "cannot allocate the prompt split's staging";
+                return false;
+            }
+            pinned_.push_back(prompt_h_);
+        }
         return true;
     }
 
@@ -392,6 +441,35 @@ public:
         hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
         std::string err;
+        if (m_.split()) {
+            for (int t0 = 0; t0 < r.n_tokens;) {
+                if (r.stop && r.stop()) break;
+                const int64_t at = r.pos + t0;
+                const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+                if (n > kRows) {
+                    sh_->prompt.chunk(r.tokens + t0, n, at, caches_, stream_, false, m_.cut());
+                    const size_t bytes = (size_t) n * g_.n_embd * 4;
+                    cudaMemcpyAsync(prompt_h_, sh_->prompt.output_rows(), bytes, cudaMemcpyDeviceToHost, stream_);
+                    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+                        return {model::Status::Error, "gemma4: the first card's prompt failed"};
+                    {
+                        core::OnDevice here(m_.card_device(1));
+                        split_sh_->prompt.chunk_suffix(r.tokens + t0, n, at, (const float*) prompt_h_, m_.cut(), caches_, second_stream_);
+                        if (cudaStreamSynchronize(second_stream_) != cudaSuccess)
+                            return {model::Status::Error, "gemma4: the second card's prompt failed"};
+                    }
+                } else if (!forward(r.tokens + t0, n, at, 0, err)) {
+                    return {model::Status::Error, "gemma4: " + err};
+                }
+                hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+                if (r.progress) r.progress(t0 + n);
+                t0 += n;
+            }
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            win_rows_ = head_rows_ = 0;
+            stale_ = false;
+            return {};
+        }
         const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
         if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
         int windows = 0;
@@ -468,7 +546,24 @@ public:
             ~End() { p.end(); }
         } end{sh_->prompt};
         try {
-            sh_->prompt.picture(rows, n_rows, pos, caches_, stream_);
+            sh_->prompt.picture(rows, n_rows, pos, caches_, stream_, m_.split() ? m_.cut() : -1);
+            if (m_.split()) {
+                const size_t bytes = (size_t) n_rows * g_.n_embd * 4;
+                cudaMemcpyAsync(prompt_h_, sh_->prompt.output_rows(), bytes, cudaMemcpyDeviceToHost, stream_);
+                if (cudaStreamSynchronize(stream_) != cudaSuccess)
+                    return {model::Status::Error, "gemma4: the first card's picture failed"};
+                {
+                    core::OnDevice here(m_.card_device(1));
+                    if (!split_sh_->prompt.begin(second_stream_, berr)) return {model::Status::Error, "gemma4: " + berr};
+                    struct EndSecond {
+                        PromptPath& p;
+                        ~EndSecond() { p.end(); }
+                    } end_second{split_sh_->prompt};
+                    split_sh_->prompt.chunk_suffix(nullptr, n_rows, pos, (const float*) prompt_h_, m_.cut(), caches_, second_stream_, true);
+                    if (cudaStreamSynchronize(second_stream_) != cudaSuccess)
+                        return {model::Status::Error, "gemma4: the second card's picture failed"};
+                }
+            }
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("gemma4: the picture: ") + e.what()};
         }
@@ -528,17 +623,18 @@ public:
                        " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
                  : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
                        " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
-                       program::spill_words({});   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
+                       program::spill_words({});   // dense: the cards' weights and the embedding in RAM or on its readers
     }
 
-    // A dense pack's weights as the server's map: each layer's projection bytes, all on the one card (a pack with routed
-    // experts has none: its tier is the expert map's business).
+    // A dense pack's map places each layer's projections on its own card; routed experts use their tiers' map.
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         const std::vector<uint64_t>& bytes = m_.layer_bytes();
         if (m_.tier() != nullptr || bytes.empty()) return false;
         total = 0;
         for (const uint64_t b : bytes) total += (int64_t) b;
-        core::weight_map_build(bytes, std::vector<uint8_t>(bytes.size(), (uint8_t) core::ExpertHome::Vram), homes, routed);
+        std::vector<uint8_t> home(bytes.size(), (uint8_t) core::ExpertHome::Vram);
+        if (m_.split()) std::fill(home.begin() + m_.cut(), home.end(), (uint8_t) core::ExpertHome::Peer);
+        core::weight_map_build(bytes, home, homes, routed);
         return true;
     }
 
@@ -569,6 +665,11 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         ds_.pending = 0;
         if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
+        struct ReturnMain {
+            Session& s;
+            ~ReturnMain() { if (s.m_.split()) s.set_card(0); }
+        } return_main{*this};
+        if (m_.split()) set_card(1);
         n = std::min(n, kRows - 1);
         if (n < 1 || pos < 1 || pos - 1 < win_pos_ || pos - 1 >= win_pos_ + win_rows_) return {};   // no state for the row before
         ds_.io_h[0] = (int32_t) pos;
@@ -603,6 +704,11 @@ public:
         n = 0;
         if (!m_.drafter()) return {model::Status::NotImplemented, "gemma4: the pack has no drafter"};
         if (ds_.pending == 0) return {};
+        struct ReturnMain {
+            Session& s;
+            ~ReturnMain() { if (s.m_.split()) s.set_card(0); }
+        } return_main{*this};
+        if (m_.split()) set_card(1);
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the drafter failed"};
         n = std::min(ds_.pending, max_n);
         for (int i = 0; i < n; ++i) {
@@ -645,24 +751,30 @@ public:
                     rings_done = true;
                     uint8_t* base = static_cast<uint8_t*>(c.k);   // the range's first cache
                     if (pos < g_.shape(l).window) {   // (the ring maps only the positions held: cells 0 .. pos - 1)
-                        st.regions.push_back({base, (size_t) pos * c.cs});
+                        (m_.card_of(l) == 0 ? st.regions : st.peer_regions).push_back({base, (size_t) pos * c.cs});
                         continue;
                     }
                     const int64_t w = g_.shape(l).window, first = ((pos - w) % c.cap + c.cap) % c.cap;
                     const int64_t run = std::min(w, c.cap - first);
-                    st.regions.push_back({base + (size_t) first * c.cs, (size_t) run * c.cs});
-                    st.regions.push_back({base, (size_t) (w - run) * c.cs});
+                    auto& regions = m_.card_of(l) == 0 ? st.regions : st.peer_regions;
+                    regions.push_back({base + (size_t) first * c.cs, (size_t) run * c.cs});
+                    regions.push_back({base, (size_t) (w - run) * c.cs});
                     continue;
                 }
                 const int64_t w = g_.shape(l).window, first = ((pos - w) % c.cap + c.cap) % c.cap;
                 const int64_t run = std::min(w, c.cap - first);
                 const size_t cb = cell_bytes(l);
+                auto& regions = m_.card_of(l) == 0 ? st.regions : st.peer_regions;
                 for (void* base : {c.k, c.v}) {
-                    st.regions.push_back({(uint8_t*) base + (size_t) first * cb, (size_t) run * cb});
-                    st.regions.push_back({base, (size_t) (w - run) * cb});
+                    regions.push_back({(uint8_t*) base + (size_t) first * cb, (size_t) run * cb});
+                    regions.push_back({base, (size_t) (w - run) * cb});
                 }
             }
         st.stream = stream_;
+        if (m_.split()) {
+            st.peer_device = m_.card_device(1);
+            st.peer_stream = second_stream_;
+        }
         return {};
     }
     model::Result running_restored(int64_t pos, const uint8_t*) override {
@@ -691,6 +803,7 @@ public:
         kv.clear();
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
+            core::OnDevice here(m_.card_device(m_.card_of(l)));
             const LayerShape s = g_.shape(l);
             const size_t run = (size_t) positions * cell_bytes(l);
             core::ConversationKv k;
@@ -721,6 +834,7 @@ public:
         size_t i = 0;
         for (int l = 0; l < g_.n_layers; ++l) {
             if (g_.swa[(size_t) l]) continue;
+            core::OnDevice here(m_.card_device(m_.card_of(l)));
             const LayerShape s = g_.shape(l);
             const size_t run = (size_t) positions * cell_bytes(l);
             if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
@@ -800,13 +914,21 @@ private:
         return {model::Status::Error, "gemma4: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
 
+    void set_card(int card) {
+        cudaSetDevice(m_.card_device(card));
+        stream_ = card == 0 ? main_stream_ : second_stream_;
+        x_ = card == 0 ? sh_.get() : split_sh_.get();
+    }
+
     void* alloc(size_t bytes, bool& ok) {
         void* p = nullptr;
         if (!ok || cudaMalloc(&p, std::max<size_t>(bytes, 16)) != cudaSuccess) {
             ok = false;
             return nullptr;
         }
-        bufs_.push_back(p);
+        int device = 0;
+        cudaGetDevice(&device);
+        bufs_.push_back({device, p});
         return p;
     }
 
@@ -849,6 +971,42 @@ private:
     bool launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
         const int64_t keys = stage(tokens, rows, pos0, nullptr);
         lookups_ += (int64_t) rows * g_.n_used * g_.n_layers;
+        if (m_.split()) {
+            struct ReturnMain {
+                Session& s;
+                ~ReturnMain() { s.set_card(0); }
+            } return_main{*this};
+            Shared& first = *sh_;
+            body(rows, 0, keys, nullptr, nullptr, 0, m_.cut());
+            const size_t residual = (size_t) rows * g_.n_embd * 4;
+            const size_t act = wg::act_bytes(g_.n_embd);
+            const size_t io = 2 * (size_t) first.R * 4;
+            uint8_t* h = (uint8_t*) cut_h_;
+            cudaMemcpyAsync(h, first.x, residual, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(h + residual, first.act, act, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpyAsync(h + residual + act, first.io, io, cudaMemcpyDeviceToHost, stream_);
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                err = "the first card's layer split failed";
+                return false;
+            }
+            set_card(1);
+            Shared& second = *split_sh_;
+            cudaMemcpyAsync(second.x, h, residual, cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(second.act, h + residual, act, cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(second.io, h + residual + act, io, cudaMemcpyHostToDevice, stream_);
+            body(rows, 0, keys, nullptr, nullptr, m_.cut(), g_.n_layers);
+            if (tap_) cudaMemcpyAsync(tap_, second.xn, residual, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(h, second.xn, residual, cudaMemcpyDeviceToHost, stream_);
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                err = "the second card's layer split failed";
+                return false;
+            }
+            set_card(0);
+            cudaMemcpyAsync(first.xn, h, residual, cudaMemcpyHostToDevice, stream_);
+            bk::PdlScope pdl(true, true);
+            head_rows(rows, head, logits_, nullptr);
+            return check(err);
+        }
         const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
         auto it = graphs_.find(key);
         if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
@@ -920,16 +1078,19 @@ private:
 
     // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn
     // (and `tap`, when set: the drafter's input), the head over the last `head` rows into `logits` ([head][V], softcapped).
-    void body(int rows, int head, int64_t full_keys, float* logits, float* tap) {
+    void body(int rows, int head, int64_t full_keys, float* logits, float* tap, int l0 = 0, int l1 = -1) {
         Shared& x = *x_;
         const int E = g_.n_embd;
         const int64_t F = m_.n_ff_pad();
         const int32_t* tok = x.io;
         const int32_t* pos = x.io + x.R;
         bk::PdlScope pdl(true, true);
-        embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
-        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
+        if (l1 < 0) l1 = g_.n_layers;
+        if (l0 == 0) {
+            embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+            wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+        }
+        for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
             const LayerWeights& w = m_.layer(l);
             const LayerShape& s = w.sh;
             const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
@@ -997,12 +1158,19 @@ private:
                 fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
             }
             if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+                fe.next_w = m_.split() && l + 1 == m_.cut() ? m_.cut_norm() : m_.layer(l + 1).attn_norm;
+                fe.act = x.act;
             } else {
                 fe.next_w = m_.output_norm(), fe.xn = x.xn;
             }
             ffn_end(fe, rows, E, stream_);
         }
+        if (l1 == g_.n_layers) head_rows(rows, head, logits, tap);
+    }
+
+    void head_rows(int rows, int head, float* logits, float* tap) {
+        Shared& x = *x_;
+        const int E = g_.n_embd;
         if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
         if (head <= 0) return;
         wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
@@ -1027,7 +1195,7 @@ private:
         c.m[0] = {m.w, m.rows, row_scales ? nullptr : m.scale, y, m.rows};
         if (row_scales) c.m[0].row_scales = m.scale;
         c.n = 1;
-        wg::gemm(c, ds_.act, 1, sh_->ws, stream_);
+        wg::gemm(c, ds_.act, 1, x_->ws, stream_);
     }
 
     // `n` drafts in a chain (launches only): each step embeds its token beside the state, runs the drafter's layers at the
@@ -1042,7 +1210,7 @@ private:
         greedy.greedy = true;
         greedy.temperature = 0.f;
         for (int j = 0; j < n; ++j) {
-            embed_rows(m_.embedding(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
+            embed_rows(m_.embedding(m_.split() ? 1 : 0), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
             dproduct(dw.pre, ds_.in, 2 * E, ds_.hs);
             for (const DrafterLayer& w : dw.layers) {
                 const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;
@@ -1052,7 +1220,7 @@ private:
                 c.K = DE;
                 c.m[0] = {w.q.w, w.q.rows, w.q.scale, ds_.q, qd};
                 c.n = 1;
-                wg::gemm(c, ds_.act, 1, sh_->ws, stream_);
+                wg::gemm(c, ds_.act, 1, x_->ws, stream_);
                 Prep p;
                 p.q = ds_.q, p.ldq = qd, p.pos = pos, p.q_norm = w.q_norm, p.rope = w.rope, p.eps = g_.rms_eps;
                 p.sh = w.sh, p.kv_type = m_.kv_type(), p.q_out = ds_.qp, p.q_only = true;
@@ -1072,7 +1240,7 @@ private:
                 gu.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, ds_.gt, dw.n_ff_pad};
                 gu.m[1] = {w.up.w, w.up.rows, w.up.scale, ds_.up, dw.n_ff_pad};
                 gu.n = 2;
-                wg::gemm(gu, ds_.act, 1, sh_->ws, stream_);
+                wg::gemm(gu, ds_.act, 1, x_->ws, stream_);
                 gelu_mul(ds_.gt, ds_.up, 1, (int) dw.n_ff_pad, dw.n_ff_pad, dw.n_ff_pad, ds_.h, stream_);
                 dproduct(w.down, ds_.h, dw.n_ff_pad, ds_.mlp);
                 FfnEnd fe;
@@ -1158,12 +1326,16 @@ private:
     Gemma4Model& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
-    std::vector<void*> bufs_;
+    cudaStream_t main_stream_ = nullptr, second_stream_ = nullptr;
+    std::vector<std::pair<int, void*>> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
     core::PooledKv pooled_;                  // with the KV pool: the full layers' cells, the rings and the logits
     std::shared_ptr<Shared> sh_;
+    std::shared_ptr<Shared> split_sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
+    void* cut_h_ = nullptr;
+    void* prompt_h_ = nullptr;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
     const model::BatchView* view_ = nullptr;
