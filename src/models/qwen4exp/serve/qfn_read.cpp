@@ -275,7 +275,17 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             any = true;
         }
         if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
-            if (!p.sp->relayout(want, p.cache->device_slot(first), rt_.part_bytes(p, first), e)) return false;
+            // the layout straddles [device_slot(first), +part_bytes): the cache's mapped extent must
+            // cover the whole span - a shrunk tail's slots keep their addresses but hold no segments
+            const uint64_t off = (uint64_t) p.cache->bytes_of(first);
+            const uint64_t span = rt_.part_bytes(p, first);
+            if (off + span > (uint64_t) p.cache->mapped_bytes()) {
+                e = "the prompt buffers do not fit the cache's mapped extent: slot " + std::to_string(first) +
+                    " starts at " + std::to_string(off) + " bytes, the span is " + std::to_string(span) +
+                    " bytes and " + std::to_string(p.cache->mapped_bytes()) + " are mapped";
+                return false;
+            }
+            if (!p.sp->relayout(want, p.cache->device_slot(first), span, e)) return false;
             free_own(p);   // the layout has left its own memory
             p.first_now = first;
         }
