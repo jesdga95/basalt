@@ -799,7 +799,7 @@ class ProcessEngine:
                 why = suspend.suspend(self.proc.pid)
             if why is not None:
                 self._vram_command("WAKE", timeout)
-                raise ValueError(why)
+                raise why if isinstance(why, ValueError) else ValueError(why)    # a RamShort keeps its numbers
             self.parked = held
             self.asleep = True
             return out

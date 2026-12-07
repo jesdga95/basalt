@@ -246,6 +246,11 @@ if(BUILD_TESTING)
   target_include_directories(mtp_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mtp_plan_bytes_test PRIVATE model_qwen4exp warnings)
   basalt_cpu_test(NAME mtp_plan_bytes_test COMMAND mtp_plan_bytes_test)
+  # the draft pages a slot copy takes from a sequence that ran on past its end (host only)
+  add_executable(mtp_store_span_test tests/models/qwen4exp/mtp_store_span_test.cpp)
+  target_include_directories(mtp_store_span_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(mtp_store_span_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME mtp_store_span_test COMMAND mtp_store_span_test)
 endif()
 endif()
 
@@ -1967,6 +1972,10 @@ add_executable(platform_memory_test tests/platform/memory_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
+# an integrated GPU's free memory from the host's available memory (CPU only).
+add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
+target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
+basalt_cpu_test(NAME gpu_mem_info_test COMMAND gpu_mem_info_test)
 
 # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
 # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a
@@ -2729,6 +2738,19 @@ if(BUILD_TESTING)
   target_link_libraries(ple_bf16_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_embed_manifest(ple_bf16_parity)
   basalt_cpu_test(NAME ple_bf16_parity COMMAND ple_bf16_parity)
+  # the gather pool under concurrent load: eight threads through gather_rows (ram/locked, n >= 1024) against the
+  # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model).
+  # The test compiles ngram.cpp itself with the seam macro set, the way basalt-dequant compiles dequant.cpp with
+  # its own: the executable's objects satisfy the symbols, the library's copy is never pulled in, and the shipping
+  # build carries no seam state and no per-wake branch.
+  add_executable(ple_gather_pool_test tests/kernels/ple_gather_pool_test.cpp
+    src/models/qwen4exp/kernels/ngram.cpp)
+  target_compile_definitions(ple_gather_pool_test PRIVATE BASALT_PLE_CAPTURE_SEAM)
+  target_include_directories(ple_gather_pool_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(ple_gather_pool_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  basalt_embed_manifest(ple_gather_pool_test)
+  basalt_cpu_test(NAME ple_gather_pool_test COMMAND ple_gather_pool_test)
+  set_tests_properties(ple_gather_pool_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   # a synthetic Q5_1 PLE table through PleTable: single reads, the batched issue/collect path and the Direct
   # reader, every element against an independent decode of the logical codes on the d/m grid (host, synthetic)
   add_executable(ple_q5_1_parity tests/kernels/ple_q5_1_parity.cpp)

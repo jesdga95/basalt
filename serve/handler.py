@@ -671,7 +671,10 @@ def make_handler(target: Service | Router):
                     result = router.sleep_control(wake=path == "/wake")
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
-                    self._json(code, {"status": result})
+                    body = {"status": str(result)}
+                    if getattr(result, "reason", None):                 # a refusal: its numbers, then why
+                        body = {**result.fields, "status": str(result), "reason": result.reason}
+                    self._json(code, body)
                     return
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "

@@ -17,6 +17,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -725,7 +726,8 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
         }
         if (cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess)
-            return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card");
+            return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card" +
+                        platform::commit_headroom_note());
         std::memset(spill_host_, 0, host);
         for (uint64_t at = 0; at < spill_.staging; at += gran) {
             const unsigned long long h = core::vmm::create(gran);
@@ -1211,7 +1213,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     // that cannot be met is never silently served
     if (spare_) {
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
             return {model::Status::Error,
                     "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) + " MiB cannot be met after loading: only " +
                         std::to_string(free_b / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};

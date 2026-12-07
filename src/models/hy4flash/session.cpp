@@ -795,7 +795,7 @@ public:
         for (int c = 0; c < 2; ++c) {
             set_card(c);
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) avail[c] += free_b;
             if (tier_)
                 for (const auto& sc : tier_->slots_by_card()) avail[c] += (uint64_t) sc.bytes;
         }
@@ -2425,7 +2425,7 @@ private:
             ring_ = nullptr;
             if (!allow_shrink) return false;
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
             const uint64_t floor = (tier_ ? tier_->free_floor() : 0) + (64ull << 20);
             if (free_b <= floor + past || stride_ == 0) return false;
             int fit = (int) ((free_b - floor - past) / (2 * stride_));

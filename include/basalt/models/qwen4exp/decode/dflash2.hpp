@@ -19,7 +19,9 @@
 // only the listed tokens' rows and kCtxRows context rows, read from the target's head through an id map: the context
 // rows hold the tokens the list lacks that the conversations used (each draft's anchor, a prompt's latest ones), the
 // oldest replaced first.  The candidates are the best of those rows, each the value the whole head gives it, so a draft
-// changes only where a token outside the scored rows would have been among them.  One ring set per session (a batch slot
+// changes only where a token outside the scored rows would have been among them.  The selector's codebooks then keep the
+// listed tokens' rows on the device and the whole tables in mapped host memory, read for the other tokens (the same
+// values, so the same picks).  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
 #pragma once
 
@@ -60,14 +62,16 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// The bytes `load` and `bind` place on the device for `sessions` sessions (weights, session 0's ring set, the scratch
-    /// of `sessions` batch slots, the head's 2-bit copy for a Q8_0 head of `head_bytes`); the other sessions' ring sets
-    /// come on their first use (`rings_for`).
-    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
-                               uint64_t head_bytes);
+    /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
+    /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
+    /// int8 head of `head_bytes`); the other sessions' ring sets come on their first use (`rings_for`).
+    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int window_rows,
+                               uint64_t section_bytes, uint64_t head_bytes);
     /// Reads the section's weights to the current device and holds `sessions` sessions, session 0's ring set allocated
-    /// (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none.
-    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
+    /// (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none;
+    /// `window_rows`: the most rows a verify window writes to lane 0's taps.
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
+              int window_rows, std::string& err);
     /// One session's ring set, in bytes as it is allocated (one allocation).
     uint64_t ring_set_bytes() const;
     /// Session `sess` holds its ring set.
@@ -76,6 +80,10 @@ public:
     /// caller makes room for it first (the server counts it against the expert cache); commit, commit_window, draft and
     /// draft_batch refuse a session without one.
     bool rings_for(int sess, std::string& err);
+    /// A slot copy leaves its drafter's rings behind. Start attention at the copied position; 0 clears the floor.
+    void forget_before(int sess, int64_t pos);
+    /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
+    void skip_prompt_gap(int sess, int64_t tail);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
@@ -84,11 +92,12 @@ public:
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
-    /// The taps: [kTapRows][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving thread's
-    /// drafts), lane 1 the prompt reads' (a read may run beside other slots' windows).  Row r's tap of target slot k is at
-    /// taps(lane) + (r * targets + k) * n_embd.
+    /// The taps: [tap_rows(lane)][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving
+    /// thread's drafts; a window's rows), lane 1 the prompt reads' (kTapRows rows of a chunk; a read may run beside other
+    /// slots' windows).  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
     float* taps(int lane) const { return lane_[lane].taps; }
+    int tap_rows(int lane) const { return lane_[lane].rows; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
     /// The tap slot that reads completed layer `l`, or -1.
     int tap_slot(int64_t l) const;
@@ -152,24 +161,34 @@ private:
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
-    const uint16_t *pred_ = nullptr, *succ_ = nullptr;
+    const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
+    // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
+    const int32_t* col_of_ = nullptr;
+    const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
+    void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
+    bool map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes);
+    bool shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
+                            std::string& err);
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
+    std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
+        int rows = 0;      // tap rows: a commit's rows
+        int kv_rows = 0;   // rows of kb and vb
         float* taps = nullptr;
-        void* act = nullptr;   // bf16 rows for the window gemm, up to kTapRows x (targets * n_embd)
-        float *ctx = nullptr, *kb = nullptr, *vb = nullptr;
+        void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
+        float *ctx = nullptr, *kb = nullptr, *vb = nullptr;   // kb / vb: the K and V rows of kv_layers' layers at once
         int32_t* pos3 = nullptr;
-        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * kTapRows rows: the commits between two syncs fit in it
+        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * rows rows: the commits between two syncs fit in it
         int64_t at = 0;
         kernels::wgemm::Workspace ws;
     };
     static constexpr int kStages = 4;
     Lane lane_[2];
-    int kv_layers(int T) const;
+    int kv_layers(const Lane& ln, int T) const;
     void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream
     cudaStream_t early_ = nullptr;   // commit_after's

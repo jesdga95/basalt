@@ -1006,7 +1006,7 @@ public:
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
             size_t free_b = 0, total_b = 0;
-            if (t && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+            if (t && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
         }
         return want;
     }

@@ -11,6 +11,7 @@
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
+#include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
 #include "basalt/kernels/sampler.hpp"
@@ -124,7 +125,7 @@ int GlmSession::window_cap() {
     const uint64_t one = window_cost(g, context_, 1);
     for (int pass = 0;; ++pass) {
         size_t free_now = 0, total_bytes = 0;
-        if (cudaMemGetInfo(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
+        if (basalt::core::gpu_mem_info(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
         const uint64_t free_bytes = (uint64_t) free_now + scratch;
         const int cap = fit_window(g, context_, free_bytes > own ? free_bytes - own : 0);
         if (cap > 0) return cap;
