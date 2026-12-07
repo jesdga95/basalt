@@ -158,7 +158,7 @@ public:
     ~QfnEngine();
     /// The draft-length rule's bins: those of the drafter the pack carries (the block drafter in place of the MTP).
     basalt::core::DraftCumTable draft_table() const {
-        return df_on ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;
+        return (df_on || dm_on) ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;
     }
     int init_before_input();
     int init_after_input();

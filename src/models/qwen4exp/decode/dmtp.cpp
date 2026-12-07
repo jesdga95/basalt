@@ -655,11 +655,12 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
         return true;
     }
     if (head->weights() == nullptr) { err = "dmtp: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
-    if (!head->planes() && head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
+    if (head->type() == kGgmlQ8_0 && (!head->planes() || n_embd_ == 2048) &&
+        kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
         screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
         if (!ok) { err = "dmtp: out of device memory for the head's 2-bit copy"; return false; }
-        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr);
+        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr, head->planes());
         if (cudaDeviceSynchronize() != cudaSuccess) { err = "dmtp: the head's 2-bit copy failed"; return false; }
         return true;
     }
@@ -957,7 +958,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             kernels::native_quantize_q8_1(rows, hq_, (int) N, Dn, s);
             if (screen_ != nullptr) {
                 kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, Dn, c_.top_k, screen_scr_, lp_,
-                                         kernels::kLogprobStride, s);
+                                         kernels::kLogprobStride, s, head_->planes());
             } else {
                 if (head_->planes())
                     kernels::q80p_mmvq(head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, Dn, s);
