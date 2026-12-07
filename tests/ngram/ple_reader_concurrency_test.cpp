@@ -93,7 +93,7 @@ std::vector<uint32_t> window_rows(std::mt19937_64& rng, size_t tokens) {
 // a later call's thread `w` (the same seed) asks again for the rows an earlier one cached. Returns the number of
 // tickets collected; `ids` receives every ticket id seen, so a duplicate shows.
 uint64_t hammer(ng::PleReader& rd, uint32_t rb, int threads, double secs, std::set<uint32_t>& ids, const char* what) {
-    std::atomic<bool> stop{false};
+    std::atomic<bool> stop{secs <= 0};   // 0 s: the timer has ended before any thread runs
     std::atomic<uint64_t> issued{0}, collected{0};
     std::mutex ids_mu;
     std::vector<std::thread> ts;
@@ -175,6 +175,9 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             std::string err;
             CHECK(rd.open(path.string(), kHeader, kRows, inflight, cache, err, rb), "open: %s", err.c_str());
             rd.set_keepalive(1.0, 5.0);
+            ids.clear();
+            total += hammer(rd, rb, 4, 0.0, ids, "timer ended first");
+            CHECK(rd.snapshot().reads > 0, "the hammer issued nothing when its timer ended first");
             ids.clear();
             total += hammer(rd, rb, 4, 0.4, ids, "concurrent");
             rd.set_injected_delay_us(300);
