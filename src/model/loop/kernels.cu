@@ -158,70 +158,70 @@ __global__ void __launch_bounds__(THREADS) chunk_sum_kernel(const float* __restr
     *d = accumulate ? __fadd_rn(*d, total) : total;
 }
 
-// one row: stream c's y = x rsqrt(mean(x^2) + eps) w; rms = sqrt(mean(x^2) + eps)
+// The row kernels run a block per (row, stream): row blockIdx.x, stream c = blockIdx.y.  A stream's sums take the same
+// per-thread order and block_sum whatever the launch holds.
+
+// stream c's y = x rsqrt(mean(x^2) + eps) w; rms = sqrt(mean(x^2) + eps)
 __global__ void __launch_bounds__(THREADS) grms_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
                                                        float* __restrict__ rms, int n_embd, int hc) {
     __shared__ float sm[THREADS / 32];
     const int64_t t = blockIdx.x;
-    for (int c = 0; c < hc; ++c) {
-        const int64_t base = (t * hc + c) * (int64_t) n_embd;
-        float s = 0.0f;
-        for (int i = threadIdx.x; i < n_embd; i += THREADS) s += x[base + i] * x[base + i];
-        const float ms = block_sum(s, sm) / (float) n_embd + kEps;
-        const float inv = rsqrtf(ms);
-        if (rms != nullptr && threadIdx.x == 0) rms[t * hc + c] = sqrtf(ms);
-        for (int i = threadIdx.x; i < n_embd; i += THREADS) {
-            const float v = x[base + i] * inv;
-            y[base + i] = w != nullptr ? v * w[(int64_t) c * n_embd + i] : v;
-        }
+    const int c = (int) blockIdx.y;
+    const int64_t base = (t * hc + c) * (int64_t) n_embd;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n_embd; i += THREADS) s += x[base + i] * x[base + i];
+    const float ms = block_sum(s, sm) / (float) n_embd + kEps;
+    const float inv = rsqrtf(ms);
+    if (rms != nullptr && threadIdx.x == 0) rms[t * hc + c] = sqrtf(ms);
+    for (int i = threadIdx.x; i < n_embd; i += THREADS) {
+        const float v = x[base + i] * inv;
+        y[base + i] = w != nullptr ? v * w[(int64_t) c * n_embd + i] : v;
     }
 }
 
-// one row, stream by stream: R = anchor + gs (ns a_rms / s_rms - anchor) + gm d, d = delta (a_rms / d_rms when matched)
+// stream c: R = anchor + gs (ns a_rms / s_rms - anchor) + gm d, d = delta (a_rms / d_rms when matched)
 __global__ void __launch_bounds__(THREADS) entry_kernel(const float* __restrict__ anchor, const float* __restrict__ ns,
                                                         const float* __restrict__ rms_a, const float* __restrict__ delta,
                                                         const float* __restrict__ gs, const float* __restrict__ gm, float* __restrict__ R,
                                                         int n_embd, int hc, bool match) {
     __shared__ float sm[THREADS / 32];
     const int64_t t = blockIdx.x, hcd = (int64_t) hc * n_embd;
-    for (int c = 0; c < hc; ++c) {
-        const int64_t j0 = (int64_t) c * n_embd, base = t * hcd + j0;
-        float ss = 0.0f, ds = 0.0f;
-        for (int j = threadIdx.x; j < n_embd; j += THREADS) {
-            ss += ns[base + j] * ns[base + j];
-            ds += delta[base + j] * delta[base + j];
-        }
-        const float s_rms = sqrtf(block_sum(ss, sm) / n_embd + kEps);
-        const float d_rms = sqrtf(block_sum(ds, sm) / n_embd + kEps);
-        const float a_rms = rms_a[t * hc + c];
-        for (int j = threadIdx.x; j < n_embd; j += THREADS) {
-            const float a = anchor[base + j];
-            const float s_hat = ns[base + j] * (a_rms / s_rms);
-            const float d = match ? delta[base + j] * (a_rms / d_rms) : delta[base + j];
-            R[base + j] = a + gs[j0 + j] * (s_hat - a) + gm[j0 + j] * d;
-        }
+    const int c = (int) blockIdx.y;
+    const int64_t j0 = (int64_t) c * n_embd, base = t * hcd + j0;
+    float ss = 0.0f, ds = 0.0f;
+    for (int j = threadIdx.x; j < n_embd; j += THREADS) {
+        ss += ns[base + j] * ns[base + j];
+        ds += delta[base + j] * delta[base + j];
+    }
+    const float s_rms = sqrtf(block_sum(ss, sm) / n_embd + kEps);
+    const float d_rms = sqrtf(block_sum(ds, sm) / n_embd + kEps);
+    const float a_rms = rms_a[t * hc + c];
+    for (int j = threadIdx.x; j < n_embd; j += THREADS) {
+        const float a = anchor[base + j];
+        const float s_hat = ns[base + j] * (a_rms / s_rms);
+        const float d = match ? delta[base + j] * (a_rms / d_rms) : delta[base + j];
+        R[base + j] = a + gs[j0 + j] * (s_hat - a) + gm[j0 + j] * d;
     }
 }
 
-// one row, stream by stream: R = R + dk R + g d, d = delta (x_rms / d_rms when matched)
+// stream c: R = R + dk R + g d, d = delta (x_rms / d_rms when matched)
 __global__ void __launch_bounds__(THREADS) mixer_kernel(float* __restrict__ R, const float* __restrict__ delta, const float* __restrict__ g,
                                                         const float* __restrict__ dk, int n_embd, int hc, bool match) {
     __shared__ float sm[THREADS / 32];
     const int64_t t = blockIdx.x, hcd = (int64_t) hc * n_embd;
-    for (int c = 0; c < hc; ++c) {
-        const int64_t j0 = (int64_t) c * n_embd, base = t * hcd + j0;
-        float xs = 0.0f, ds = 0.0f;
-        for (int j = threadIdx.x; j < n_embd; j += THREADS) {
-            xs += R[base + j] * R[base + j];
-            ds += delta[base + j] * delta[base + j];
-        }
-        const float x_rms = sqrtf(block_sum(xs, sm) / n_embd + kEps);
-        const float d_rms = sqrtf(block_sum(ds, sm) / n_embd + kEps);
-        for (int j = threadIdx.x; j < n_embd; j += THREADS) {
-            const float x = R[base + j];
-            const float d = match ? delta[base + j] * (x_rms / d_rms) : delta[base + j];
-            R[base + j] = x + dk[j0 + j] * x + g[j0 + j] * d;
-        }
+    const int c = (int) blockIdx.y;
+    const int64_t j0 = (int64_t) c * n_embd, base = t * hcd + j0;
+    float xs = 0.0f, ds = 0.0f;
+    for (int j = threadIdx.x; j < n_embd; j += THREADS) {
+        xs += R[base + j] * R[base + j];
+        ds += delta[base + j] * delta[base + j];
+    }
+    const float x_rms = sqrtf(block_sum(xs, sm) / n_embd + kEps);
+    const float d_rms = sqrtf(block_sum(ds, sm) / n_embd + kEps);
+    for (int j = threadIdx.x; j < n_embd; j += THREADS) {
+        const float x = R[base + j];
+        const float d = match ? delta[base + j] * (x_rms / d_rms) : delta[base + j];
+        R[base + j] = x + dk[j0 + j] * x + g[j0 + j] * d;
     }
 }
 
@@ -293,7 +293,7 @@ bool loop_grms(const float* x, const float* w, float* y, float* rms, int64_t n, 
                std::string& err) {
     if (n <= 0) return true;
     if (!fits(n, "loop_grms", err)) return false;
-    grms_kernel<<<(unsigned) n, THREADS, 0, (cudaStream_t) stream>>>(x, w, y, rms, (int) n_embd, (int) hc);
+    grms_kernel<<<dim3((unsigned) n, (unsigned) hc), THREADS, 0, (cudaStream_t) stream>>>(x, w, y, rms, (int) n_embd, (int) hc);
     return launched("loop_grms", err);
 }
 
@@ -307,8 +307,8 @@ bool loop_entry_rows(const LoopEntry& e, const float* anchor, const float* mprev
         !loop_gemm(s.na, hcd, e.a + hcd, 2 * hcd, s.tmp, e.rank, n, e.rank, hcd, true, s.part, s.part_floats, stream, err) ||
         !loop_gemm(s.tmp, e.rank, e.b, e.rank, s.na, hcd, n, hcd, e.rank, false, s.part, s.part_floats, stream, err))
         return false;
-    entry_kernel<<<(unsigned) n, THREADS, 0, (cudaStream_t) stream>>>(anchor, s.ns, s.rms, s.na, e.gs, e.gm, R, (int) n_embd, (int) hc,
-                                                                      e.delta_rms_match);
+    entry_kernel<<<dim3((unsigned) n, (unsigned) hc), THREADS, 0, (cudaStream_t) stream>>>(anchor, s.ns, s.rms, s.na, e.gs, e.gm, R,
+                                                                                            (int) n_embd, (int) hc, e.delta_rms_match);
     return launched("loop_entry_rows", err);
 }
 
@@ -320,7 +320,8 @@ bool loop_mixer_rows(const LoopMixer& m, const float* mprev, float* R, int64_t n
         !loop_gemm(s.ns, hcd, m.a, hcd, s.tmp, m.rank, n, m.rank, hcd, false, s.part, s.part_floats, stream, err) ||
         !loop_gemm(s.tmp, m.rank, m.b, m.rank, s.na, hcd, n, hcd, m.rank, false, s.part, s.part_floats, stream, err))
         return false;
-    mixer_kernel<<<(unsigned) n, THREADS, 0, (cudaStream_t) stream>>>(R, s.na, m.g, m.dk, (int) n_embd, (int) hc, m.delta_rms_match);
+    mixer_kernel<<<dim3((unsigned) n, (unsigned) hc), THREADS, 0, (cudaStream_t) stream>>>(R, s.na, m.g, m.dk, (int) n_embd, (int) hc,
+                                                                                            m.delta_rms_match);
     return launched("loop_mixer_rows", err);
 }
 

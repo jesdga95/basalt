@@ -6,8 +6,8 @@
 // inner dimension, each chunk summed in order with fused multiply-adds; every row kernel reduces a row the same way
 // whatever the launch holds.  So a row's bits depend on neither the row count of the launch nor the row's place in it:
 // a decode window of any width and a prompt chunk of any width give the same bits.  Rows sit in gridDim.x (no
-// 65535-row cap), no launch takes dynamic shared memory, and every launcher returns false with `err` instead of
-// throwing.
+// 65535-row cap) and a row kernel's streams in gridDim.y, no launch takes dynamic shared memory, and every launcher
+// returns false with `err` instead of throwing.
 #pragma once
 
 #include <cstddef>
