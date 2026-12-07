@@ -1,7 +1,7 @@
 build
 dist
-.venv
 models
+.venv
 **/__pycache__
 **/*.pyc
 *.basalt
