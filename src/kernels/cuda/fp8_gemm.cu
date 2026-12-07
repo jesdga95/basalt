@@ -117,7 +117,7 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 // Bulk with exactly 256 rows into FP32 (the hyper-connection down product): 64-token tiles on four consumer warps, two
 // CTAs a SM, a token tile's two row tiles launched next to each other (the second can find the activations in L2); the
 // same K order per output
-using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1, Fp8MmaRaster::RowFast>;
+using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
 
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
