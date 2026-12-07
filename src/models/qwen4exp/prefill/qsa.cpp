@@ -109,8 +109,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr);
     }
-    // NVFP4 (kv_fp4 implies kv_rot) over the pools the gated kernel takes: the gated prompt attention rotates q
-    // in its prologue and the output back in its epilogue and runs the gate itself, so q stays UNROTATED here.
+    // The fp4 pools over the gated kernel's arguments: a ROTATED pool's gated prompt attention rotates q in its
+    // prologue and the output back in its epilogue and runs the gate itself, so q stays UNROTATED here too - and
+    // `nvfp4-direct`'s unrotated pool gates the output as it is (the pools carry kv_rot, the kernels route on it).
     const bool fused = st.kv_fp4 && !st.kv_hybrid;
     // q from q_full's q halves, normed and rotated
     if (m.qsa_bf16)
@@ -263,6 +264,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
+    pools.kv_rot = st.kv_rot;
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV (or a shape it does not take): the
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
@@ -292,7 +294,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                          basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                m.attn_h, T, m.cs)));
     if (!gated) {
-        if (fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take rotated q
+        if (fused && st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take
+                                                                                            // rotated q; nvfp4-direct's
+                                                                                            // stay as they are
         if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                 const int64_t nb = std::min(m.attn_batch, T - t0);
