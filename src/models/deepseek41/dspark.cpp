@@ -590,7 +590,11 @@ struct DsparkDrafter::Impl {
     void run_head(int n, bool draw_stochastic) {
         const size_t V = (size_t) main.geo().n_vocab;
         kernels::native_quantize_q8_1(normed, xq, kN, n, st);
-        const void* vp = own_vproxy ? own_vproxy : main.head_vproxy();
+        // Only read main.head_vproxy() when this drafter lives on the head card; otherwise use own_vproxy or fall back
+        // to exact native_mmvq. Draft-only logits are verified against exact target logits (and lossless rejection
+        // sampling holds for any valid proposal distribution), so approximate tail logits beneath the Markov bias
+        // cannot affect target correctness.
+        const void* vp = device == main.card_device(main.head_card()) ? main.head_vproxy() : own_vproxy;
         if (vp && vhead_scratch && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n)) {
             kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_scratch, st);
         } else {
