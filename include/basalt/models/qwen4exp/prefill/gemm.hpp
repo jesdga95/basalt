@@ -73,7 +73,8 @@ public:
     /// projections as native GGUF blocks.
     void bind_native(float* buf, int64_t elems) { nat_ = buf; nat_elems_ = elems; }
     /// `native`, the rows leaving as BF16 (the FP32 product rounded once, as the int8 products' StoreBF16 epilogue rounds
-    /// theirs) at row stride ldy (0: N); a token's rows do not depend on how many share the product.
+    /// theirs) at row stride ldy (0: N): W dequantized once, the tokens run against it as many at a time as the bound
+    /// buffer holds; a token's rows do not depend on how many share the product.
     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy = 0);
 

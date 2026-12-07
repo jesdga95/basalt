@@ -45,14 +45,14 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
 // small window's few experts still fill a card of many SMs) on the FP32 rows themselves, from there 64 + 64 rows by 16
 // entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
 // kWideDown pairs, where most experts have more than 8 entries.
-using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true>;
+using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true, 256, 4>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
 constexpr int kWideGateUp = 256;
 // From kWideGateUp to kMidGateUp pairs the stages carry 512 values of k (288-byte row pieces stream faster than 144-byte
 // ones; 32 + 32 rows by 16 entries over two stages fit the shared memory), past it the wide shape.
 using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
 constexpr int kMidGateUp = 1024;
-using Down = xt::TmaCfg<kFf, 4, 8, 2>;
+using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 constexpr int kWideDown = 1024;
 

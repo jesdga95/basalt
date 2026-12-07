@@ -105,7 +105,10 @@ bool Verifier::pl_qsa_copy(bool save, std::string& err) {
                 list.n = 0;
             }
         };
-        if (rows > 0) add(st.idx_pooled + (size_t) b0 * ID, mine, (int) (rows * ID));
+        if (rows > 0 && st.idx_pooled_stride == ID) add(st.idx_pooled + (size_t) b0 * ID, mine, (int) (rows * ID));
+        else   // a session's interleaved layers: a row at a time
+            for (int64_t r = 0; r < rows; ++r)
+                add(st.idx_pooled + (size_t) (b0 + r) * st.idx_pooled_stride, mine + r * ID, (int) ID);
         add(st.idx_block_pos, mine + kPairRows * ID, 1);
     }
     if (list.n > 0) word_copy_list(list, cs_);
@@ -144,6 +147,12 @@ bool Verifier::run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, co
     Verifier* const a1 = next_;
     Verifier* const b0 = &b;
     Verifier* const b1 = b.next_;
+    // Every exit of the pair stops the warm batches: a window's own exit stops its last one (serve_poll's end),
+    // but the r > 0 break, the error returns and the run_ends leave a batch live across the caller's work.
+    struct WarmStop {
+        Verifier* const vs[4];
+        ~WarmStop() { for (Verifier* v : vs) if (v != nullptr) v->stop_cpu_warm(); }
+    } warm_stop{{a0, a1, b0, b1}};
     tb = 0;
     if (a1 == nullptr || b1 == nullptr || a1->next_ != nullptr || b1->next_ != nullptr || pair_snap_ == nullptr ||
         b.pair_snap_ == nullptr) {

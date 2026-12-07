@@ -113,7 +113,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     auto row = [&](int j) -> float {
         const int64_t off = (tk * k + j) * n_embd + col;
         const int kd = s_kind[j];
-        if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its staged share
+        if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its PCIe share
         return __ldcv(kd >= 2 ? peer_rows + off : cpu_rows + off);
     };
     float sum = row(0) * weights[0];
@@ -177,7 +177,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
 #pragma unroll
     for (int j = 0; j < KM; ++j) {
         if (j >= k) break;
-        if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its staged share
+        if ((unsigned) s_kind[j] <= 1u)   // CUDA0's own and its PCIe share
             v[j] = make_float4(__fadd_rn(0.0f, v[j].x), __fadd_rn(0.0f, v[j].y), __fadd_rn(0.0f, v[j].z),
                                __fadd_rn(0.0f, v[j].w));
         else if (TAG && s_kind[j] >= 2)

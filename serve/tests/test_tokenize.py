@@ -55,7 +55,7 @@ class Tokenize(unittest.TestCase):
         msgs = [{"role": "user", "content": "hi"}]
         status, out = self.post("/apply-template", {"messages": msgs})
         self.assertEqual(status, 200)
-        want, _ = self.svc.render_text(msgs, None, self.svc.thinking_kwargs({}))
+        want = self.svc.render_text(msgs, None, self.svc.thinking_kwargs({}))[0]
         self.assertEqual(out, {"prompt": want})
 
     def test_apply_template_reasoning_effort(self):

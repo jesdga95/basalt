@@ -35,7 +35,7 @@ __device__ __forceinline__ float score_block(const float* key, const float* q, i
     return score;
 }
 
-__global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const float* __restrict__ pooled,
+__global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const float* __restrict__ pooled, int64_t ps,
                                                                        const float* __restrict__ dead,
                                                                        const float* __restrict__ q_idx,
                                                                        const int32_t* __restrict__ steps,
@@ -46,7 +46,7 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const flo
     const int64_t b = (int64_t) blockIdx.x * WARPS + (threadIdx.x >> 5);
     if (b > n_bid || b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
-    float score = score_block(b == n_bid ? dead : pooled + b * W, q_idx + qi * HEADS * W, lane);
+    float score = score_block(b == n_bid ? dead : pooled + b * ps, q_idx + qi * HEADS * W, lane);
     if (lane == 0) {
         if (b == n_bid && n_kv % R != 0) score += 1e9f;
         out[qi * max_blocks + b] = score;
@@ -66,7 +66,7 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSe
     const int lane = threadIdx.x & 31;
     const int64_t stride = (int64_t) gridDim.x * WARPS;
     for (int64_t b = (int64_t) blockIdx.x * WARPS + (threadIdx.x >> 5); b <= n_bid && b < max_blocks; b += stride) {
-        float score = score_block(b == n_bid ? sl.dead : sl.pooled + b * W, q_idx + (size_t) qi * HEADS * W, lane);
+        float score = score_block(b == n_bid ? sl.dead : sl.pooled + b * sl.pooled_stride, q_idx + (size_t) qi * HEADS * W, lane);
         if (lane == 0) {
             if (b == n_bid && n_kv % R != 0) score += 1e9f;
             out[(size_t) qi * max_blocks + b] = score;
@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSe
 
 }  // namespace
 
-void qsa_block_scores_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535) {
@@ -85,7 +85,7 @@ void qsa_block_scores_wide(const float* pooled, const float* dead, const float* 
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + WARPS - 1) / WARPS), (unsigned) nq);
-    block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, max_blocks, scores);
+    block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_wide: %s", cudaGetErrorString(e)); std::exit(1); }
 }

@@ -62,7 +62,9 @@ int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int
         return r1 * (int64_t) row_bytes + (int64_t) hs_two_input_bytes((int) n_embd, max_t) + (int64_t) max_t * r1 * 4 +
                (int64_t) basalt::kernels::q80p_vhead_scratch_bytes();
     }
-    const int rows = hs_plan(row_bytes, type, (int) n_vocab, (int) n_embd, max_t, dev0, dev1);
+    // planned on a solo window, as hs_init plans it; its buffers hold the widest window, a batch window's
+    const int rows = hs_plan(row_bytes, type, (int) n_vocab, (int) n_embd, std::min(max_t, basalt::kernels::kVerifySegMaxT),
+                             dev0, dev1);
     if (rows == 0) return 0;
     const int64_t r1 = n_vocab - rows;
     return r1 * (int64_t) row_bytes + (int64_t) basalt::kernels::native_q8_1_bytes((int) n_embd, max_t) +
@@ -93,10 +95,7 @@ void Verifier::hs_init() {
         {
             const OnDevice on(device_);
             void* d = nullptr;
-            ok = ok && cudaEventCreateWithFlags(&hs_fork_, cudaEventDisableTiming) == cudaSuccess &&
-                 cudaEventCreateWithFlags(&hs_post_, cudaEventDisableTiming) == cudaSuccess &&
-                 cudaStreamCreateWithFlags(&hs_cs_, cudaStreamNonBlocking) == cudaSuccess &&
-                 mapped(basalt::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
+            ok = ok && mapped(basalt::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
                  mapped(basalt::kernels::q80p_vhead_input_bytes(N, T), &hs_input_, &d) && mapped(lb, &hs_list_, &d);
         }
         if (!ok) {
@@ -129,13 +128,14 @@ void Verifier::hs_init() {
     }
     const int rows = hs_plan(rb, head_->type(), V, N, T, device_, dm_->pdev);
     if (rows == 0) return;
+    // planned on a solo window; the buffers hold the widest window, a batch window's (max_t_ columns)
     const int r1 = V - rows;
-    const size_t xb = basalt::kernels::native_q8_1_bytes(N, T);
+    const size_t xb = basalt::kernels::native_q8_1_bytes(N, max_t_);
     bool ok;
     {
         const OnDevice on(dm_->pdev);
         ok = cudaMalloc(&hs_w_, (size_t) r1 * rb) == cudaSuccess && cudaMalloc(&hs_xq_, xb) == cudaSuccess &&
-             cudaMalloc((void**) &hs_y_, (size_t) T * r1 * 4) == cudaSuccess &&
+             cudaMalloc((void**) &hs_y_, (size_t) max_t_ * r1 * 4) == cudaSuccess &&
              cudaStreamCreateWithFlags(&hs_s_, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&hs_out_, cudaEventDisableTiming) == cudaSuccess;
         ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
@@ -143,10 +143,10 @@ void Verifier::hs_init() {
     }
     {
         const OnDevice on(device_);
-        ok = ok && cudaMalloc((void**) &hs_y0_, (size_t) T * rows * 4) == cudaSuccess &&
+        ok = ok && cudaMalloc((void**) &hs_y0_, (size_t) max_t_ * rows * 4) == cudaSuccess &&
              cudaEventCreateWithFlags(&hs_in_, cudaEventDisableTiming) == cudaSuccess &&
              cudaHostAlloc(&hs_hxq_, xb, cudaHostAllocPortable) == cudaSuccess &&
-             cudaHostAlloc((void**) &hs_hy_, (size_t) T * r1 * 4, cudaHostAllocPortable) == cudaSuccess;
+             cudaHostAlloc((void**) &hs_hy_, (size_t) max_t_ * r1 * 4, cudaHostAllocPortable) == cudaSuccess;
     }
     if (!ok) {
         cudaGetLastError();
@@ -169,11 +169,8 @@ void Verifier::hs_free() {
     }
     {
         const OnDevice on(device_);
-        if (hs_cs_) { cudaStreamSynchronize(hs_cs_); cudaStreamDestroy(hs_cs_); }
         if (hs_y0_) cudaFree(hs_y0_);
         if (hs_in_) cudaEventDestroy(hs_in_);
-        if (hs_fork_) cudaEventDestroy(hs_fork_);
-        if (hs_post_) cudaEventDestroy(hs_post_);
         for (void* p : {hs_hxq_, (void*) hs_hy_, hs_link_, hs_input_, hs_list_}) if (p) cudaFreeHost(p);
     }
     hs_rows_ = 0; hs_dev_ = -1;
@@ -181,8 +178,8 @@ void Verifier::hs_free() {
     hs_w_ = hs_xq_ = hs_hxq_ = hs_scr_ = hs_link_ = hs_input_ = hs_list_ = nullptr;
     hs_y_ = hs_y0_ = hs_hy_ = nullptr;
     hs_k_ = nullptr;
-    hs_s_ = hs_cs_ = nullptr;
-    hs_in_ = hs_out_ = hs_fork_ = hs_post_ = nullptr;
+    hs_s_ = nullptr;
+    hs_in_ = hs_out_ = nullptr;
 }
 
 bool Verifier::hs_launch(int T, std::string& err) {

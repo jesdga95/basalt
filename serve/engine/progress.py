@@ -63,7 +63,8 @@ class LoadBars:
     outside the total. finish() collapses the bars into one result line that splits the total by destination, as the
     engine's plan does (`basalt load: share`). Off a terminal the rows print as text once per heartbeat, only while
     their bytes move, without a destination: a sample of the whole load is not any destination's part. Each
-    destination instead prints one line when its last byte lands, with its exact total.
+    destination instead prints one line when its last byte lands, with its exact total. progress() is the one bar
+    of a page that draws no rows: the row the engine reported last, by name.
 
     A row's MB/s comes from the times its byte counts were read: over the latest window while it moves, over its
     whole stretch of movement once it is complete, and none while it stands still unfinished. A row stands still only
@@ -91,6 +92,7 @@ class LoadBars:
         self.into_pad = 0                              # the longest stage: the label's width
         self.shares: dict[str, dict] = {}              # destination -> {done, total, reported}: the plan's split
         self.rows: dict[str, dict] = {}                # target -> {have, plan, start, moves, phase, moved, cadence}
+        self.on = ""                                   # the row the engine reported last: where the load is now
         self._beat_seen: dict[str, int] = {}           # bytes each row showed at the previous busy heartbeat
         self._beat_t: float | None = None              # when the previous busy heartbeat fired
         self.started = 0                               # rows begun
@@ -274,11 +276,16 @@ class LoadBars:
         return out
 
     def progress(self) -> dict:
-        """The load so far: {"percent": int | None, "gib": GiB placed} over the weights."""
+        """The load so far, as the row the engine reported last (the weights until a row reports): {"kind": the row,
+        `weights` or `ngram`, "percent": int | None, "gib": its GiB so far}. A start that locks an n-gram table in
+        RAM reads as that table while it goes in, before or after the weights, as the engine orders them."""
         with self.lock:
-            want = self.total or self.rows.get(self.WEIGHTS, {}).get("plan", 0)
-            pct = min(99, int(100 * self.done() / want)) if want > 0 else None
-            return {"percent": pct, "gib": round(self.done() / 2**30, 1)}
+            kind = self.on or self.WEIGHTS
+            t = self.rows.get(kind, {})
+            have = t.get("have", 0)
+            want = (self.total if kind == self.WEIGHTS else 0) or t.get("plan", 0)
+            pct = min(99, int(100 * have / want)) if want > 0 else None
+            return {"kind": kind, "percent": pct, "gib": round(have / 2**30, 1)}
 
     def lines(self) -> list[str]:
         return [text for _, text in self._rows()]
@@ -386,6 +393,7 @@ class LoadBars:
                 self.started += 1
             t["have"] = min(done, total) if total else done
             t["plan"] = total
+            self.on = target
             if target == self.WEIGHTS:
                 self.total = total                    # the engine's latest announcement
             self._sample(t, before, time.monotonic())

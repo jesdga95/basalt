@@ -320,7 +320,6 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
 
 // The tokens go out: the write itself is timed for the gap warning's emit.
 void Runtime::slot_window_emit(int b, SlotWin& w) {
-    (void) b;
     if (w.reading || w.emitted) return;
     w.emitted = true;
     double emit_ms_w = 0;
@@ -329,6 +328,7 @@ void Runtime::slot_window_emit(int b, SlotWin& w) {
         if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
     }
     gap_emit_ms += emit_ms_w;
+    if (auto& timing = bs[(size_t) b].decode_timing) timing->emit_ms += emit_ms_w;
 }
 
 // The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
@@ -346,6 +346,12 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         return true;
     }
     slot_window_emit(b, w);
+    if (auto& timing = sl.decode_timing) {
+        timing->rows += w.T;
+        timing->verify_ms += w.win_ms;
+        timing->launch_ms += w.parts.launch_ms;
+        timing->host_ms += w.parts.host_ms;
+    }
     {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines
         const Clock::time_point now = Clock::now();
         WindowRecord rec;
@@ -449,6 +455,20 @@ void Runtime::end_slot(int b, const char* fin) {
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded);
+    if (sl.decode_timing && sl.windows > 0) {
+        const auto& timing = *sl.decode_timing;
+        const auto adapt = slot_session(b).decode_adapt_stats();
+        const double w = (double) sl.windows;
+        basalt::log::info("basalt decode timing", "%lld windows, slot %d, avg T %.2f, %.2f tokens/window, "
+                          "%.2f ms/window: shared verify %.2f", (long long) sl.windows, b, timing.rows / w,
+                          (sl.produced - timing.first_tokens) / w, ms / w, timing.verify_ms / w);
+        basalt::log::info("basalt decode host", "ms/window: shared graph launch %.3f, shared verify host %.3f, "
+                          "emit %.3f; shared adapt thread %.3f; shared swaps copied %.1f MiB in, %.1f MiB out",
+                          timing.launch_ms / w, timing.host_ms / w, timing.emit_ms / w,
+                          (double) (adapt.worker_ns - timing.adapt0.worker_ns) / (w * 1e6),
+                          (double) (adapt.in_bytes - timing.adapt0.in_bytes) / 1048576.0,
+                          (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
+    }
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
         const double all_ms = sl.sum_ms + ms;
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
@@ -464,15 +484,27 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;
-    if (!sl.cached) {
-        sl.ids.clear();
-        sl.imgs.clear();
-        sl.checks.clear();
-        slot_session(b).kv_trim(0);   // nothing keeps the conversation: its cells go back to the KV pool
-        if (b == 0 && slot0_solo()) clear_solo_book();
-    }
+    if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();
+    sl.decode_timing.reset();
+}
+
+void Runtime::drop_slot(int b) {
+    BSlot& sl = bs[(size_t) b];
+    sl.ids.clear();
+    sl.imgs.clear();
+    sl.checks.clear();
+    slot_session(b).kv_trim(0);
+    if (b == 0 && slot0_solo()) clear_solo_book();
+}
+
+void Runtime::release_unheld_slots() {
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        const BSlot& sl = bs[(size_t) b];
+        if (sl.active || sl.cached || (b == 0 && slot0_solo() && (live_ok || !checks.empty()))) continue;
+        drop_slot(b);
+    }
 }
 
 namespace {
@@ -953,8 +985,8 @@ bool Runtime::batch_round() {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
-        SlotWin w;
         for (const int b : act) {
+            SlotWin w;   // each slot's own record: a window's marks (its emit, its reading) are not the next slot's
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin();
@@ -989,15 +1021,16 @@ bool Runtime::batch_round() {
         return false;
     }
     const Clock::time_point round0 = Clock::now();
-    // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
-    // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
+    // `cap`: the drafts' rows (round_rows, past batch_cap when the round runs several full windows), or one row a slot when
+    // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
+    // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
     if (draft_cost_on()) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
     const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
-    const int cap = std::min(batch_cap, spec ? slot_session(act[0]).round_rows(n_act) : n_act);
+    const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;

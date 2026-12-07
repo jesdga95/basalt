@@ -125,12 +125,13 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
                           down ? "gave VRAM back" : "is back",
                           std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
+    vram_line_ = reply;
     slots_now = gpu_slots();
     return verr.empty();
 }
 
 bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
-    const bool ok = vram_command(mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(mib), e, false, nullptr);
+    const bool ok = vram_command(mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(mib), e, false, &vram_line_);
     slots_now = gpu_slots();
     return ok;
 }

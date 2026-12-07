@@ -1,8 +1,8 @@
 // include/basalt/core/draft_cum.hpp - the cumulative draft-length rule.
 //
 // The MTP chain keeps draft j while the estimated chance that drafts 0..j are ALL accepted stays at or above the
-// threshold: the product over i <= j of acc(p_i), where acc maps a draft probability to the observed acceptance rate of drafts in
-// that probability bin.  A middling first draft is cheap to verify and still often right, so it is proposed; a long
+// threshold: the product over i <= j of acc(p_i), where acc maps a draft probability to the acceptance rate the drafter's table
+// (draft_cum_acc) gives that probability bin.  A middling first draft is cheap to verify and still often right, so it is proposed; a long
 // run of merely high probabilities stops once the joint chance decays.  The host (the window size, the draft loop)
 // and the device (the conditional draft graph) evaluate the same products in the same order, so they agree exactly.
 // Only what is proposed changes: acceptance and outputs stay exact.
@@ -20,16 +20,30 @@
 
 namespace basalt::core {
 
-/// The acceptance rate of a sampled draft by its probability bin.
-DRAFT_CUM_HD inline float draft_cum_acc(float p) {
-    return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
-         : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+/// The drafter whose bin table the rule reads: the one the pack carries and the engine runs.  Each table is set for its
+/// own drafter, since a deeper window costs each drafter's model a different amount.
+enum class DraftCumTable : int {
+    Mtp,       ///< the MTP chain (draft head + MTP layer, one token a step)
+    Dflash2,   ///< the DFlash2 block drafter
+};
+
+/// The acceptance rate the rule assigns a sampled draft by its probability bin.
+///  - DFlash2: the acceptance measured over 76,100 verified DFlash2 windows (the bin below 0.30 was never observed).
+///  - MTP: the bins the rule was tuned with before the DFlash2 calibration.  The MTP chain on a pack that streams
+///    experts from RAM pays for every extra verified token in expert reads, so the lower values (shorter windows)
+///    give more tokens a second there.
+DRAFT_CUM_HD inline float draft_cum_acc(DraftCumTable t, float p) {
+    if (t == DraftCumTable::Dflash2)
+        return p < 0.30f ? 0.12f : p < 0.50f ? 0.32f : p < 0.70f ? 0.50f : p < 0.80f ? 0.64f
+             : p < 0.90f ? 0.75f : p < 0.95f ? 0.85f : p < 0.99f ? 0.93f : 0.99f;
+    return p < 0.30f ? 0.12f : p < 0.50f ? 0.26f : p < 0.70f ? 0.43f : p < 0.80f ? 0.51f
+         : p < 0.90f ? 0.59f : p < 0.95f ? 0.66f : p < 0.99f ? 0.79f : 0.96f;
 }
 
 /// Whether draft j stays in the window: prod_{i <= j} acc(probs[i]) >= th.
-DRAFT_CUM_HD inline bool draft_keep(const float* probs, int j, float th) {
+DRAFT_CUM_HD inline bool draft_keep(DraftCumTable t, const float* probs, int j, float th) {
     float c = 1.0f;
-    for (int i = 0; i <= j; ++i) c = c * draft_cum_acc(probs[i]);
+    for (int i = 0; i <= j; ++i) c = c * draft_cum_acc(t, probs[i]);
     return c >= th;
 }
 
@@ -52,17 +66,20 @@ inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale() * (flo
 /// observed and expected accepted counts decay per window; the ratio sets the threshold along a linear ramp.  The
 /// window's value is fixed before its drafts are made and shared by the host rule and the device graph.
 struct DraftCumAdapt {
+    DraftCumTable table;             ///< the drafter's bins
     float base = draft_cum_base();   ///< the threshold while nothing is known
     double obs = 0.0, exp = 0.0;
     float cur = base;
 
+    explicit DraftCumAdapt(DraftCumTable t) : table(t) {}
     float th() const { return cur; }
+    bool keep(const float* probs, int j) const { return draft_keep(table, probs, j, cur); }
 
     /// One verified window of the MTP chain: `n` drafts were offered with probabilities probs[0..n), `acc` accepted.
     void observe(const float* probs, int n, int acc) {
         if (n <= 0) return;
         double c = 1.0, e = 0.0;
-        for (int j = 0; j < n; ++j) { c *= (double) draft_cum_acc(probs[j]); e += c; }
+        for (int j = 0; j < n; ++j) { c *= (double) draft_cum_acc(table, probs[j]); e += c; }
         observe_expected(e, acc);
     }
     /// A window in which `e` drafts were expected accepted and `acc` were.

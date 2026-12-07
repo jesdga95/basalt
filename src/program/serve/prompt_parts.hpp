@@ -1,6 +1,8 @@
 // src/program/serve/prompt_parts.hpp - where a prompt's read stops for a checkpoint (header-only, no GPU).
 #pragma once
 
+#include "basalt/program/conv_cache.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +19,23 @@ const Checkpoint* stopped_prompt_checkpoint(const std::vector<Checkpoint>& check
     for (const Checkpoint& c : checks)
         if (!c.ids.empty() && (best == nullptr || c.ids.size() > best->ids.size())) best = &c;
     return best;
+}
+
+/// Where a prompt read from `resume` stops for its turn checkpoint (-1: none), the checkpoint the chat's next turn resumes
+/// from: before the last `turn_token` in (resume, end) that opens the reply's own header (`reply_role`), which the next
+/// turn's rendering may write differently. A template whose turn token opens no reply (`reply_role` -1: the user's turn
+/// only, with no reply header in the prompt) writes the next turn's history through the prompt's last token, so
+/// with `at_last_token` (a session model, which reads that token apart) the checkpoint is before it; without, before the
+/// last turn token.
+inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64_t resume, int64_t turn_token,
+                             int64_t reply_role, bool at_last_token) {
+    int64_t at = -1;
+    if (turn_token >= 0)
+        for (int64_t i = end - 1; i > resume; --i)
+            if (ids[(size_t) i] == turn_token) { at = i; break; }
+    const bool opens_reply = at >= 0 && reply_role >= 0 && at + 1 < (int64_t) ids.size() && ids[(size_t) at + 1] == reply_role;
+    if (at_last_token && !opens_reply && end - 1 > resume) at = end - 1;
+    return at;
 }
 
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
@@ -42,28 +61,38 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
 }
 
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
-/// which other requests may share) and longest (its next turn).  Includes a checkpoint whose length equals `live.size()`,
-/// which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.
-/// Moved, not copied: a checkpoint is the model's whole running state, and the admission waits for its copy.
+/// which other requests may share) and its longest ones, conv_cache::kSlotCheckpoints in all (its next turn, and the
+/// turn before it, where the next turn resumes when a side request ran in between).  Includes a checkpoint whose length
+/// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
+/// before any decode step runs.  `out` takes them shortest first, as a chain holds them (conv_cache.hpp); the others
+/// stay in `checks`, in their order.  Moved, not copied: a checkpoint is the model's whole running state, and the
+/// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
                              std::vector<Checkpoint>& out) {
-    size_t best = checks.size(), root = checks.size();
+    std::vector<size_t> on;   // the checkpoints on live's path
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
-        if (!c.ids.empty() && c.ids.size() <= live.size() && ids_equal(c.ids.data(), c.ids.size(), live.data())) {
-            if (best == checks.size() || c.ids.size() > checks[best].ids.size()) best = i;
-            if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
-        }
+        if (!c.ids.empty() && c.ids.size() <= live.size() && ids_equal(c.ids.data(), c.ids.size(), live.data()))
+            on.push_back(i);
     }
-    if (best == checks.size()) return;
-    if (root != best) out.push_back(std::move(checks[root]));
-    out.push_back(std::move(checks[best]));
-    checks.erase(checks.begin() + (std::ptrdiff_t) std::max(root, best));   // the later one first: the earlier stays put
-    if (root != best) checks.erase(checks.begin() + (std::ptrdiff_t) std::min(root, best));
+    if (on.empty()) return;
+    std::stable_sort(on.begin(), on.end(),
+                     [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
+    constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints;
+    std::vector<size_t> keep{on.front()};   // the root, then the longest ones
+    for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
+    for (const size_t i : keep) out.push_back(std::move(checks[i]));
+    std::sort(keep.begin(), keep.end());
+    for (auto i = keep.rbegin(); i != keep.rend(); ++i)   // the later ones first: the earlier stay put
+        checks.erase(checks.begin() + (std::ptrdiff_t) *i);
 }
 
-/// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there.
+/// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there, and
+/// keeps the chain shortest first, as conv_cache.hpp has it: the evictors pin a chain's first checkpoint as its root.
+/// Appended, the slot's root would sit behind the turn ends its admission left in the chain, unpinned and with the
+/// stalest stamp of all (a turn that continues the conversation never mounts it): the first to leave once the chain
+/// passes --prompt-cache, and a new chat would read the whole system prompt again.
 template <class Checkpoint, class IdsEqual>
 void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint>& dst, IdsEqual ids_equal) {
     for (Checkpoint& c : src) {
@@ -74,6 +103,8 @@ void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint
         if (!have) dst.push_back(std::move(c));
     }
     src.clear();
+    std::stable_sort(dst.begin(), dst.end(),
+                     [](const Checkpoint& a, const Checkpoint& b) { return a.ids.size() < b.ids.size(); });
 }
 
 /// Moves checkpoints from `src` that are valid prefixes of (`live`, `live_imgs`) into `dst`, skipping duplicates,
@@ -94,6 +125,27 @@ void merge_prefix_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoi
         if (!have) dst.push_back(std::move(c));
     }
     src.clear();
+}
+
+/// The root a conversation taken back from a batch slot keeps: of the slot's checkpoints, the shortest that the resumed
+/// tokens (`resumed`, `resumed_imgs`) extend, other than `from` (the checkpoint the resume starts at, which the caller
+/// keeps anyway; nullptr when it starts at the slot's last token).  In practice the end of the system prompt, which the
+/// evictors pin (conv_cache.hpp).  Without it the chain held only the point it resumed from: the root was gone from then
+/// on, and the next prompt that shared only the system prompt with the conversation - a client that rewrote its
+/// history, a new chat - was read from token 0.  Returns `checks.size()` for none.
+template <class Checkpoint, class ImgKey, class ImgsBelow, class IdsEqual>
+size_t slot_root_checkpoint(const std::vector<Checkpoint>& checks, const Checkpoint* from,
+                            const std::vector<int32_t>& resumed, const std::vector<ImgKey>& resumed_imgs,
+                            ImgsBelow imgs_below, IdsEqual ids_equal) {
+    size_t root = checks.size();
+    for (size_t i = 0; i < checks.size(); ++i) {
+        const Checkpoint& c = checks[i];
+        if (&c == from || c.ids.empty() || c.ids.size() >= resumed.size()) continue;
+        if (!ids_equal(c.ids.data(), c.ids.size(), resumed.data())) continue;
+        if (c.imgs != imgs_below(resumed_imgs, (int64_t) c.ids.size())) continue;
+        if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
+    }
+    return root;
 }
 
 }  // namespace basalt::program::serve

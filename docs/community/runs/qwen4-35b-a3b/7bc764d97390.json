@@ -1,0 +1,35 @@
+{
+  "submitter": "LeonG",
+  "date": "2026-12-06",
+  "commit": "5f5edb3c32",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 44.4
+    }
+  ],
+  "ram_gib": 184,
+  "cpu": "Intel Core i5-14600KF, 14 cores",
+  "ram_gbps": 73.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 10027.7,
+  "prefill_64k_tps": 10428.5,
+  "decode_tps": 457.8,
+  "decode_conv_tps": 295.6,
+  "decode_struct_tps": 604.0,
+  "decode_prose_tps": 239.8,
+  "accept_conv_pct": 65.8,
+  "accept_struct_pct": 94.5,
+  "accept_prose_pct": 61.7,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

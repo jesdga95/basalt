@@ -269,6 +269,50 @@ void unpin_ram(void* base, const RamPin& p) {
     }
 }
 
+bool hold_ram(void* base, uint64_t bytes, std::string& note) {
+    if constexpr (platform::kBoundHostRegistration) {
+        const platform::LockResult lr = platform::lock_resident(base, bytes);
+        note = lr.note;
+        return lr.ok && lr.locked_bytes >= bytes;
+    } else {
+        // mapped: a card that gathers the table's rows itself reads this one registration (held_ram_device)
+        const cudaError_t e = cudaHostRegister(base, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (e == cudaSuccess) {
+            note = "page-locked by the GPU driver";
+            return true;
+        }
+        note = std::string("the GPU driver did not page-lock it: ") + cudaGetErrorString(e);
+        // read here: an error left set would be reported by the next unrelated call that checks
+        (void) cudaGetLastError();
+        return false;
+    }
+}
+
+void release_ram(void* base, uint64_t bytes) {
+    if constexpr (platform::kBoundHostRegistration) {
+        platform::unlock_resident(base, bytes);
+    } else {
+        (void) bytes;
+        if (cudaHostUnregister(base) != cudaSuccess) (void) cudaGetLastError();
+    }
+}
+
+const uint8_t* held_ram_device(const void* base) {
+    if constexpr (platform::kBoundHostRegistration) {
+        (void) base;
+        return nullptr;
+    } else {
+        void* device = nullptr;
+        if (cudaHostGetDevicePointer(&device, const_cast<void*>(base), 0) == cudaSuccess) return (const uint8_t*) device;
+        (void) cudaGetLastError();   // not a registered range: huge pages the OS never pages out, held without the driver
+        return nullptr;
+    }
+}
+
+uint64_t held_ram_bytes(uint64_t bytes) {
+    return platform::kBoundHostRegistration ? bytes : bytes + pin_tracking_bytes(bytes);
+}
+
 uint64_t ram_padded(uint64_t bytes) {
     constexpr uint64_t kHuge = 2ull << 20;
     return (bytes + kHuge - 1) / kHuge * kHuge;

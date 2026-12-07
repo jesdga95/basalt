@@ -67,7 +67,6 @@ int QfnEngine::init_slots() {
     drive.d.fixed_costs = o.reproducible;
     // (the idle link; the windows measure what the copies reach beside the pool)
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (QfnEngine::measure_link)
-    ver.set_staged_link(main_link_gbps > 0.0 ? main_link_gbps : basalt::kernels::kStagedLinkGBps);
     return 0;
 }
 
@@ -175,6 +174,7 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
 
 int QfnEngine::serve() {
     const int n = std::max(o.batch, 1);
+    slot_shared.set_slots(n);
     basalt::model::Started started;
     started.model = std::make_unique<QfnModel>(n_vocab, g.n_embd, g.n_layers);
     for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<QfnSession>(*this, b));
@@ -183,16 +183,20 @@ int QfnEngine::serve() {
         basalt::log::error("basalt serve", "the qwen4exp adapter is not registered");
         return 1;
     }
-    if (o.diag_batch_check) return batch_check(started);
     warm_solo_graphs();
     warm_batch_graphs();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
+        const int rc = batch_check(started);
+        at_exit();
+        return rc;
+    }
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;
 }
 
-// --diag-batch-check: the shared batch check over the slots' sessions (model/batch_check.hpp) in place of serving
+// --diag-batch-check: the shared batch check over the slots' sessions (model/batch_check.hpp) in place of serving (after the same warm-up)
 int QfnEngine::batch_check(basalt::model::Started& started) {
     if (started.sessions.size() < 2) {
         basalt::log::error("basalt batch", "the batch check needs --max-running 2 or more slots");
@@ -211,8 +215,8 @@ int QfnEngine::batch_check(basalt::model::Started& started) {
         basalt::log::error("basalt batch", "%s", r.message.c_str());
         return 1;
     }
-    std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
-    return bc.differ ? 1 : 0;
+    std::printf("%s", bc.summary().c_str());
+    return bc.failed() ? 1 : 0;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

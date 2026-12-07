@@ -50,7 +50,7 @@ public:
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window
     // an idle slot on the KV pool costs its counters alone
-    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? max_slots() : 1; }
+    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool; }
     // on two cards (a gpu-mode) a prompt reads alone (Session::prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }

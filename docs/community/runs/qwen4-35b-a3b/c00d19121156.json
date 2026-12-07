@@ -1,0 +1,43 @@
+{
+  "submitter": "ringleader3",
+  "date": "2026-12-06",
+  "commit": "7f065b409b",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "AMD Ryzen 9 5900X, 12 cores",
+  "ram_gbps": 43.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6101.7,
+  "prefill_64k_tps": 8951.5,
+  "decode_tps": 206.8,
+  "decode_conv_tps": 172.5,
+  "decode_struct_tps": 224.7,
+  "decode_prose_tps": 154.2,
+  "accept_conv_pct": 67.7,
+  "accept_struct_pct": 85.7,
+  "accept_prose_pct": 62.6,
+  "draft_len_conv": 1.5,
+  "draft_len_struct": 2.4,
+  "draft_len_prose": 1.2,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8",
+  "notes": "2x RTX 5060 Ti 16 GB, gpu-mode split. NVML clock offsets on every card: +120 MHz graphics, +500 MHz memory; stock power limits. Release build at the tagged commit."
+}

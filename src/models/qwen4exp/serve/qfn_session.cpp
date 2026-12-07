@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include <utility>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -24,7 +25,7 @@ void sort_small(int* v, int n, Less less) {
 }  // namespace
 
 void QfnSession::reset() {
-    cum_ = basalt::core::DraftCumAdapt{};
+    cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
@@ -34,9 +35,14 @@ void QfnSession::reset() {
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
 // A window of more rows than the device-planned expert tail holds plans its experts on the host, which costs a round more
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
-// With every expert resident (the zero-doorbell graph) no row is host-planned: drafts fill the whole window.
+// With every expert resident (the zero-doorbell graph) no row is host-planned: drafts fill the whole window, and slots whose
+// whole draft windows fill two windows or more run as that many full windows a round (a window reads every expert once,
+// so a draft row it holds costs little; one window would cut each slot to a few rows).
 int QfnSession::round_rows(int slots) const {
-    if (e_.ver.zero_doorbell()) return batch_rows();
+    if (e_.ver.zero_doorbell()) {
+        const int b = batch_rows(), want = slots * max_window();
+        return b > 0 && want >= 2 * b ? want / b * b : b;
+    }
     const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyDmMaxT;
     return std::min(batch_rows(), std::max(slots, dm));
 }
@@ -178,7 +184,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
         const cudaStream_t st = rt.ver.stream();
-        // every drafting slot's block in one pass of the drafter
+        // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
         int32_t an[MR];
         int64_t ps[MR];
@@ -198,25 +204,21 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                 ++s.since_draft_;
             }
         }
-        const int pass = rt.dflash2.pass_slots();
-        for (int d0 = 0; d0 < nd; d0 += pass) {
-            const int dn = std::min(nd - d0, pass);
-            if (!rt.dflash2.draft_batch(sb + d0, an + d0, ps + d0, dn, st, err)) return {Status::Error, err};
+        if (nd > 0) {
+            if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err)) return {Status::Error, err};
             // --exp dflash2_batch_check: each slot drafted again alone; the drafts that differ from the batch's, logged
             static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
-            // the pass's last group leaves its drafts in the pinned buffer for draft_end to read (the first read waits for
-            // the GPU), so the host's per-slot work between the windows runs while the drafter does; an earlier group's
-            // buffer is overwritten by the next, so its drafts are read here
-            const bool lazy = d0 + dn >= nd && !check;
-            for (int ci = d0; ci < d0 + dn; ++ci) {
+            // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
+            // host's per-slot work between the windows runs while the drafter does
+            for (int ci = 0; ci < nd; ++ci) {
                 QfnSession& s = *ss[ord[ci]];
-                if (lazy) s.take_i_ = ci - d0;
-                else s.n_dr_ = rt.dflash2.take_batch(ci - d0, st, s.dr_, s.dp_, MR);
-                if (lazy) deferred = true;
+                if (check) s.n_dr_ = rt.dflash2.take_batch(ci, st, s.dr_, s.dp_, MR);
+                else s.take_i_ = ci;
             }
-            if (check && dn > 1) {
+            deferred = !check;
+            if (check && nd > 1) {
                 static int64_t seen = 0, differ = 0, slots = 0, slots_differ = 0;
-                for (int ci = d0; ci < d0 + dn; ++ci) {
+                for (int ci = 0; ci < nd; ++ci) {
                     QfnSession& s = *ss[ord[ci]];
                     int32_t ids[MR];
                     float conf[MR];
@@ -229,7 +231,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                     ++slots;
                     slots_differ += d > 0;
                 }
-                if (slots % 256 < (int64_t) dn)
+                if (slots % 256 < (int64_t) nd)
                     basalt::log::info("basalt batch", "dflash2 batch check: %lld of %lld drafts differ from the slot's own "
                                       "draft (%lld of %lld slots)", (long long) differ, (long long) seen,
                                       (long long) slots_differ, (long long) slots);
@@ -289,7 +291,8 @@ int QfnSession::own_window(const float* chance, int n) const {
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
-    while (T < cap && T - 1 < n && basalt::core::draft_keep(chance, T - 1, solo_now() ? e_.solo_cum_.th() : cum_.th())) ++T;
+    const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
+    while (T < cap && T - 1 < n && cum.keep(chance, T - 1)) ++T;
     return T;
 }
 
@@ -347,6 +350,7 @@ uint64_t QfnSession::prompt_room_wanted(int64_t tokens) { return e_.read_room_wa
 void QfnSession::kv_room_take() { e_.room_take(); }
 
 int64_t QfnSession::kv_ceiling() { return e_.kv_ceiling(); }
+std::string QfnSession::take_vram_line() { return std::exchange(e_.vram_line_, std::string()); }
 
 size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 
@@ -417,6 +421,11 @@ Result QfnSession::round_begin(int running) {
     std::string err;
     if (!e_.round_begin(running, err)) return {Status::Error, err};
     return {};
+}
+
+basalt::core::DecodeHostTiming::AdaptStats QfnSession::decode_adapt_stats() const {
+    return {e_.adapt_in_bytes.load(std::memory_order_relaxed), e_.adapt_out_bytes.load(std::memory_order_relaxed),
+            e_.adapt_worker_ns.load(std::memory_order_relaxed)};
 }
 
 // ---- the engine's facts
