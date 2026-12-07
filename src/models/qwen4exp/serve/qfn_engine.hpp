@@ -307,6 +307,7 @@ private:
     int xq_stage{};
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
+    std::atomic<uint64_t> adapt_in_bytes{}, adapt_out_bytes{}, adapt_worker_ns{};
     int64_t xq_swapped{};
     int64_t xq_noplace{};
     // The landed words (Verifier::landed_words): a round's incoming copies are queued in layer order, each layer's

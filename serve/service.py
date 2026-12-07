@@ -95,6 +95,7 @@ class Service:
         """This model's row in /v1/models."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
         return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
+                "source": "preset",
                 "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
                 "meta": {"n_ctx": self.engine.max_context or getattr(self.engine, "known_ctx", 0)
@@ -2268,7 +2269,7 @@ class Service:
                             self._note_best(self.history[-1])
                             fresh = getattr(self.engine, "last", None)
                             if fresh is not None and fresh is not before:      # a DONE line arrived for this request
-                                timings = request_timings(seen, n, last)
+                                timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
                                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
                             now = time.time()
@@ -2540,7 +2541,7 @@ class Service:
                             self._note_best(self.history[-1])
                             fresh = getattr(self.engine, "last", None)
                             if fresh is not None and fresh is not before:
-                                timings = request_timings(seen, n, last)
+                                timings = request_timings(seen, n, last, windows=windows, window_tokens=window_tokens)
                                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
                             now = time.time()
@@ -2635,7 +2636,7 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
     return f"[server] {slot_tag(slot)} done  " + "  ".join(groups)
 
 
-def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | None:
+def request_timings(prompt_tokens: int, generated: int, last: dict, *, windows: int = 0, window_tokens: int = 0) -> dict | None:
     """A request's `timings` in llama.cpp's names from the engine's DONE figures; None without an engine clock."""
     if last.get("prompt_ms") is None:
         return None
@@ -2648,6 +2649,7 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            **({"decode_windows": windows, "decode_window_tokens": window_tokens} if windows else {}),
             # draft counts only when reported
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}

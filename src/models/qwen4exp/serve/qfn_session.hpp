@@ -38,6 +38,7 @@ public:
     basalt::model::Result copy_logits(int row, float* out) override;
     basalt::model::Result resample_row(int row, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
+    basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
 

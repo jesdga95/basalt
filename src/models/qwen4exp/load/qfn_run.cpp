@@ -1,6 +1,7 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <cuda_runtime.h>
 
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
@@ -232,6 +233,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
     const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
     constexpr int kPairMib0 = 280, kPairMibLater = 160;
+    {   // the unset value is the option's default spare
+        const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
+                                                                                         o.vram_reserve_mib, vram_floor_mib());
+        basalt::program::log_vram_reserve("basalt generate", reserve);
+        o.vram_reserve_mib = reserve.mib;
+    }
     if (pipe_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
@@ -268,7 +275,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     basalt::kernels::RopeScaling rope_cfg;
-    if (const auto code = cli::validate_generation_options(o, multi_gpu, vram_floor_mib())) return *code;
+    if (const auto code = cli::validate_generation_options(o, multi_gpu)) return *code;
 
     // **BEFORE ANYTHING ELSE.**  The CPU expert kernel is AVX-512 (VNNI + VBMI), so on a CPU without those features it
     // does not fail - it executes an illegal instruction at some unpredictable token.  Refusing at second zero is the
