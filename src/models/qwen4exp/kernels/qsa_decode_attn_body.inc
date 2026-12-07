@@ -66,7 +66,7 @@ __device__ __forceinline__ void load8_fp4(const QsaAttnPools& p, bool value, lon
     const uint16_t d_bits = __ldg(&blk->d);
     const int j = (rem == 0 || rem == 16) ? 0 : 8;
     // the codes' four u16 (2-byte aligned) as two nibble-shifted u32, then the 2^-14-scaled halves times the group
-    // scale's fp16 (exact, kv4_e2m1_nib2_h2); the caller's staged queries carry the 2^14
+    // scale's fp16 (exact, kv4_e2m1_nib2_h2); the staged queries take the 2^14 at the staging below
     const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + j);
     const uint32_t w0 = (uint32_t) __ldg(q16) | ((uint32_t) __ldg(q16 + 1) << 16);
     const uint32_t w1 = (uint32_t) __ldg(q16 + 2) | ((uint32_t) __ldg(q16 + 3) << 16);

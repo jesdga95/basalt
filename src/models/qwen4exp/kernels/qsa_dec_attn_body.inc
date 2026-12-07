@@ -131,7 +131,7 @@ __device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE>& sm, int c, int
         const uint32_t hi = ((uint32_t) code[2] | ((uint32_t) code[3] << 16)) >> shift;
         if constexpr (KV_MODE == 6) {
             // NVFP4: the codes decode as their 2^-14-scaled halves times the E4M3 scale's fp16 (kv4_e2m1_nib2_h2:
-            // exact, see kv_fp4.cuh), and the caller's queries carry the 2^14 so the fp32 products are unchanged
+            // exact, see kv_fp4.cuh), and the queries take the 2^14 in this kernel (below) so the fp32 products are unchanged
             const __half2 sc = __half2half2(kv4_e4m3_half(shift ? (d_bits >> 8) : (d_bits & 0xffu)));
             const uint32_t hs[4] = {kv4_e2m1_nib2_h2<0>(lo), kv4_e2m1_nib2_h2<2>(lo), kv4_e2m1_nib2_h2<0>(hi),
                                     kv4_e2m1_nib2_h2<2>(hi)};
