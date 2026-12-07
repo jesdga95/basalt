@@ -215,11 +215,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
                            !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT &&
                            dec_gdnf_mode() != 0);
-            // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
+            // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read.  The fused
+            // prelude runs here for the int8 prelude and for the fused q4/nvfp4 one (record_qsa's fused_q4) alike
             if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
                 h.next_early = ((st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4) ||
-                                (st0.kv_q4 && st0.kv_rot)) &&
+                                (st0.kv_q4 && (st0.kv_rot || st0.kv_fp4))) &&
                                qsa_dec_fused_supported(s) &&
                                v_.qs_[0] != nullptr;
             }
