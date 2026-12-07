@@ -155,7 +155,7 @@ __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t 
     sc[(((tile * VQ + q) * 8 + gg) * 4 + k) * 2 + hi8] = hs;
 }
 
-// Approximate logits of every row into y, persistent blocks of WARPS warps (4 for n_in 2560, 8 for n_in 5120);
+// Approximate logits of every row into y, persistent blocks of WARPS warps (4 for BPR=10, 8 for BPR=20);
 // warp w holds groups 20w..20w+19 of every tile (its column fragments stay in registers) and the block adds the
 // partial sums in warp order.  Each block adds its per-column maximum to the histogram.
 template <int BPR, int NC>
@@ -481,21 +481,28 @@ void vproxy_pack_dispatch(const void* q6k_rows, int64_t n, void* proxy, cudaStre
         (const Q6KBlock*) q6k_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vlevels_bytes(BPR, n)));
 }
 
+constexpr int vhead_bpr(int n_in) {
+    if (n_in <= 0 || (n_in % QK) != 0) return 0;
+    const int bpr = n_in / QK;
+    return (bpr == 10 || bpr == 20) ? bpr : 0;
+}
+
 }  // namespace
 
 size_t q6k_vproxy_bytes(int n_in, int64_t n) {
-    if ((n_in != 2560 && n_in != 5120) || n <= 0 || n % 16 != 0) return 0;
-    const int bpr = n_in / QK;
+    const int bpr = vhead_bpr(n_in);
+    if (!bpr || n <= 0 || n % 16 != 0) return 0;
     return vlevels_bytes(bpr, n) + vtiles(n) * (size_t) v_quads(bpr) * 8 * 16;
 }
 
 void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, void* stream) {
-    if ((n_in != 2560 && n_in != 5120) || n <= 0 || n % 16 != 0) {
+    const int bpr = vhead_bpr(n_in);
+    if (!bpr || n <= 0 || n % 16 != 0) {
         basalt::log::error("basalt", "q6k_vproxy_pack: unsupported shape (n_in %d, rows %lld)", n_in, (long long) n);
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
-    if (n_in == 2560) vproxy_pack_dispatch<10>(q6k_rows, n, proxy, s);
+    if (bpr == 10) vproxy_pack_dispatch<10>(q6k_rows, n, proxy, s);
     else vproxy_pack_dispatch<20>(q6k_rows, n, proxy, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -507,19 +514,20 @@ void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, voi
 size_t q6k_vhead_scratch_bytes() { return sizeof(VScratch); }
 
 bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
-    return (n_in == 2560 || n_in == 5120) && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 &&
+    return vhead_bpr(n_in) != 0 && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 &&
            ncols <= 8;
 }
 
 void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                void* scratch, void* stream, const int* col_from) {
+    const int bpr = vhead_bpr(n_in);
     if (!q6k_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
         basalt::log::error("basalt", "q6k_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
-    if (n_in == 2560) vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    if (bpr == 10) vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
     else vhead_dispatch<20>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

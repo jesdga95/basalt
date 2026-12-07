@@ -1,6 +1,6 @@
 // include/basalt/kernels/q6k_vhead.hpp - the two-stage Q6_K verify head (2-bit int8 tensor-core proxy scoring + exact
-// Q6_K rescoring of rows near each column's top) for 1..8 columns at n_in 2560 or 5120, bitwise equal on rescored rows
-// to native_mmvq (type 14, exact layout).
+// Q6_K rescoring of rows near each column's top) for 1..8 columns at 10 or 20 Q6_K blocks per row (n_in = 256 * BPR),
+// bitwise equal on rescored rows to native_mmvq (type 14, exact layout).
 #pragma once
 
 #include <cstddef>
@@ -8,8 +8,8 @@
 
 namespace basalt::kernels {
 
-/// The verify head's 2-bit copy of all n rows of a Q6_K head (n_in 2560 or 5120, n a multiple of 16), fitted as
-/// head_proxy.cuh fits them and laid out for int8 tensor-core scoring.
+/// The verify head's 2-bit copy of all n rows of a Q6_K head (10 or 20 Q6_K blocks per row, n a multiple of 16),
+/// fitted as head_proxy.cuh fits them and laid out for int8 tensor-core scoring.
 size_t q6k_vproxy_bytes(int n_in, int64_t n);
 void q6k_vproxy_pack(const void* q6k_rows, int n_in, int64_t n, void* proxy, void* stream);
 
