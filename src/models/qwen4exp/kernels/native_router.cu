@@ -164,6 +164,70 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
         counts[2] = 0;
     }
 }
+// A few tokens (every entry in one warp's lanes): route_plan's output with a warp a token routing, then warp 0 planning.
+// Fewer entries than a group holds, so each expert has one group; groups follow their experts' first entries and an
+// expert's entries keep their order: the same plan as resident_plan_block's, with one block barrier
+template <int REG, int KT, bool NORM>
+__launch_bounds__(128, 1)
+__global__ void route_plan_few(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                               int n_tok, ResidentPlanArgs p) {
+    pdl_wait();
+    pdl_launch_dependents();   // as route_plan1: the experts' blocks wait for this grid in their own pdl_wait
+    const int lane = (int) threadIdx.x, w = (int) threadIdx.y;
+    route_row<REG, KT, NORM>(logits + (size_t) w * (REG * 32), ids + (size_t) w * KT, weights + (size_t) w * KT, lane);
+    __syncthreads();   // the ids the warps wrote, read back by warp 0
+    if (w != 0) return;
+    const int n = n_tok * KT;
+    const int x = lane < n ? ids[lane] : -1;
+    const int32_t slot = lane < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
+    if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
+        if (lane == 0) {
+            p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+            if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    unsigned same = __ballot_sync(0xffffffffu, lane < n);   // the lanes of x (resident_plan_block's ballots)
+#pragma unroll
+    for (int bit = 0; bit < 10; ++bit) {
+        const unsigned set = __ballot_sync(0xffffffffu, (x >> bit) & 1);
+        same &= (x >> bit) & 1 ? set : ~set;
+    }
+    const int first = lane < n ? __ffs(same) - 1 : 32;
+    const bool is_first = lane < n && first == lane;
+    const unsigned firsts = __ballot_sync(0xffffffffu, is_first);
+    int ent = 0;   // the entries of the experts whose first entry comes earlier
+    for (int i = 0; i < 32; ++i) {
+        const int fi = __shfl_sync(0xffffffffu, first, i);
+        ent += i < n && fi < first ? 1 : 0;
+    }
+    const long long capx = p.capx;
+    int32_t* counts = p.plan;
+    int32_t* start = p.plan + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+    int32_t* start2 = p.plan + ptr_off + 4 * capx;
+    if (is_first) {
+        const int grp = __popc(firsts & ((1u << lane) - 1u));
+        ptr[grp] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+        start[grp] = ent;
+    }
+    if (lane < n) {
+        const int at = ent + __popc(same & ((1u << lane) - 1u));
+        dst[at] = lane;
+        tok[at] = lane / KT;
+    }
+    if (lane == 0) {
+        const int groups = __popc(firsts);
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+}
 // The residency-biased router: the weights are `route`'s, the selection ranks the resident experts' probabilities times
 // `boost`. One warp a token.  `logits` (the router kernel's output) is not __restrict__: nvcc may hoist a restrict
 // const pointer's loads (ld.global.nc) above pdl_wait.
@@ -281,6 +345,13 @@ RoutePlanFn route_plan_fn(int n_expert, int k, bool norm) {
     if (n_expert == 256 && k == 10) return norm ? route_plan<8, 10, true> : route_plan<8, 10, false>;
     return nullptr;
 }
+RoutePlanFn route_plan_few_fn(int n_expert, int k, bool norm) {
+    if (n_expert == 512 && k == 10) return norm ? route_plan_few<16, 10, true> : route_plan_few<16, 10, false>;
+    if (n_expert == 256 && k == 8) return norm ? route_plan_few<8, 8, true> : route_plan_few<8, 8, false>;
+    if (n_expert == 512 && k == 8) return norm ? route_plan_few<16, 8, true> : route_plan_few<16, 8, false>;
+    if (n_expert == 256 && k == 10) return norm ? route_plan_few<8, 10, true> : route_plan_few<8, 10, false>;
+    return nullptr;
+}
 using RoutePlan1Fn = void (*)(const float*, int32_t*, float*, ResidentPlanArgs);
 RoutePlan1Fn route_plan1_fn(int n_expert, int k, bool norm) {
     if (n_expert == 512 && k == 10) return norm ? route_plan1<16, 10, true> : route_plan1<16, 10, false>;
@@ -324,6 +395,9 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
     if (n_tok == 1) {   // one warp, no block barrier: the same plan
         launch_pdl(route_plan1_fn(n_expert, k, norm), dim3(1), dim3(32), 0, static_cast<cudaStream_t>(stream), logits, ids,
                    weights, plan);
+    } else if (n_tok * k <= 32) {   // every entry in one warp: one block barrier, the same plan
+        launch_pdl(route_plan_few_fn(n_expert, k, norm), dim3(1), dim3(32, (unsigned) n_tok), 0,
+                   static_cast<cudaStream_t>(stream), logits, ids, weights, n_tok, plan);
     } else {
         launch_pdl(fn, dim3(1), dim3(32, kResidentPlanMax / 32), 0, static_cast<cudaStream_t>(stream), logits, ids, weights,
                    n_tok, plan);

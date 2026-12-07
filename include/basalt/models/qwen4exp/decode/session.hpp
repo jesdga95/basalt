@@ -108,7 +108,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                          const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
-/// A slot whose state was given back and backed again (zeroed): its page tables and PLE window as a new session's.
+/// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
 void slot_state_remap(SessionState& s);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);

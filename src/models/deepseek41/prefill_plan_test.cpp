@@ -97,6 +97,17 @@ int main() {
     CHECK(keep_positions(700000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
     CHECK(keep_positions(1048576, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
 
+    // Engram layer ordering: picture rows skip Engram completely (nothing staged or timed); text rows sort & filter by n_run
+    {
+        const std::vector<int> layers = {15, 1, -1, 25};
+        CHECK(engram_layer_order(layers, 40, /*picture_rows=*/true).empty());
+        CHECK(engram_layer_order(layers, 40, /*picture_rows=*/false) == (std::vector<size_t>{1, 0, 3}));
+        CHECK(engram_layer_order(layers, 21, /*picture_rows=*/false) == (std::vector<size_t>{1, 0}));
+        CHECK(engram_layer_order(layers, 10, /*picture_rows=*/false) == (std::vector<size_t>{1}));
+        CHECK(engram_layer_order(layers, 1, /*picture_rows=*/false).empty());
+        CHECK(engram_layer_order({}, 40, /*picture_rows=*/false).empty());
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

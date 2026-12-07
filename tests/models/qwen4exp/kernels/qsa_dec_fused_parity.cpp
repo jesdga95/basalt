@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
                     k::kv_append_q8_step(x.kq, x.vq, x.ks, x.vs, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
                                          vcur + t * NKV * HD, s, cs, &hp);
             }
-            const k::QsaIndexerBuffers ib{x.tail, x.dead, x.pooled, x.bpos};
+            const k::QsaIndexerBuffers ib{x.tail, x.dead, x.pooled, (int64_t) ID, x.bpos};
             for (int t = 0; t < n; ++t)
                 k::native_qsa_indexer_append(raw + t * ID, steps + t * k::kStepCount + k::kStepPos, 0, iknorm, 1e-6f, ib,
                                              s, max_cells, sc, cs, pos_k + t * NKV);
@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
             a.kcur = kc; a.vcur = vcur; a.pos_k = pos_k; a.k_norm = knorm; a.steps = steps;
             a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = d_table; a.host = hp;
             a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = fp4;
-            a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled;
+            a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID;
             a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f;
             if (split) {   // the indexer part, then the K/V part
                 a.part = 2;

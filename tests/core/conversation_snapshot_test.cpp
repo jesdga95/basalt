@@ -81,7 +81,7 @@ struct Fixture {
             if (mode) {alloc(st.host.k_pool,sizes[0],true); alloc(st.host.v_pool,sizes[1],true);}
             sources[0]=mode?st.host.k_pool:st.k_pool; sources[1]=mode?st.host.v_pool:st.v_pool;
         }
-        alloc(st.idx_pooled,sizes[4]); sources[4]=st.idx_pooled;
+        alloc(st.idx_pooled,sizes[4]); st.idx_pooled_stride=g.idx_key_dim; sources[4]=st.idx_pooled;
         alloc(st.page_table,st.n_pages*4);
         if (mode==1) {
             auto& m=st.map;
