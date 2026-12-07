@@ -6,6 +6,7 @@
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
+#include "basalt_version.h"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
