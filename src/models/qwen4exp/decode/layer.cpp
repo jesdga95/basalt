@@ -594,7 +594,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = (st.kv_q4 && g_kv_fp4_rot) || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q;
+    // q4_0 has no unrotated mode, so only the fp4 formats follow the flag (nvfp4-direct clears it)
+    st.kv_rot = st.kv_k8v5 || (st.kv_q4 && (!st.kv_fp4 || g_kv_fp4_rot));   // K8V4 rotates only V (below); K8V5 rotates K, V and Q;
                                                             // nvfp4-direct keeps the fp4 codes unrotated
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
@@ -986,7 +987,7 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
         st.kv_int8 = false;
         st.kv_q4 = false;
     }
-    st.kv_rot = (st.kv_q4 && g_kv_fp4_rot) || st.kv_k8v5;
+    st.kv_rot = st.kv_k8v5 || (st.kv_q4 && (!st.kv_fp4 || g_kv_fp4_rot));
     st.kv_mode = 0;
     st.n_slots = pages;
     const uint64_t rows = (uint64_t) pages * s.n_head_kv * s.page_size;
