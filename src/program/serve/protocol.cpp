@@ -103,6 +103,7 @@ void last_look_dump(const char* why) {
 
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
+    report_park_pool();
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
                                                                     restored, restored_ms));
@@ -148,9 +149,12 @@ uint64_t Runtime::untiered_park_floor() const {
     return std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
 }
 
-size_t Runtime::park_recycle_limit() {
+size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
     basalt::core::Admission room;
-    return capture_admit(0, untiered_park_floor(), &room) ? (size_t) (room.available - room.floor) : 0;
+    if (!capture_admit(0, untiered_park_floor(), &room)) return 0;
+    const size_t headroom = (size_t) (room.available - room.floor);
+    return full_segments ? std::min(headroom, *full_segments * basalt::core::ConversationBuffer::segment_bytes)
+                         : headroom;
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {

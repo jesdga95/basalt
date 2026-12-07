@@ -128,11 +128,14 @@ public:
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
     bool capture_admit_shedding(uint64_t need, uint64_t floor);
     uint64_t untiered_park_floor() const;
-    size_t park_recycle_limit();
+    size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
+    size_t park_prefault_segments(int64_t positions);
     void prefault_during_decode(int64_t positions);
     void prefault_during_idle();
+    // Signal the worker to stop before prompt reads and parks, without waiting for it.
     void finish_park_prefault(bool keep);
     bool shed_park_pool();
+    void report_park_pool();
     size_t park_prefault_inflight_bytes() const;
     int next_idle_line(int ms);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
@@ -292,6 +295,7 @@ public:
     std::atomic<uint64_t> park_prefault_wake_{0};
     std::atomic<bool> park_prefault_stop_{false}, park_prefault_inflight_{false}, park_prefault_disabled_{false};
     int64_t park_prefault_pos_ = -1;
+    size_t park_pool_reported_segments_ = 0;
     std::optional<uint64_t> park_shed_drop_;
     bool park_prefault_idle_ = false;
     bool park_pool_active() const;
@@ -515,7 +519,7 @@ public:
     /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
     /// Must be called whenever slot 0's KV cells are trimmed to 0 / evicted so no stale checkpoints survive in `checks`.
     void clear_solo_book() {
-        if (shed_park_pool()) basalt::platform::release_free_heap();
+        shed_park_pool();
         if (solo_out != nullptr) {
             solo_out->live.clear();
             solo_out->live_imgs.clear();

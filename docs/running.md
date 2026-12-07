@@ -34,7 +34,9 @@ from the turn before it. With one slot and no conversation cache (`--conversatio
 prefix moves the conversation it displaces to RAM, one at a time while RAM stays above `--ram-reserve-mib`, and the conversation's
 next turn resumes from it. With neither conversation tier enabled, Qwen4 reuses full host K/V allocations from discarded
 images and can prepare missing allocations during decode or idle time. The spare storage is bounded by the live image's
-need while it grows and by the park's free-RAM floor; the RAM guard can release it without losing a conversation.
+need and the park's free-RAM floor. Idle without a live image drops the spare storage; the RAM guard can also
+release it without losing a conversation. The engine signals the worker to stop before prompt reads and parks,
+without waiting. Park admission accounts for the worker's in-flight segment.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).

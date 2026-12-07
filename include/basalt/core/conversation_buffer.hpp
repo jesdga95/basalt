@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/platform/memory.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -178,10 +180,17 @@ public:
     ConversationSegmentPool(ConversationSegmentPool&&) noexcept = default;
     ConversationSegmentPool& operator=(ConversationSegmentPool&&) noexcept = default;
     size_t bytes() const { return free_.size() * ConversationBuffer::segment_bytes; }
-    void clear() { std::vector<ConversationBuffer::Segment>().swap(free_); }
+    void clear() {
+        const bool freed = !free_.empty();
+        std::vector<ConversationBuffer::Segment>().swap(free_);
+        if (freed) basalt::platform::release_free_heap();
+    }
     void trim(size_t segments) {
         if (segments == 0) clear();
-        else if (free_.size() > segments) free_.resize(segments);
+        else if (free_.size() > segments) {
+            free_.resize(segments);
+            basalt::platform::release_free_heap();
+        }
     }
 
     // Consumes a buffer that is no longer eligible for restore.

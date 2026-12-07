@@ -69,8 +69,10 @@ bool Runtime::park_pool_active() const {
 void Runtime::finish_park_prefault(bool keep) {
     park_prefault_pos_ = -1;
     if (!park_prefault_) return;
-    park_prefault_->close(keep ? &conversations->segment_pool() : nullptr);
+    const size_t closed_bytes = park_prefault_->close(keep ? &conversations->segment_pool() : nullptr);
     park_prefault_.reset();
+    if (keep) report_park_pool();
+    else if (closed_bytes != 0) basalt::platform::release_free_heap();
 }
 
 bool Runtime::shed_park_pool() {
@@ -78,7 +80,19 @@ bool Runtime::shed_park_pool() {
     if (!park_prefault_ && !park_pool_active()) return false;
     finish_park_prefault(false);
     conversations->segment_pool().clear();
+    report_park_pool();
     return true;
+}
+
+void Runtime::report_park_pool() {
+    if (!conversations) return;
+    const size_t bytes = conversations->segment_pool().bytes();
+    const size_t segments = bytes / basalt::core::ConversationBuffer::segment_bytes;
+    const size_t previous = park_pool_reported_segments_;
+    const size_t change = std::max(segments, previous) - std::min(segments, previous);
+    if (change == 0 || (change < 4 && segments != 0 && previous != 0)) return;
+    park_pool_reported_segments_ = segments;
+    basalt::log::info("basalt serve", "park KV: pool %zu segments, %zu MiB", segments, bytes >> 20);
 }
 
 size_t Runtime::park_prefault_inflight_bytes() const {
@@ -89,8 +103,15 @@ bool Runtime::check_park_pool_ram() {
     basalt::core::Admission room;
     if (capture_admit(0, untiered_park_floor(), &room)) return true;
     if (room.check == basalt::core::AdmitCheck::BelowGuard) shed_if_low();
-    else if (shed_park_pool()) basalt::platform::release_free_heap();
+    else shed_park_pool();
     return false;
+}
+
+size_t Runtime::park_prefault_segments(int64_t positions) {
+    size_t target = 0;
+    if (positions > 0 && positions >= o.conversation_cache_min_tokens)
+        (void) slot_session(0).park_cells_bytes(positions, target);
+    return target;
 }
 
 void Runtime::set_park_prefault_target(int64_t positions, bool exact) {
@@ -98,9 +119,7 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact) {
         o.prompt_cache <= 0 || park_prefault_disabled_.load()) return;
     if (!exact && park_prefault_pos_ >= 0 && positions >= park_prefault_pos_ &&
         positions - park_prefault_pos_ < 256) return;
-    size_t target = 0;
-    if (positions >= o.conversation_cache_min_tokens && positions > 0)
-        (void) slot_session(0).park_cells_bytes(positions, target);
+    const size_t target = park_prefault_segments(positions);
     if (target == 0 && !park_pool_active()) {
         park_prefault_pos_ = positions;
         return;
@@ -110,6 +129,7 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact) {
     park_prefault_pos_ = positions;
     auto& pool = conversations->segment_pool();
     pool.trim(target);
+    report_park_pool();
     const size_t base = pool.bytes() / basalt::core::ConversationBuffer::segment_bytes;
     if (base == target) return;
     if (park_prefault_ && park_prefault_->target() == target) return;
@@ -139,7 +159,7 @@ void Runtime::prefault_during_idle() {
     if (!park_prefault_idle_ || bs.size() != 1) return;
     if (bs.front().cached) set_park_prefault_target((int64_t) bs.front().ids.size(), true);
     else if (live_ok) set_park_prefault_target((int64_t) live.size(), true);
-    else finish_park_prefault(false);
+    else shed_park_pool();
 }
 
 int Runtime::next_idle_line(int ms) {
@@ -170,10 +190,7 @@ void Runtime::shed_if_low() {
         return;
     }
     const uint64_t drop = basalt::platform::ram_guard_drops();
-    if (shed_park_pool()) {
-        basalt::platform::release_free_heap();
-        park_shed_drop_ = drop;
-    }
+    if (shed_park_pool()) park_shed_drop_ = drop;
     if (park_shed_drop_ == drop) {
         basalt::core::Admission room;
         (void) capture_admit(0, untiered_park_floor(), &room);
