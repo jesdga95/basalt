@@ -1,8 +1,10 @@
 // tests/models/qwen4exp/kernels/qsa_scores_parity.cpp - the decode indexer (block scores, then the cluster top-k): the scores bitwise against
 // the per-block reference kernel and within double-precision error of a CPU reference, at the real indexer geometry (tails
 // with and without cells, windows of 1..8 rows), for the single-sequence and the segment entry points; a row's scores the
-// same in every window width; the selection identical to the reference top-k on continuous, tied and equal scores; then
-// a microbench line per kernel with the keys warm in L2 and flushed from it.
+// same in every window width; the fp8 keys (--indexer-fp8) bitwise the fp32 readers over the same decoded rows, for the
+// decode entries and the prompt path's own prefill scorers (bf16, two-pass, tensor core); the selection identical to the
+// reference top-k on continuous, tied and equal scores; then a microbench line per kernel with the keys warm in L2 and
+// flushed from it.
 //   qsa_scores_parity [iters]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -474,6 +476,135 @@ int main(int argc, char** argv) {
         for (const Reader& r : readers) {
             if (!r.ran) std::printf("%-30s reader did not run on this card  %s\n", r.name, "SKIP");
         }
+    }
+
+    {   // the prefill side of --indexer-fp8: the prompt scorer's own fp8 readers. prefill/qsa.cpp scores each
+        // chunk with qsa_block_scores_bf16 (block_scores_bf16_kernel<true>), falls back to
+        // qsa_block_scores_two_pass (tp_keys_kernel<true>, tp_score1_kernel<true>, tp_rescore_kernel<true>,
+        // tp_full_kernel<true>; tp_band_kernel reads no keys) and then qsa_block_scores_tc
+        // (block_scores_tc_kernel<true>); only a card without tensor cores reaches qsa_block_scores's
+        // generic <true>, which the decode block above already covers. Every reader decodes the codes first
+        // (qsa_pooled_row4<true>) and runs its own arithmetic unchanged, so each prefill instantiation must
+        // come out bitwise its FP32 instantiation over the same decoded rows - also through a session
+        // group's interleaved rows (pooled_stride = idx_dim * layers, the state's row every `layers`-th
+        // row), whose byte pitch the single-state stride never exercises. No CPU double bound here: the
+        // bf16/tf32 rows are deliberately coarser than the reference kernel's; the contract is
+        // decode-then-identical-arithmetic, bitwise.
+        std::vector<uint8_t> codes((size_t) MAXB * ID);
+        std::vector<float> decoded((size_t) MAXB * ID);
+        for (size_t i = 0; i < codes.size(); ++i) {
+            const uint32_t cd = nvfp4::e4m3_magnitude_code(pooled[i]) | (std::signbit(pooled[i]) ? 0x80u : 0u);
+            codes[i] = (uint8_t) cd;
+            decoded[i] = (float) nvfp4::e4m3_value(cd);   // exact, and what the intrinsic decodes the byte back to
+        }
+        uint8_t* d_codes = dalloc<uint8_t>(codes.size());
+        float* d_dec = dalloc<float>(decoded.size());
+        float *d_pf8 = dalloc<float>((size_t) 16 * MAXB), *d_pf32 = dalloc<float>((size_t) 16 * MAXB);
+        up(d_codes, codes);
+        up(d_dec, decoded);
+        for (const Case* c : {&cases[1], &cases[4], &cases[7]}) {
+            std::vector<float> q((size_t) c->nq * IQ * ID);
+            for (auto& x : q) x = nd(rng);
+            std::vector<int32_t> steps((size_t) c->nq * k::kStepCount, 0);
+            for (int i = 0; i < c->nq; ++i) {
+                steps[i * k::kStepCount + k::kStepNKv] = c->nkv[i];
+                steps[i * k::kStepCount + k::kStepNBid] = c->nbid[i];
+                steps[i * k::kStepCount + k::kStepWidth] = 1;
+            }
+            up(d_q, q);
+            up(d_steps, steps);
+            const int64_t active = *std::max_element(c->nbid.begin(), c->nbid.end()) + 1;
+            ck(cudaMemset(d_pf8, 0, (size_t) c->nq * MAXB * 4), "z");
+            ck(cudaMemset(d_pf32, 0, (size_t) c->nq * MAXB * 4), "z");
+            const bool tc8 = k::qsa_block_scores_tc(d_dec, (int64_t) ID, d_dead, d_q, d_steps, c->nq, MAXB, S_, d_pf8,
+                                                    st, active, d_codes);
+            const bool tc32 = k::qsa_block_scores_tc(d_dec, (int64_t) ID, d_dead, d_q, d_steps, c->nq, MAXB, S_, d_pf32,
+                                                     st, active, nullptr);
+            const bool bf8 = k::qsa_block_scores_bf16(d_dec, (int64_t) ID, d_dead, d_q, d_steps, c->nq, MAXB, S_, d_pf8,
+                                                      st, active, d_codes);
+            const bool bf32 = k::qsa_block_scores_bf16(d_dec, (int64_t) ID, d_dead, d_q, d_steps, c->nq, MAXB, S_, d_pf32,
+                                                       st, active, nullptr);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto got8 = down(d_pf8, (size_t) c->nq * MAXB), got32 = down(d_pf32, (size_t) c->nq * MAXB);
+            const bool tc = tc8 && tc32 && std::memcmp(got8.data(), got32.data(), got8.size() * 4) == 0;
+            const bool bf = bf8 && bf32 && std::memcmp(got8.data(), got32.data(), got8.size() * 4) == 0;
+            const bool ok = tc && bf;
+            g_fail += !ok;
+            std::printf("%-30s prefill fp8 readers: tc %s, bf16 %s (bitwise the fp32 readers over the decoded rows)  %s\n",
+                        c->label, tc ? "bitwise" : "DIFFERS", bf ? "bitwise" : "DIFFERS", ok ? "ok" : "FAIL");
+        }
+        {   // a session group's interleaved rows and the two-pass scorer: two states' rows at pooled_stride
+            // 2 * idx_dim, and the two-pass pair (qsa_two_pass_keys then qsa_block_scores_two_pass) over them
+            const int64_t stride2 = 2 * (int64_t) ID, rows2 = 256;
+            std::vector<uint8_t> codes2((size_t) rows2 * (size_t) stride2);
+            std::vector<float> decoded2((size_t) rows2 * (size_t) stride2);
+            for (int64_t r = 0; r < rows2; ++r)
+                for (int64_t d = 0; d < ID; ++d) {
+                    const float v = pooled[(size_t) ((r % 64) * ID + d)];
+                    const uint32_t cd = nvfp4::e4m3_magnitude_code(v) | (std::signbit(v) ? 0x80u : 0u);
+                    codes2[(size_t) (r * stride2 + d)] = (uint8_t) cd;
+                    decoded2[(size_t) (r * stride2 + d)] = (float) nvfp4::e4m3_value(cd);
+                }
+            uint8_t* d_codes2 = dalloc<uint8_t>(codes2.size());
+            float* d_dec2 = dalloc<float>(decoded2.size());
+            up(d_codes2, codes2);
+            up(d_dec2, decoded2);
+            const Case* c = &cases[4];   // 5 rows, nbid 63..96: the rows fit the interleaved pool's pitch
+            std::vector<float> q((size_t) c->nq * IQ * ID);
+            for (auto& x : q) x = nd(rng);
+            std::vector<int32_t> steps((size_t) c->nq * k::kStepCount, 0);
+            for (int i = 0; i < c->nq; ++i) {
+                steps[i * k::kStepCount + k::kStepNKv] = c->nkv[i];
+                steps[i * k::kStepCount + k::kStepNBid] = c->nbid[i];
+                steps[i * k::kStepCount + k::kStepWidth] = 1;
+            }
+            up(d_q, q);
+            up(d_steps, steps);
+            const int64_t active = *std::max_element(c->nbid.begin(), c->nbid.end()) + 1;
+            ck(cudaMemset(d_pf8, 0, (size_t) c->nq * MAXB * 4), "z");
+            ck(cudaMemset(d_pf32, 0, (size_t) c->nq * MAXB * 4), "z");
+            const bool tc8 = k::qsa_block_scores_tc(d_dec2, stride2, d_dead, d_q, d_steps, c->nq, MAXB, S_, d_pf8,
+                                                    st, active, d_codes2);
+            const bool tc32 = k::qsa_block_scores_tc(d_dec2, stride2, d_dead, d_q, d_steps, c->nq, MAXB, S_, d_pf32,
+                                                     st, active, nullptr);
+            const bool bf8 = k::qsa_block_scores_bf16(d_dec2, stride2, d_dead, d_q, d_steps, c->nq, MAXB, S_, d_pf8,
+                                                      st, active, d_codes2);
+            const bool bf32 = k::qsa_block_scores_bf16(d_dec2, stride2, d_dead, d_q, d_steps, c->nq, MAXB, S_, d_pf32,
+                                                       st, active, nullptr);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto got8 = down(d_pf8, (size_t) c->nq * MAXB), got32 = down(d_pf32, (size_t) c->nq * MAXB);
+            const bool inter = tc8 && tc32 && bf8 && bf32 && std::memcmp(got8.data(), got32.data(), got8.size() * 4) == 0;
+            const uint64_t tp_bytes = k::qsa_two_pass_scratch_bytes(8, 128);
+            uint8_t *d_tp8 = dalloc<uint8_t>(tp_bytes), *d_tp32 = dalloc<uint8_t>(tp_bytes);
+            float *d_t8 = dalloc<float>((size_t) 8 * 128), *d_t32 = dalloc<float>((size_t) 8 * 128);
+            ck(cudaMemset(d_t8, 0, (size_t) 8 * 128 * 4), "z");
+            ck(cudaMemset(d_t32, 0, (size_t) 8 * 128 * 4), "z");
+            const bool k8 = k::qsa_two_pass_keys((const float*) d_codes2, stride2, active, 8, 128, d_tp8, tp_bytes, st,
+                                                 d_codes2);
+            const bool s8 = k::qsa_block_scores_two_pass((const float*) d_codes2, stride2, d_dead, d_q, d_steps, c->nq, 8,
+                                                         128, S_, d_t8, d_tp8, tp_bytes, st, active, d_codes2);
+            ck(cudaStreamSynchronize(st), "sync");
+            const bool k32 = k::qsa_two_pass_keys(d_dec2, stride2, active, 8, 128, d_tp32, tp_bytes, st, nullptr);
+            const bool s32 = k::qsa_block_scores_two_pass(d_dec2, stride2, d_dead, d_q, d_steps, c->nq, 8, 128, S_, d_t32,
+                                                          d_tp32, tp_bytes, st, active, nullptr);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto tp8 = down(d_t8, (size_t) c->nq * 128), tp32 = down(d_t32, (size_t) c->nq * 128);
+            const bool tp = k8 && s8 && k32 && s32 && std::memcmp(tp8.data(), tp32.data(), tp8.size() * 4) == 0;
+            const bool ok = inter && tp;
+            g_fail += !ok;
+            std::printf("%-30s prefill fp8 readers, interleaved stride: tc and bf16 %s; two-pass %s  %s\n", c->label,
+                        inter ? "bitwise" : "DIFFERS", tp ? "bitwise" : "DIFFERS", ok ? "ok" : "FAIL");
+            cudaFree(d_codes2);
+            cudaFree(d_dec2);
+            cudaFree(d_tp8);
+            cudaFree(d_tp32);
+            cudaFree(d_t8);
+            cudaFree(d_t32);
+        }
+        cudaFree(d_codes);
+        cudaFree(d_dec);
+        cudaFree(d_pf8);
+        cudaFree(d_pf32);
     }
 
     {   // the segment entry: rows on two slots with different keys and lengths, against the reference kernel per slot
