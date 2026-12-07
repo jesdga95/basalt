@@ -198,14 +198,17 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void
 // arithmetic is its own (mma columns and rows never meet, a row keeps its place in its tile), the chunks follow positions
 // and the splits the capacity, so a row's bits are the same at any window width and any NTL.
 template <int HD, int NTL>
+struct DecodeDynSmem {
+    __half qs[16 * NTL][HD];
+    __half ks[CHUNK][HD];
+    __half vs[CHUNK][HD];
+    int64_t rlo[16 * NTL], rhi[16 * NTL];
+};
+
+template <int HD, int NTL>
 constexpr size_t decode_mma_dyn_smem() {
-    if constexpr (HD == 256 && NTL == 2) {
-        constexpr int R = 16 * NTL;
-        // XOR-swizzled LD=256 qs/ks/vs (49,152 B) + rlo/rhi (512 B) = 49,664 B (+ 1 KiB driver -> 2 CTAs/SM in 100 KiB)
-        return (size_t) (R + 2 * CHUNK) * HD * sizeof(__half) + 2 * (size_t) R * sizeof(int64_t);
-    } else {
-        return 0;
-    }
+    if constexpr (HD == 256 && NTL == 2) return sizeof(DecodeDynSmem<HD, NTL>);
+    else return 0;
 }
 
 template <bool Swizzle>
@@ -241,47 +244,19 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     constexpr int R = 16 * NTL;                // the block's rows
     constexpr int PL = CHUNK + 8;              // a probability row (halves): 16-byte aligned rows, ldmatrix without bank conflicts
     __shared__ __align__(16) DecodeStaticSmem<HD, NTL, kDyn> st_smem;
-    auto& qs = [&]() -> __half (&)[R][LD] {
+    auto& sm = [&]() -> auto& {
         if constexpr (kDyn) {
             extern __shared__ __align__(16) unsigned char dyn_smem[];
-            return *reinterpret_cast<__half (*)[R][LD]>(dyn_smem);
+            return *reinterpret_cast<DecodeDynSmem<HD, NTL>*>(dyn_smem);
         } else {
-            return st_smem.qs;
+            return st_smem;
         }
     }();
-    auto& ks = [&]() -> __half (&)[CHUNK][LD] {
-        if constexpr (kDyn) {
-            extern __shared__ __align__(16) unsigned char dyn_smem[];
-            return *reinterpret_cast<__half (*)[CHUNK][LD]>(dyn_smem + (size_t) R * LD * sizeof(__half));
-        } else {
-            return st_smem.ks;
-        }
-    }();
-    auto& vs = [&]() -> __half (&)[CHUNK][LD] {
-        if constexpr (kDyn) {
-            extern __shared__ __align__(16) unsigned char dyn_smem[];
-            return *reinterpret_cast<__half (*)[CHUNK][LD]>(dyn_smem + (size_t) (R + CHUNK) * LD * sizeof(__half));
-        } else {
-            return st_smem.vs;
-        }
-    }();
-    auto& rlo = [&]() -> int64_t (&)[R] {
-        if constexpr (kDyn) {
-            extern __shared__ __align__(16) unsigned char dyn_smem[];
-            return *reinterpret_cast<int64_t (*)[R]>(dyn_smem + (size_t) (R + 2 * CHUNK) * LD * sizeof(__half));
-        } else {
-            return st_smem.rlo;
-        }
-    }();
-    auto& rhi = [&]() -> int64_t (&)[R] {
-        if constexpr (kDyn) {
-            extern __shared__ __align__(16) unsigned char dyn_smem[];
-            return *reinterpret_cast<int64_t (*)[R]>(dyn_smem + (size_t) (R + 2 * CHUNK) * LD * sizeof(__half) +
-                                                     (size_t) R * sizeof(int64_t));
-        } else {
-            return st_smem.rhi;
-        }
-    }();
+    auto& qs = sm.qs;
+    auto& ks = sm.ks;
+    auto& vs = sm.vs;
+    auto& rlo = sm.rlo;
+    auto& rhi = sm.rhi;
     // the chunk's fp16 probabilities, rows of PL, written over its K tile once every warp's S = Q K^T is done (the next
     // chunk's K is staged after the chunk's last barrier)
     [[maybe_unused]] __half* const ps = &ks[0][0];
@@ -449,7 +424,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
         hi_max = max(hi_max, tile_hi[j]);
     }
     const int64_t first_c0 = (int64_t) (r.base + blockIdx.x) * CHUNK;
-    if (first_c0 >= hi_max) { pdl_wait(); return; }   // a split past every row's cells: the merge reads none of its rows
+    if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
     if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
@@ -712,13 +687,24 @@ bool ensure_decode_dyn_smem(size_t smem) {
     const int s = state[dev].load(std::memory_order_acquire);
     if (s != 0) return s > 0;
     int optin = 0;
-    bool ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-              (size_t) optin >= smem &&
-              cudaFuncSetAttribute(decode_mma_kernel<HD, I8, F4, 2, DecSegs>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   (int) smem) == cudaSuccess;
-    if (!ok) (void) cudaGetLastError();
-    state[dev].store(ok ? 1 : -1, std::memory_order_release);
-    return ok;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if ((size_t) optin < smem) {
+        state[dev].store(-1, std::memory_order_release);
+        return false;
+    }
+    const cudaError_t err = cudaFuncSetAttribute(decode_mma_kernel<HD, I8, F4, 2, DecSegs>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (err == cudaSuccess) {
+        state[dev].store(1, std::memory_order_release);
+        return true;
+    }
+    (void) cudaGetLastError();
+    if (err != cudaErrorStreamCaptureUnsupported && err != cudaErrorStreamCaptureInvalidated)
+        state[dev].store(-1, std::memory_order_release);
+    return false;
 }
 
 // segs.n and segs.row0 set: the blocks' tiles from the rows, then both kernels over every segment.  A block takes two
