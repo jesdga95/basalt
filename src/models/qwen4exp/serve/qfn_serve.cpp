@@ -186,6 +186,7 @@ int QfnEngine::serve() {
     warm_solo_graphs();
     warm_batch_graphs();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    loan_return_ready_ = true;
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;

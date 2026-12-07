@@ -12,6 +12,30 @@ LoanSplit split_loan(const std::vector<LentEntry>& lent, int64_t first) {
     return s;
 }
 
+size_t loan_return_batch_end(size_t first, size_t count) {
+    return first + std::min(kLoanReturnBatch, count - first);
+}
+
+void order_loan_return(std::vector<LentEntry>& entries, const std::vector<float>& use,
+                       const std::vector<int32_t>& profile) {
+    std::sort(entries.begin(), entries.end(), [&](const LentEntry& a, const LentEntry& b) {
+        const size_t ai = (size_t) a.first, bi = (size_t) b.first;
+        const float au = ai < use.size() ? use[ai] : 0.0f, bu = bi < use.size() ? use[bi] : 0.0f;
+        if (au != bu) return au > bu;
+        const int32_t ar = ai < profile.size() ? profile[ai] : INT32_MAX;
+        const int32_t br = bi < profile.size() ? profile[bi] : INT32_MAX;
+        return ar != br ? ar < br : a.first < b.first;
+    });
+}
+
+void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,
+                         std::vector<int32_t>& residency) {
+    for (size_t i = published; i < landed; ++i) {
+        const auto& [expert, slot] = entries[i];
+        residency[(size_t) expert] = slot;
+    }
+}
+
 int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t* in_ram, const uint8_t* lent_out,
                            int32_t n, int64_t first, std::vector<RoutedTrade>& out) {
     int64_t routed = 0;

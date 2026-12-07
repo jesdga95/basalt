@@ -4,6 +4,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 
+#include <system_error>
+
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
@@ -11,8 +13,8 @@ namespace {
 constexpr int kFullRing = 1 << 20;
 }  // namespace
 
-// the batched path's slots are lent just before its first run and given back (refilled) before a window
-// reads - so the windows always see the whole expert cache - or once the prompt is read
+// The slots are lent just before the batched read. The synchronous return covers the paths that require the
+// whole cache before their next window.
 // Every participant gives its loan back here: the rows it lent are refilled into the same slots from the
 // arena, the residency table is restored, and one upload puts it on every device.  A stage refills through
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
@@ -81,6 +83,106 @@ bool QfnRead::refill(std::string& e) {
     }
     if (n_parts > 0) rt_.res_upload();
     ov_copied = false;
+    return true;
+}
+
+bool QfnEngine::begin_loan_return(PfPart& p) {
+    // Only the single-slot doorbell path is known to send a temporarily missing expert to the CPU.
+    if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.batch > 1 || o.no_pool || o.diag_fixed_experts ||
+        turns || pipe_on || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
+        d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
+        srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || !loan_return_.entries.empty())
+        return false;
+
+    auto entries = p.lent;
+    order_loan_return(entries, drive.d.usage, prof_rank);
+    std::vector<const uint8_t*> blobs;
+    blobs.reserve(entries.size());
+    for (const auto& [expert, slot] : entries) {
+        const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
+        const uint8_t* blob = src.resident_blob(layer, id);
+        if (blob == nullptr || !src.pinned(layer, id) || xcache.device_slot(slot) == nullptr ||
+            host_res[(size_t) expert] != basalt::core::kNotResident)
+            return false;   // pageable or file-backed copies keep the synchronous path
+        blobs.push_back(blob);
+    }
+
+    LoanReturn& job = loan_return_;
+    if (job.stream == nullptr) {
+        const basalt::core::OnDevice on(0);
+        if (cudaStreamCreateWithFlags(&job.stream, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    job.entries = std::move(entries);
+    job.published = 0;
+    job.landed.store(0, std::memory_order_relaxed);
+    job.copy_error.clear();
+    job.publish_error.clear();
+    auto copy = [this, blobs = std::move(blobs)] {
+        LoanReturn& work = loan_return_;
+        if (const cudaError_t dr = cudaSetDevice(0); dr != cudaSuccess) {
+            work.copy_error = cudaGetErrorString(dr);
+            return;
+        }
+        const auto& layout = basalt::kernels::cpu::expert_layout();
+        for (size_t first = 0; first < work.entries.size();) {
+            const size_t last = loan_return_batch_end(first, work.entries.size());
+            for (size_t i = first; i < last; ++i) {
+                const auto& [expert, slot] = work.entries[i];
+                if (!xcache.fill_slot(slot, blobs[i], work.stream, work.copy_error,
+                                      (int64_t) layout.blob_bytes(expert / g.n_expert)))
+                    break;
+            }
+            const cudaError_t sync = cudaStreamSynchronize(work.stream);
+            if (sync != cudaSuccess && work.copy_error.empty()) work.copy_error = cudaGetErrorString(sync);
+            if (!work.copy_error.empty()) return;
+            work.landed.store(last, std::memory_order_release);
+            first = last;
+        }
+    };
+    try {
+        job.worker.run(std::move(copy));
+    } catch (const std::system_error&) {
+        job.entries.clear();
+        return false;
+    }
+    p.lent.clear();
+    p.lent_chunk = 0;
+    basalt::log::info("basalt batch", "async loan return: %zu slots, batch %zu", job.entries.size(), kLoanReturnBatch);
+    return true;
+}
+
+bool QfnEngine::finish_loan_return(bool wait, std::string& e) {
+    LoanReturn& job = loan_return_;
+    if (job.entries.empty()) return true;
+    if (wait || job.worker.finished()) {
+        job.worker.join();
+        if (!job.copy_error.empty()) {
+            e = "expert loan return: " + job.copy_error;
+            return false;
+        }
+    }
+    if (!job.publish_error.empty()) {
+        e = job.publish_error;
+        return false;
+    }
+    const size_t landed = job.landed.load(std::memory_order_acquire);
+    if (landed != job.published) {
+        publish_loan_return(job.entries, job.published, landed, host_res);
+        const basalt::core::OnDevice on(0);
+        if (const cudaError_t up = res_put(d_res); up != cudaSuccess) {
+            e = job.publish_error = std::string("expert loan residency: ") + cudaGetErrorString(up);
+            return false;
+        }
+        job.published = landed;   // the verifier copies this host table to its own ordered tables at window start
+    }
+    if (job.published == job.entries.size()) {
+        job.worker.join();
+        basalt::log::info("basalt batch", "async loan return: restored %zu slots", job.entries.size());
+        job.entries.clear();
+    }
     return true;
 }
 
@@ -347,7 +449,8 @@ void QfnEngine::release_kept_own() {
 }
 
 bool QfnRead::finish(std::string& e) {
-    if (!refill(e)) return false;
+    if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0])) && !refill(e)) return false;
+    rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
     if (!rt_.keep_own_)
         for (PfPart& p : rt_.pf_parts) free_own(p);

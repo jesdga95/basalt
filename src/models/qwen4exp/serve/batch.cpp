@@ -54,7 +54,8 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     room_take();
     apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
-    if (batch_adapt) {
+    // Until the prompt loan is back, neither its destination slots nor its RAM sources may move.
+    if (batch_adapt && loan_return_.entries.empty()) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
@@ -156,6 +157,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
+    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;

@@ -89,6 +89,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     } else if (solo_bound_ != &ss && solo_bound_ != &rviews[(size_t) b]) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
+    if (!finish_loan_return(false, e)) return {Status::Error, e};
     basalt::kernels::SamplerParams sp;
     sp.greedy = true;
     if (r.sampling != nullptr) sp = *r.sampling;

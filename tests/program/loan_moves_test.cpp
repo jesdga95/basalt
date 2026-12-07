@@ -225,6 +225,40 @@ int main() {
         std::printf("loan_moves_test: %lld random re-lends, %lld moved experts from RAM, %lld broke without the mask\n",
                     (long long) cases, (long long) with_ram, (long long) old_bad);
     }
+    // The return's order is based on use, with profile and expert ID breaking ties.
+    {
+        std::vector<LentEntry> ordered{{2, 12}, {4, 14}, {1, 11}, {0, 10}, {3, 13}};
+        order_loan_return(ordered, {0.0f, 3.0f, 3.0f, 2.0f}, {1, 3, 0, 2});
+        const std::vector<LentEntry> want{{2, 12}, {1, 11}, {3, 13}, {0, 10}, {4, 14}};
+        CHECK(ordered == want);
+
+        std::vector<LentEntry> lent;
+        constexpr int count = (int) (2 * kLoanReturnBatch + 2);
+        std::vector<int32_t> residency((size_t) count + 1, -1), synchronous = residency;
+        residency.back() = synchronous.back() = 0;   // an unrelated expert stays resident
+        for (int32_t i = 0; i < count; ++i) {
+            lent.emplace_back(i, count - i);
+            synchronous[(size_t) i] = count - i;
+        }
+        order_loan_return(lent, {}, {});
+        CHECK(loan_return_batch_end(0, lent.size()) == kLoanReturnBatch);
+        CHECK(loan_return_batch_end(kLoanReturnBatch, lent.size()) == 2 * kLoanReturnBatch);
+        CHECK(loan_return_batch_end(2 * kLoanReturnBatch, lent.size()) == lent.size());
+        size_t published = 0;
+        for (size_t landed = 0; landed < lent.size();) {
+            const auto before = residency;
+            publish_loan_return(lent, published, landed, residency);   // no DMA completion since the preceding boundary
+            CHECK(residency == before);
+            landed = loan_return_batch_end(landed, lent.size());
+            publish_loan_return(lent, published, landed, residency);
+            for (size_t i = 0; i < lent.size(); ++i)
+                CHECK(residency[(size_t) lent[i].first] == (i < landed ? lent[i].second : -1));
+            CHECK(residency.back() == 0);
+            published = landed;
+        }
+        CHECK(loan_return_batch_end(lent.size(), lent.size()) == lent.size());
+        CHECK(residency == synchronous);
+    }
     // own buffers: the read's bytes fit in free memory with the reserve left free after them, and the check never
     // wraps
     {

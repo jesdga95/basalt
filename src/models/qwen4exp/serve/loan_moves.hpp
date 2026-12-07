@@ -7,6 +7,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -22,6 +23,15 @@ struct LoanSplit {
     std::vector<LentEntry> again, back;
 };
 LoanSplit split_loan(const std::vector<LentEntry>& lent, int64_t first);
+
+/// Bound the queued copy work so a refill does not crowd out a window's uploads.
+inline constexpr size_t kLoanReturnBatch = 64;
+size_t loan_return_batch_end(size_t first, size_t count);
+void order_loan_return(std::vector<LentEntry>& entries, const std::vector<float>& use,
+                       const std::vector<int32_t>& profile);
+/// Apply only the prefix that has landed since the caller's last successful publication.
+void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,
+                         std::vector<int32_t>& residency);
 
 /// One trade before a loan or the KV takes the cache's slots from `first` on: `hot`, an expert there that the decoding
 /// slots routed lately, takes slot `to` below `first` from `cold`, a less-routed expert of its layer with a RAM copy,

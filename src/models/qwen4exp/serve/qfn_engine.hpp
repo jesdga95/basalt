@@ -188,8 +188,8 @@ private:
     // ---- who borrows, and from whose cache.  One entry per prompt path: CUDA0's (layers [0, split_at[0]), which is
     // the whole model without a split) borrowing the tail of CUDA0's cache, then one per stage borrowing the tail
     // of its own cache.  A loan is sized by the exact `Prefill::bytes_needed` for the chunk, is laid out by
-    // `Prefill::relayout`, and is refilled before any window reads - so outside the prompt the whole cache is
-    // expert cache.  A stage may only lend the rows for its own layers: `host_res` is one table whose slot values
+    // `Prefill::relayout`. An expert stays nonresident until its slot is refilled. A stage may only lend the rows
+    // for its own layers: `host_res` is one table whose slot values
     // are indices into whichever cache owns the layer, so a loan that marked rows by slot number alone would hand
     // CUDA0 a slot belonging to another stage's cache.
     struct PfPart {
@@ -209,6 +209,20 @@ private:
         bool own_now = false;            // the prompt path's layout sits in `own` now
     };
     std::vector<PfPart> pf_parts{};
+    // The worker owns the copy stream and advances landed only for complete batches. The serving thread alone
+    // advances published and updates residency. The entries and cache layout stay fixed until the worker joins.
+    struct LoanReturn {
+        std::vector<serve_loans::LentEntry> entries;
+        std::atomic<size_t> landed{0};
+        size_t published = 0;
+        std::string copy_error, publish_error;
+        cudaStream_t stream = nullptr;
+        JobRunner worker;
+    } loan_return_;
+    bool loan_return_ready_ = false;
+    bool loan_part_complete_ = false;   // the batched read and its side consumers drained
+    bool begin_loan_return(PfPart& p);
+    bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
