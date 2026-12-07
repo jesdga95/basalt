@@ -432,6 +432,8 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     handle_ = h;
     stream_ = stream;
     external_ = true;
+    // the workspace after the stream: cublasSetStream resets a handle to the default pool, which this model's start
+    // shrinks (ModelAdapter::blas_own_workspaces)
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
@@ -464,7 +466,8 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     handle_ = h;
     stream_ = stream;
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
-    // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
+    // A fixed workspace so the handle never allocates on the way (and graphs could capture it later), set after the
+    // stream (cublasSetStream resets a handle to the default pool, see init_external).
     const size_t ws = 32u << 20;
     if (const cudaError_t e = cudaMalloc(&workspace_, ws); e != cudaSuccess) {
         err = std::string("prefill gemm: workspace of 32 MiB: ") + cudaGetErrorString(e);

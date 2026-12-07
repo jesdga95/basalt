@@ -45,6 +45,8 @@ public:
     }
     // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
     bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
+    bool blas_own_workspaces() const override { return true; }
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive)
     program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 0, true}; }
