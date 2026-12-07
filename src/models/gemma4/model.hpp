@@ -1,6 +1,6 @@
 // src/models/gemma4/model.hpp - a loaded Gemma 4 pack: dense weights on the main card or their layer's split card (the projections FP8 E4M3 with a
-// scale per matrix, or the MLP's NVFP4 planes, the experts of a layer in one run of NVFP4 blobs, the head FP8 rows with a
-// scale per row), the token embedding in mapped host memory.
+// scale per matrix, or the MLP's NVFP4 planes, the experts in NVFP4 or MXFP8 blobs, the head FP8 rows with a scale per row),
+// the token embedding in mapped host memory.
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
@@ -45,6 +45,7 @@ struct LayerWeights {
     const float* router = nullptr;        ///< F32 [n_expert][n_embd], its input scale folded in
     size_t blob_bytes = 0;
     int gu_type = 0, d_type = 0;
+    const unsigned long long* expert_tab = nullptr; ///< split: resident experts on this layer's card
 };
 
 /// The room of the tier's slots: one in every layer, and the largest (256-byte aligned, as the tier lays them out).
@@ -99,7 +100,8 @@ public:
     const uint16_t* embedding(int card = 0) const { return card == 1 ? embd_second_ : embd_dev_; }   ///< BF16 [n_vocab][n_embd]
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
-    const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
+    const float* ones(int card = 0) const { return card == 1 ? ones_second_ : ones_; } ///< router input's unweighted norm
+    const unsigned long long* split_expert_tabs() const { return split_expert_tabs_.data(); }
     int64_t n_ff_pad() const { return n_ff_pad_; }            ///< the MLP's inner width as the products read it
     bool mlp_nvfp4() const { return mlp_nvfp4_; }             ///< the MLP's projections are NVFP4 planes (else FP8)
     KvType kv_type() const { return kv_; }
@@ -185,6 +187,8 @@ private:
     Mat head_;
     float* output_norm_ = nullptr;
     float* ones_ = nullptr;
+    float* ones_second_ = nullptr;
+    std::vector<unsigned long long> split_expert_tabs_;
     RopeTab rope_swa_[2], rope_full_[2];
     const float* cut_norm_ = nullptr;
     int cut_ = 0, second_ = -1, weight_device_ = 0;

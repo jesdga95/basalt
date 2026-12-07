@@ -619,6 +619,10 @@ public:
     std::string info_words() const override {
         const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
         core::ExpertTier* t = m_.tier();
+        if (m_.split() && g_.moe())
+            return "expert_slots=" + std::to_string((int64_t) g_.n_layers * g_.n_expert) +
+                   " expert_slots_primary=" + std::to_string((int64_t) m_.cut() * g_.n_expert) +
+                   " ram_experts_mib=0 " + kv + " " + program::spill_words({});
         return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
                        " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
                  : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
@@ -903,7 +907,17 @@ public:
     }
     std::vector<CardExperts> experts_by_card() const override {
         const core::ExpertTier* t = m_.tier();
-        if (!t) return {};
+        if (!t) {
+            if (!m_.split() || !g_.moe()) return {};
+            std::vector<CardExperts> out(2);
+            for (int card = 0; card < 2; ++card) out[(size_t) card].device = m_.card_device(card);
+            for (int l = 0; l < g_.n_layers; ++l) {
+                CardExperts& c = out[(size_t) m_.card_of(l)];
+                c.slots += g_.n_expert;
+                c.bytes += (uint64_t) g_.n_expert * m_.layer(l).blob_bytes;
+            }
+            return out;
+        }
         std::vector<CardExperts> out;
         for (const auto& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
         return out;
@@ -1145,16 +1159,17 @@ private:
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
                 bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
-                TierExperts& ex = *m_.experts();
-                const bool off = ex.off_card();
-                if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
-                bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
+                TierExperts* ex = m_.experts();
+                const bool off = ex && ex->off_card();
+                if (off) ex->ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
+                bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex ? ex->tab(l) : w.expert_tab,
+                             x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
                 bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
                 L.gelu = true;
                 const int pairs = rows * g_.n_used;
                 bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
                                           x.xq, x.ex_scr, x.ex_rows, stream_);
-                if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
+                if (off) ex->merge(l, rows, x.ids, x.ex_rows, stream_);
                 fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
             }
             if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm

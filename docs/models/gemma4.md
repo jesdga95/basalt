@@ -104,10 +104,11 @@ card's spare, and vision on or off give the same context.
 
 ## Cards
 
-The dense 12B and 31B accept `--gpu 0,1 --gpu-mode split`. The cut follows the cards' available VRAM or `--gpu-share`:
-each card holds its layers and KV caches. The first card holds the embedding and output head; a prompt chunk or decode
-window crosses the cut once, and a decode window's final rows return to the first card for the head. Split currently runs
-one session, turns KV pooling and automatic drafting off, and does not take the 26B A4B's experts. With an explicit
+The 12B, 26B A4B, and 31B accept `--gpu 0,1 --gpu-mode split`. The cut follows the cards' available VRAM or `--gpu-share`:
+each card holds its layers and KV caches. For the 26B A4B, every expert of a layer also stays on that layer's card; the
+split requires enough VRAM for all experts and does not spill them to RAM. The first card holds the embedding and output
+head; a prompt chunk or decode window crosses the cut once, and a decode window's final rows return to the first card for
+the head. Split currently runs one session and turns KV pooling and automatic drafting off. With an explicit
 `--spec N` of at least 2, the assistant drafter runs on the second card beside the last layers it reads. With
 `--vision dynamic`, the image encoder runs on the first card; each picture's embeddings cross the split once during prefill.
 

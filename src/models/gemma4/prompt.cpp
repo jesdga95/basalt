@@ -142,6 +142,12 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
+    if (m.split() && m.geo().moe() &&
+        cudaMemcpy(tabs_, m.split_expert_tabs(), (size_t) m.geo().n_layers * m.geo().n_expert * sizeof(unsigned long long),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "cannot write the split prompt's expert tables";
+        return false;
+    }
     if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
     return true;
 }
@@ -325,7 +331,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = eps;
         if (g.moe()) {   // the router reads the residual unweighted-normed, the experts its pre_ffw2 norm
             const int NE = g.n_expert, k = g.n_used, Fe = g.n_ff_exp, P = rows * k;
-            bk::rms_norm_rows(x_, m.ones(), rows, E, eps, xn_, st);
+            bk::rms_norm_rows(x_, m.ones(device_ == m.card_device(1) && m.split() ? 1 : 0), rows, E, eps, xn_, st);
             bk::f32_rows_dot(xn_, w.router, rlog_, rows, NE, E, st);
             bk::RouterArgs ra;
             ra.n_expert = NE, ra.n_embd = E, ra.k = k, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
