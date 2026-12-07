@@ -109,7 +109,9 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
     model::SplitSpec s;
     const Geometry& g = pack_.geo;
     const int64_t want = planning_->max_context > 0 ? planning_->max_context : kDefaultContext;
-    const uint64_t reserve = planning_->vram_reserve_mib > 0 ? (uint64_t) planning_->vram_reserve_mib * kMiB : kCardSpare;
+    // one --vram-reserve-mib rule for every path: a value given is kept (0 included), unset takes kCardSpare
+    const uint64_t reserve = (uint64_t) program::resolve_vram_reserve(planning_->vram_reserve_given, planning_->vram_reserve_mib,
+                                                                     (int) (kCardSpare / kMiB), 0).mib * kMiB;
     // a split's two cards: each has its own scratch, and only the first (the head) holds the batch logits
     const bool split_pooled = planning_->kv_pool;
     const int split_sessions = std::max(planning_->sessions, 1);
@@ -608,7 +610,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (split()) {
         ctx_ = want;
         pooled_ = req.kv_pool;
-        const uint64_t reserve = req.vram_reserve_mib > 0 ? (uint64_t) req.vram_reserve_mib * kMiB : kCardSpare;
+        const program::VramReserve split_reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                                               (int) (kCardSpare / kMiB), 0);
+        program::log_vram_reserve("basalt gemma4", split_reserve);
+        const uint64_t reserve = (uint64_t) split_reserve.mib * kMiB;
         card_spare_ = reserve > vision_modules ? reserve - vision_modules : 0;
         pool_spare_ = {reserve + vision_room, reserve};
         const uint64_t scratch0 = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, req.kv_pool, false, true, req.sessions);
