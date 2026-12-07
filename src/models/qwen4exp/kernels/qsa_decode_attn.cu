@@ -56,6 +56,13 @@ void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_
         default: q4_flash::qsa_decode_attn_seg_k8v5(q, t, ids, steps, cap, s, scratch, attn, n_q, stream);
     }
 }
+void qsa_decode_attn_seg_q4(const float* q, const QsaSegTable& t, bool fp4, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_decode_attn_seg_q4(q, t, fp4, ids, steps, cap, s, scratch, attn, n_q, stream); break;
+        case kA3bShape: q4_moe::qsa_decode_attn_seg_q4(q, t, fp4, ids, steps, cap, s, scratch, attn, n_q, stream); break;
+        default: q4_flash::qsa_decode_attn_seg_q4(q, t, fp4, ids, steps, cap, s, scratch, attn, n_q, stream);
+    }
+}
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
     switch (shape_index()) {
         case kMoeShape: return q4_moe::qsa_decode_attn_scratch_floats(cap, s);
