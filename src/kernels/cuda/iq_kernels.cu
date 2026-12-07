@@ -22,11 +22,17 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
+#include "basalt/ggml/ggml_common_tq.h"   // APR trellis types
+#include "tq_lut_i8.cuh"                  // int8 copy of the trellis codebook
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <type_traits>
 #include "basalt/log.hpp"
 
@@ -189,6 +195,12 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
+        case 144: return (size_t) (n / 128) * sizeof(block_tq2_t);   // APR trellis types
+        case 145: return (size_t) (n / 128) * sizeof(block_tqk6);
+        case 146: return (size_t) (n / 128) * sizeof(block_tqk7);
+        case 147: return (size_t) (n / 128) * sizeof(block_tqp5);
+        case 148: return (size_t) (n / 128) * sizeof(block_tqp6);
+        case 149: return (size_t) (n / 128) * sizeof(block_tqp7);
         case 46: return (size_t) (n / 128) * sizeof(block_mxfp8);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: return 0;
@@ -274,6 +286,76 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     check("iq_dequant_gu_f16");
 }
 
+// A bad block is a pack or caller error (expert_layout_load already refuses a block that does not divide the expert
+// widths): it exits with a message, like check() does for a failed launch.
+namespace {
+void hadamard_bad_block(const char* what, int block, int64_t width) {
+    basalt::log::error("basalt", "%s: Hadamard block %d is not a power of two in [2, 1024] dividing the row width %lld "
+                       "(the pack's Hadamard block and the expert widths disagree)", what, block, (long long) width);
+    std::exit(1);
+}
+bool hadamard_block_ok(int block, int64_t width) {
+    return block >= 2 && block <= 1024 && (block & (block - 1)) == 0 && width % block == 0;
+}
+}  // namespace
+
+void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, int block, const float* signs, void* stream) {
+    if (rows <= 0) return;
+    if (!hadamard_block_ok(block, width)) hadamard_bad_block("hadamard_rows", block, width);
+    hadamard_rows_kernel<float><<<dim3((unsigned) rows, (unsigned) (width / block)), block, block * sizeof(float),
+                                  (cudaStream_t) stream>>>(x, y, width, signs, 1.0f / std::sqrt((float) block));
+    check("hadamard_rows");
+}
+
+void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, int block, const float* signs, void* stream) {
+    if (rows <= 0) return;
+    if (!hadamard_block_ok(block, width)) hadamard_bad_block("hadamard_rows_f16", block, width);
+    hadamard_rows_kernel<__half><<<dim3((unsigned) rows, (unsigned) (width / block)), block, block * sizeof(float),
+                                   (cudaStream_t) stream>>>((const __half*) x, (__half*) x, width, signs,
+                                                            1.0f / std::sqrt((float) block));
+    check("hadamard_rows_f16");
+}
+
+void hadamard_q8_1_rows(const float* x, int64_t rows, int64_t width, int block, const float* signs, void* y,
+                        void* stream) {
+    if (rows <= 0) return;
+    if (!hadamard_block_ok(block, width) || block % 32) hadamard_bad_block("hadamard_q8_1_rows", block, width);
+    hadamard_q8_1_rows_kernel<<<dim3((unsigned) rows, (unsigned) (width / block)), block, block * sizeof(float),
+                                (cudaStream_t) stream>>>(x, width, signs, 1.0f / std::sqrt((float) block),
+                                                         (block_q8_1*) y);
+    check("hadamard_q8_1_rows");
+}
+
+const float* hadamard_device_signs(const float* host, int width) {
+    if (host == nullptr || width <= 0) return nullptr;
+    static std::mutex mu;
+    static std::map<std::tuple<int, const float*, int>, float*> table;   // (device, host vector, width)
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lock(mu);
+    float*& d = table[std::make_tuple(dev, host, width)];
+    if (d == nullptr) {
+        if (cudaMalloc((void**) &d, (size_t) width * sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(d, host, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            basalt::log::error("basalt", "hadamard_device_signs: %s", cudaGetErrorString(cudaGetLastError()));
+            std::exit(1);
+        }
+    }
+    return d;
+}
+
+NativeExpertLayout native_expert_layout(const cpu::NativeFmt& f) {
+    NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
+    if (f.had_d) {
+        L.had_block = f.had_block;
+        L.d_signs = hadamard_device_signs(f.d_signs, (int) f.n_ff);
+    }
+    return L;
+}
+
+const float* native_expert_gu_signs(const cpu::NativeFmt& f) {
+    return f.had_gu ? hadamard_device_signs(f.gu_signs, (int) f.n_embd) : nullptr;
+}
 size_t native_expert_act_bytes(const cpu::NativeFmt& f) {
     if (f.gu_act == cpu::kNativeActF32) return f.act_bytes;
     return (size_t) (f.n_embd / 32) * sizeof(block_q8_1);
@@ -609,6 +691,12 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         else
             swiglu_clamp_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
                 gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
+    } else if (L.had_block > 0) {   // Hadamard-folded down weights: their input is rotated too
+        if (!hadamard_block_ok(L.had_block, L.n_ff) || L.had_block % 32)
+            hadamard_bad_block("native_expert_grouped", L.had_block, L.n_ff);
+        swiglu_hadamard_q8_1_entries_kernel<<<dim3((unsigned) cap_entries, (unsigned) (L.n_ff / L.had_block)), L.had_block,
+                                              L.had_block * sizeof(float), s>>>(
+            gate, up, grp_start, n_groups, (int) L.n_ff, L.d_signs, 1.0f / std::sqrt((float) L.had_block), hq);
     } else if (sw_v1) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);

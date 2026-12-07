@@ -94,6 +94,36 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
     }
 }
 
+// hadamard_rows_kernel then quantize_q8_1_kernel in one pass: a block of 32 | block values is whole q8_1 blocks.
+// The rotated value is rounded on its own (__fmul_rn) before q8_1_store, as it was when it went through memory.
+__global__ void hadamard_q8_1_rows_kernel(const float* __restrict__ x, int64_t width, const float* __restrict__ signs,
+                                          float scale, block_q8_1* __restrict__ y) {
+    extern __shared__ float hbuf[];
+    const int n = blockDim.x, i = threadIdx.x;
+    const int64_t col = (int64_t) blockIdx.y * n + i, at = (int64_t) blockIdx.x * width + col;
+    float v = x[at];
+    if (signs) v *= signs[col];
+    q8_1_store(__fmul_rn(hadamard_block_sm(v, hbuf, i, n), scale), y, at);
+}
+
+// swiglu_q8_1_entries_kernel for Hadamard-folded down weights: SwiGLU, H_block (signs * h), q8_1, over the call's
+// own entries (blockIdx.x: entry grp_start[0] + x; blockIdx.y: the block of n_ff).  The values are
+// swiglu_entries_kernel's, hadamard_rows_kernel's and quantize_q8_1_kernel's.
+__global__ void swiglu_hadamard_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                    const int32_t* __restrict__ grp_start,
+                                                    const int32_t* __restrict__ n_groups, int n_ff,
+                                                    const float* __restrict__ signs, float scale,
+                                                    block_q8_1* __restrict__ hq) {
+    extern __shared__ float hbuf[];
+    const long long e = (long long) grp_start[0] + blockIdx.x;
+    if (e >= grp_start[*n_groups]) return;
+    const int n = blockDim.x, i = threadIdx.x, col = (int) blockIdx.y * n + i;
+    const long long at = e * n_ff + col;
+    const float g = gate[at];
+    float v = __fmul_rn(g / (1.0f + __expf(-g)), up[at]);
+    if (signs) v *= signs[col];
+    q8_1_store(__fmul_rn(hadamard_block_sm(v, hbuf, i, n), scale), hq, at);
+}
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
 template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
 template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
@@ -415,6 +445,38 @@ __device__ void dq_nvfp4(const void* vx, int64_t ibs, dst_t* yy, int tid, float 
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>((float) kvalues_fp4[(q[j] >> sh) & 0xf] * d * s);
 }
 
+// APR trellis types: one 256-value call = two 128-blocks; thread tid decodes block tid/16, lane (tid/2)%8, values
+// 8(tid%2)..8(tid%2)+7 of the lane (4 codebook points: TQ2_T / TQK steps 2(tid%2)..+1, TQP steps 4(tid%2)..+3)
+template<int TY, typename dst_t>
+__device__ void dq_tq(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const int blk = tid >> 4, l = (tid >> 1) & 7, half = tid & 1;
+    const auto* b = (const typename TqInfo<TY>::block_t*) vx + 2 * ibs + blk;
+    const float d = tq_h2f(b->d);
+    dst_t* y = yy + blk * 128 + 16 * l + 8 * half;
+    if constexpr (TqInfo<TY>::pair) {
+        uint32_t idx[8];
+        tq_lane_idx<TY>(b->qs, l, idx);
+        const uint32_t* lut = (const uint32_t*) tq_lut_f16;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t p = lut[idx[4 * half + i]];
+            y[2 * i + 0] = cvt<dst_t>(d * tq_h2f(p & 0xFFFFu));
+            y[2 * i + 1] = cvt<dst_t>(d * tq_h2f(p >> 16));
+        }
+    } else {
+        uint32_t s[4];
+        tq_states4<TY>(b->qs, l, s);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float2 a, c;
+            tq_step(s[2 * half + i], a, c);
+            y[4 * i + 0] = cvt<dst_t>(d * a.x);
+            y[4 * i + 1] = cvt<dst_t>(d * a.y);
+            y[4 * i + 2] = cvt<dst_t>(d * c.x);
+            y[4 * i + 3] = cvt<dst_t>(d * c.y);
+        }
+    }
+}
 // MXFP8: superblock ibs is two 128-value blocks; thread tid writes 8 values of block tid/16, sub-block (tid%16)/4.
 template<typename dst_t>
 __device__ void dq_mxfp8(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -458,6 +520,12 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 7: dq_q5_1(vx, ibs, y, tid); break;
         case 6: dq_q5_0(vx, ibs, y, tid); break;
         case 8: dq_q8_0(vx, ibs, y, tid); break;
+        case 144: dq_tq<144>(vx, ibs, y, tid); break;
+        case 145: dq_tq<145>(vx, ibs, y, tid); break;
+        case 146: dq_tq<146>(vx, ibs, y, tid); break;
+        case 147: dq_tq<147>(vx, ibs, y, tid); break;
+        case 148: dq_tq<148>(vx, ibs, y, tid); break;
+        case 149: dq_tq<149>(vx, ibs, y, tid); break;
         case 30: dq_bf16(vx, ibs, y, tid); break;
         default: break;
     }

@@ -18,6 +18,37 @@
 namespace basalt::kernels {
 namespace {
 
+// APR (prism.hadamard): y = H_block (signs * x) per block of each row, block = blockDim.x (a power of two <= 1024),
+// one thread block per (row, row block): blockIdx.x the row, as prompt chunks have more rows than gridDim.y takes.
+// The butterflies are the CPU's (hadamard.cpp) in the same order, so the rotated values are the same floats.
+// One block's butterflies in shared memory: thread i holds value i on entry and returns its unscaled transform.
+__device__ __forceinline__ float hadamard_block_sm(float v, float* hbuf, int i, int n) {
+    hbuf[i] = v;
+    for (int len = 1; len < n; len <<= 1) {
+        __syncthreads();
+        if ((i & len) == 0) {
+            const float a = hbuf[i], c = hbuf[i + len];
+            hbuf[i] = a + c;
+            hbuf[i + len] = a - c;
+        }
+    }
+    __syncthreads();
+    return hbuf[i];
+}
+template<typename T> __device__ __forceinline__ float ld_f(const T* p) { return (float) *p; }
+template<> __device__ __forceinline__ float ld_f<__half>(const __half* p) { return __half2float(*p); }
+template<typename T> __device__ __forceinline__ void st_f(T* p, float v) { *p = v; }
+template<> __device__ __forceinline__ void st_f<__half>(__half* p, float v) { *p = __float2half(v); }
+template<typename T>
+__global__ void hadamard_rows_kernel(const T* __restrict__ x, T* __restrict__ y, int64_t width,
+                                     const float* __restrict__ signs, float scale) {
+    extern __shared__ float hbuf[];
+    const int n = blockDim.x, i = threadIdx.x;
+    const int64_t col = (int64_t) blockIdx.y * n + i, at = (int64_t) blockIdx.x * width + col;
+    float v = ld_f<T>(x + at);
+    if (signs) v *= signs[col];
+    st_f<T>(y + at, __fmul_rn(hadamard_block_sm(v, hbuf, i, n), scale));
+}
 __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                       long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
@@ -54,7 +85,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
 
 // native_down_kernel with the entries taken GRP_NC at a time.  DEP: launched as a programmatic dependent - the
 // block's first group's weight rows are prefetched into L2 before the wait (and, for IQ4_NL, loaded into registers).
-template<int TD, bool DEP = false, int KC = 0>
+template<int TD, bool DEP = false, bool STAGE_GRID = kStageIqGrid<TD>, int KC = 0>
 __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
@@ -64,6 +95,9 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     constexpr bool PRE = DEP && TD == 20;
+    // STAGE_GRID: the lookup table (the APR trellis codebook) in shared memory; constant, so before the wait
+    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TD, STAGE_GRID>::value];
+    const uint32_t* s_grid = stage_iq_grid<TD, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
     // PRE: this thread's weight words for the block's first group are loaded before the wait (the weights do not
     // depend on the previous kernel), so the first entry batch starts with them in registers
     typename Split<TD>::W pre[5];
@@ -120,8 +154,8 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                             float s1[1];
                             if constexpr (PRE) {
                                 if (use_pre) row_dot_40_sub8<TD, 1, true, true>(wr, s_hq, off1, 1, t, s1, pre);
-                                else row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
-                            } else row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                                else row_dot_40_sub8<TD, 1, true, false, STAGE_GRID>(wr, s_hq, off1, 1, t, s1, nullptr, s_grid);
+                            } else row_dot_40_sub8<TD, 1, true, false, STAGE_GRID>(wr, s_hq, off1, 1, t, s1, nullptr, s_grid);
                             tail_scale<TD>(s1, sc);
                             if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
                         } else if (n == 2) {
@@ -129,8 +163,8 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                             float s2[2];
                             if constexpr (PRE) {
                                 if (use_pre) row_dot_40_sub8<TD, 2, true, true>(wr, s_hq, off2, 2, t, s2, pre);
-                                else row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
-                            } else row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                                else row_dot_40_sub8<TD, 2, true, false, STAGE_GRID>(wr, s_hq, off2, 2, t, s2, nullptr, s_grid);
+                            } else row_dot_40_sub8<TD, 2, true, false, STAGE_GRID>(wr, s_hq, off2, 2, t, s2, nullptr, s_grid);
                             tail_scale<TD>(s2, sc);
                             if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
                         } else {
@@ -140,8 +174,8 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                             float s[GRP_NC];
                             if constexpr (PRE) {
                                 if (use_pre) row_dot_40_sub8<TD, GRP_NC, false, true>(wr, s_hq, off, n, t, s, pre);
-                                else row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
-                            } else row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                                else row_dot_40_sub8<TD, GRP_NC, false, false, STAGE_GRID>(wr, s_hq, off, n, t, s, nullptr, s_grid);
+                            } else row_dot_40_sub8<TD, GRP_NC, false, false, STAGE_GRID>(wr, s_hq, off, n, t, s, nullptr, s_grid);
                             tail_scale<TD>(s, sc);
 #pragma unroll
                             for (int c = 0; c < GRP_NC; ++c)
@@ -217,13 +251,13 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     if (n == 1) {
                         const int off1[1] = { 0 };
                         float s1[1];
-                        row_dot_multi<TD, 1, true>(wr, s_hq, off1, 1, nb, lane, s1);
+                        row_dot_multi<TD, 1, true, STAGE_GRID>(wr, s_hq, off1, 1, nb, lane, s1, s_grid);
                         tail_scale<TD>(s1, sc);
                         if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
                     } else if (n == 2) {
                         const int off2[2] = { 0, 20 };
                         float s2[2];
-                        row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
+                        row_dot_multi<TD, 2, true, STAGE_GRID>(wr, s_hq, off2, 2, nb, lane, s2, s_grid);
                         tail_scale<TD>(s2, sc);
                         if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
                     } else {
@@ -231,7 +265,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
 #pragma unroll
                         for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
                         float s[GRP_NC];
-                        row_dot_multi<TD, GRP_NC>(wr, s_hq, off, n, nb, lane, s);
+                        row_dot_multi<TD, GRP_NC, false, STAGE_GRID>(wr, s_hq, off, n, nb, lane, s, s_grid);
                         tail_scale<TD>(s, sc);
 #pragma unroll
                         for (int c = 0; c < GRP_NC; ++c)
@@ -245,13 +279,13 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                 if (n == 1) {
                     const int off1[1] = { e * hb };
                     float s1[1];
-                    row_dot_multi<TD, 1, true, false, KC>(wr, hq, off1, 1, nb, lane, s1);
+                    row_dot_multi<TD, 1, true, STAGE_GRID, KC>(wr, hq, off1, 1, nb, lane, s1, s_grid);
                     tail_scale<TD>(s1, sc);
                     if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
                 } else if (n == 2) {
                     const int off2[2] = { e * hb, (e + 1) * hb };
                     float s2[2];
-                    row_dot_multi<TD, 2, true, false, KC>(wr, hq, off2, 2, nb, lane, s2);
+                    row_dot_multi<TD, 2, true, STAGE_GRID, KC>(wr, hq, off2, 2, nb, lane, s2, s_grid);
                     tail_scale<TD>(s2, sc);
                     if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
                 } else {
@@ -259,7 +293,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
 #pragma unroll
                     for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
                     float s[GRP_NC];
-                    row_dot_multi<TD, GRP_NC, false, false, KC>(wr, hq, off, n, nb, lane, s);
+                    row_dot_multi<TD, GRP_NC, false, STAGE_GRID, KC>(wr, hq, off, n, nb, lane, s, s_grid);
                     tail_scale<TD>(s, sc);
 #pragma unroll
                     for (int c = 0; c < GRP_NC; ++c)

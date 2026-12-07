@@ -4,9 +4,10 @@
 // IQ3_S gate/up; Q2_0 or IQ4_NL down) whose values cannot be re-expressed in the Q2_0 pack form.  A native expert
 // blob is the three GGUF slices back to back, [gate rows | up rows | down rows], and the arithmetic is ggml's
 // own (`ggml_get_type_traits_cpu`, extracted in src/kernels/cpu/ggml): the activation is quantized with the weight type's `vec_dot_type` and each row
-// is one `vec_dot`, exactly what llama.cpp's CPU backend computes for the same tensor.  The EXL3 types (exl3_cpu.hpp, 160 + 2 K)
-// transform their input per expert and per matrix, so their "quantized" activation is the token's floats as they are
-// (`kNativeActF32`) and the kernels do the rest; their rows come in blocks of 128.
+// is one `vec_dot`, exactly what llama.cpp's CPU backend computes for the same tensor.  The APR trellis types
+// (TQ2_T .. TQP7, 144-149) run on the engine's own kernels (tq_cpu.hpp) against Q8_0 activations.  The EXL3 types
+// (exl3_cpu.hpp, 160 + 2 K) transform their input per expert and per matrix, so their "quantized" activation is the
+// token's floats as they are (`kNativeActF32`) and the kernels do the rest; their rows come in blocks of 128.
 #pragma once
 
 #include "basalt/ggml/ggml.h"
@@ -52,6 +53,12 @@ struct NativeFmt {
     /// mxfp4_512_sparse_down_rows from the FP32 h and not native_down_rows (which reads block rows); set by the owner of
     /// the blobs after permuting them (AVX-512 only).
     bool sparse_down = false;
+    /// Hadamard-folded experts (hadamard.hpp): native_quant_act / native_quant_h apply y = H_block (signs * x)
+    /// before quantizing.  had_block 0 = none.
+    int had_block = 0;
+    bool had_gu = false, had_d = false;
+    const float* gu_signs = nullptr;    ///< n_embd signs for x (nullptr: identity)
+    const float* d_signs = nullptr;     ///< n_ff signs for h (nullptr: identity)
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for

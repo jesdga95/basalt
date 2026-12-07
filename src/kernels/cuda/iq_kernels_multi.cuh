@@ -19,10 +19,13 @@
 namespace basalt::kernels {
 namespace {
 
-// Down formats whose row is K = 40 calls (n_ff 640): IQ4_NL, Q5_1 and Q5_0 (32-value blocks, two calls) and NVFP4
-// (64-value blocks, four): eight lanes a row.  MXFP4 takes the generic down path.
-template<int TD> inline constexpr bool kDown40 = TD == 20 || TD == 40 || TD == 7 || TD == 6;
-__host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6; }
+// Down formats whose row is K = 40 calls (n_ff 640): IQ4_NL, Q5_1 and Q5_0 (32-value blocks, two calls), NVFP4
+// (64-value blocks, four) and the APR trellis types (128-value blocks, eight): eight lanes a row.
+template<int TD> inline constexpr bool kDown40 = TD == 20 || TD == 40 || TD == 7 || TD == 6 || kTq<TD>;
+__host__ __device__ constexpr bool kDown40Type(int t) {
+    return t == 20 || t == 40 || t == 7 || t == 6 || (t >= 144 && t <= 149);
+}
+
 
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
 // spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
@@ -54,11 +57,12 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
         if (EXACT_N || c < n) s[c] = warp_sum(s[c]);
 }
 
-// 8-lane sub-warp row dot for K = nb * ipb == 40 (IQ4_NL or NVFP4 down with n_ff == 640):
+// 8-lane sub-warp row dot for K = nb * ipb == 40 (IQ4_NL, NVFP4 or an APR trellis down with n_ff == 640):
 // 4 rows per warp (32 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
-template<int TY, int NC, bool EXACT_N = false, bool PRE = false>
+template<int TY, int NC, bool EXACT_N = false, bool PRE = false, bool STAGE_GRID = false>
 __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
-                                                int t, float (&s)[NC], const typename Split<TY>::W* pw = nullptr) {
+                                                int t, float (&s)[NC], const typename Split<TY>::W* pw = nullptr,
+                                                const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
     using S = Split<TY>;
 #pragma unroll
@@ -66,14 +70,14 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int k = t + 32 * i, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = PRE ? pw[i] : S::load(row, kbx, iqs);
+        const typename S::W w = PRE ? pw[i] : S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     }
     {
         const int k = t + 16, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = PRE ? pw[2] : S::load(row, kbx, iqs);
+        const typename S::W w = PRE ? pw[2] : S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             if (EXACT_N || c < n) {
@@ -88,14 +92,14 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
     for (int c = 0; c < NC; ++c) s8[c] = 0.0f;
     {
         const int k = t + 8, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = PRE ? pw[3] : S::load(row, kbx, iqs);
+        const typename S::W w = PRE ? pw[3] : S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (EXACT_N || c < n) s8[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
     }
     {
         const int k = t + 24, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        const typename S::W w = PRE ? pw[4] : S::load(row, kbx, iqs);
+        const typename S::W w = PRE ? pw[4] : S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             if (EXACT_N || c < n) {
@@ -180,6 +184,12 @@ __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int ti
         uint2* dst = (uint2*) s_buf;
         const uint2* src = (const uint2*) iq1s_grid_gpu;
         for (int i = tid; i < 1024; i += nthreads) dst[i] = src[i];
+    } else if constexpr (kTq<TY>) {   // the APR trellis int8 codebook: 2048 x u16 = 4 KB
+        uint4* dst = (uint4*) s_buf;
+        const uint4* src = (const uint4*) tq_lut_i8;
+        for (int i = tid; i < 256; i += nthreads) dst[i] = src[i];
+        __syncthreads();
+        return s_buf;
         __syncthreads();
         return s_buf;
     } else {
@@ -189,7 +199,10 @@ __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int ti
 
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
 struct IqGridWords {
-    static constexpr int value = !STAGE_GRID ? 4 : (TY == 22 || TY == 29 || TY == 19) ? 2048 : (TY == 17) ? 1024 : (TY == 16) ? 512 :
+    static constexpr int value = !STAGE_GRID ? 4
+                                 : (TY == 22 || TY == 29 || TY == 19) ? 2048
+                                 : (TY == 17 || kTq<TY>) ? 1024
+                                 : (TY == 16) ? 512 :
                                  (TY == 18) ? 256 : 4;
 };
 
