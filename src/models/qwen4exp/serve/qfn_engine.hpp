@@ -210,22 +210,26 @@ private:
         bool own_now = false;            // the prompt path's layout sits in `own` now
     };
     std::vector<PfPart> pf_parts{};
-    // Only the serving thread enqueues, polls and publishes this return.
+    // The worker feeds copies; the serving thread alone publishes residency.
     struct LoanReturn {
         serve_loans::LoanReturnState state;
         std::vector<cudaEvent_t> events;
-        size_t recorded = 0;
+        std::atomic<size_t> recorded{0};
+        std::atomic<bool> done{false};
         size_t windows = 0;
         std::string copy_error;
         cudaStream_t stream = nullptr;
         cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
         bool residency_pending = false;   // reload from the host table before the next consumer
+        std::thread worker;
 
         bool reserves(size_t expert) const { return state.reserves(expert); }
     } loan_return_;
+    struct LoanEvents;
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
     bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
+    void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
     bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.

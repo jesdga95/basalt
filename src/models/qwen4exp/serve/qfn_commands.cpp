@@ -138,6 +138,7 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 }
 
 QfnEngine::~QfnEngine() {
+    if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {
         const basalt::core::OnDevice on0(0);
