@@ -25,7 +25,9 @@ with a 400 that names the length.
 
 Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
-from the turn before it.
+from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
+prefix moves the conversation it displaces to RAM, one at a time while RAM stays above `--ram-reserve-mib`, and the conversation's
+next turn resumes from it.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).

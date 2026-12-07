@@ -296,6 +296,20 @@ int run_conversation_cache_test() {
         check(off.clear() > 0 && off.slot_size() == 0 && off.slot_bytes() == 0 && off.size() == 0,
               "a clear drops the idle slots' conversations too");
     }
+    {   // one slot, no budget: a side request displaces the conversation, the next turn takes it back, the side one waits
+        ConversationCache off(0, 4);
+        const std::vector<int32_t> next{1, 2, 3, 4, 5};
+        off.put_slot(image({1, 2, 3}), 1);   // the side request {9, 8} arrives: the conversation leaves the session
+        const auto m = off.best(next, {}, true);
+        check(m.tokens == 3 && m.live, "the next turn finds the displaced conversation");
+        auto back = off.take(m.index);
+        off.put_slot(image({9, 8}), 1);   // the side request's own state leaves as the conversation comes back
+        check(back.live.ids == std::vector<int32_t>({1, 2, 3}) && off.slot_size() == 1 &&
+              off.best(std::vector<int32_t>{9, 8, 7}, {}, true).tokens == 2, "one image at a time, the newest kept");
+        off.put_slot(std::move(back), 1);
+        check(off.slot_size() == 1 && off.best(next, {}, true).tokens == 3 &&
+              off.best(std::vector<int32_t>{9, 8, 7}, {}, true).tokens == 0, "a second park replaces the first");
+    }
     {   // beside a budget: the idle slots' conversations neither count against it nor leave for it
         const size_t one = image({1, 2, 3}).bytes();
         ConversationCache cache(one, 1);
