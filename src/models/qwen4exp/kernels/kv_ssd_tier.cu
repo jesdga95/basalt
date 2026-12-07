@@ -1112,13 +1112,16 @@ void kv_ssd_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t*
     if (t.n_seg <= 0) return;
     const cudaStream_t cs = (cudaStream_t) stream;
     const unsigned nseg = (unsigned) t.n_seg;
+    // Scale X grid inversely with active segment count so 1-slot keeps full 96 blocks (4090/5090 friendly)
+    // while 6-slot avoids launching 576 mostly-idle blocks per QSA layer.
+    const unsigned gx = std::max<unsigned>(16u, std::min<unsigned>(96u, 96u / std::max<unsigned>(1u, nseg)));
     ssd_resolve_seg_kernel<<<nseg, RT, 0, cs>>>(t, ids, steps, (int) cap, (int) s.page_size);
     check_cuda("ssd_resolve_seg");
-    ssd_copy_ram_and_scales_seg_kernel<<<dim3(96, nseg), 128, 0, cs>>>(t);
+    ssd_copy_ram_and_scales_seg_kernel<<<dim3(gx, nseg), 128, 0, cs>>>(t);
     check_cuda("ssd_copy_ram_and_scales_seg");
     ssd_wait_seg_kernel<<<nseg, 1, 0, cs>>>(t);
     check_cuda("ssd_wait_seg");
-    ssd_copy_staging_seg_kernel<<<dim3(96, nseg), 128, 0, cs>>>(t);
+    ssd_copy_staging_seg_kernel<<<dim3(gx, nseg), 128, 0, cs>>>(t);
     check_cuda("ssd_copy_staging_seg");
     ssd_ack_seg_kernel<<<nseg, 1, 0, cs>>>(t);
     check_cuda("ssd_ack_seg");
