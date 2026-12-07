@@ -634,7 +634,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a "
                          "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
     ap.add_argument("--vision-exe", metavar="PATH",
-                    help="custom path to the basalt-vision executable (for --vision cpu); default: basalt-vision beside the engine binary")
+                    help="custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); "
+                         "default: basalt-vision beside the engine binary")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "
