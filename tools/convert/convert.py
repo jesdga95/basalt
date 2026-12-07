@@ -1464,7 +1464,8 @@ def from_exl3(a) -> None:
     ngram = None
     if (ck.dir / E.NGRAM_FILE).is_file() and not a.ngram_from_base:
         try:
-            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(base_tensors[E.NGRAM_NAME]["shape"][1]))
+            shape = base_tensors[E.NGRAM_NAME]["shape"]
+            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(shape[1]), int(shape[0]))
         except S.ConvertError as e:
             die(str(e))
     print(E.ngram_source(ngram, ck.dir, src.name, base_tensors[E.NGRAM_NAME]["type"], a.ngram_from_base), flush=True)

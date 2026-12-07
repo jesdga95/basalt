@@ -1,14 +1,15 @@
 // EXL3 n-gram rows (ExLlamaV3 exl3_ngram_trellis), K = 1 .. 8 bits per value: the row decoder and PleTable's EXL3
 // path against an independent decode written from the format.
 //
-// A row is 1 + 10 K little-endian uint16: an fp16 scale, then a tail-biting ring of 160 steps of K bits (step i in
+// A row is 1 + hd K / 16 little-endian uint16: an fp16 scale, then a tail-biting ring of hd steps of K bits (step i in
 // stream bits [i K, (i + 1) K), least significant bit first).  Step i's 16-bit state is its own K bits lowest and the
 // earlier steps' above them; out[i] = fp16(mul1(state)) * scale + head_bias[head][i], in fp32.
 // The oracle here builds the stream bit by bit from logical symbols, forms each state from the symbols directly,
 // and tabulates mul1 for all 65536 states with its own fp16 rounding, so a mistake in the decoder's windowed bit
 // reads, ring wrap or codebook shows as a mismatch bit for bit.
 //
-// Checks: (1) byte geometry 2 + 20 K against gguf_reader's block_geometry for types 181 .. 188; (2) decoder vs the
+// Every check after (1) runs at Flash-Next's row width hd = 160 and Qwen4-35B-A3B's 128.
+// Checks: (1) byte geometry 2 + hd K / 8 against gguf_reader's block_geometry for types 181 .. 188; (2) decoder vs the
 // oracle for every K, hand-built and random rows, with and without bias; (3) PleTable on a synthetic GGUF per K
 // through read_row, issue/collect, gather_rows and gather_batch, in the mapped and Direct modes, with rows at every
 // head's boundaries (the bias follows the head, and the rows after the last head's vocabulary take the last head's bias), on
@@ -35,8 +36,8 @@ constexpr uint32_t kExl3TypeBase = 180;
 constexpr uint32_t kMul1 = 0x83DCD12Du;
 
 int g_bad = 0;
-void fail(const char* fmt, int a = 0) {
-    if (g_bad < 12) { std::fprintf(stderr, fmt, a); std::fprintf(stderr, "\n"); }
+void fail(const char* fmt, int a = 0, int b = 0) {
+    if (g_bad < 12) { std::fprintf(stderr, fmt, a, b); std::fprintf(stderr, "\n"); }
     ++g_bad;
 }
 
@@ -79,18 +80,19 @@ std::vector<float> mul1_table() {
     return t;
 }
 
-// the logical row: scale bits and 160 K-bit symbols
+// the logical row: scale bits and hd K-bit symbols
 struct Row {
     uint16_t scale;
+    int hd;
     uint32_t sym[k::PLE_HEAD_DIM];
 };
 
 // the stored bytes: stream bit i K + b of the row is bit b of symbol i, in uint16 words, little endian
 std::vector<uint8_t> pack(const Row& r, int K) {
-    const int words = k::PLE_HEAD_DIM * K / 16;
+    const int words = r.hd * K / 16;
     std::vector<uint16_t> w((size_t) 1 + words, 0);
     w[0] = r.scale;
-    for (int i = 0; i < k::PLE_HEAD_DIM; ++i)
+    for (int i = 0; i < r.hd; ++i)
         for (int b = 0; b < K; ++b)
             if ((r.sym[i] >> b) & 1) w[1 + (i * K + b) / 16] |= (uint16_t) (1u << ((i * K + b) % 16));
     std::vector<uint8_t> out;
@@ -98,13 +100,13 @@ std::vector<uint8_t> pack(const Row& r, int K) {
     return out;
 }
 
-// out[i] = mul1[state_i] * scale + bias[i]; state i stacks symbols i, i - 1, ... (mod 160) from bit 0 up
+// out[i] = mul1[state_i] * scale + bias[i]; state i stacks symbols i, i - 1, ... (mod hd) from bit 0 up
 void oracle(const Row& r, int K, const std::vector<float>& cb, const float* bias, float* out, std::vector<uint8_t>* seen) {
     const float scale = half_value(r.scale);
-    for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+    for (int i = 0; i < r.hd; ++i) {
         uint32_t state = 0;
         for (int j = 0; j < (15 + K) / K; ++j)
-            state |= r.sym[(i - j + k::PLE_HEAD_DIM) % k::PLE_HEAD_DIM] << (j * K);
+            state |= r.sym[(i - j + r.hd) % r.hd] << (j * K);
         state &= 0xffff;
         if (seen) (*seen)[state] = 1;
         volatile float v = cb[state] * scale;   // the product is rounded before the bias is added
@@ -117,23 +119,25 @@ uint16_t pick_scale(std::mt19937& rng) {
     return (uint16_t) ((rng() & 1 ? 0x8000 : 0) | (0x3400 + (rng() % 0x0800)));
 }
 
-Row random_row(std::mt19937& rng, int K) {
+Row random_row(std::mt19937& rng, int K, int hd) {
     Row r{};
     r.scale = pick_scale(rng);
-    for (int i = 0; i < k::PLE_HEAD_DIM; ++i) r.sym[i] = rng() & ((1u << K) - 1);
+    r.hd = hd;
+    for (int i = 0; i < hd; ++i) r.sym[i] = rng() & ((1u << K) - 1);
     return r;
 }
 
-Row pattern_row(int n, int K) {
+Row pattern_row(int n, int K, int hd) {
     Row r{};
     const uint32_t mask = (1u << K) - 1;
     r.scale = 0x3C00;
-    for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+    r.hd = hd;
+    for (int i = 0; i < hd; ++i) {
         switch (n) {
         case 0: r.sym[i] = 0; break;
         case 1: r.sym[i] = mask; break;
         case 2: r.sym[i] = (uint32_t) i & mask; break;
-        case 3: r.sym[i] = (i == 0 || i == k::PLE_HEAD_DIM - 1) ? mask : 0; break;   // the ring seam
+        case 3: r.sym[i] = (i == 0 || i == hd - 1) ? mask : 0; break;   // the ring seam
         case 4: r.sym[i] = i == 0 ? 1 : 0; break;                                    // one bit in word 1
         default: r.sym[i] = (i & 1) ? mask : 0; break;
         }
@@ -144,10 +148,10 @@ Row pattern_row(int n, int K) {
 }
 
 // bit-for-bit compare of one row; on a difference, the first element and the row's max abs and relative error
-void same_bits(const char* what, int K, int row, const float* got, const float* want) {
+void same_bits(const char* what, int K, int row, const float* got, const float* want, int hd) {
     int first = -1, n_diff = 0;
     double max_abs = 0, max_rel = 0;
-    for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+    for (int i = 0; i < hd; ++i) {
         if (bits_of(got[i]) == bits_of(want[i])) continue;
         if (first < 0) first = i;
         ++n_diff;
@@ -157,8 +161,8 @@ void same_bits(const char* what, int K, int row, const float* got, const float* 
     }
     if (first < 0) return;
     if (g_bad < 12)
-        std::fprintf(stderr, "%s K=%d row %d: %d of 160 differ, first elem %d got %.9g (%08x) want %.9g (%08x), max abs %.3g, max rel %.3g\n",
-                     what, K, row, n_diff, first, (double) got[first], bits_of(got[first]), (double) want[first],
+        std::fprintf(stderr, "%s K=%d row %d: %d of %d differ, first elem %d got %.9g (%08x) want %.9g (%08x), max abs %.3g, max rel %.3g\n",
+                     what, K, row, n_diff, hd, first, (double) got[first], bits_of(got[first]), (double) want[first],
                      bits_of(want[first]), max_abs, max_rel);
     ++g_bad;
 }
@@ -177,40 +181,57 @@ void check_geometry() {
     }
     int e, b;
     if (basalt::block_geometry(180, e, b) || basalt::block_geometry(189, e, b)) fail("geometry: 180 or 189 is a row type");
+    // a tensor's rows are its own width: 160, 128, any multiple of 16
+    for (int hd : {160, 128, 16}) {
+        for (int K = 1; K <= 8; ++K) {
+            basalt::TensorInfo t;
+            t.shape = {(uint64_t) hd, 5};
+            t.type = kExl3TypeBase + (uint32_t) K;
+            if (!basalt::block_geometry(t, e, b) || e != hd || b != k::ple_exl3_row_bytes(K, hd) ||
+                b != (int) (sizeof(uint16_t) * (1 + hd * K / 16)) || basalt::tensor_payload_bytes(t) != 5 * (uint64_t) b)
+                fail("tensor geometry hd=%d K=%d: block_geometry disagrees", hd, K);
+        }
+    }
+    for (uint64_t hd : {0ull, 8ull, 120ull}) {   // not a row of whole 16-value groups
+        basalt::TensorInfo t;
+        t.shape = {hd, 5};
+        t.type = kExl3TypeBase + 8;
+        if (basalt::block_geometry(t, e, b) || basalt::tensor_payload_bytes(t) != 0) fail("tensor geometry hd=%d: accepted", (int) hd);
+    }
 }
 
 // (2)
-void check_decoder(const std::vector<float>& cb) {
+void check_decoder(const std::vector<float>& cb, int hd) {
     std::mt19937 rng(0xE713u);
     float bias[k::PLE_HEAD_DIM];
-    for (int i = 0; i < k::PLE_HEAD_DIM; ++i) bias[i] = 0.0007f * (float) (i - 80) + (i & 1 ? 0.25f : -0.125f);
+    for (int i = 0; i < hd; ++i) bias[i] = 0.0007f * (float) (i - 80) + (i & 1 ? 0.25f : -0.125f);
     for (int K = 1; K <= 8; ++K) {
         const int before = g_bad;
         std::vector<uint8_t> seen(65536, 0);
         const int n_random = K == 8 ? 8192 : 512;
         long rows = 0;
         for (int n = 0; n < 6 + n_random; ++n) {
-            const Row r = n < 6 ? pattern_row(n, K) : random_row(rng, K);
+            const Row r = n < 6 ? pattern_row(n, K, hd) : random_row(rng, K, hd);
             const std::vector<uint8_t> bytes = pack(r, K);
-            if ((int) bytes.size() != k::ple_exl3_row_bytes(K)) fail("packed size K=%d", K);
+            if ((int) bytes.size() != k::ple_exl3_row_bytes(K, hd)) fail("packed size K=%d", K);
             float want[k::PLE_HEAD_DIM], wantb[k::PLE_HEAD_DIM], got[k::PLE_HEAD_DIM];
             oracle(r, K, cb, nullptr, want, &seen);
             oracle(r, K, cb, bias, wantb, nullptr);
-            k::exl3_ring_dequant_row(bytes.data(), K, nullptr, got);
-            same_bits("decode", K, n, got, want);
-            k::exl3_ring_dequant_row(bytes.data(), K, bias, got);
-            same_bits("decode+bias", K, n, got, wantb);
+            k::exl3_ring_dequant_row(bytes.data(), K, nullptr, got, hd);
+            same_bits("decode", K, n, got, want, hd);
+            k::exl3_ring_dequant_row(bytes.data(), K, bias, got, hd);
+            same_bits("decode+bias", K, n, got, wantb, hd);
             ++rows;
         }
         long states = 0;
         for (uint8_t s : seen) states += s;
-        std::printf("  K=%d (%3d B/row): %ld rows, %ld of 65536 mul1 states exercised: %s\n", K, k::ple_exl3_row_bytes(K), rows,
+        std::printf("  hd=%d K=%d (%3d B/row): %ld rows, %ld of 65536 mul1 states exercised: %s\n", hd, K, k::ple_exl3_row_bytes(K, hd), rows,
                     states, g_bad == before ? "bit-identical" : "FAILED");
         if (K == 8 && states != 65536) fail("K=8: only %d of 65536 states exercised", (int) states);
     }
 }
 
-// (3) a synthetic GGUF: head_bias (F16, 160 x 16) at data offset 0, then the table with only selected rows written
+// (3) a synthetic GGUF: head_bias (F16, hd x 16) at data offset 0, then the table with only selected rows written
 template <typename T>
 void put(std::vector<uint8_t>& b, T v) {
     const auto* p = (const uint8_t*) &v;
@@ -263,14 +284,14 @@ int head_of(const k::PleConsts& c, uint64_t row) {
     return h;
 }
 
-void check_table(const std::vector<float>& cb, const char* dir, int K) {
+void check_table(const std::vector<float>& cb, const char* dir, int K, int hd) {
     uint64_t rows_total = 0;   // the sum of the head vocabularies
     const k::PleConsts c = tiny_consts(rows_total);
     const uint64_t n_rows = rows_total + kPad;
-    const uint64_t bias_bytes = (uint64_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM * 2;   // 5120, 32-aligned
+    const uint64_t bias_bytes = (uint64_t) k::PLE_N_HEADS * hd * 2;   // 5120 or 4096, 32-aligned
 
     std::mt19937 rng(0x5EEDu + (uint32_t) K);
-    std::vector<uint16_t> bias_bits((size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM);
+    std::vector<uint16_t> bias_bits((size_t) k::PLE_N_HEADS * hd);
     std::vector<float> bias(bias_bits.size());
     for (size_t i = 0; i < bias_bits.size(); ++i) {
         bias_bits[i] = (uint16_t) ((rng() & 1 ? 0x8000 : 0) | (0x1800 + rng() % 0x2000));
@@ -284,7 +305,7 @@ void check_table(const std::vector<float>& cb, const char* dir, int K) {
         idx.push_back((uint32_t) (c.offset[h] + c.vocab[h] - 1));
     }
     std::vector<Row> rowspec((size_t) n_rows);
-    for (size_t j = 0; j < rowspec.size(); ++j) rowspec[j] = j % 5 == 0 ? pattern_row((int) (j / 5) % 6, K) : random_row(rng, K);
+    for (size_t j = 0; j < rowspec.size(); ++j) rowspec[j] = j % 5 == 0 ? pattern_row((int) (j / 5) % 6, K, hd) : random_row(rng, K, hd);
 
     std::vector<uint8_t> hdr;
     put<uint32_t>(hdr, 0x46554747u);
@@ -293,13 +314,13 @@ void check_table(const std::vector<float>& cb, const char* dir, int K) {
     put<uint64_t>(hdr, 0);   // metadata
     put_name(hdr, "per_layer_token_embd.head_bias");
     put<uint32_t>(hdr, 2);
-    put<uint64_t>(hdr, k::PLE_HEAD_DIM);
+    put<uint64_t>(hdr, hd);
     put<uint64_t>(hdr, k::PLE_N_HEADS);
     put<uint32_t>(hdr, 1);   // F16
     put<uint64_t>(hdr, 0);
     put_name(hdr, "per_layer_token_embd.weight");
     put<uint32_t>(hdr, 2);
-    put<uint64_t>(hdr, k::PLE_HEAD_DIM);
+    put<uint64_t>(hdr, hd);
     put<uint64_t>(hdr, n_rows);
     put<uint32_t>(hdr, kExl3TypeBase + (uint32_t) K);
     put<uint64_t>(hdr, bias_bytes);
@@ -320,13 +341,13 @@ void check_table(const std::vector<float>& cb, const char* dir, int K) {
     }
 
     // every row's expected values, with the bias of its head (the last head's for a padding row)
-    std::vector<float> all((size_t) n_rows * k::PLE_HEAD_DIM);
+    std::vector<float> all((size_t) n_rows * hd);
     for (uint64_t r = 0; r < n_rows; ++r)
-        oracle(rowspec[(size_t) r], K, cb, bias.data() + (size_t) head_of(c, r) * k::PLE_HEAD_DIM, all.data() + (size_t) r * k::PLE_HEAD_DIM, nullptr);
-    std::vector<float> want(idx.size() * k::PLE_HEAD_DIM);
+        oracle(rowspec[(size_t) r], K, cb, bias.data() + (size_t) head_of(c, r) * hd, all.data() + (size_t) r * hd, nullptr);
+    std::vector<float> want(idx.size() * hd);
     for (size_t j = 0; j < idx.size(); ++j) {
         if (head_of(c, idx[j]) != (int) (j / 3)) fail("head_of: row %d is not in its head", (int) idx[j]);   // idx is three rows per head
-        std::memcpy(want.data() + j * k::PLE_HEAD_DIM, all.data() + (size_t) idx[j] * k::PLE_HEAD_DIM, sizeof(float) * k::PLE_HEAD_DIM);
+        std::memcpy(want.data() + j * hd, all.data() + (size_t) idx[j] * hd, sizeof(float) * hd);
     }
 
     for (int pass = 0; pass < 2; ++pass) {
@@ -344,7 +365,7 @@ void check_table(const std::vector<float>& cb, const char* dir, int K) {
         for (size_t j = 0; j < idx.size(); ++j) {
             float got[k::PLE_HEAD_DIM];
             t.read_row(idx[j], got);
-            same_bits("read_row", K, (int) j, got, want.data() + j * k::PLE_HEAD_DIM);
+            same_bits("read_row", K, (int) j, got, want.data() + j * hd, hd);
         }
         // the padding rows past the last head's vocabulary decode with the last head's bias, by every route
         {
@@ -355,51 +376,51 @@ void check_table(const std::vector<float>& cb, const char* dir, int K) {
             float got[k::PLE_HEAD_DIM];
             for (uint32_t r : pad) {
                 t.read_row(r, got);
-                same_bits("padding read_row", K, (int) r, got, all.data() + (size_t) r * k::PLE_HEAD_DIM);
+                same_bits("padding read_row", K, (int) r, got, all.data() + (size_t) r * hd, hd);
             }
-            std::vector<float> out((size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM, 1.0f);
+            std::vector<float> out((size_t) k::PLE_N_HEADS * hd, 1.0f);
             if (!t.gather_rows(r16, 1, out.data(), err)) { std::fprintf(stderr, "padding gather_rows: %s\n", err.c_str()); ++g_bad; }
             else for (int h = 0; h < k::PLE_N_HEADS; ++h)
-                same_bits("padding gather_rows", K, h, out.data() + (size_t) h * k::PLE_HEAD_DIM, all.data() + (size_t) r16[h] * k::PLE_HEAD_DIM);
+                same_bits("padding gather_rows", K, h, out.data() + (size_t) h * hd, all.data() + (size_t) r16[h] * hd, hd);
         }
         // a row past the table reads as zeros, with no bias, in both modes and by every route
         {
-            std::vector<float> zeros((size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM, 0.0f);
+            std::vector<float> zeros((size_t) k::PLE_N_HEADS * hd, 0.0f);
             uint32_t oob[k::PLE_N_HEADS];
             for (int h = 0; h < k::PLE_N_HEADS; ++h) oob[h] = (uint32_t) n_rows + (uint32_t) (h & 1);
             float got[k::PLE_HEAD_DIM];
             t.read_row(oob[0], got);
-            same_bits("out-of-range read_row", K, 0, got, zeros.data());
+            same_bits("out-of-range read_row", K, 0, got, zeros.data(), hd);
             std::vector<float> out(zeros.size(), 1.0f);
             if (!t.issue(oob) || !t.collect(out.data(), err)) { std::fprintf(stderr, "oob issue/collect: %s\n", err.c_str()); ++g_bad; }
-            else for (int h = 0; h < k::PLE_N_HEADS; ++h) same_bits("out-of-range issue/collect", K, h, out.data() + (size_t) h * k::PLE_HEAD_DIM, zeros.data());
+            else for (int h = 0; h < k::PLE_N_HEADS; ++h) same_bits("out-of-range issue/collect", K, h, out.data() + (size_t) h * hd, zeros.data(), hd);
             std::fill(out.begin(), out.end(), 1.0f);
             if (!t.gather_rows(oob, 1, out.data(), err)) { std::fprintf(stderr, "oob gather_rows: %s\n", err.c_str()); ++g_bad; }
-            else for (int h = 0; h < k::PLE_N_HEADS; ++h) same_bits("out-of-range gather_rows", K, h, out.data() + (size_t) h * k::PLE_HEAD_DIM, zeros.data());
+            else for (int h = 0; h < k::PLE_N_HEADS; ++h) same_bits("out-of-range gather_rows", K, h, out.data() + (size_t) h * hd, zeros.data(), hd);
         }
         // a second issue while one is in flight is refused and leaves the first request's rows (and heads) alone
         if (direct) {
             uint32_t a[k::PLE_N_HEADS], b[k::PLE_N_HEADS];
             for (int h = 0; h < k::PLE_N_HEADS; ++h) { a[h] = idx[(size_t) h * 3]; b[h] = idx[(size_t) (15 - h) * 3 + 2]; }
-            std::vector<float> out((size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM);
+            std::vector<float> out((size_t) k::PLE_N_HEADS * hd);
             if (!t.issue(a) || t.issue(b)) fail("K=%d: second issue was not refused", K);
             if (!t.collect(out.data(), err)) { std::fprintf(stderr, "collect: %s\n", err.c_str()); ++g_bad; }
             else for (int h = 0; h < k::PLE_N_HEADS; ++h)
-                same_bits("refused issue", K, h, out.data() + (size_t) h * k::PLE_HEAD_DIM, want.data() + (size_t) (h * 3) * k::PLE_HEAD_DIM);
+                same_bits("refused issue", K, h, out.data() + (size_t) h * hd, want.data() + (size_t) (h * 3) * hd, hd);
         }
         // sixteen-row paths over the index list, sixteen at a time (the last group wraps)
         for (size_t g0 = 0; g0 < idx.size(); g0 += k::PLE_N_HEADS) {
             uint32_t r16[k::PLE_N_HEADS];
             size_t j16[k::PLE_N_HEADS];
             for (int h = 0; h < k::PLE_N_HEADS; ++h) { j16[h] = (g0 + (size_t) h) % idx.size(); r16[h] = idx[j16[h]]; }
-            std::vector<float> out((size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM);
+            std::vector<float> out((size_t) k::PLE_N_HEADS * hd);
             if (!t.issue(r16) || !t.collect(out.data(), err)) { std::fprintf(stderr, "issue/collect: %s\n", err.c_str()); ++g_bad; continue; }
             for (int h = 0; h < k::PLE_N_HEADS; ++h)
-                same_bits("issue/collect", K, (int) j16[h], out.data() + (size_t) h * k::PLE_HEAD_DIM, want.data() + j16[h] * k::PLE_HEAD_DIM);
+                same_bits("issue/collect", K, (int) j16[h], out.data() + (size_t) h * hd, want.data() + j16[h] * hd, hd);
             std::fill(out.begin(), out.end(), 0.0f);
             if (!t.gather_rows(r16, 1, out.data(), err)) { std::fprintf(stderr, "gather_rows: %s\n", err.c_str()); ++g_bad; continue; }
             for (int h = 0; h < k::PLE_N_HEADS; ++h)
-                same_bits("gather_rows", K, (int) j16[h], out.data() + (size_t) h * k::PLE_HEAD_DIM, want.data() + j16[h] * k::PLE_HEAD_DIM);
+                same_bits("gather_rows", K, (int) j16[h], out.data() + (size_t) h * hd, want.data() + j16[h] * hd, hd);
         }
         // gather_batch: two distinct tokens of sixteen rows.  In Direct mode they are prefetched first; the rows are
         // then served by the in-flight tickets when the batch matches the prefetch order (no new row requests) and
@@ -423,10 +444,10 @@ void check_table(const std::vector<float>& cb, const char* dir, int K) {
                 }
             if (direct) { t.prefetch_rows(r32); t.prefetch_rows(r32 + k::PLE_N_HEADS); }
             const long long before = io_requests(t);
-            std::vector<float> out((size_t) 2 * k::PLE_N_HEADS * k::PLE_HEAD_DIM);
+            std::vector<float> out((size_t) 2 * k::PLE_N_HEADS * hd);
             if (!t.gather_batch(rb32, 2, out.data(), err)) { std::fprintf(stderr, "gather_batch: %s\n", err.c_str()); ++g_bad; continue; }
             for (int i = 0; i < 2 * k::PLE_N_HEADS; ++i)
-                same_bits("gather_batch", K, (int) jb32[i], out.data() + (size_t) i * k::PLE_HEAD_DIM, want.data() + jb32[i] * k::PLE_HEAD_DIM);
+                same_bits("gather_batch", K, (int) jb32[i], out.data() + (size_t) i * hd, want.data() + jb32[i] * hd, hd);
             if (direct) {
                 const long long added = io_requests(t) - before;
                 const long long expect = order == 0 ? 0 : 2 * k::PLE_N_HEADS;   // prefetched path: none; reordered: all rows again
@@ -474,24 +495,28 @@ void check_bias_range(const char* dir) {
 
 // (4) checksums computed by tools/convert/exl3.py (ngram_rows, tested against the format in test_exl3.py): a fixed byte
 // pattern read as a row of K bits, sum of (i + 1) * bits(value i) mod 2^32, and the bias added in fp32
-void check_checksums() {
-    static const uint32_t want[8] = {0x65c72248u, 0xe38af004u, 0xc013affcu, 0x01541584u,
-                                     0x116b08d8u, 0xbc7c6740u, 0xe1eb33f8u, 0xeb39dcc8u};
+void check_checksums(int hd) {
+    static const uint32_t want160[8] = {0x65c72248u, 0xe38af004u, 0xc013affcu, 0x01541584u,
+                                        0x116b08d8u, 0xbc7c6740u, 0xe1eb33f8u, 0xeb39dcc8u};
+    static const uint32_t want128[8] = {0xb706e768u, 0xb01a1984u, 0x492923d4u, 0x5b27ff6cu,
+                                        0x58533f84u, 0xd17d4de0u, 0x41488468u, 0x2356dc08u};
+    const uint32_t* want = hd == 160 ? want160 : hd == 128 ? want128 : nullptr;
+    if (want == nullptr) { fail("checksums: no sums for hd=%d", hd); return; }
     float bias[k::PLE_HEAD_DIM];
-    for (int i = 0; i < k::PLE_HEAD_DIM; ++i) bias[i] = 0.001f * (float) (i - 80);
+    for (int i = 0; i < hd; ++i) bias[i] = 0.001f * (float) (i - 80);
     for (int K = 1; K <= 8; ++K) {
         uint8_t row[k::PLE_ROW_BYTES_MAX];
-        for (int i = 0; i < k::ple_exl3_row_bytes(K); ++i) row[i] = (uint8_t) (((i * 37 + 11) & 0xff) ^ (((i * i) >> 3) & 0xff));
+        for (int i = 0; i < k::ple_exl3_row_bytes(K, hd); ++i) row[i] = (uint8_t) (((i * 37 + 11) & 0xff) ^ (((i * i) >> 3) & 0xff));
         float v[k::PLE_HEAD_DIM], vb[k::PLE_HEAD_DIM];
-        k::exl3_ring_dequant_row(row, K, nullptr, v);
-        k::exl3_ring_dequant_row(row, K, bias, vb);
+        k::exl3_ring_dequant_row(row, K, nullptr, v, hd);
+        k::exl3_ring_dequant_row(row, K, bias, vb, hd);
         uint32_t sum = 0;
-        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+        for (int i = 0; i < hd; ++i) {
             sum += (uint32_t) (i + 1) * bits_of(v[i]);
             if (vb[i] != v[i] + bias[i]) fail("checksum rows K=%d: bias not added in fp32", K);
         }
         if (sum != want[K - 1]) {
-            std::fprintf(stderr, "K=%d: checksum %08x, exl3.py has %08x\n", K, sum, want[K - 1]);
+            std::fprintf(stderr, "hd=%d K=%d: checksum %08x, exl3.py has %08x\n", hd, K, sum, want[K - 1]);
             ++g_bad;
         }
     }
@@ -509,20 +534,21 @@ int main() {
                           std::memcmp(d.offset, a.offset, sizeof d.offset) == 0 && d.eos == a.eos;
         if (!same) fail("PleIoOptions::consts defaults to something else than the artifact's", 0);
     }
-    std::printf("row geometry 2 + 20 K bytes vs gguf_reader block_geometry (types 181 .. 188): %s\n", g_bad ? "DIFFER" : "equal");
-    std::printf("row decoder vs the format oracle (fp32, bit for bit):\n");
-    check_decoder(cb);
+    std::printf("row geometry 2 + hd K / 8 bytes vs gguf_reader block_geometry (types 181 .. 188, hd 160, 128, 16): %s\n",
+                g_bad ? "DIFFER" : "equal");
     const std::string dir = std::filesystem::temp_directory_path().string();
-    for (int K = 1; K <= 8; ++K) {
+    for (int hd : {160, 128}) {
+        std::printf("row decoder vs the format oracle (fp32, bit for bit), rows of %d:\n", hd);
+        check_decoder(cb, hd);
+        for (int K = 1; K <= 8; ++K) {
+            const int before = g_bad;
+            check_table(cb, dir.c_str(), K, hd);
+            std::printf("PleTable EXL3R_%d, rows of %d (mapped and Direct; read_row, issue/collect, gather_rows, gather_batch, padding and out-of-range rows): %s\n",
+                        K, hd, g_bad != before ? "FAILED" : "OK");
+        }
         const int before = g_bad;
-        check_table(cb, dir.c_str(), K);
-        std::printf("PleTable EXL3R_%d (mapped and Direct; read_row, issue/collect, gather_rows, gather_batch, padding and out-of-range rows): %s\n", K,
-                    g_bad != before ? "FAILED" : "OK");
-    }
-    {
-        const int before = g_bad;
-        check_checksums();
-        std::printf("row decoder vs tools/convert/exl3.py (8 bitrates): %s\n", g_bad != before ? "DIFFER" : "equal");
+        check_checksums(hd);
+        std::printf("row decoder vs tools/convert/exl3.py (8 bitrates, rows of %d): %s\n", hd, g_bad != before ? "DIFFER" : "equal");
     }
     check_bias_range(dir.c_str());
     std::printf("head_bias outside the file is refused at open: %s\n", g_bad ? "see above" : "OK");
