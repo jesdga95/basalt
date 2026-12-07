@@ -21,7 +21,7 @@ struct NativeFmt;
 
 inline constexpr int kExl3TypeBase = 160;
 inline constexpr int kExl3Had = 128;
-inline constexpr int kExl3MaxN = 4096;                            ///< widest input
+inline constexpr int kExl3MaxN = 8192;                            ///< widest input
 inline constexpr int kExl3MaxTokens = 8;                          ///< largest token group per call
 inline constexpr uint32_t kExl3Mul1 = 0x83DCD12Du;
 inline constexpr float kExl3KInv = 0.00676727294921875f;          ///< fp16 0x1eee
@@ -71,6 +71,9 @@ void exl3_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* 
 struct Exl3Act {
     /// per 16-input tile, the 16 values in the order the kernels' weight pairs meet them (each value twice)
     alignas(64) int16_t qp[kExl3MaxN / 16][32];
+    /// the same 16 values in input order (0 .. 15): the PAIR1 codebook's weight is the value itself, so its kernels
+    /// meet the inputs one by one instead of through the mul1 slot pairs
+    alignas(64) int16_t qi[kExl3MaxN];
     alignas(64) float d[kExl3MaxN / kExl3Had];
     alignas(64) int32_t qs[kExl3MaxN / kExl3Had];   ///< per block, the sum of its int16 values
     float off;
@@ -78,11 +81,75 @@ struct Exl3Act {
 /// qp slot -> the tile input it holds.
 extern const uint8_t kExl3Slot[32];
 void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+/// STQ PAIR1 activation prep: populates `a.d` and `a.qi` (bit-exact with exl3_prep, skips unused EXL3 `a.qp`/`qs`/`off`).
+void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 /// out[t][r] = inner_r . a[t] for rows [r0, r1), both multiples of 16; `w` is the matrix's trellis.
 void exl3_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
                int r0, int r1);
 /// In place over rows [r0, r1), both multiples of 128: v = H (v) * svh.
 void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1);
+
+// ---- STQ-Trellis (PAIR1) -----------------------------------------------------------------------------------------
+//
+// PAIR1 is the same trellis architecture with two differences: one codeword decodes to a PAIR of weights (the odd
+// weight's 16-bit window), and the tiles are stored pair-major, [OT/2][IT][2][n], so an output pair's whole K range
+// is one run.  The rate is the halfword count n (even, 24 .. 64) and a type id is kStqPairTypeBase + (n - 24) / 2.
+//
+// decodePair(cw, row): product = cw * mult (uint32 wrap); w0 = halfSum(product & mask0); w1 = halfSum(rotl(product,
+// rot) & mask1); halfSum(h) = f16(f16(h & 0xffff) + f16(h >> 16)), then * 4096 and one more f16 rounding.  The
+// constants are Sushi's PAIR1_ROWS (expert_exl3.zig) verbatim; every ISA produces the same fp16 bits.
+inline constexpr int kStqPairTypeBase = 192;
+inline constexpr int kStqPairMinN = 24;
+inline constexpr int kStqPairMaxN = 64;
+
+/// Types kStqPairTypeBase + (n - 24) / 2, n even in 24 .. 64.
+inline bool stq_pair_supported(int type) noexcept {
+    if (type < kStqPairTypeBase || type > kStqPairTypeBase + (kStqPairMaxN - kStqPairMinN) / 2) return false;
+    return true;
+}
+/// The halfword count n of a PAIR1 type; 0 for any other type.
+inline int stq_pair_n(int type) noexcept { return stq_pair_supported(type) ? kStqPairMinN + 2 * (type - kStqPairTypeBase) : 0; }
+/// Bytes of a matrix's pair-major trellis: (n_in/16) * (n_out/16) tiles of 2*n bytes = n_in * n_out * n / 128.
+inline size_t stq_pair_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept {
+    return (size_t) (n_in * n_out * stq_pair_n(type) / 128);
+}
+/// The six fp16 vectors of a PAIR1 blob: the same layout as EXL3's.
+inline size_t stq_pair_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return exl3_vec_bytes(n_embd, n_ff); }
+
+/// One row of the PAIR1 codebook: the constants of a rate n, scale always 4096.
+struct StqPair {
+    uint32_t mult;
+    uint32_t rot;
+    uint32_t mask0, mask1;
+};
+/// The row of rate n; aborts on an odd or out-of-range rate (a caller bug: the type ids are even by construction).
+const StqPair& stq_pair_row(int n);
+/// The two fp16 bits of a codeword, as the reference computes them.
+void stq_decode_pair(uint16_t codeword, const StqPair& p, uint16_t& w0, uint16_t& w1) noexcept;
+/// The 128 codewords of a pair-major tile (the odd weight's window of each pair), tail-biting.
+void stq_tile_codewords(const uint8_t* tile, int n, uint16_t cw[128]) noexcept;
+/// The reference: a pair-major trellis decoded to its inner matrix, out[r * n_in + k] (row r = output).
+void stq_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* out);
+/// The PAIR1 rows: out[t][r] = inner_r . a[t] for rows [r0, r1), both multiples of 16; `w` is the pair-major trellis.
+/// The activation is the EXL3 one (exl3_prep); its qi array is what the kernel reads.
+void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
+              int r0, int r1);
+/// Gate, up and SwiGLU of one PAIR1 blob; the same contract as exl3_gu_rows.
+void stq_gu_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt, float* const* ff,
+                 int r0, int r1);
+/// The raw gate/up rows and the SwiGLU finish, as exl3_gu_rows_raw / exl3_gu_finish_swiglu.
+void stq_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                     float* const* g_out, float* const* u_out, int r0, int r1);
+/// Same as stq_gu_rows_raw / stq_down_rows using caller-prepped Exl3Act arrays (avoids repeating exl3_prep per pool slice).
+void stq_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
+                         const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1);
+void stq_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                           float* const* out, int r0, int r1);
+void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* g_buf,
+                          float* const* u_buf, float* const* ff);
+/// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); the same contract as exl3_down_rows.
+void stq_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
+                   float* const* out, int r0, int r1);
 
 /// Gate, up and SwiGLU of one expert blob: ff[t][r] = silu(g) * u over the 128-row blocks that start in [r0, r1);
 /// x[t] is the token's n_embd floats.
@@ -92,6 +159,11 @@ void exl3_gu_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const fl
 /// finish with exl3_gu_finish_swiglu once all tiles of the expert are done.
 void exl3_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
                       float* const* g_out, float* const* u_out, int r0, int r1);
+/// Same as exl3_gu_rows_raw / exl3_down_rows using caller-prepped Exl3Act arrays (avoids repeating exl3_prep per pool slice).
+void exl3_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* g_act,
+                          const Exl3Act* const* u_act, int nt, float* const* g_out, float* const* u_out, int r0, int r1);
+void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const Exl3Act* const* d_act, int nt,
+                            float* const* out, int r0, int r1);
 void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
                            float* const* g_buf, float* const* u_buf, float* const* ff);
 /// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); h[t] is the token's n_ff floats.
@@ -103,7 +175,13 @@ void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int 
 void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 // the same values as the plain C++ in exl3_cpu.cpp
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
+// the PAIR1 rows (stq_rows), n the halfword count; the same floats as the scalar kernel
+void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
+void stq_rows_avx2_vnni(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,
+                        int r1);
+void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 }  // namespace exl3_detail
 
 }  // namespace basalt::kernels::cpu
