@@ -11,7 +11,7 @@ architecture is Blackwell-only.
 | | Linux | Windows | Linux Arm64 |
 | --- | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU |
-| Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+ |
+| Compiler, build | GCC 13+, CMake 3.24+, Ninja | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+, Ninja |
 | CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ |
 
 ## Release archives
@@ -95,7 +95,7 @@ From a Developer command prompt (or after `vcvarsall.bat x64`):
 
 ```bat
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBASALT_MODELS=all
-cmake --build build -j
+cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
 
