@@ -807,8 +807,8 @@ class ProcessEngine:
     def wake(self, timeout: float = 120.0, vram_check=None) -> dict:
         """The driver puts the GPU state back, then WAKE refills the expert cache from RAM. `vram_check(parked)`,
         asked first, says why the VRAM the state needs is not free (None: it is); WakeBlocked then, the engine untouched
-        and still asleep. EngineDied when the GPU state cannot come back (the engine is ended so the next request
-        starts it again)."""
+        and still asleep. EngineDied when the GPU state or the caches cannot come back: the engine is ended here, its
+        death note the failed wake, so the caller's load starts it again at once."""
         with self.sleep_lock:
             why = vram_check(self.parked) if vram_check is not None else None
             if why is not None:
@@ -823,7 +823,9 @@ class ProcessEngine:
                 except ValueError as e:                 # its caches could not come back: start it again
                     why = str(e)
             self.asleep = False
-            self._silent(why)
+            self.silent_note = f"waking the model failed ({why})"
+            self.ended = True
+            self._kill_silent(self.proc)
             raise EngineDied(why)
 
     def eos_ids(self) -> set[int]:
