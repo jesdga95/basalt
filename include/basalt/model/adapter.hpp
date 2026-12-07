@@ -7,6 +7,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -284,6 +285,8 @@ public:
     /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
     /// a window of its shape costs once captured.
     virtual double window_capture_ms() const { return 0.0; }
+    /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
+    virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.

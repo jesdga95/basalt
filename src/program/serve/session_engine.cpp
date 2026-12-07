@@ -921,6 +921,8 @@ public:
             rt_.sfx->sync(ids32.data(), ids32.size());
     }
     void decode_stats_begin() {
+        if (basalt::core::DecodeHostTiming::current != nullptr)
+            adapt0_ = rt_.session().decode_adapt_stats();
         // the request begins: the baseline its expert counts are read against
         counts0_ = rt_.session().expert_counts();
         draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
@@ -1125,9 +1127,15 @@ public:
         return true;
     }
     bool draft_fatal() const { return false; }
-    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point) {
-        if (draft_log_ == nullptr) return;
+    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2) {
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+        if (basalt::core::DecodeHostTiming::current != nullptr) {
+            timing_rows_ += T;
+            timing_verify_ += msd(tw0, tw1);
+            timing_commit_ += msd(tw1, tw2);
+            timing_commit_draft_emit_ += msd(tw1, Clock::now());
+        }
+        if (draft_log_ == nullptr) return;
         std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
         for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
         std::fputc('\n', draft_log_);
@@ -1156,7 +1164,12 @@ public:
 private:
     Flow prepare_image() override;
     Flow admit_room() override;
-    Flow decode() override { return decode_loop(*this); }
+    Flow decode() override {
+        using Host = basalt::core::DecodeHostTiming;
+        const Host::Scope scope(basalt::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
+        return decode_loop(*this);
+    }
+    Flow complete_begin() override;
     Flow make_room() override {
         const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
         runtime_.park_keep = slot_source;
@@ -1247,6 +1260,10 @@ private:
                                ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);
     }
 
+    basalt::core::DecodeHostTiming host_timing_{};
+    basalt::core::DecodeHostTiming::AdaptStats adapt0_{};
+    int64_t timing_rows_{};
+    double timing_verify_{}, timing_commit_{}, timing_commit_draft_emit_{};
     SessionRuntime& rt_;
     std::vector<Block> blocks_;
     std::vector<int32_t> history_;
@@ -1767,6 +1784,30 @@ bool SessionRequest::yield_admission() {
     rt_.session().end_prompt();
     basalt::log::info("basalt serve", "slot %d's read gives way at %lld of %lld tokens", b, (long long) at, (long long) n);
     return true;
+}
+
+Flow SessionRequest::complete_begin() {
+    if (!basalt::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
+    using Host = basalt::core::DecodeHostTiming;
+    const double w = (double) windows;
+    const double emit = host_timing_.ms[Host::kEmit];
+    const double draft = std::max(0.0, timing_commit_draft_emit_ - timing_commit_ - emit);
+    basalt::log::info("basalt decode timing",
+                      "%lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window: verify %.2f, commit/emit %.2f, draft %.2f",
+                      (long long) windows, timing_rows_ / w, produced_n / w, decode_ms / w,
+                      timing_verify_ / w, (timing_commit_ + emit) / w, draft / w);
+    const auto adapt = rt_.session().decode_adapt_stats();
+    std::string phases;
+    for (int i = 0; i < Host::kHostPhases; ++i) {
+        char b[80];
+        std::snprintf(b, sizeof b, "%s%s %.3f", i == 0 ? "" : ", ", Host::names[i], host_timing_.ms[i] / w);
+        phases += b;
+    }
+    basalt::log::info("basalt decode host", "ms/window: %s; adapt thread %.3f; swaps copied %.1f MiB in, %.1f MiB out",
+                      phases.c_str(), (double) (adapt.worker_ns - adapt0_.worker_ns) / (w * 1e6),
+                      (double) (adapt.in_bytes - adapt0_.in_bytes) / 1048576.0,
+                      (double) (adapt.out_bytes - adapt0_.out_bytes) / 1048576.0);
+    return Flow::proceed;
 }
 
 // Positions at..to as decode windows of up to `fw` rows, every row a prompt token: the rows a batch slot reads for the
