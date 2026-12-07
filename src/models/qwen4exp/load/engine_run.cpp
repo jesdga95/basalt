@@ -268,7 +268,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_int8(o.kv == "int8");
     basalt::core::qsa_set_kv_q4(o.kv == "q4_0" || o.kv == "nvfp4" || o.kv == "nvfp4-direct");   // 4-bit codes (kv_q4.hpp)
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4" || o.kv == "nvfp4-direct");
-    // nvfp4-direct keeps the codes unrotated: the post-RoPE values as they are - the QAT-native layout
+    // nvfp4-direct keeps the codes unrotated: the post-RoPE values as they are - the domain the official
+    // engines' nvfp4 KV runs this model in
     // (vLLM's --kv-cache-dtype nvfp4, SGLang's fp4_e4m3_block16); --kv nvfp4 rotates them first (kv_q4.hpp)
     basalt::core::qsa_set_kv_fp4_rot(o.kv != "nvfp4-direct");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
