@@ -239,6 +239,9 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         return {};
     }
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
+        // Order the selected drafting slots canonically by slot id so the batch draft CUDA graph key depends
+        // only on the active slot set, not their fluctuating acceptance-rate sort order.
+        sort_small(ord, nfull, [&](int x1, int x2) { return ss[x1]->b_ < ss[x2]->b_; });
         const cudaStream_t st = rt.ver.stream();
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
