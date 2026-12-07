@@ -16,6 +16,7 @@
 
 #include <cstdint>
 
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 
 namespace basalt::kernels {
@@ -43,10 +44,10 @@ inline constexpr int kVerifyDmMaxRows = 16;
 /// rows of a window route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;
 static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
-/// The rows a verifier's windows take for `slots` slots: every slot's segment of a whole draft window, up to kVerifyMaxT
-/// (no slots: a solo verifier, `spec` rows).
+/// The rows a verifier's windows take for `slots` slots: the shared batch-window rows of a whole draft window a slot, up to
+/// kVerifyMaxT (no slots: a solo verifier, `spec` rows); never fewer than `spec` or 2.
 inline int verify_window_rows(int slots, int spec) {
-    const int r = slots > 0 ? (slots * kVerifySegMaxT < kVerifyMaxT ? slots * kVerifySegMaxT : kVerifyMaxT) : 0;
+    const int r = slots > 0 ? basalt::model::batch_window_rows(slots, kVerifySegMaxT, kVerifyMaxT) : 0;
     return r > spec ? (r > 2 ? r : 2) : (spec > 2 ? spec : 2);
 }
 static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");

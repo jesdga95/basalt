@@ -1,7 +1,7 @@
 // src/models/qwen4exp/kernels/hc_fp8_mix.cu - the hyper-connection read of a verify window at the 2048-wide shape (hc_lr 256)
 // as NInfer's FP8 gated-residual mix chain (Apache-2.0, see THIRD_PARTY_LICENSES), ported verbatim from ninfer
 // src/ops/gated_residual/mix/fp8/rtx5090/{fused_prefill.cuh (combine_stream_encode), small.cuh (down_small,
-// finish_small_down, grouped_up_kernel), tma_up.cuh, folded_up.cuh, shapes/fused_h2048.cu} and
+// finish_small_down, grouped_up_kernel), shapes/fused_h2048.cu} and
 // mix/fp8/kernel/output.cuh.  The stream route of a few tokens is Basalt's: NInfer's (small_mix.cuh) computes in BF16 on
 // CUDA cores, so a token's bits would depend on its window's size.
 //
@@ -11,7 +11,9 @@
 //             grouped_up_kernel quantizing the rank vector itself: the same bits as the route below
 //   m > 4:    combine_stream_encode (R', the norms, E4M3 codes per K segment, injection dots) + down_small (TMA) +
 //             finish_small_down (silu, E4M3 rank vector) + the up product with the fused gate/mix epilogue:
-//             grouped_up_kernel (m <= 32), the cp.async FP8 GEMM (m <= 128), up_tma with folded streams (larger)
+//             grouped_up_kernel in tiles of 16 columns
+// Every width takes the same K segments (16 a stream row) and the same up kernel: a token's bits do not depend on its
+// window.
 //
 // Where Basalt's state differs from NInfer's, only the loads and stores at the boundary change: the residual R and
 // the block output are FP32 rows (the block output may be the routed experts' combine, formed here), the injection
@@ -133,15 +135,6 @@ struct UpOutput {
     const Bf* z;     // the normalized rows, BF16 [m][4H]
     float* x;        // the mixed rows, FP32 [m][H]
     int columns;
-};
-
-// All four streams for a feature tile belong to the same CTA, without repacking weights.
-template <int Features>
-struct StreamRows {
-    static constexpr bool kPaired = false, kContiguousPairs = true;
-    __device__ int weight_row(int begin, int row, int) const {
-        return (row / Features) * G::kWidth + begin / 4 + row % Features;
-    }
 };
 
 // Store adjacent FP32 sigmoid values in 8-feature groups. Rotate the shared-memory bank groups by feature block so MMA
@@ -505,6 +498,14 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     auto* normalized = reinterpret_cast<Bf*>(shared + S::kNormalizedOffset);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int row_begin = blockIdx.x * Rows;
+    if constexpr (!Latent) {   // blockIdx.y: the window's tile of Tokens columns (a column's products are its own)
+        const int c0 = (int) blockIdx.y * Tokens;
+        input += (std::size_t) c0 * Sg::kRank;
+        input_scales += (std::size_t) c0 * Groups;
+        output.z += (std::int64_t) c0 * Sg::kTotal;
+        output.x += (std::int64_t) c0 * Sg::kWidth;
+        output.columns = min(Tokens, output.columns - c0);
+    }
     const auto stage_weight = [&](int slot, int group) {
 #pragma unroll
         for (int i = 0; i < Rows * (Group / 16) / Threads; ++i) {
@@ -617,140 +618,6 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
                                                   __bfloat1622float2(*reinterpret_cast<const Pair*>(row_scales + row))};
     };
     A8UpEpilogue<>::template finish<S, true>(output, shared, sum, row_begin, 0, load);
-}
-
-template <class S>
-struct TmaUpSchedule : S {
-    static constexpr bool kTmaSwizzle = true;
-    static constexpr int kSharedBytes = S::kSharedBytes + S::kStages * sizeof(std::uint64_t);
-    static constexpr int kOperandBytes = S::kStages * (S::kBlockRows + S::kBlockTokens) * S::kBlockK;
-    static_assert(S::kStages == 2 && kSharedBytes <= 99 * 1024 && kOperandBytes == S::kSharedBytes);
-};
-
-// A warp owns eight features of all four streams. Its four B fragments come from different physical row slices of the
-// same TMA stage (folded_up.cuh).
-template <class S>
-__device__ __forceinline__ void folded_stage(const std::uint8_t* x, const std::uint8_t* w,
-                                             float (&sum)[S::kMmaTokens][4][4], int wr, int wt, int lane) {
-    constexpr int K = S::kBlockK, F = S::kBlockRows / 4;
-    static_assert(S::kWarpRows == 32);
-#pragma unroll
-    for (int step = 0; step < K / 32; ++step) {
-        unsigned a[S::kMmaTokens][4];
-#pragma unroll
-        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
-            const int row = wt * S::kWarpTokens + mt * 16 + (lane % 8) + ((lane / 8) % 2) * 8;
-            const int k = step * 32 + (lane / 16) * 16;
-            ldmatrix_x4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], smem_addr(x + row * K + fp8_mma_shared_byte<S>(row, k)));
-        }
-#pragma unroll
-        for (int stream = 0; stream < 4; ++stream) {
-            const int row = stream * F + wr * 8 + (lane % 8);
-            const int k = step * 32 + (lane / 8 % 2) * 16;
-            unsigned b0, b1;
-            ldmatrix_x2(b0, b1, smem_addr(w + row * K + fp8_mma_shared_byte<S>(row, k)));
-#pragma unroll
-            for (int mt = 0; mt < S::kMmaTokens; ++mt) {
-                auto& v = sum[mt][stream];
-                mma_fp8_e4m3(v[0], v[1], v[2], v[3], a[mt][0], a[mt][1], a[mt][2], a[mt][3], b0, b1);
-            }
-        }
-    }
-}
-
-template <class S>
-__device__ __forceinline__ void store_folded(Fp8A8Operands a, UpOutput o, int first, int token,
-                                             const float (&sum)[S::kMmaTokens][4][4], int wr, int wt, int lane) {
-    constexpr int H = G::kWidth;
-    const int d = first + wr * 8 + 2 * (lane % 4);
-    float2 scales[4];
-#pragma unroll
-    for (int s = 0; s < 4; ++s) scales[s] = __bfloat1622float2(load_vec<Pair>(a.scales + s * H + d));
-#pragma unroll
-    for (int mt = 0; mt < S::kMmaTokens; ++mt) {
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const auto t = std::int64_t(token) + wt * S::kWarpTokens + mt * 16 + lane / 4 + half * 8;
-            if (t >= o.columns) continue;
-            const float scale = a.x_scales[t];
-            float2 acc{};
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const auto z = __bfloat1622float2(load_vec<Pair>(o.z + (t * 4 + s) * H + d));
-                const float gx = sigmoid(sum[mt][s][half * 2] * scale * scales[s].x);
-                const float gy = sigmoid(sum[mt][s][half * 2 + 1] * scale * scales[s].y);
-                acc.x += __fmul_rn(z.x, gx);
-                acc.y += __fmul_rn(z.y, gy);
-            }
-            store_vec(o.x + t * H + d, make_float2(acc.x * .25F, acc.y * .25F));
-        }
-    }
-}
-
-// Each stage has four contiguous weight slices, one for each stream. K=256 fits in two independent 128-byte stages.
-template <class S, bool FoldStreams>
-__global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void up_tma(const __grid_constant__ Fp8TmaDescriptors maps,
-                                                                          Fp8A8Operands a, UpOutput output, int offset,
-                                                                          int count) {
-    using Epilogue = A8UpEpilogue<true>;
-    constexpr int Rows = S::kBlockRows, Tokens = S::kBlockTokens, K = S::kBlockK;
-    constexpr int F = Rows / G::kStreams;
-    static_assert(K == 128 && G::kRank == 2 * K);
-    static_assert(Rows % G::kStreams == 0 && (Rows / G::kStreams) % 8 == 0);
-    static_assert(Epilogue::template kSharedBytes<S> <= S::kOperandBytes);
-    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-    int row_tile, token_tile;
-    fp8_mma_tile_coordinates<S>(blockIdx.x, a.rows / Rows, div_up(count, Tokens), row_tile, token_tile);
-    const int first = row_tile * Rows, token = offset + token_tile * Tokens;
-    extern __shared__ __align__(128) unsigned char shared[];
-    auto* weights = shared + S::kStages * Tokens * K;
-    auto* barriers = reinterpret_cast<std::uint64_t*>(shared + S::kOperandBytes);
-    if (tid == 0) {
-#pragma unroll
-        for (int k = 0; k < S::kStages; ++k) cta_mbarrier_init(barriers + k, 1);
-        cta_mbarrier_fence_init();
-#pragma unroll
-        for (int k = 0; k < S::kStages; ++k) {
-            cta_mbarrier_arrive_expect_tx(barriers + k, (Rows + Tokens) * K);
-            tma_load_2d(shared + k * Tokens * K, maps.activation.get(), k * K, token, barriers + k);
-#pragma unroll
-            for (int stream = 0; stream < G::kStreams; ++stream)
-                tma_load_2d(weights + (k * Rows + stream * F) * K, maps.weight.get(), k * K,
-                            stream * G::kWidth + row_tile * F, barriers + k);
-        }
-    }
-    __syncthreads();
-    float sum[S::kMmaTokens][S::kMmaRows][4]{};
-#pragma unroll
-    for (int k = 0; k < S::kStages; ++k) {
-        cta_mbarrier_wait(barriers + k, 0U);
-        if constexpr (FoldStreams)
-            folded_stage<S>(shared + k * Tokens * K, weights + k * Rows * K, sum, warp % S::kWarpsRows,
-                            warp / S::kWarpsRows, lane);
-        else
-            fp8_mma_compute_stage<S>(shared + k * Tokens * K, weights + k * Rows * K, sum, warp, lane);
-    }
-    if constexpr (FoldStreams)
-        store_folded<S>(a, output, first / G::kStreams, token, sum, warp % S::kWarpsRows, warp / S::kWarpsRows, lane);
-    else
-        fp8_finish_mma_tile<S, false>(output, Epilogue{}, StreamRows<F>{}, shared, sum, a.x_scales, a.scales, first,
-                                      token, a.rows, offset + count, warp, lane);
-}
-
-template <class S, bool FoldStreams>
-void launch_tma_up(Fp8A8Operands a, UpOutput output, cudaStream_t stream) {
-    const Fp8TmaDescriptors maps{fp8_tma_map(a.x, a.tokens, a.k, S::kBlockTokens, S::kBlockK),
-                                 fp8_tma_map(a.codes, a.rows, a.k, S::kBlockRows / G::kStreams, S::kBlockK)};
-    // static: MSVC does not let the lambda below reach a constexpr local
-    static constexpr auto kernel = up_tma<S, FoldStreams>;
-    const int bytes = prepare_shared<S::kSharedBytes, kernel, true>();
-    for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
-        const int blocks = a.rows / S::kBlockRows * div_up(count, S::kBlockTokens);
-        // launched through its template, not through `kernel`: MSVC does not capture a constexpr variable in a `[&]` lambda
-        // for constant-expression uses (C2326), while the other compilers capture it fine.
-        up_tma<S, FoldStreams><<<blocks, S::kThreads, bytes, stream>>>(maps, a, output, offset, count);
-        FP8_TMA_CUDA_CHECK(cudaGetLastError());
-    });
 }
 
 // ---- m <= 4: the stream route ---------------------------------------------------------------------------------------
@@ -901,7 +768,7 @@ struct Scratch {
 };
 constexpr std::size_t kCodesBytes = (std::size_t) kMaxColumns * G::kTotal;
 constexpr std::size_t kControlBytes = (std::size_t) kMaxColumns * (16 * 5 + 1) * 4;
-constexpr std::size_t kPartialBytes = (std::size_t) 4 << 20;
+constexpr std::size_t kPartialBytes = (std::size_t) G::kRank * 16 * kMaxColumns * sizeof(float);   // 16 K segments
 constexpr std::size_t kNormalizedBytes = (std::size_t) kMaxColumns * G::kTotal * 2;
 constexpr std::size_t kStagedBytes = (std::size_t) 4 * G::kTotal * 4;
 constexpr std::size_t kSlotBytes = kCodesBytes + kControlBytes + kPartialBytes + kNormalizedBytes + kStagedBytes;
@@ -943,11 +810,11 @@ Scratch scratch() {
     return s;
 }
 
+// every window width takes the same K segments (an E4M3 scale per 512 values of a stream row): a token's rounding does
+// not depend on the window it is in
 template <class F>
-decltype(auto) with_segments(int m, F f) {
-    if (m <= 64) return f.template operator()<Segment<16, 16>, 16>();
-    if (m <= 128) return f.template operator()<Segment<8, 32>, 32>();
-    return f.template operator()<Segment<4, 32>, 32>();
+decltype(auto) with_segments(int, F f) {
+    return f.template operator()<Segment<16, 16>, 16>();
 }
 
 template <class F>
@@ -1045,35 +912,15 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
     const std::uint8_t* ucodes = s.codes;
     const float* uscales = s.controls + controls;
     const UpOutput output{s.normalized, r.mixed, m};
-    const Fp8A8Operands up{ucodes, uscales, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), G::kTotal, G::kRank, m};
-    if (m <= 32) {
-        const auto submit = [&]<int Tokens>() {
-            using Sg = Segment<16, 16>;
-            using S = GroupedUpSchedule<Sg, Tokens>;
-            constexpr auto kernel = grouped_up_kernel<Sg, Tokens, false>;
-            const int bytes = prepare_shared<S::kSharedBytes, kernel>();
-            FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows), dim3(S::kThreads), std::size_t(bytes), stream},
-                                           kernel, ucodes, uscales, r.up.codes,
-                                           reinterpret_cast<const Bf*>(r.up.scales), output, (const float*) nullptr,
-                                           (const float*) nullptr, (float*) nullptr));
-        };
-        if (m <= 16)
-            submit.template operator()<16>();
-        else
-            submit.template operator()<32>();
-        FP8_TMA_CUDA_CHECK(cudaGetLastError());
-        return;
-    }
-    if (m <= 128) {
-        using Thin = Fp8ScheduleInstance<Fp8A8MmaSchedule<16, 32, 128, 1, 2, 2, 4, Cache::cg, Cache::ca,
-                                                          Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-                                         G::kRank>;
-        return launch_fp8_a8_mma<Thin>(up, output, A8UpEpilogue<true>{}, stream, StreamRows<8>{});
-    }
-    using Fold = TmaUpSchedule<Fp8ScheduleInstance<Fp8A8MmaSchedule<64, 128, 128, 4, 4, 2, 1, Cache::cg, Cache::ca,
-                                                                    Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::RowFast>,
-                                                   G::kRank>>;
-    launch_tma_up<Fold, true>(up, output, stream);
+    // the up product in tiles of 16 columns (blockIdx.y), for every window width the same kernel and bits a column
+    using Sg = Segment<16, 16>;
+    using S = GroupedUpSchedule<Sg, 16>;
+    constexpr auto kernel = grouped_up_kernel<Sg, 16, false>;
+    const int bytes = prepare_shared<S::kSharedBytes, kernel>();
+    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows, (unsigned) div_up(m, 16)), dim3(S::kThreads),
+                                         std::size_t(bytes), stream},
+                                        kernel, ucodes, uscales, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output,
+                                        (const float*) nullptr, (const float*) nullptr, (float*) nullptr));
 }
 
 }  // namespace

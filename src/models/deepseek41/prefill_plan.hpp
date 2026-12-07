@@ -4,6 +4,7 @@
 
 #include "models/deepseek41/context_policy.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -113,6 +114,17 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
 inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, CacheFormat f) {
     if (backed <= kKeepPositions) return backed;
     return ctxp::cache_bytes(backed, ratios, f) - ctxp::cache_bytes(kKeepPositions, ratios, f) >= kTrimBytes ? kKeepPositions : backed;
+}
+
+/// Indices into `layers` of the Engram layers a chunk running layers 0..n_run-1 applies, in layer order.
+/// Picture rows (`picture_rows == true`) skip Engram completely, so none are staged or timed.
+inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, int n_run, bool picture_rows) {
+    std::vector<size_t> order;
+    if (picture_rows) return order;
+    for (size_t k = 0; k < layers.size(); ++k)
+        if (layers[k] >= 0 && layers[k] < n_run) order.push_back(k);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return layers[a] < layers[b]; });
+    return order;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

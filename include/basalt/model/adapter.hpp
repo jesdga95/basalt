@@ -190,8 +190,9 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
-    /// The rows a round of `slots` running windows fills at most (up to batch_rows()): a model whose rows cost more than
-    /// drafts return when many slots run returns fewer (with one row a slot, no slot drafts).
+    /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many
+    /// slots run returns fewer (with one row a slot, no slot drafts). Past batch_rows() the round runs several windows of at
+    /// most batch_rows() rows each.
     virtual int round_rows(int slots) const {
         (void) slots;
         return batch_rows();
@@ -505,13 +506,13 @@ public:
     /// The most slots the model batches: each slot's window takes at least one row of a batch window. A start asking for
     /// more (--max-running) is refused; a model of one slot takes no slot flag.
     virtual int max_slots() const = 0;
-    /// The slots a served start with these flags makes from the model's KV pool (continuous.md): up to this many while the
-    /// pool holds one conversation of the whole context beside them, --max-running capping them (vLLM's max_num_seqs). 1: a
-    /// start whose sessions hold their own cells (--kv-pool off), which serves one request at a time unless --max-running
-    /// asks for more. 0: a model of one slot.
-    virtual int pool_slots(const program::CommonOptions& o) const {
+    /// Whether a served start with these flags backs its slots from the model's KV pool (continuous.md): it then runs every
+    /// request in a slot, --max-running of them (vLLM's max_num_seqs, 1 when unset). False: a start whose sessions hold
+    /// their own cells (--kv-pool off, --kv-resident, a layer split), which serves one request at a time in its solo
+    /// session unless --max-running asks for more slots.
+    virtual bool pooled_slots(const program::CommonOptions& o) const {
         (void) o;
-        return 0;
+        return false;
     }
     /// Whether a start with these flags may read a prompt on a worker thread beside other slots' windows (its sessions'
     /// prefill_window_rows above 0 and prefill_beside_rows within it). Batched serving then loads every kernel at start

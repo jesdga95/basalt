@@ -50,7 +50,9 @@ row counts. A model captures one graph per composition and keeps the most recent
 ### Scheduling slots x draft rows
 
 The shared engine schedules; a model only states its cap and its most slots (`ModelAdapter::max_slots`, the segments of one
-window): a start asking for more slots (`--max-running`) is refused, naming the model and the limit. Each round, every busy slot drafts its next window. With no more
+window): a start asking for more slots (`--max-running`) is refused, naming the model and the limit. A start's windows hold
+`model::batch_window_rows(slots, a slot's window, cap)` rows, the cap only at enough slots to fill it, so the buffers a window's
+rows take are paid for the slots the start runs. Each round, every busy slot drafts its next window. With no more
 slots than rows one pass serves every slot (`batch_confident_shares`, after ingine-batch): each slot verifies its leading drafts
 while the joint of their calibrated chances stays above half the busy share of the slots, at least 2 and at most 4; past the cap
 the least likely drafts beyond each slot's first 2 come off first. A lone slot takes the policy's window (`batch_shares`). A
@@ -178,7 +180,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   without one (n = 0) the call is one conversation's.
 - **The fused small-window attention** (1 to 3 rows, one cluster kernel) stays solo-only; a batch takes the prepare, split
   and combine kernels, which give the same bits.
-- **Cap:** 128 rows (`kBatchRows`) and 64 slots, the segments one window holds (`kWindowSegsMax`).
+- **Cap:** 320 rows (`kBatchRows`; 16 a slot below 20 slots) and 64 slots, the segments one window holds (`kWindowSegsMax`).
 - **On the driver:** `batch_stage` stages every row's token and position, `batch_forward` runs the visits with each
   segment's caches, then the head over every row into the shared batch logits, and commits each session's drafter context
   from its rows of the shared tap; `batch_take` copies a segment's head rows into its session's logits; `batch_draw` samples
@@ -198,7 +200,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
 - **On the driver:** `batch_captured` is false: the host waits for the router's ids and places each layer's experts between
   three graphs a layer. The graphs hold no session state (the per-segment launches run between them), so they are the card's,
   keyed by a row bucket. `batch_ready` is false for a session holding a picture's rotary table.
-- **Cap:** 64 rows; a window wider than a session's own (8) asks the tier once for all its rows. With frozen tiers every row's
+- **Cap:** 64 rows (8 a slot below 8 slots); a window wider than a session's own (8) asks the tier once for all its rows. With frozen tiers every row's
   pick and logits equal its solo window's.
 - **Checks:** both with the tier frozen and its size pinned (`--diag-tier-frozen --expert-cache N`): each running slot costs
   VRAM, so an unpinned tier holds fewer experts at more slots; a frozen tier never gives its slots to growing caches (a slot
