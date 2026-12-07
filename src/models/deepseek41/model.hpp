@@ -10,6 +10,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "models/deepseek41/pack.hpp"
@@ -125,6 +126,8 @@ public:
     std::weak_ptr<DsparkDrafter>& shared_drafter() const { return shared_drafter_; }
     /// The sessions that will hold a context each.
     int sessions() const { return tiers_.sessions > 0 ? tiers_.sessions : 1; }
+    /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kMaxRows.
+    int batch_rows() const { return deepseek41::window_rows(sessions()); }
     /// What the flags ask of the expert tiers.
     const model::LoadRequest& tiers() const { return tiers_; }
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }

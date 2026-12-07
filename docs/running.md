@@ -9,10 +9,11 @@ show the load: `load.percent` and `load.gib`, the GiB placed so far in one figur
 
 ## Concurrent requests
 
-Every model of several slots makes them from its KV pool and serves several requests at once with no setting, vLLM-style: it makes up to its most slots (64)
-while the pool still holds one conversation of the whole `--max-context`, on one card or several alike, and admits a request when the
-pool backs its prompt. `--max-running N` caps the requests that run at once (vLLM's `max_num_seqs`); further requests wait in arrival
-order. One long agent session can hold most of the pool while short requests run beside it, and a
+A model of several slots runs one request at a time unless `--max-running N` (config `"max-running"`) asks for more, up to its most
+slots (64): vLLM's `max_num_seqs`. It makes the N slots from its KV pool while the pool still holds one conversation of the whole
+`--max-context`, on one card or several alike, and admits a request when the pool backs its prompt; further requests wait in arrival
+order. A start pays for the N it is given: the batch windows and the slots' shared buffers are sized for N slots' rows, so 8 slots
+reserve less than 64 and one slot reserves least (the start log's expert cache or KV pool line is larger by what that leaves). One long agent session can hold most of the pool while short requests run beside it, and a
 lone request reaches the whole context as a single slot does; the start log's `KV pool` line states the pool's size and the positions
 it holds. When the pool runs short, idle conversations move to the conversation cache first (the longest idle first), then a new request
 waits for a running one to end, and a running slot that cannot grow is preempted (its cells go to RAM and come back as they were).

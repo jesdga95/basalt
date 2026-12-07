@@ -9,6 +9,7 @@
 #include "basalt/program/community_row.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/host_rates.hpp"
+#include "basalt_version.h"
 
 #include <cstdio>
 #include <cstdlib>
