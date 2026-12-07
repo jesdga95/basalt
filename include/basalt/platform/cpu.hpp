@@ -51,6 +51,9 @@ std::vector<std::vector<int>> cpu_l3_groups();
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
 
+/// Reduce the calling thread's CPU scheduling priority for optional background work.
+bool lower_thread_priority();
+
 /// The logical processor the calling thread is running on, or -1 when unknown.
 int current_cpu();
 

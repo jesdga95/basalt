@@ -1,4 +1,5 @@
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_prefault.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -24,6 +25,39 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 }
 
 int run_conversation_cache_test() {
+    {
+        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        ConversationSegmentPool pool;
+        ConversationBuffer recycled;
+        recycled.resize_for_overwrite(segment);
+        pool.recycle(recycled, segment);
+
+        ConversationPrefault ahead(1);
+        ahead.grow_to(3);
+        size_t headroom = segment;
+        const auto admit = [&](size_t need) {
+            if (need > headroom) return false;
+            headroom -= need;
+            return true;
+        };
+        check(ahead.fill_one(admit) && !ahead.fill_one(admit), "prefault stops at RAM headroom");
+        headroom = 2 * segment;
+        check(ahead.fill_one(admit) && ahead.full() && !ahead.fill_one(admit),
+              "prefault counts recycled segments and stops at the target");
+        check(ahead.close(&pool) == 2 * segment && pool.bytes() == 3 * segment,
+              "closing transfers only finished segments to the park");
+        check(!ahead.fill_one(admit) && ahead.close(&pool) == 0, "a closed job cannot refill");
+
+        ConversationPrefault pressured(0);
+        pressured.grow_to(1);
+        check(pressured.fill_one(admit) && pressured.close() == segment, "shedding drops published segments");
+        check(pressured.close(&pool) == 0 && !pressured.fill_one(admit), "shed segments cannot reach a later park");
+
+        ConversationPrefault cancelled(0);
+        cancelled.grow_to(1);
+        check(!cancelled.fill_one([&](size_t) { cancelled.close(); return true; }) && cancelled.close(&pool) == 0,
+              "cancellation after admission prevents publication");
+    }
     {
         constexpr size_t segment = ConversationBuffer::segment_bytes;
         ConversationSegmentPool pool;

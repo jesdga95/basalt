@@ -121,7 +121,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
     if (!conversations) return false;
-    conversations->segment_pool().clear();
+    (void) shed_park_pool();
     if (!(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
         return false;   // (no telemetry is not a shortage: it never sheds)
     size_t handed = 0;

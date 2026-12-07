@@ -190,6 +190,7 @@ public:
         } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
             // the experts sit as at READY again: a request after this reads its whole prompt, as after a load (the
             // slots are idle: the command is refused while any decodes)
+            if (shed_park_pool()) basalt::platform::release_free_heap();
             ckd_finish();
             live.clear();
             live_imgs.clear();
@@ -199,7 +200,6 @@ public:
                 if (!sl.active) sl.cached = false;
             (void) conversations->take_reuse(&session());
             while (conversations->size() > 0) (void) conversations->take(0);
-            conversations->segment_pool().clear();
         }
     }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
@@ -530,6 +530,7 @@ public:
         const size_t cells = session().park_cells_bytes((int64_t) live.size(), full_segments);
         size_t est = session().running_bytes() + cells + live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
         for (const ConvCheckpoint& c : checks) est += c.bytes();
+        est += park_prefault_inflight_bytes();   // a cancelled worker may still be finishing its current page
         const uint64_t floor = untiered_park_floor();
         auto& pool = conversations->segment_pool();
         pool.trim(std::min(full_segments, est / basalt::core::ConversationBuffer::segment_bytes));
@@ -1168,7 +1169,9 @@ public:
         }
     }
     void mark_after_window() {}
-    void mark_loop_end() {}
+    void mark_loop_end() {
+        if (ppl == nullptr && !batch_first) rt_.prefault_during_decode((int64_t) consumed.size());
+    }
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
     void decode_end() {}
@@ -1176,7 +1179,11 @@ public:
 private:
     Flow prepare_image() override;
     Flow admit_room() override;
-    Flow decode() override { return decode_loop(*this); }
+    Flow decode() override {
+        const Flow flow = decode_loop(*this);
+        rt_.finish_park_prefault(true);
+        return flow;
+    }
     Flow make_room() override {
         const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
         runtime_.park_keep = slot_source;

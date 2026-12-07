@@ -422,6 +422,7 @@ public:
     size_t slot_bytes() const { return slot_bytes_; }
     size_t evictions() const { return evictions_; }
     ConversationSegmentPool& segment_pool() { return segment_pool_; }
+    const ConversationSegmentPool& segment_pool() const { return segment_pool_; }
     bool has_recyclable_slot() const {
         return std::any_of(entries_.begin(), entries_.end(), [](const auto& image) { return image.recycle_segments; });
     }

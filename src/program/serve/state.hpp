@@ -7,6 +7,7 @@
 #include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_prefault.hpp"
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
@@ -128,6 +129,12 @@ public:
     bool capture_admit_shedding(uint64_t need, uint64_t floor);
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit();
+    void prefault_during_decode(int64_t positions);
+    void prefault_during_idle();
+    void finish_park_prefault(bool keep);
+    bool shed_park_pool();
+    size_t park_prefault_inflight_bytes() const;
+    int next_idle_line(int ms);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
@@ -278,6 +285,20 @@ public:
     uint64_t check_clock{};
     bool cvec_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
+    // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
+    std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
+    std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
+    std::thread park_prefault_worker_;
+    std::atomic<uint64_t> park_prefault_wake_{0};
+    std::atomic<bool> park_prefault_stop_{false}, park_prefault_inflight_{false}, park_prefault_disabled_{false};
+    int64_t park_prefault_pos_ = -1;
+    std::optional<uint64_t> park_shed_drop_;
+    bool park_prefault_idle_ = false;
+    bool park_pool_active() const;
+    bool check_park_pool_ram();
+    void set_park_prefault_target(int64_t positions, bool exact);
+    void wake_park_prefault();
+    void run_park_prefault();
     basalt::core::RefusalEpisodes parking_refusals;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
@@ -484,6 +505,7 @@ public:
     /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
     /// Must be called whenever slot 0's KV cells are trimmed to 0 / evicted so no stale checkpoints survive in `checks`.
     void clear_solo_book() {
+        if (shed_park_pool()) basalt::platform::release_free_heap();
         if (solo_out != nullptr) {
             solo_out->live.clear();
             solo_out->live_imgs.clear();
