@@ -322,6 +322,7 @@ public:
         basalt::core::SavedConversation image;
         std::vector<basalt::core::ConversationRate> rates;
         basalt::core::StreamBlockSource blocks;
+        uint64_t whole_bytes = 0;   // a layer the model had to capture whole, below
         image.live.ids = ids;
         image.live.imgs = imgs;
         state_refused = false;
@@ -330,7 +331,8 @@ public:
             basalt::log::warn("basalt serve", "%s's idle conversation is not streamed: %s", who.c_str(), r.message.c_str());
             return StreamPark::refused;
         }
-        r = session().save_cells_streaming(image.kv, rates, blocks, positions, basalt::core::kConversationBlockCells);
+        r = session().save_cells_streaming(image.kv, rates, blocks, positions,
+                                           basalt::core::kConversationBlockCells, whole_bytes);
         if (!r.ok()) {
             if (r.status == basalt::model::Status::NotImplemented) return StreamPark::unsupported;
             basalt::log::warn("basalt serve", "%s's idle conversation is not streamed: %s", who.c_str(), r.message.c_str());
@@ -346,10 +348,11 @@ public:
                     return basalt::core::conversation_ids_equal(a, n_ids, d);
                 });
         }
-        // The windowed gate: the park's host RAM is the small parts and the tail in the image plus the one block
-        // slot a block is drawn through.  Admitted while that fits the free space above the streamed floor.
+        // The windowed gate: the park's host RAM is the small parts and the tail in the image, the one block slot a
+        // block is drawn through, and any layer the model could not draw block by block - a batch-spec draft's, held
+        // whole by the seam above.  Admitted while that fits the free space above the streamed floor.
         const uint64_t slot = basalt::core::conversation_block_payload_bytes(rates, image.kv, session().disk_row_cells());
-        const uint64_t footprint = image.bytes() + slot;
+        const uint64_t footprint = image.bytes() + slot + whole_bytes;
         bytes_out = image.bytes();
         if (!admit_parking(footprint, stream_floor, "stream park", (size_t) positions, footprint)) return StreamPark::refused;
         if (!disk.put_streaming(std::move(image), std::move(rates), std::move(blocks), disk_queue_cap())) {
