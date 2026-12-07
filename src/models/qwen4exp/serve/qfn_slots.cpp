@@ -1,7 +1,6 @@
 // src/models/qwen4exp/serve/qfn_slots.cpp - what a slot's session asks of the engine: its state, cells, running state, prompt
 // reads and the facts the shared server reports.
 #include "basalt/core/device_copy.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
@@ -132,9 +131,7 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
 }
 
 int64_t QfnEngine::room_above_reserve() const {
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
-    return std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
+    return std::max<int64_t>(0, read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
 }
 
 int64_t QfnEngine::slot_kv_bytes(int b) {

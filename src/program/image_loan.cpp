@@ -5,6 +5,20 @@
 
 namespace basalt::program {
 
+int64_t kv_startup_budget(int64_t free_bytes, int64_t tracked_bytes) {
+    constexpr int64_t bucket = 32ll << 20;
+    return tracked_bytes + free_bytes / bucket * bucket;
+}
+
+KvVramRoom kv_budget_room(std::optional<int64_t> budget, int64_t tracked_bytes, int64_t reserve, int64_t live_free) {
+    const int64_t live = live_free - reserve;
+    if (!budget) return {live, live};
+    // Live room only overrides the plan when it is far below it: an untracked allocation, not driver noise.
+    constexpr int64_t kLiveSlack = 256ll << 20;
+    const int64_t planned = *budget - tracked_bytes - reserve;
+    return {planned, live < planned - kLiveSlack ? live : planned};
+}
+
 int64_t image_lend_floor(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live) {
     int64_t floor = 0;
     if (in_ram.empty()) return floor;

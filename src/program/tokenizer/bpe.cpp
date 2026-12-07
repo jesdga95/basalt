@@ -188,6 +188,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         size_t nl = merges_txt.find('\n', pos);
         if (nl == std::string_view::npos) nl = merges_txt.size();
         std::string_view line = merges_txt.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);     // a merges.txt saved with CRLF line ends
         pos = nl + 1;
         const size_t sp = line.find(' ');
         if (sp == std::string_view::npos || line.find(' ', sp + 1) != std::string_view::npos) {

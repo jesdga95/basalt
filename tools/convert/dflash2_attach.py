@@ -12,6 +12,7 @@ and --roll-back restores the pack bit for bit.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import tempfile
@@ -22,6 +23,19 @@ import numpy as np
 from dfly_attach import read_header
 
 SECTION = "dflash2"
+
+
+@contextlib.contextmanager
+def staged_file(folder: Path, prefix: str):
+    """A temporary file in `folder` for a section's bytes, read back by name once written.  The caller closes it before
+    that read: Windows refuses to open a NamedTemporaryFile a second time while it is open with delete on close.  It is
+    removed on the way out."""
+    f = tempfile.NamedTemporaryFile(dir=folder, prefix=prefix, suffix=".bin", delete=False)
+    try:
+        yield f
+    finally:
+        f.close()
+        Path(f.name).unlink(missing_ok=True)
 
 
 def die(msg: str):
@@ -170,10 +184,10 @@ def add_dflash2(a, source_record=None) -> None:
                          int(kv["qwen4exp.block_count"]))
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
-    with tempfile.NamedTemporaryFile(dir=pack.parent, prefix=".dflash2-", suffix=".bin") as tmp:
+    with staged_file(pack.parent, ".dflash2-") as tmp:
         write_section(src, rec["tensors"], tmp)
-        tmp.flush()
         rec["bytes"] = tmp.tell()
+        tmp.close()
         meta["dflash2"] = rec
         try:
             append_section(str(pack), SECTION, tmp.name, json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)

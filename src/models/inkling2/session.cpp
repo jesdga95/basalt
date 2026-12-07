@@ -486,6 +486,7 @@ public:
             for (const Segment& sg : segs_) pulls = std::max(pulls, sg.pull.size());
             sh_ = std::make_shared<Shared>();
             if (!sh_->init(m_, stream_, (int) pulls, err)) return false;
+            sh_->batch.set_slots(m_.sessions());
             m_.shared() = sh_;
         }
         static_cast<Scratch&>(*this) = sh_->x;

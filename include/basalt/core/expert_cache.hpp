@@ -203,7 +203,8 @@ public:
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
 
-    /// The device address of one slot.
+    /// The device address of one slot, or null at or past the live count: a shrunk tail keeps its addresses
+    /// but holds no segments (the caller evicts those slots first - see `set_segment_bytes`).
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
 
