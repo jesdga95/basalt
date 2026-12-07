@@ -341,6 +341,39 @@ void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_
     }
 }
 
+void qsa_decode_attn_seg_q4(const float* q, const QsaSegTable& t, bool fp4, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+    if (n_q <= 0) return;
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
+        n_q > 65535 || t.n_rows < n_q) {
+        basalt::log::error("basalt", "qsa_decode_attn_seg_q4: unsupported geometry or missing buffers");
+        std::exit(1);
+    }
+    const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
+    const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
+    float* part_acc = scratch;
+    float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
+    float* part_l = part_m + (size_t) n_chunks * s.n_head;
+    const float scale = 1.0f / sqrtf((float) HD);
+    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    cudaStream_t st = (cudaStream_t) stream;
+    if (fp4)
+        attn_chunk_kernel<4, true><<<grid, THREADS, 0, st>>>(q, QsaAttnPools{}, ids, steps, (int) s.n_head_kv,
+                                                             (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                             n_chunks, (int) cap, stride, t);
+    else
+        attn_chunk_kernel<2, true><<<grid, THREADS, 0, st>>>(q, QsaAttnPools{}, ids, steps, (int) s.n_head_kv,
+                                                             (int) s.page_size, scale, part_acc, part_m, part_l,
+                                                             n_chunks, (int) cap, stride, t);
+    attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
+                                                                                  attn, stride);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "qsa_decode_attn_seg_q4: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
     // the most chunks of any reader of this scratch: CHUNK-cell chunks, or qsa_dec_attn's verify_attn (two per 128 cells)
     const int64_t c64 = (cap + CHUNK - 1) / CHUNK, c128 = 2 * ((cap + 127) / 128);

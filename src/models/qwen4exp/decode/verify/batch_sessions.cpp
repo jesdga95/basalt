@@ -73,8 +73,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
-            if (st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) {
-                err = "verify: batch windows need INT8, K8V5 or resident FP16 K/V";
+            if (st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5 && !(st.kv_q4 && st.kv_mode == 0)) || st.kv_hybrid) {
+                err = "verify: batch windows need INT8, K8V5, resident FP16 or resident rotated 4-bit K/V";
                 return false;
             }
             // FP16 is supported by the batch chain only resident: the streamed resolve copies INT8 or K8V5 pools.
@@ -126,6 +126,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 QsaSegSlot& e = hs[(size_t) i];
                 e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
                 e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.k_q80 = st.k_q80; e.v_q51 = st.v_q51;
+                e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.kv_fp4 = st.kv_fp4;
                 e.page_table = st.page_table; e.host = st.host;
                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
