@@ -5,6 +5,7 @@
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
 //                                                 experts, 256 experts top-8, windows of 1..16 rows; CUDA0's tail only,
 //                                                 the peer and VRAM kernels being built for 640-wide experts)
+//     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant pairs of the Unsloth files, CUDA0's tail only)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
 //                                                 IQ2_S / IQ3_XXS / IQ3_S gate/up with Q5_1 down, no GGUF)
@@ -582,8 +583,9 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
-    const bool a3b = std::strcmp(argv[1], "--a3b") == 0;
-    const bool nvfp4 = a3b || std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
+    const bool a3b_kq = std::strcmp(argv[1], "--a3b-kq") == 0;
+    const bool a3b = a3b_kq || std::strcmp(argv[1], "--a3b") == 0;
+    const bool nvfp4 = (a3b && !a3b_kq) || std::strcmp(argv[1], "--nvfp4") == 0, kq = a3b_kq || std::strcmp(argv[1], "--kq") == 0;
     if (a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
     const bool synth = nvfp4 || kq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
@@ -596,7 +598,10 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int, int>> fmt(64, {-1, -1});
     std::vector<int> auto_layers;
     if (nvfp4) { fmt[0] = {40, 40}; auto_layers.push_back(0); layers.clear(); }
-    if (kq) {
+    if (a3b_kq) {   // the pairs of Unsloth's Qwen4-35B-A3B Q4_K_M / Q4_K_XL / Q6_K / Q8_0 files
+        fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
+        auto_layers = {0, 1, 2, 3, 4, 5}; stress_n = 0;
+    } else if (kq) {
         fmt[0] = {12, 7}; fmt[1] = {12, 8}; fmt[2] = {13, 8}; fmt[3] = {8, 8}; fmt[4] = {14, 8};
         fmt[5] = {16, 6}; fmt[6] = {22, 6}; fmt[7] = {18, 6}; fmt[8] = {23, 6};
         fmt[9] = {21, 8}; fmt[10] = {23, 8};
