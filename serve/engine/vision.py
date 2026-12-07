@@ -181,9 +181,12 @@ class Vision:
     """The resident `basalt-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
     cached by content hash."""
 
+    mode = "cpu"
+
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
+        self.mode = "gpu" if cfg.get("gpu") else "cpu"
         self._owns_log = owns_log
         if isinstance(log, (str, os.PathLike)):
             log = open(log, "a", encoding="utf-8")
@@ -648,6 +651,7 @@ class EngineVision(Vision):
     in_engine = True
 
     def __init__(self, cfg: dict):
+        self.mode = "dynamic"
         self.dir = _vision_dir(cfg.get("engine_bin"))   # the engine process writes the .part: gate on its image label
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False

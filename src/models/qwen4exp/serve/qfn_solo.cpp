@@ -28,7 +28,6 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     // cache, as a batch window's does
     if (!ver.has_solo_set(view)) {
         constexpr int kSoloSets = 4;
-        constexpr uint64_t kSoloGraphBytes = 48ull << 20;
         const int sets = ver.solo_set_count();
         bool fresh = sets < kSoloSets;
         if (fresh) {
@@ -237,10 +236,13 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     const cudaStream_t s = ver.stream();
     if (!dflash2.draft(sess, anchor, pos, s, e))
         return {Status::Error, e};
+    using Host = basalt::core::DecodeHostTiming;
+    Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    Host::mark(Host::kDraftWait);
     return {};
 }
 

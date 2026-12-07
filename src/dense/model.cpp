@@ -807,6 +807,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     m->w = w;
     m->o = o;
     m->rows = window_rows(o.sessions);
+    m->batch.set_slots(o.sessions);
     if (const std::string e = g.check(); !e.empty()) {
         err = o.arch + ": " + e;
         return nullptr;
