@@ -91,6 +91,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     } else if (solo_bound_ != &ss && solo_bound_ != &rviews[(size_t) b]) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
+    if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Error, e};
     basalt::kernels::SamplerParams sp;
     sp.greedy = true;
     if (r.sampling != nullptr) sp = *r.sampling;
@@ -145,6 +146,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
+    if (loan_return_.state.active()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;

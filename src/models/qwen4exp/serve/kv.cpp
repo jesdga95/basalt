@@ -155,7 +155,7 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
 }
 
 bool QfnEngine::kv_drain(std::string& e) {
-    if (!ver.wait_commit(e)) return false;
+    if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     for (const PfPart& p : pf_parts)

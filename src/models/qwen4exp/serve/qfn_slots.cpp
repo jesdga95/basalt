@@ -114,6 +114,7 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
 
 // the cache maps its tail again where the cells left room
 void QfnEngine::room_take() {
+    if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
     std::string e;
     if (regrow_due_ && !cache_regrow(e)) basalt::log::warn("basalt serve", "%s", e.c_str());
     regrow_due_ = false;
@@ -369,6 +370,7 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
+    if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
@@ -421,14 +423,17 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     const bool window = self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
-        // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
-        // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
+        // The last batched part is done: hand its loan back before these forced verifier windows. The
+        // CPU-backed path can use the cache a batch at a time as the returned slots become resident.
+        // The prompt's routes stay with the read for its usage seed, so this return goes in profile order.
         QfnRead back(*this, nullptr, nullptr, 0);
-        return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
+        return back.finish({}, e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
         QfnRead rd(*this, &view, ids, last);
+        loan_part_complete_ = false;
         const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+        loan_part_complete_ = ok;
         // the read advanced the PLE hash's token window on the view: it is the slot's
         slot.ple_prev[0] = view.ple_prev[0];
         slot.ple_prev[1] = view.ple_prev[1];
@@ -487,11 +492,12 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
     return ver.wait_commit(e);
 }
 
-bool QfnEngine::read_finish(int b, std::string& e) {
+bool QfnEngine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
     reading_.erase(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
+    if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
     QfnRead rd(*this, nullptr, nullptr, 0);
-    const bool ok = rd.finish(e);
+    const bool ok = rd.finish(hist, e);
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);
