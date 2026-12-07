@@ -155,12 +155,15 @@ int main() {
                 o32[(size_t) p * kOut + r] = (float) row_dot(&down[((size_t) ids[p] * kOut + r) * mxfp4_row_bytes(kFF)], &h_ref[(size_t) p * kFF], kFF);
         verdict("moe down vs fp32 h", dstest::compare(o_got, o32, 1e-2), 3e-2);
     }
-    {   // hash over the quantized hidden state and down output (locked once verified against the unfused baseline)
+    {   // frozen: the quantized hidden state and down output hash to the bits of the dp4a kernels
+        constexpr uint64_t kFrozen = 0xaab7159af4b976c7ull;
         uint64_t hh = 1469598103934665603ull;
         for (uint8_t b : hq_got) hh = (hh ^ b) * 1099511628211ull;
         const uint8_t* ob = reinterpret_cast<const uint8_t*>(o_got.data());
         for (size_t i = 0; i < o_got.size() * sizeof(float); ++i) hh = (hh ^ ob[i]) * 1099511628211ull;
-        std::printf("moe q8+down hash       %016llx\n", (unsigned long long) hh);
+        const bool ok = hh == kFrozen;
+        std::printf("moe frozen             %016llx (want %016llx)  %s\n", (unsigned long long) hh, (unsigned long long) kFrozen, ok ? "ok" : "FAIL");
+        if (!ok) ++failures;
     }
     {   // a head that reads two rows: the other rows are skipped (zeros out of down), the two keep their bits
         Dev<int32_t> dlive(std::vector<int32_t>{2});
