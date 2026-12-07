@@ -215,6 +215,8 @@ class ImageMarkers(unittest.TestCase):
     """The text "<|image_pad|>" inside a message is text, not an image's place."""
 
     class FakeVision:
+        mode = "cpu"
+
         def __init__(self, d):
             self.dir = Path(d)
             self.rows = self.dir / "img.sve"
@@ -2995,6 +2997,7 @@ class SharingTheGpu(unittest.TestCase):
         self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
 
         class CrashingSidecar:
+            mode = "cpu"
             running = True
             restarts = 0
             failed_once = False

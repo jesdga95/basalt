@@ -1433,7 +1433,7 @@ class WaitingImages(ImageServer):
         messages = [{"role": "user", "content": [{"type": "image", "source": DATA}]}]
         with contextlib.redirect_stdout(output):
             self.svc.prepare(messages, None, {})
-        self.assertRegex(output.getvalue(), r"\[server\] images=1 videos=0 image_tokens=2 vision_mode=unknown media_ms=\d+\.\d")
+        self.assertRegex(output.getvalue(), r"\[server\] images=1 videos=0 image_tokens=2 vision_mode=cpu media_ms=\d+\.\d")
         self.assertNotIn(DATA, output.getvalue())
         self.svc.embeddings.path.unlink(missing_ok=True)
         output = io.StringIO()

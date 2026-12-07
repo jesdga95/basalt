@@ -1518,11 +1518,9 @@ class Service:
         finally:
             with self.images_lock:
                 self.images_waiting -= held
-        if images:
-            tokens = sum(r for r in results if isinstance(r, int))
-            mode = getattr(self.vision, "mode", "unknown")
-            print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
-                  f"vision_mode={mode} media_ms={ms:.1f}", flush=True)
+        tokens = sum(r for r in results if isinstance(r, int))
+        print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+              f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
         return results
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
