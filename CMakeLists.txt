@@ -2734,8 +2734,13 @@ if(BUILD_TESTING)
   basalt_embed_manifest(ple_bf16_parity)
   basalt_cpu_test(NAME ple_bf16_parity COMMAND ple_bf16_parity)
   # the gather pool under concurrent load: eight threads through gather_rows (ram/locked, n >= 1024) against the
-  # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model)
-  add_executable(ple_gather_pool_test tests/kernels/ple_gather_pool_test.cpp)
+  # single-row oracle, the capture-delay seam widening the cross-generation window (host, synthetic, no model).
+  # The test compiles ngram.cpp itself with the seam macro set, the way basalt-dequant compiles dequant.cpp with
+  # its own: the executable's objects satisfy the symbols, the library's copy is never pulled in, and the shipping
+  # build carries no seam state and no per-wake branch.
+  add_executable(ple_gather_pool_test tests/kernels/ple_gather_pool_test.cpp
+    src/models/qwen4exp/kernels/ngram.cpp)
+  target_compile_definitions(ple_gather_pool_test PRIVATE BASALT_PLE_CAPTURE_SEAM)
   target_include_directories(ple_gather_pool_test PRIVATE ${_gpu_include_directories})
   target_link_libraries(ple_gather_pool_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
   basalt_embed_manifest(ple_gather_pool_test)
