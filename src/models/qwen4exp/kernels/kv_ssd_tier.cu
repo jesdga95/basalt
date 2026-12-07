@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/kv_ssd_tier.cu - 3-tier (VRAM -> RAM L2 -> NVMe SSD) QSA INT8 KV resolver.
 #include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -98,24 +99,29 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 
 // 1. Same VRAM CLOCK resolve as kv_stream.cu, followed immediately by partitioning VRAM misses into
 //    RAM L2 hits vs SSD misses and ringing the CPU worker doorbell if any block is on SSD.
-__global__ void __launch_bounds__(RT)
-ssd_resolve_and_ring_kernel(KvStreamMap m, KvSsdTierDev tier, const int32_t* __restrict__ ids,
-                            const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+__device__ void ssd_resolve_and_ring_body(const KvStreamMap& m, const KvSsdTierDev& tier,
+                                          const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                                          int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
-    __shared__ int s_ram_hits, s_ssd_misses;
+    __shared__ int s_ram_hits, s_ssd_misses, s_committed;
     __shared__ int warp_sums[32];
 
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) {
-        // Ensure any previous call's background promotion into RAM L2 has completed before reading ram_table.
-        while (tier.ring->promote_seq < tier.ring->gpu_seq && tier.ring->abort == 0) {
-            spin_pause_dev();
+        // Zero-PCIe fast path: only wait on promote_seq and fence across PCIe if the previous step actually
+        // touched the SSD (dev_ctl[2] != 0). When hot in VRAM/RAM, this avoids 60-120 PCIe fences per window.
+        if (tier.dev_ctl[2] != 0) {
+            while (tier.ring->promote_seq < tier.ring->gpu_seq && tier.ring->abort == 0) {
+                spin_pause_dev();
+            }
+            __threadfence_system();
+            tier.dev_ctl[2] = 0;
         }
-        __threadfence_system();
         s_nmiss = 0;
         s_lookups = 0;
         s_ram_hits = 0;
         s_ssd_misses = 0;
+        s_committed = 0;
     }
     __syncthreads();
 
@@ -171,6 +177,13 @@ ssd_resolve_and_ring_kernel(KvStreamMap m, KvSsdTierDev tier, const int32_t* __r
 
     // Phase C: update VRAM page table & partition misses into RAM L2 hits vs SSD misses
     const int placed = got < need ? got : need;
+    if (need > 0) {
+        if (threadIdx.x == 0) {
+            s_committed = tier.ring->committed_blocks;
+        }
+        __syncthreads();
+    }
+    const int committed = s_committed;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
         if (k >= placed) {
@@ -186,7 +199,7 @@ ssd_resolve_and_ring_kernel(KvStreamMap m, KvSsdTierDev tier, const int32_t* __r
         m.page_table[b] = vsl;
 
         // Check write-ring for uncommitted tail blocks, else RAM L2 presence mirror, else NVMe SSD
-        const bool in_write_ring = (tier.write_ring.ring_blocks > 0) && (b >= tier.ring->committed_blocks);
+        const bool in_write_ring = (tier.write_ring.ring_blocks > 0) && (b >= committed);
         if (in_write_ring) {
             const int hi = atomicAdd(&s_ram_hits, 1);
             const int wr_slot = (int) (b % tier.write_ring.ring_blocks);
@@ -219,10 +232,16 @@ ssd_resolve_and_ring_kernel(KvStreamMap m, KvSsdTierDev tier, const int32_t* __r
         c[1] += (unsigned long long) s_lookups;
         c[2] += 1ull;
 
-        tier.ring->ram_hit_count = (uint32_t) s_ram_hits;
-        tier.ring->req_count = (uint32_t) s_ssd_misses;
-        tier.ring->total_ram_hits += (uint64_t) s_ram_hits;
+        tier.dev_ctl[0] = s_ram_hits;
+        tier.dev_ctl[1] = s_ssd_misses;
+        tier.dev_ctl[3] = committed;
+        if (s_ram_hits > 0 || s_ssd_misses > 0) {
+            tier.ring->ram_hit_count = (uint32_t) s_ram_hits;
+            tier.ring->req_count = (uint32_t) s_ssd_misses;
+            tier.ring->total_ram_hits += (uint64_t) s_ram_hits;
+        }
         if (s_ssd_misses > 0) {
+            tier.dev_ctl[2] = 1;
             tier.ring->total_ssd_misses += (uint64_t) s_ssd_misses;
             tier.ring->total_ssd_calls += 1ull;
             const uint32_t next_seq = tier.ring->gpu_seq + 1u;
@@ -236,11 +255,19 @@ ssd_resolve_and_ring_kernel(KvStreamMap m, KvSsdTierDev tier, const int32_t* __r
 
 // 2. Copy all RAM L2 hit codes + ALL missed blocks' scales (scales are always in RAM) to VRAM.
 //    Runs in parallel with CPU IoRing SSD fetch!
-__global__ void ssd_copy_ram_and_scales_kernel(KvStreamMap m, QsaAttnPools slots, KvSsdTierDev tier) {
+__global__ void __launch_bounds__(RT)
+ssd_resolve_and_ring_kernel(KvStreamMap m, KvSsdTierDev tier, const int32_t* __restrict__ ids,
+                            const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+    ssd_resolve_and_ring_body(m, tier, ids, steps, n_q, cap, page_size);
+}
+
+__device__ void ssd_copy_ram_and_scales_body(const KvStreamMap& m, const QsaAttnPools& slots, const KvSsdTierDev& tier,
+                                             int blk, int nblk) {
     // Part A: scales for every VRAM miss (write-ring, RAM L2 hits, and SSD misses alike) - 64 B K + 64 B V per block
     const int total_misses = m.ctl[2];
-    const int32_t committed = tier.ring->committed_blocks;
-    for (int k = blockIdx.x; k < total_misses; k += gridDim.x) {
+    if (total_misses == 0) return;  // VRAM-only fast path: zero PCIe reads!
+    const int32_t committed = tier.dev_ctl[3];
+    for (int k = blk; k < total_misses; k += nblk) {
         const long long b = m.miss_block[k];
         const long long vsl = m.miss_slot[k];
         if (threadIdx.x < 4) {  // 4 x uint4 = 64 B
@@ -259,8 +286,8 @@ __global__ void ssd_copy_ram_and_scales_kernel(KvStreamMap m, QsaAttnPools slots
     }
 
     // Part B: K+V codes for RAM L2 hits and live write-ring hits (2048 B K + 2048 B V = 128 x uint4 each)
-    const int n_hits = (int) tier.ring->ram_hit_count;
-    for (int k = blockIdx.x; k < n_hits; k += gridDim.x) {
+    const int n_hits = tier.dev_ctl[0];
+    for (int k = blk; k < n_hits; k += nblk) {
         const int raw_rsl = tier.ram_hit_rslots[k];
         const long long vsl = tier.ram_hit_vslots[k];
         const uint4* k_src = nullptr;
@@ -283,9 +310,14 @@ __global__ void ssd_copy_ram_and_scales_kernel(KvStreamMap m, QsaAttnPools slots
     }
 }
 
-// 3. Wait for CPU IoRing worker only when req_count > 0.
-__global__ void ssd_wait_kernel(KvSsdRing* ring) {
-    if (ring->req_count == 0) return;
+__global__ void ssd_copy_ram_and_scales_kernel(KvStreamMap m, QsaAttnPools slots, KvSsdTierDev tier) {
+    ssd_copy_ram_and_scales_body(m, slots, tier, blockIdx.x, gridDim.x);
+}
+
+// 3. Wait for CPU IoRing worker only when dev_ctl[1] (ssd_misses) > 0 (VRAM L2 check, zero PCIe on hot path).
+__global__ void ssd_wait_kernel(KvSsdTierDev tier) {
+    if (tier.dev_ctl[1] == 0) return;
+    KvSsdRing* ring = tier.ring;
     const uint32_t target = ring->gpu_seq;
     while (ring->done_seq < target && ring->abort == 0) {
         spin_pause_dev();
@@ -294,10 +326,10 @@ __global__ void ssd_wait_kernel(KvSsdRing* ring) {
 }
 
 // 4. Copy SSD-fetched blocks from pinned staging_codes into their VRAM slots.
-__global__ void ssd_copy_staging_kernel(QsaAttnPools slots, KvSsdTierDev tier) {
-    const int n_ssd = (int) tier.ring->req_count;
+__device__ void ssd_copy_staging_body(const QsaAttnPools& slots, const KvSsdTierDev& tier, int blk, int nblk) {
+    const int n_ssd = tier.dev_ctl[1];
     if (n_ssd == 0) return;
-    for (int k = blockIdx.x; k < n_ssd; k += gridDim.x) {
+    for (int k = blk; k < n_ssd; k += nblk) {
         const long long vsl = tier.req_vram_slots[k];
         const uint8_t* base = tier.staging_codes + (long long) k * kKvSsdCodeBytes;
         const uint4* k_src = reinterpret_cast<const uint4*>(base);
@@ -311,9 +343,66 @@ __global__ void ssd_copy_staging_kernel(QsaAttnPools slots, KvSsdTierDev tier) {
     }
 }
 
+__global__ void ssd_copy_staging_kernel(QsaAttnPools slots, KvSsdTierDev tier) {
+    ssd_copy_staging_body(slots, tier, blockIdx.x, gridDim.x);
+}
+
 // 5. Signal ack_seq after all staging copies finish so CPU worker can safely promote staging -> RAM L2.
-__global__ void ssd_ack_kernel(KvSsdRing* ring) {
-    if (ring->req_count == 0) return;
+__global__ void ssd_ack_kernel(KvSsdTierDev tier) {
+    if (tier.dev_ctl[1] == 0) return;
+    KvSsdRing* ring = tier.ring;
+    __threadfence_system();
+    ring->ack_seq = ring->gpu_seq;
+    __threadfence_system();
+}
+
+// Multi-slot segment variants (for --serve with max-running >= 1)
+__global__ void __launch_bounds__(RT)
+ssd_resolve_seg_kernel(QsaSegTable t, const int32_t* __restrict__ ids,
+                       const int32_t* __restrict__ steps, int cap, int page_size) {
+    const QsaSeg sg = t.segs[blockIdx.x];
+    if (sg.slot < 0 || sg.len <= 0) return;
+    const QsaSegSlot& sl = t.slots[sg.slot];
+    if (sl.map.ctl == nullptr || sl.ssd_tier.ring == nullptr) return;
+    ssd_resolve_and_ring_body(sl.map, sl.ssd_tier, ids + (long long) sg.first * cap,
+                              steps + (long long) sg.first * kStepCount, sg.len, cap, page_size);
+}
+
+__global__ void ssd_copy_ram_and_scales_seg_kernel(QsaSegTable t) {
+    const QsaSeg sg = t.segs[blockIdx.y];
+    if (sg.slot < 0 || sg.len <= 0) return;
+    const QsaSegSlot& sl = t.slots[sg.slot];
+    if (sl.map.ctl == nullptr || sl.ssd_tier.ring == nullptr) return;
+    ssd_copy_ram_and_scales_body(sl.map, sl.pools(), sl.ssd_tier, blockIdx.x, gridDim.x);
+}
+
+__global__ void ssd_wait_seg_kernel(QsaSegTable t) {
+    const QsaSeg sg = t.segs[blockIdx.x];
+    if (sg.slot < 0 || sg.len <= 0) return;
+    const QsaSegSlot& sl = t.slots[sg.slot];
+    if (sl.ssd_tier.ring == nullptr || sl.ssd_tier.dev_ctl[1] == 0) return;
+    KvSsdRing* ring = sl.ssd_tier.ring;
+    const uint32_t target = ring->gpu_seq;
+    while (ring->done_seq < target && ring->abort == 0) {
+        spin_pause_dev();
+    }
+    __threadfence_system();
+}
+
+__global__ void ssd_copy_staging_seg_kernel(QsaSegTable t) {
+    const QsaSeg sg = t.segs[blockIdx.y];
+    if (sg.slot < 0 || sg.len <= 0) return;
+    const QsaSegSlot& sl = t.slots[sg.slot];
+    if (sl.ssd_tier.ring == nullptr) return;
+    ssd_copy_staging_body(sl.pools(), sl.ssd_tier, blockIdx.x, gridDim.x);
+}
+
+__global__ void ssd_ack_seg_kernel(QsaSegTable t) {
+    const QsaSeg sg = t.segs[blockIdx.x];
+    if (sg.slot < 0 || sg.len <= 0) return;
+    const QsaSegSlot& sl = t.slots[sg.slot];
+    if (sl.ssd_tier.ring == nullptr || sl.ssd_tier.dev_ctl[1] == 0) return;
+    KvSsdRing* ring = sl.ssd_tier.ring;
     __threadfence_system();
     ring->ack_seq = ring->gpu_seq;
     __threadfence_system();
@@ -468,12 +557,22 @@ public:
 private:
     void loop() {
         int idle_spins = 0;
+        std::vector<KvSsdTier*> inflight;
+        inflight.reserve(64);
         while (!stop_.load(std::memory_order_acquire)) {
             bool did_work = false;
+            inflight.clear();
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 for (KvSsdTier* t : tiers_) {
-                    if (t->poll_once()) did_work = true;
+                    if (t->poll_promote()) did_work = true;
+                    if (t->submit_pending_read()) {
+                        inflight.push_back(t);
+                        did_work = true;
+                    }
+                }
+                for (KvSsdTier* t : inflight) {
+                    t->finish_pending_read();
                 }
             }
             if (did_work) {
@@ -537,14 +636,16 @@ bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram
         return false;
     }
 
-    if (cudaMalloc(&d_scratch_, (size_t) max_miss * 3 * sizeof(int32_t)) != cudaSuccess) {
+    if (cudaMalloc(&d_scratch_, ((size_t) max_miss * 3 + 4) * sizeof(int32_t)) != cudaSuccess) {
         if (err) *err = "kv_ssd_tier: cudaMalloc scratch failed";
         shutdown();
         return false;
     }
-    dev_.ram_hit_blocks = d_scratch_;
-    dev_.ram_hit_rslots = d_scratch_ + max_miss;
-    dev_.ram_hit_vslots = d_scratch_ + 2 * max_miss;
+    cudaMemset(d_scratch_, 0, ((size_t) max_miss * 3 + 4) * sizeof(int32_t));
+    dev_.dev_ctl = d_scratch_;
+    dev_.ram_hit_blocks = d_scratch_ + 4;
+    dev_.ram_hit_rslots = d_scratch_ + 4 + max_miss;
+    dev_.ram_hit_vslots = d_scratch_ + 4 + 2 * max_miss;
     dev_.n_blocks = n_blocks;
     dev_.n_ram_slots = effective_ram_slots;
     dev_.max_miss = max_miss;
@@ -565,6 +666,11 @@ bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram
     }
 
     worker_last_seq_ = 0;
+    pending_promote_seq_ = 0;
+    pending_promote_count_ = 0;
+    inflight_seq_ = 0;
+    inflight_count_ = 0;
+    inflight_submit_ok_ = true;
     worker_reqs_.reserve(256);
     io_errors_.store(0, std::memory_order_release);
     ready_ = true;
@@ -741,6 +847,7 @@ void KvSsdTier::reset() {
         basalt::platform::cpu_relax();
     }
     clear_ram_cache();
+    if (d_scratch_) cudaMemset(d_scratch_, 0, 4 * sizeof(int32_t));
     h_ring_->committed_blocks = 0;
     std::atomic_thread_fence(std::memory_order_release);
 }
@@ -902,41 +1009,17 @@ KvSsdCounters KvSsdTier::counters() const {
     return c;
 }
 
-bool KvSsdTier::poll_once() {
-    if (!h_ring_) return false;
-    const uint32_t cur_seq = h_ring_->req_seq;
-    if (cur_seq == worker_last_seq_) return false;
-
-    std::atomic_thread_fence(std::memory_order_acquire);
-    const uint32_t n_req = h_ring_->req_count;
-    worker_reqs_.resize(n_req);
-    for (uint32_t i = 0; i < n_req; ++i) {
-        worker_reqs_[i].block_id = (uint64_t) h_req_blocks_[i];
-        worker_reqs_[i].dst_aligned = h_staging_codes_ + (size_t) i * kKvSsdCodeBytes;
-        worker_reqs_[i].n_blocks = 1;
-    }
-
-    const bool ok = store_.read_blocks_batch(worker_reqs_.data(), worker_reqs_.size());
-    if (!ok) {
-        io_errors_.fetch_add(1, std::memory_order_relaxed);
-        h_ring_->abort = 1;
-        std::atomic_thread_fence(std::memory_order_release);
-        worker_last_seq_ = cur_seq;
+bool KvSsdTier::poll_promote() {
+    if (!h_ring_ || pending_promote_seq_ == 0) return false;
+    if (h_ring_->abort != 0) {
+        pending_promote_seq_ = 0;
+        pending_promote_count_ = 0;
         return true;
     }
+    if (h_ring_->ack_seq < pending_promote_seq_) return false;
 
-    // Wake GPU immediately (zero extra latency!)
-    std::atomic_thread_fence(std::memory_order_release);
-    h_ring_->done_seq = cur_seq;
-    worker_last_seq_ = cur_seq;
-
-    // Wait for GPU to finish reading staging_codes (ack_seq == cur_seq), then promote into RAM L2
-    while (h_ring_->ack_seq < cur_seq && h_ring_->abort == 0) {
-        basalt::platform::cpu_relax();
-    }
-    if (h_ring_->abort != 0) return true;
-
-    for (uint32_t i = 0; i < n_req; ++i) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    for (uint32_t i = 0; i < pending_promote_count_; ++i) {
         const int32_t b = h_req_blocks_[i];
         if (b < 0 || b >= dev_.n_blocks) continue;
         if (h_ram_table_[b] >= 0) continue;
@@ -948,8 +1031,57 @@ bool KvSsdTier::poll_once() {
         h_ram_table_[b] = rsl;
     }
     std::atomic_thread_fence(std::memory_order_release);
-    h_ring_->promote_seq = cur_seq;
+    h_ring_->promote_seq = pending_promote_seq_;
+    pending_promote_seq_ = 0;
+    pending_promote_count_ = 0;
     return true;
+}
+
+bool KvSsdTier::submit_pending_read() {
+    if (!h_ring_ || pending_promote_seq_ != 0) return false;
+    const uint32_t cur_seq = h_ring_->req_seq;
+    if (cur_seq == worker_last_seq_) return false;
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t n_req = h_ring_->req_count;
+
+    // Coalesce contiguous block runs (e.g. blocks b, b+1, b+2...) into larger NVMe reads (up to 64 KiB)
+    // because staging_codes[i..i+run-1] are already contiguous in memory.
+    worker_reqs_.clear();
+    for (uint32_t i = 0; i < n_req; ) {
+        const uint64_t start_blk = (uint64_t) h_req_blocks_[i];
+        uint8_t* dst = h_staging_codes_ + (size_t) i * kKvSsdCodeBytes;
+        uint32_t run = 1;
+        while (i + run < n_req &&
+               (uint64_t) h_req_blocks_[i + run] == start_blk + run &&
+               run < 16u) {
+            ++run;
+        }
+        worker_reqs_.push_back({start_blk, dst, run});
+        i += run;
+    }
+
+    inflight_seq_ = cur_seq;
+    inflight_count_ = n_req;
+    inflight_submit_ok_ = store_.submit_read_batch(worker_reqs_.data(), worker_reqs_.size());
+    return true;
+}
+
+void KvSsdTier::finish_pending_read() {
+    const bool ok = inflight_submit_ok_ && store_.wait_read_batch();
+    if (!ok) {
+        io_errors_.fetch_add(1, std::memory_order_relaxed);
+        h_ring_->abort = 1;
+        std::atomic_thread_fence(std::memory_order_release);
+        worker_last_seq_ = inflight_seq_;
+        return;
+    }
+    // Wake GPU immediately (zero extra latency!) and defer RAM L2 promotion until ack_seq arrives.
+    std::atomic_thread_fence(std::memory_order_release);
+    h_ring_->done_seq = inflight_seq_;
+    worker_last_seq_ = inflight_seq_;
+    pending_promote_seq_ = inflight_seq_;
+    pending_promote_count_ = inflight_count_;
 }
 
 void kv_ssd_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvSsdTierDev& tier,
@@ -966,12 +1098,29 @@ void kv_ssd_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvSsd
     check_cuda("ssd_resolve_and_ring");
     ssd_copy_ram_and_scales_kernel<<<96, 128, 0, cs>>>(m, slots, tier);
     check_cuda("ssd_copy_ram_and_scales");
-    ssd_wait_kernel<<<1, 1, 0, cs>>>(tier.ring);
+    ssd_wait_kernel<<<1, 1, 0, cs>>>(tier);
     check_cuda("ssd_wait");
     ssd_copy_staging_kernel<<<96, 128, 0, cs>>>(slots, tier);
     check_cuda("ssd_copy_staging");
-    ssd_ack_kernel<<<1, 1, 0, cs>>>(tier.ring);
+    ssd_ack_kernel<<<1, 1, 0, cs>>>(tier);
     check_cuda("ssd_ack");
+}
+
+void kv_ssd_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
+                        const QsaShapes& s, void* stream) {
+    if (t.n_seg <= 0) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const unsigned nseg = (unsigned) t.n_seg;
+    ssd_resolve_seg_kernel<<<nseg, RT, 0, cs>>>(t, ids, steps, (int) cap, (int) s.page_size);
+    check_cuda("ssd_resolve_seg");
+    ssd_copy_ram_and_scales_seg_kernel<<<dim3(96, nseg), 128, 0, cs>>>(t);
+    check_cuda("ssd_copy_ram_and_scales_seg");
+    ssd_wait_seg_kernel<<<nseg, 1, 0, cs>>>(t);
+    check_cuda("ssd_wait_seg");
+    ssd_copy_staging_seg_kernel<<<dim3(96, nseg), 128, 0, cs>>>(t);
+    check_cuda("ssd_copy_staging_seg");
+    ssd_ack_seg_kernel<<<nseg, 1, 0, cs>>>(t);
+    check_cuda("ssd_ack_seg");
 }
 
 // Process-wide shared RAM L2 pool across all QSA layers (MFlashKV §6.1-6.2):
@@ -1123,12 +1272,22 @@ public:
 private:
     void loop() {
         int idle_spins = 0;
+        std::vector<KvSsdTier*> inflight;
+        inflight.reserve(64);
         while (!stop_.load(std::memory_order_acquire)) {
             bool did_work = false;
+            inflight.clear();
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 for (KvSsdTier* t : tiers_) {
-                    if (t->poll_once()) did_work = true;
+                    if (t->poll_promote()) did_work = true;
+                    if (t->submit_pending_read()) {
+                        inflight.push_back(t);
+                        did_work = true;
+                    }
+                }
+                for (KvSsdTier* t : inflight) {
+                    t->finish_pending_read();
                 }
             }
             if (did_work) {

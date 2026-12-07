@@ -94,11 +94,14 @@ struct KvSsdStore::Impl {
     HANDLE h_rw = INVALID_HANDLE_VALUE;    // overlapped read+write (bound to IOCP if no IoRing, else used for writes + IoRing)
     HANDLE h_iocp = nullptr;
     HIORING ring = nullptr;
-    UINT32 ring_depth = 256;
+    UINT32 ring_depth = 512;
+    size_t inflight_count = 0;
+    bool sync_fallback_ok = true;
     std::vector<OVERLAPPED> ovs;
     std::vector<OVERLAPPED_ENTRY> entries;
 #else
     int fd = -1;
+    bool sync_fallback_ok = true;
 #endif
 };
 
@@ -385,6 +388,82 @@ bool KvSsdStore::read_blocks_batch(const ReadReq* reqs, size_t count) {
     }
     return true;
 #endif
+}
+
+bool KvSsdStore::submit_read_batch(const ReadReq* reqs, size_t count) {
+    if (!is_open()) return false;
+    if (count == 0) {
+#ifdef _WIN32
+        impl_->inflight_count = 0;
+#endif
+        impl_->sync_fallback_ok = true;
+        return true;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        if (reqs[i].n_blocks == 0 || reqs[i].block_id + reqs[i].n_blocks > max_blocks_ ||
+            !is_aligned_ptr(reqs[i].dst_aligned)) {
+#ifdef _WIN32
+            impl_->inflight_count = 0;
+#endif
+            impl_->sync_fallback_ok = false;
+            return false;
+        }
+    }
+
+#ifdef _WIN32
+    if (impl_->ring != nullptr && count <= impl_->ring_depth) {
+        const IoRingApi& api = IoRingApi::get();
+        const IORING_HANDLE_REF file_ref = IoRingHandleRefFromHandle(impl_->h_rw);
+        for (size_t i = 0; i < count; ++i) {
+            const ReadReq& r = reqs[i];
+            const uint64_t off = r.block_id * block_bytes_;
+            const uint32_t len = static_cast<uint32_t>(r.n_blocks * block_bytes_);
+            const IORING_BUFFER_REF buf_ref = IoRingBufferRefFromPointer(r.dst_aligned);
+            if (FAILED(api.build_read(impl_->ring, file_ref, buf_ref, len, off, i, IOSQE_FLAGS_NONE))) {
+                impl_->inflight_count = 0;
+                impl_->sync_fallback_ok = false;
+                return false;
+            }
+        }
+        UINT32 submitted = 0;
+        if (FAILED(api.submit(impl_->ring, /*waitOperations=*/0, 0, &submitted))) {
+            impl_->inflight_count = 0;
+            impl_->sync_fallback_ok = false;
+            return false;
+        }
+        impl_->inflight_count = count;
+        impl_->sync_fallback_ok = true;
+        return true;
+    }
+    impl_->inflight_count = 0;
+#endif
+    impl_->sync_fallback_ok = read_blocks_batch(reqs, count);
+    return impl_->sync_fallback_ok;
+}
+
+bool KvSsdStore::wait_read_batch() {
+    if (!is_open()) return false;
+#ifdef _WIN32
+    if (impl_->ring != nullptr && impl_->inflight_count > 0) {
+        const IoRingApi& api = IoRingApi::get();
+        const size_t n = impl_->inflight_count;
+        impl_->inflight_count = 0;
+        UINT32 submitted = 0;
+        if (FAILED(api.submit(impl_->ring, static_cast<UINT32>(n), INFINITE, &submitted))) {
+            return false;
+        }
+        bool ok = true;
+        for (size_t i = 0; i < n; ++i) {
+            IORING_CQE cqe{};
+            if (FAILED(api.pop(impl_->ring, &cqe)) || FAILED(cqe.ResultCode)) {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+#endif
+    return impl_->sync_fallback_ok;
 }
 
 }  // namespace basalt::platform

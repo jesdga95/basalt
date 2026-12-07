@@ -45,6 +45,13 @@ public:
     /// Blocks until every request in `reqs[0..count-1]` completes.
     bool read_blocks_batch(const ReadReq* reqs, size_t count);
 
+    /// Non-blocking submit of a read batch (overlaps NVMe I/O across multiple concurrent slots via IoRing).
+    /// Must be paired with `wait_read_batch()` before reading the destination buffers.
+    bool submit_read_batch(const ReadReq* reqs, size_t count);
+
+    /// Wait for the batch previously submitted via `submit_read_batch()` to complete.
+    bool wait_read_batch();
+
 private:
     struct Impl;
     Impl* impl_ = nullptr;

@@ -59,6 +59,7 @@ struct KvSsdTierDev {
     uint8_t* staging_codes = nullptr;   ///< (max_miss * 4096) device-mapped pinned SSD fetch staging
     int32_t* req_blocks = nullptr;      ///< (max_miss,) device-mapped: block ids to read from SSD
     int32_t* req_vram_slots = nullptr;  ///< (max_miss,) device-mapped: destination VRAM slots for SSD misses
+    int32_t* dev_ctl = nullptr;         ///< (4,) device-only VRAM counters: [0]=ram_hits, [1]=ssd_misses, [2]=pending_promote
     int32_t* ram_hit_blocks = nullptr;  ///< (max_miss,) device-side scratch: RAM L2 hit block ids
     int32_t* ram_hit_rslots = nullptr;  ///< (max_miss,) device-side scratch: RAM L2 slot ids
     int32_t* ram_hit_vslots = nullptr;  ///< (max_miss,) device-side scratch: destination VRAM slots
@@ -134,8 +135,14 @@ public:
     /// tokens are loaded from SSD into RAM L2 in one IoRing batch before decode starts).
     bool warm_blocks_host(const int32_t* block_ids, size_t count);
 
-    /// Called by the shared I/O worker thread to service one pending SSD fetch batch (returns true if work was done).
-    bool poll_once();
+    /// Called by the shared I/O worker thread: non-blocking RAM L2 promotion once GPU acks staging_codes.
+    bool poll_promote();
+
+    /// Called by the shared I/O worker thread: coalesce contiguous misses and submit async IoRing read batch.
+    bool submit_pending_read();
+
+    /// Called by the shared I/O worker thread: wait for submitted IoRing read batch and wake GPU (`done_seq`).
+    void finish_pending_read();
 
     /// Called by the shared RAM L2 pool when evicting a block owned by this tier (persists to SSD if `dirty`).
     void on_shared_evict(int32_t old_block, int32_t rsl, bool dirty);
@@ -173,6 +180,11 @@ private:
     const uint16_t* h_ring_v_scale_ = nullptr;
 
     uint32_t worker_last_seq_ = 0;
+    uint32_t pending_promote_seq_ = 0;
+    uint32_t pending_promote_count_ = 0;
+    uint32_t inflight_seq_ = 0;
+    uint32_t inflight_count_ = 0;
+    bool inflight_submit_ok_ = true;
     std::vector<basalt::platform::KvSsdStore::ReadReq> worker_reqs_;
     std::atomic<uint64_t> io_errors_{0};
 };

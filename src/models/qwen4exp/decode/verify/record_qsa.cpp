@@ -305,9 +305,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         if (v_.batch_stream_) {
-            if (v_.slots_.size() == 1 && v_.slots_[0]->qsa_states != nullptr &&
-                v_.slots_[0]->qsa_states[qi].ssd_tier != nullptr) {
-                qsa_kv_resolve(v_.slots_[0]->qsa_states[qi], *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
+            if (qsa_kv_ssd_enabled()) {
+                kv_ssd_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
             } else {
                 kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
             }
