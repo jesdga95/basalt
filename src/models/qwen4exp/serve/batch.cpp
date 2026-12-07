@@ -21,6 +21,7 @@ uint64_t QfnEngine::row_hash(int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool QfnEngine::round_begin(int running, std::string& e) {
+    if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
     if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
         release_kept_own();
     }
@@ -181,7 +182,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
-    if (!loan_return_.entries.empty()) ++loan_return_.windows;
+    if (loan_return_.state.active()) ++loan_return_.windows;
     win_rows = R;
     win_segs = n;
     measure_link();

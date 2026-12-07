@@ -4,13 +4,53 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 
-#include <system_error>
-
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
 // The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
 constexpr int kFullRing = 1 << 20;
+
+struct LoanEvents {
+    const std::vector<cudaEvent_t>& events;
+    size_t recorded;
+    cudaEvent_t tail;
+    cudaStream_t stream;
+    std::string& error;
+    bool unfenced;
+    bool joined = false;
+
+    bool failed() const { return !error.empty(); }
+    void remember(cudaError_t status) {
+        if (status == cudaSuccess) return;
+        if (error.empty()) error = cudaGetErrorString(status);
+        (void) cudaGetLastError();
+    }
+
+    serve_loans::LoanEvent query(size_t batch) {
+        using serve_loans::LoanEvent;
+        if (batch >= recorded) return LoanEvent::Pending;
+        const cudaError_t status = cudaEventQuery(events[batch]);
+        if (status == cudaSuccess) return LoanEvent::Landed;
+        if (status == cudaErrorNotReady) return LoanEvent::Pending;
+        remember(status);
+        return LoanEvent::Failed;
+    }
+
+    void join() {
+        if (joined) return;
+        joined = true;
+        if (!unfenced) {
+            cudaEvent_t last = tail;
+            if (last == nullptr && recorded != 0) last = events[recorded - 1];
+            if (last == nullptr) return;
+            const cudaError_t status = cudaEventSynchronize(last);
+            if (status == cudaSuccess) return;
+            remember(status);
+        }
+        // A failed fence must not leave copies running against slots the next read can reuse.
+        remember(cudaStreamSynchronize(stream));
+    }
+};
 }  // namespace
 
 // The slots are lent just before the batched read. The synchronous return covers the paths that require the
@@ -86,16 +126,18 @@ bool QfnRead::refill(std::string& e) {
     return true;
 }
 
-bool QfnEngine::begin_loan_return(PfPart& p) {
+bool QfnEngine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     // Only the single-slot doorbell path is known to send a temporarily missing expert to the CPU.
-    if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.batch > 1 || o.no_pool || o.diag_fixed_experts ||
+    LoanReturn& job = loan_return_;
+    if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.adapt_swaps == 0 ||
+        o.batch > 1 || o.no_pool || o.diag_fixed_experts ||
         turns || pipe_on || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
         d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
-        srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || !loan_return_.entries.empty())
+        srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
         return false;
 
     auto entries = p.lent;
-    order_loan_return(entries, drive.d.usage, prof_rank);
+    order_loan_return(entries, hist, prof_rank);
     std::vector<const uint8_t*> blobs;
     blobs.reserve(entries.size());
     for (const auto& [expert, slot] : entries) {
@@ -107,89 +149,94 @@ bool QfnEngine::begin_loan_return(PfPart& p) {
         blobs.push_back(blob);
     }
 
-    LoanReturn& job = loan_return_;
+    const basalt::core::OnDevice on(0);
     if (job.stream == nullptr) {
-        const basalt::core::OnDevice on(0);
         if (cudaStreamCreateWithFlags(&job.stream, cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
     }
-    job.entries = std::move(entries);
-    job.protected_experts.assign(host_res.size(), 0);
-    for (const auto& entry : job.entries) job.protected_experts[(size_t) entry.first] = 1;
-    job.published = 0;
+    const size_t batches = (entries.size() + kLoanReturnBatch - 1) / kLoanReturnBatch;
+    job.events.reserve(batches);
+    while (job.events.size() < batches) {
+        cudaEvent_t event = nullptr;
+        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        job.events.push_back(event);
+    }
+    job.state.begin(std::move(entries), host_res.size());
+    job.recorded = 0;
     job.windows = 0;
-    job.landed.store(0, std::memory_order_relaxed);
-    job.copy_error.clear();
-    job.publish_error.clear();
-    auto copy = [this, blobs = std::move(blobs)] {
-        LoanReturn& work = loan_return_;
-        if (const cudaError_t dr = cudaSetDevice(0); dr != cudaSuccess) {
-            work.copy_error = cudaGetErrorString(dr);
-            return;
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    for (size_t first = 0; first < job.state.entries.size();) {
+        const size_t last = loan_return_batch_end(first, job.state.entries.size());
+        for (size_t i = first; i < last; ++i) {
+            const auto& [expert, slot] = job.state.entries[i];
+            if (!xcache.fill_slot(slot, blobs[i], job.stream, job.copy_error,
+                                  (int64_t) layout.blob_bytes(expert / g.n_expert)))
+                break;
         }
-        const auto& layout = basalt::kernels::cpu::expert_layout();
-        for (size_t first = 0; first < work.entries.size();) {
-            const size_t last = loan_return_batch_end(first, work.entries.size());
-            for (size_t i = first; i < last; ++i) {
-                const auto& [expert, slot] = work.entries[i];
-                if (!xcache.fill_slot(slot, blobs[i], work.stream, work.copy_error,
-                                      (int64_t) layout.blob_bytes(expert / g.n_expert)))
-                    break;
-            }
-            const cudaError_t sync = cudaStreamSynchronize(work.stream);
-            if (sync != cudaSuccess && work.copy_error.empty()) work.copy_error = cudaGetErrorString(sync);
-            if (!work.copy_error.empty()) return;
-            work.landed.store(last, std::memory_order_release);
-            first = last;
+        if (!job.copy_error.empty()) break;
+        if (const cudaError_t record = cudaEventRecord(job.events[job.recorded], job.stream); record != cudaSuccess) {
+            job.copy_error = cudaGetErrorString(record);
+            break;
         }
-    };
-    try {
-        job.worker.run(std::move(copy));
-    } catch (const std::system_error&) {
-        job.entries.clear();
-        job.protected_experts.clear();
-        return false;
+        ++job.recorded;
+        first = last;
+    }
+    if (!job.copy_error.empty()) {
+        // Fence the partial batch for draining, not for publication.
+        (void) cudaGetLastError();
+        const cudaEvent_t event = job.events[job.recorded];
+        if (cudaEventRecord(event, job.stream) == cudaSuccess) job.tail = event;
+        else (void) cudaGetLastError();
     }
     p.lent.clear();
     p.lent_chunk = 0;
-    basalt::log::info("basalt batch", "async loan return: %zu slots, batch %zu", job.entries.size(), kLoanReturnBatch);
+    basalt::log::info("basalt batch", "async loan return: %zu slots, batch %zu", job.state.entries.size(), kLoanReturnBatch);
     return true;
 }
 
 bool QfnEngine::finish_loan_return(bool wait, std::string& e) {
     LoanReturn& job = loan_return_;
-    if (job.entries.empty()) return true;
-    if (wait || job.worker.finished()) {
-        job.worker.join();
-        if (!job.copy_error.empty()) {
-            e = "expert loan return: " + job.copy_error;
-            return false;
+    if (!job.state.active() && !job.residency_pending) return true;
+    const basalt::core::OnDevice on(0);
+    cudaError_t upload_error = cudaSuccess;
+    auto upload = [&] {
+        const cudaError_t status = res_put(d_res);
+        job.residency_pending = status != cudaSuccess;
+        if (job.residency_pending) {
+            if (upload_error == cudaSuccess) upload_error = status;
+            (void) cudaGetLastError();
+        }
+        return !job.residency_pending;
+    };
+    if (!job.state.active()) {
+        if (upload()) return true;
+    } else {
+        LoanEvents events{job.events, job.recorded, job.tail, job.stream, job.copy_error,
+                          !job.copy_error.empty() && job.tail == nullptr};
+        const size_t total = job.state.entries.size();
+        if (const auto restored = job.state.finish(wait, events, host_res, upload)) {
+            if (!job.copy_error.empty() || upload_error != cudaSuccess) {
+                basalt::log::warn("basalt batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
+                                  *restored, total, job.copy_error.empty() ? "ok" : job.copy_error.c_str(),
+                                  upload_error == cudaSuccess ? "ok" : cudaGetErrorString(upload_error));
+            } else {
+                basalt::log::info("basalt batch", "async loan return: restored %zu slots, %zu windows before full publication",
+                                  *restored, job.windows);
+            }
+            job.recorded = 0;
+            job.windows = 0;
+            job.tail = nullptr;
+            job.copy_error.clear();
         }
     }
-    if (!job.publish_error.empty()) {
-        e = job.publish_error;
-        return false;
-    }
-    const size_t landed = job.landed.load(std::memory_order_acquire);
-    if (landed != job.published) {
-        publish_loan_return(job.entries, job.published, landed, host_res);
-        const basalt::core::OnDevice on(0);
-        if (const cudaError_t up = res_put(d_res); up != cudaSuccess) {
-            e = job.publish_error = std::string("expert loan residency: ") + cudaGetErrorString(up);
-            return false;
-        }
-        job.published = landed;   // the verifier copies this host table to its own ordered tables at window start
-    }
-    if (job.published == job.entries.size()) {
-        job.worker.join();
-        basalt::log::info("basalt batch", "async loan return: restored %zu slots, %zu windows before full publication",
-                          job.entries.size(), job.windows);
-        job.entries.clear();
-        job.protected_experts.clear();
-    }
-    return true;
+    if (!job.residency_pending) return true;
+    e = std::string("expert loan residency: ") + cudaGetErrorString(upload_error);
+    return false;
 }
 
 // What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
@@ -454,8 +501,8 @@ void QfnEngine::release_kept_own() {
     for (PfPart& p : pf_parts) rd.free_own(p);
 }
 
-bool QfnRead::finish(std::string& e) {
-    if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0])) && !refill(e)) return false;
+bool QfnRead::finish(const std::vector<uint32_t>& hist, std::string& e) {
+    if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
     if (!rt_.keep_own_)

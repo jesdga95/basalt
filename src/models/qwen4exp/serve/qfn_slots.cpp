@@ -114,7 +114,7 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
 
 // the cache maps its tail again where the cells left room
 void QfnEngine::room_take() {
-    if (!loan_return_.entries.empty()) return;   // keep the return's slot addresses fixed until it lands
+    if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
     std::string e;
     if (regrow_due_ && !cache_regrow(e)) basalt::log::warn("basalt serve", "%s", e.c_str());
     regrow_due_ = false;
@@ -457,11 +457,12 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
     return ver.wait_commit(e);
 }
 
-bool QfnEngine::read_finish(int b, std::string& e) {
+bool QfnEngine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
     reading_.erase(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
+    if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
     QfnRead rd(*this, nullptr, nullptr, 0);
-    const bool ok = rd.finish(e);
+    const bool ok = rd.finish(hist, e);
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);

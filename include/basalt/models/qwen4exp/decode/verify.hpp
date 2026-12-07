@@ -165,6 +165,7 @@ public:
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
     // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
+    // Solo uses the device MoE at every valid width; segmented windows also have a device row limit.
     bool loan_cpu_misses(int segmented_rows = 0) const {
         return dm_ != nullptr && !ar_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
                (segmented_rows == 0 || (batch_dm_ && segmented_rows <= dm_rows_));

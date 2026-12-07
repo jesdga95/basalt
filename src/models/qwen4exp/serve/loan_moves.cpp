@@ -16,16 +16,29 @@ size_t loan_return_batch_end(size_t first, size_t count) {
     return first + std::min(kLoanReturnBatch, count - first);
 }
 
-void order_loan_return(std::vector<LentEntry>& entries, const std::vector<float>& use,
+void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32_t>& hist,
                        const std::vector<int32_t>& profile) {
     std::sort(entries.begin(), entries.end(), [&](const LentEntry& a, const LentEntry& b) {
         const size_t ai = (size_t) a.first, bi = (size_t) b.first;
-        const float au = ai < use.size() ? use[ai] : 0.0f, bu = bi < use.size() ? use[bi] : 0.0f;
+        const uint32_t au = ai < hist.size() ? hist[ai] : 0, bu = bi < hist.size() ? hist[bi] : 0;
         if (au != bu) return au > bu;
         const int32_t ar = ai < profile.size() ? profile[ai] : INT32_MAX;
         const int32_t br = bi < profile.size() ? profile[bi] : INT32_MAX;
         return ar != br ? ar < br : a.first < b.first;
     });
+}
+
+void LoanReturnState::begin(std::vector<LentEntry> lent, size_t n_experts) {
+    entries = std::move(lent);
+    protected_experts.assign(n_experts, 0);
+    for (const LentEntry& entry : entries) protected_experts[(size_t) entry.first] = 1;
+    landed = published = 0;
+}
+
+void LoanReturnState::clear() {
+    entries.clear();
+    protected_experts.clear();
+    landed = published = 0;
 }
 
 void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,

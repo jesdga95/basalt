@@ -210,23 +210,22 @@ private:
         bool own_now = false;            // the prompt path's layout sits in `own` now
     };
     std::vector<PfPart> pf_parts{};
-    // The worker owns the copy stream and advances landed only for complete batches. The serving thread alone
-    // advances published and updates residency. The entries and cache layout stay fixed until the worker joins.
+    // Only the serving thread enqueues, polls and publishes this return.
     struct LoanReturn {
-        std::vector<serve_loans::LentEntry> entries;
-        std::vector<uint8_t> protected_experts;   // the serving thread reserves both the slots and their RAM sources
-        std::atomic<size_t> landed{0};
-        size_t published = 0;
+        serve_loans::LoanReturnState state;
+        std::vector<cudaEvent_t> events;
+        size_t recorded = 0;
         size_t windows = 0;
-        std::string copy_error, publish_error;
+        std::string copy_error;
         cudaStream_t stream = nullptr;
-        JobRunner worker;
+        cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
+        bool residency_pending = false;   // reload from the host table before the next consumer
 
-        bool reserves(size_t expert) const { return !protected_experts.empty() && protected_experts[expert]; }
+        bool reserves(size_t expert) const { return state.reserves(expert); }
     } loan_return_;
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
-    bool begin_loan_return(PfPart& p);
+    bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
     bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
@@ -584,7 +583,7 @@ private:
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self = nullptr);
-    bool read_finish(int b, std::string& e);
+    bool read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);

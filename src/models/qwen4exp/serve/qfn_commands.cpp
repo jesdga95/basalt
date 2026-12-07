@@ -138,12 +138,12 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 }
 
 QfnEngine::~QfnEngine() {
-    loan_return_.worker.join();
     ba_join();
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
+        for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
         if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
@@ -182,7 +182,7 @@ QfnEngine::~QfnEngine() {
 
 void QfnEngine::at_exit() {
     std::string e;
-    if (!finish_loan_return(true, e)) basalt::log::warn("basalt serve", "%s", e.c_str());
+    (void) finish_loan_return(true, e);
     ba_join();
     apply_pending(true);
     (void) xq_drain();
