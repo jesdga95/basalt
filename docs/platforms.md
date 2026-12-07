@@ -45,7 +45,7 @@ reads the archive's `data/bench`.
 ## Container image
 
 `Dockerfile` builds the engine, the server and the server's venv into one image on a CUDA 13 base: the release archive's tree,
-with the venv already installed. Building it needs no GPU.
+with the venv and FFmpeg runtime libraries already installed. Building it needs no GPU.
 
 ```sh
 docker build -t basalt .
@@ -68,8 +68,8 @@ OS code lives only behind the platform layer: [platform code](architecture/platf
 
 ## FFmpeg for video
 
-Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec, libavutil and libswscale of release 6, 7, 8 or 9; nothing
-is linked or shipped). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
+Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec, libavutil and libswscale of release 6, 7, 8 or 9;
+the release archives do not include them). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
 on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat-62.dll` for 8, `avformat-63.dll` for 9, and the rest, from gyan.dev or BtbN) beside
 `basalt.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
 GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
