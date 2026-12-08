@@ -437,15 +437,15 @@ class Experts:
             for k, v in g.metadata.items():
                 meta.setdefault(k, v)
         t0 = [T[n] for n in self.layout[0][5]]
-        # `experts.hadamard`: Hadamard-folded experts (v7 layout), None for every other model
+        # `experts.hadamard`: Hadamard-folded experts (v9 layout), None for every other model
         self.hadamard = hadamard_text(meta, self.layout, int(t0[0].shape[0]), int(t0[2].shape[0]))
 
     def layout_text(self) -> bytes:
-        """v5; v7 (a sixth column, the up rows' type) only when a layer's gate and up differ in type; v8 when the
+        """v5; v7 (a sixth column, the up rows' type) only when a layer's gate and up differ in type; v9 when the
             experts are Hadamard-folded (the `experts.hadamard` section), which also carries the sixth column.  Every
             other model stays readable by engines from before v7."""
         mixed = any(gt != ut for _, gt, _, _, _, _, ut in self.layout)
-        ver = 8 if self.hadamard is not None else (7 if mixed else 5)
+        ver = 9 if self.hadamard is not None else (7 if mixed else 5)
         if ver == 5:
             head = ("# experts v5: layer gu_type d_type offset blob_bytes (n_expert %d, total %d)\n"
                     % (self.n_expert, self.total))

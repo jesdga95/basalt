@@ -322,7 +322,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               (long long) g0.n_ff);
         }
         std::vector<uint8_t> text;
-        // the Hadamard fold's section (empty for a model without folded experts); a v8 layout requires it
+        // the Hadamard fold's section (empty for a model without folded experts); a v9 layout requires it
         std::vector<uint8_t> had;
         const bool had_ok = srcs.experts_hadamard.bytes == 0 ||
                             basalt::core::read_range(srcs.experts_hadamard, had, err);

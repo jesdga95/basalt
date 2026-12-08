@@ -37,7 +37,7 @@ is not readable as it sits.
 Since `H_b` is orthonormal and symmetric, `W x = W' (H_b (s * x))`: every activation that enters a folded weight - the
 gate/up input `x` and the down input `h` - goes through `H_b (s * x)` before it is quantized, on every path (CPU and
 GPU, decode and prompt). The pack carries the transform in `experts.hadamard`, which the converter writes from the
-source's `prism.hadamard.*` metadata, and its `experts.layout` is version 8, which says the experts are folded. A pack
+source's `prism.hadamard.*` metadata, and its `experts.layout` is version 9, which says the experts are folded. A pack
 with one and not the other is refused at start, as is a block that does not divide an input it would rotate: a path
 that cannot apply the rotation refuses the pack rather than run the weights in the wrong basis.
 

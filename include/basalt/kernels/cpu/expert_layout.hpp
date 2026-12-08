@@ -105,7 +105,7 @@ const ExpertLayout& expert_layout();
 /// inside `0..n_expert-1`.  A layer without `e` lines is uniform (every expert `max_blob_bytes`, the v7 path).  The
 /// offsets are the running sum of the blob sizes from the layer's `offset`, and `total` is their exact sum.
 /// `n_embd` / `n_ff` / `swiglu_limit`: the model's expert geometry.
-/// `hadamard`: the `experts.hadamard` section's text (hadamard.hpp), empty when the model has none; a folded v8
+/// `hadamard`: the `experts.hadamard` section's text (hadamard.hpp), empty when the model has none; a folded v9
 /// layout requires it and an older one refuses it, so folded experts never run on unrotated activations.
 bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err,
                              int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.f,
@@ -114,8 +114,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
 void expert_layout_none(int64_t n_layers);
 /// The newest layout version this engine reads.
 /// v6: NVFP4 blobs end in a 16-byte scale tail; v7: `up_type` column; v8: per-expert types and sizes (the `e`
-/// lines), and the experts may instead be Hadamard-folded (the `experts.hadamard` section): a v8 pack is one or
-/// the other, and a folded pack without its section is refused, never run unrotated.
-inline constexpr int kExpertLayoutVersion = 8;
+/// lines); v9: the experts may be Hadamard-folded (the `experts.hadamard` section), and a folded pack without
+/// its section is refused, never run unrotated.
+inline constexpr int kExpertLayoutVersion = 9;
 
 }  // namespace basalt::kernels::cpu

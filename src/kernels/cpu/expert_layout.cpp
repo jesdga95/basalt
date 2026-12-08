@@ -347,15 +347,20 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
         at += layer_bytes;
     }
     L.total = at;
-    // v8: Hadamard-folded experts.  The model must say which layers are rotated and with what signs; a v8 layout
-    // of folded experts (a layer line without per-expert `e` lines) without the section, or the reverse, is
-    // refused, never run unrotated.
-    if (L.version >= 8 && hadamard.empty() && elines.empty()) {
-        err = "the expert layout is v8 (Hadamard-folded experts) but the model has no experts.hadamard section";
+    // v9: Hadamard-folded experts.  The model must say which layers are rotated and with what signs; a v9 layout
+    // without the section, or the section on an older layout, is refused, never run unrotated.
+    if (L.version >= 9 && hadamard.empty()) {
+        err = "the expert layout is v9 (Hadamard-folded experts) but the model has no experts.hadamard section";
         return false;
     }
-    if (!hadamard.empty() && L.version < 8) {
-        err = "the model has an experts.hadamard section but its expert layout is v" + std::to_string(L.version);
+    if (!hadamard.empty() && L.version < 9) {
+        err = "the model has an experts.hadamard section but its expert layout is v" + std::to_string(L.version) +
+              "; folded experts need v9";
+        return false;
+    }
+    // the fold wires the layer's format, and the per-expert lines carry their own types: a pack carries one or the other
+    if (!elines.empty() && !hadamard.empty()) {
+        err = "the expert layout has per-expert lines beside an experts.hadamard section; the two cannot mix";
         return false;
     }
     HadamardSpec hs;

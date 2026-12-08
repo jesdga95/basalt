@@ -16,12 +16,10 @@ download or any re-quantizing.
   start reads them as they are and skips reading and quantizing the BF16 matrices.
 - **Removed `profile`:** the expert profile decides which experts start in VRAM. It is placement policy that improves
   independently of the weights, so it moved to the engine (`data/profiles`), where a better profile needs no new file.
-- **`experts.layout` v7 and v8, no version change:** a layer whose gate and up rows differ in type (Unsloth's UD-IQ1_S: IQ2_S gate
-  and IQ2_XXS up on one layer) gives the up type as a sixth column under an `# experts v7` header. A pack whose experts are
-  Hadamard-folded (the Gyro files: the APR trellis formats, types 144-149, rotated into a block-Hadamard basis) writes the
-  same columns under an `# experts v8` header and ships `experts.hadamard`, the transform its activations go through; a pack
-  with one and not the other is refused. The converter writes v8 only for a folded model and v7 only for a mixed one; every
-  other pack keeps v5 (GGUF) or v6 (NVFP4). An engine from before those versions refuses such a pack and asks for an update.
+- **`experts.layout` v7, no version change:** a layer whose gate and up rows differ in type (Unsloth's UD-IQ1_S: IQ2_S gate
+  and IQ2_XXS up on one layer) gives the up type as a sixth column under an `# experts v7` header. The converter writes v7
+  only for such a model; every other pack keeps v5 (GGUF) or v6 (NVFP4). An engine from before v7 refuses a v7 pack and asks
+  for an update.
 - **EXL3 expert types, no version change:** `experts.layout` v5 types `160 + 2K`
   (K = 1 to 8, 1.5, 2.5, 3.5; [model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them
   refuses such a pack as an expert format it has no kernels for.
@@ -31,6 +29,10 @@ download or any re-quantizing.
   for even `n` in `24..64`, `1.50` to `4.00` bpw in `0.125`-bpw steps) over the same Hadamard-128 rotated 16 x 16 tile
   layout as EXL3, with a LUT-free bit-arithmetic codebook (`tools/convert/stq_pack.py`). An engine from before v8 / PAIR1
   refuses such a pack.
+- **`experts.layout` v9, no version change:** a pack whose experts are Hadamard-folded (the Gyro files: the APR trellis
+  formats, types 144-149, rotated into a block-Hadamard basis) writes the same columns under an `# experts v9` header and
+  ships `experts.hadamard`, the transform its activations go through; a pack with one and not the other is refused. The
+  converter writes v9 only for a folded model. An engine from before v9 refuses such a pack and asks for an update.
 - **EXL3 n-gram row types, no version change:** `per_layer_token_embd.weight` of type `180 + K` (K = 1 to 8, `2 + 20K`
   bytes per 160-value row) with `per_layer_token_embd.head_bias` (F16, 160 x 16) beside it
   ([model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them refuses the table by type.
