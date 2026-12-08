@@ -132,7 +132,8 @@ void ScriptVocab::combined_bias(const std::vector<float>& req_bias, uint16_t ban
     }
 }
 
-void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt) {
+void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt,
+                        uint16_t extra_allowed) {
     on = false;
     hard_ban = false;
     banned_mask = 0;
@@ -145,7 +146,7 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
         banned_mask = kScriptCJK | kScriptHangul;
         return;
     }
-    const uint16_t pmask = sv->prompt_scripts(prompt, n_prompt);
+    const uint16_t pmask = (uint16_t) (sv->prompt_scripts(prompt, n_prompt) | extra_allowed);
     uint16_t allowed = pmask & kAllGuardedScripts;
     if ((pmask & kScriptKana) != 0) allowed |= kScriptCJK;  // Japanese uses Kanji alongside Kana
     banned_mask = (uint16_t) (kAllGuardedScripts & ~allowed);

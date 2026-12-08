@@ -195,6 +195,25 @@ void test_vocab_and_guard() {
     g.check_window(&sv, out_h2, 0, emit_a, a, 1, eos, no_bias,
                    [&](int, const std::vector<float>&, int32_t& tok) { tok = 0; return true; });
     check(g.on && (g.banned_mask & kScriptCJK) != 0, "ban-cjk stays locked on repeated hits");
+
+    // Multi-token window: token 0 unlocks Cyrillic, token 1 (CJK leak) must still be caught and resampled!
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, de_prompt, 2);
+    int32_t out_ru1[] = {5};
+    emit_a = 0; a = 0; calls = 0;
+    g.check_window(&sv, out_ru1, 0, emit_a, a, 1, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    int32_t out_mix[] = {5, 2};  // 5 unlocks Cyrillic, 2 is still-banned CJK in same window
+    emit_a = 1; a = 1;
+    g.check_window(&sv, out_mix, 0, emit_a, a, 2, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    check(calls == 2 && out_mix[0] == 5 && out_mix[1] == 0 && emit_a == 1 && (g.banned_mask & kScriptCyrillic) == 0 &&
+              (g.banned_mask & kScriptCJK) != 0,
+          "unlocking one script in a multi-token window continues scanning remaining tokens");
+
+    // extra_allowed (e.g. system turn) unlocks that script; Greek math is not in kAllGuardedScripts
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, de_prompt, 2, kScriptCyrillic);
+    check((g.banned_mask & kScriptCyrillic) == 0 && (g.banned_mask & kScriptGreek) == 0,
+          "extra_allowed allows system-turn script and Greek is excluded from default auto-ban");
 }
 
 }  // namespace

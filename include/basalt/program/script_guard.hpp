@@ -35,7 +35,7 @@ enum ScriptMask : uint16_t {
 inline constexpr int kNumGuardedScripts = 9;
 inline constexpr uint16_t kAllGuardedScripts =
     kScriptCJK | kScriptHangul | kScriptKana | kScriptCyrillic | kScriptThai | kScriptArabic |
-    kScriptHebrew | kScriptDevanagari | kScriptGreek;
+    kScriptHebrew | kScriptDevanagari;   // kScriptGreek excluded from default auto-ban to avoid math/formula false positives
 
 /// Returns the ScriptMask bits present in UTF-8 `text`.
 uint16_t classify_utf8_scripts(std::string_view text);
@@ -80,12 +80,13 @@ struct ScriptGuard {
     int emitted_pos = 0;
     std::array<int, kNumGuardedScripts> last_hit_pos{};
 
-    void begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt);
+    void begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt,
+               uint16_t extra_allowed = 0);
 
     /// Scans `out[first .. emit_a]` (stopping at `max_emit` or any id in `eos_ids`). If a banned script token is
     /// found at `miss`, in soft (`auto`) mode unlocks that script if the model's original pick already hit the same
-    /// script within `kUnlockWindowTokens`; otherwise invokes `resample(miss, bias_vec, new_tok)`, writes
-    /// `out[miss] = new_tok`, and truncates `emit_a = a = miss`.
+    /// script within `kUnlockWindowTokens` (continuing to scan remaining tokens in the window); otherwise invokes
+    /// `resample(miss, bias_vec, new_tok)`, writes `out[miss] = new_tok`, and truncates `emit_a = a = miss`.
     template<typename ResampleFn>
     bool check_window(const ScriptVocab* sv, int32_t* out, int first, int& emit_a, int& a, int max_emit,
                       const std::vector<int64_t>& eos_ids, const std::vector<float>& req_bias,
@@ -95,7 +96,28 @@ struct ScriptGuard {
         int miss = -1;
         for (int i = first; i <= limit; ++i) {
             const int32_t tok = out[i];
-            if ((sv->token_script(tok) & banned_mask) != 0) {
+            const uint16_t orig_bits = sv->token_script(tok) & banned_mask;
+            if (orig_bits != 0) {
+                const int hit_pos = emitted_pos;
+                if (!hard_ban) {
+                    bool unlocked_here = false;
+                    for (int b = 0; b < kNumGuardedScripts; ++b) {
+                        const uint16_t bit = (uint16_t) (1u << b);
+                        if ((orig_bits & bit) == 0) continue;
+                        if (last_hit_pos[(size_t) b] >= 0 && (hit_pos - last_hit_pos[(size_t) b]) <= kUnlockWindowTokens) {
+                            banned_mask &= (uint16_t) ~bit;
+                            last_hit_pos[(size_t) b] = -1;
+                            unlocked_here = true;
+                        } else {
+                            last_hit_pos[(size_t) b] = hit_pos;
+                        }
+                    }
+                    if (banned_mask == 0) on = false;
+                    if (unlocked_here && (orig_bits & banned_mask) == 0) {
+                        ++emitted_pos;
+                        continue;
+                    }
+                }
                 miss = i;
                 break;
             }
@@ -103,28 +125,6 @@ struct ScriptGuard {
             if (std::find(eos_ids.begin(), eos_ids.end(), (int64_t) tok) != eos_ids.end()) break;
         }
         if (miss < 0) return true;
-
-        const uint16_t orig_bits = sv->token_script(out[miss]) & banned_mask;
-        const int hit_pos = emitted_pos;
-        if (!hard_ban) {
-            bool unlocked_here = false;
-            for (int b = 0; b < kNumGuardedScripts; ++b) {
-                const uint16_t bit = (uint16_t) (1u << b);
-                if ((orig_bits & bit) == 0) continue;
-                if (last_hit_pos[(size_t) b] >= 0 && (hit_pos - last_hit_pos[(size_t) b]) <= kUnlockWindowTokens) {
-                    banned_mask &= (uint16_t) ~bit;
-                    last_hit_pos[(size_t) b] = -1;
-                    unlocked_here = true;
-                } else {
-                    last_hit_pos[(size_t) b] = hit_pos;
-                }
-            }
-            if (banned_mask == 0) on = false;
-            if (unlocked_here && (orig_bits & banned_mask) == 0) {
-                ++emitted_pos;
-                return true;
-            }
-        }
 
         int32_t new_tok = out[miss];
         if (req_bias.empty()) {
