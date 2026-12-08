@@ -92,6 +92,7 @@ protected:
     bool resumed_from0{};
     int64_t resumed_chunk{};
     const ConvCheckpoint* slot_ck{};
+    const std::vector<ConvCheckpoint>* slot_chain{};   ///< the chain slot_ck (or the slot's root) comes from
     int own_slot{};
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};

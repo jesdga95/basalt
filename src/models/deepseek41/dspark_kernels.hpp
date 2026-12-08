@@ -14,13 +14,14 @@ constexpr int kMxfp4Pad = 16;          ///< bytes a matrix allocation carries pa
 /// Bytes of one expert matrix row of `n_in` elements (n_in a multiple of 128).
 inline size_t mxfp4_row_bytes(int n_in) { return (size_t) (n_in / kMxfp4BlockElems) * kMxfp4BlockBytes; }
 
-/// h[p][r] = swiglu(gate_e[r] . x[t], up_e[r] . x[t]) for pair p = t * K + k, e = ids[p]; the weights are MXFP4
+/// h_q8_1[p] = q8_1(swiglu(gate_e . x[t], up_e . x[t])) for pair p = t * K + k, e = ids[p]; the weights are MXFP4
 /// matrices [n_expert][n_ff][n_in] (expert e at e * n_ff * row bytes, 4-byte aligned, followed by kMxfp4Pad readable
 /// bytes); x is q8_1 [T][n_in] (kernels::native_quantize_q8_1), the dots int8 (dp4a) per 32 values as llama.cpp's
-/// MXFP4 kernels take them; the clamp is the SwiGLU limit. n_in is a multiple of 128 and at most 6144.
-/// With `live_rows` (device, may be null) the pairs of tokens from *live_rows on are skipped: their h is left as it is.
+/// MXFP4 kernels take them; the clamp is the SwiGLU limit. n_in is a multiple of 128 and at most 6144; n_ff is a
+/// multiple of 32. h_q8_1 is [pairs][n_ff] q8_1 (bitwise equal to FP32 outputs followed by native_quantize_q8_1).
+/// With `live_rows` (device, may be null) the pairs of tokens from *live_rows on are skipped: their h_q8_1 is left as is.
 void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1, const int32_t* ids,
-                        int n_tokens, int k, float clamp, const int32_t* live_rows, float* h, void* stream);
+                        int n_tokens, int k, float clamp, const int32_t* live_rows, void* h_q8_1, void* stream);
 
 /// d[p][r] = down_e[r] . h[p] with down_e [n_out][n_ff] MXFP4 (expert e at e * n_out * row bytes) and h q8_1
 /// [pairs][n_ff]. With `live_rows` (device, may be null) the pairs of tokens from *live_rows on get zeros.

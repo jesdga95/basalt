@@ -14,15 +14,21 @@ namespace basalt::model {
 struct BatchCheck {
     int compared = 0;     ///< windows compared, row by row and their last logits
     int differ = 0;       ///< of them, those whose bits are not the solo window's
+    int unstable = 0;     ///< windows a session's two runs alone from a fresh start gave different bits (check_batch)
     std::string report;   ///< one line per batch shape tried
+    bool failed() const { return differ > 0 || unstable > 0; }
+    std::string summary() const;   ///< the closing line: counts and PASSED or FAILED
 };
 
 /// Sessions ss[0..n) (n >= 2) of one batching model each read `prompt` from a different start (session i skips its first
-/// i * 7 tokens). Then for `steps` rounds, in several compositions (all sessions in order, in reverse order: another
-/// leader and every segment elsewhere in the call, and each pair), each session's window of 1, 2 or 3 rows (its last
-/// token and drafts that are mostly rejected) runs alone (decode_window) and then as one batch at the same positions;
-/// every row's pick and each window's last logits must be bitwise the solo window's: a row's bits do not depend on the
-/// other rows of its call nor on its place among them. Each session then keeps its first pick. Error: a session failed.
+/// i * 7 tokens). A window's bits can depend on the session's history (a drafter's or a recurrent layer's state moves with
+/// every window), so a window is only compared with one that followed the same windows: each session's windows (1, 2 or 3
+/// rows: its last token and drafts that are mostly rejected, fixed by the session's own window index) run alone from a fresh
+/// start (the prompt read again from position 0), twice (the two runs must agree, else the session is not repeatable and
+/// `unstable` counts it), and then all sessions start fresh and the same windows run in company, in several compositions
+/// (all sessions in order, in reverse order: another leader and every segment elsewhere in the call, and each pair). Every
+/// row's pick and each window's logits must be bitwise the alone run's: a row's bits do not depend on the other rows of its
+/// call nor on its place among them. Each session keeps its first pick after a window. Error: a session failed.
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out);
 
 /// The mixed-step check: a prompt read and decode windows in the same step. Session ss[0] reads a prompt of several chunks of

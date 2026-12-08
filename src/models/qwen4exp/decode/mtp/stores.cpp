@@ -34,7 +34,7 @@ int64_t MtpDrafter::store_mapped(int id) const {
     return store_ps_ ? (int64_t) std::min<uint64_t>(a->mapped_bytes() / store_ps_, (uint64_t) store_ring_[(size_t) id]) : 0;
 }
 
-void MtpDrafter::note_cells(int64_t lo, int64_t hi) {
+void MtpDrafter::note_cells(int64_t lo, int64_t hi, bool wrote) {
     hi = std::min(hi, st_.max_cells);
     if (hi <= lo) return;
     if (dirty_hi_ <= dirty_lo_) { dirty_lo_ = lo; dirty_hi_ = hi; }
@@ -44,6 +44,12 @@ void MtpDrafter::note_cells(int64_t lo, int64_t hi) {
     // rolled-back turn) starts it again there, past the cells a window writes ahead of its position
     int64_t& end = store_hi_[(size_t) cur_];
     end = lo + 4 * (int64_t) max_t_ + 64 < end ? hi : std::max(end, hi);
+    const size_t c = (size_t) cur_;
+    if (wrote) store_lo_[c] = held_from(store_lo_[c], lo, hi, store_ring_[c], store_pages_[c], shapes_of(*g_).page_size);
+}
+
+void MtpDrafter::restored_main(int64_t cells, int64_t held) {
+    if (!store_lo_.empty()) store_lo_[(size_t) n_stores_] = restored_held_from(held, cells);
 }
 
 void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int64_t a, int64_t b, const KvArr* lay,
@@ -92,7 +98,19 @@ bool MtpDrafter::use_store(int id, std::string& err) {
     return true;
 }
 
-bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err) {
+bool MtpDrafter::can_copy_store(int from, int64_t cells) const {
+    if (from < 0 || (size_t) from >= store_lo_.size()) return false;
+    const size_t f = (size_t) from;
+    const int64_t ps = shapes_of(*g_).page_size;
+    const int64_t pages = (cells + ps - 1) / ps;
+    if (pages > store_pages_[f] || store_mapped(from) < std::min(pages, store_ring_[f])) return false;
+    int64_t low = store_lo_[f];
+    if (const int64_t end = kept_end(from); end >= 0)
+        low = held_from(low, pend_cell0_[f], std::min(end, st_.max_cells), store_ring_[f], store_pages_[f], ps);
+    return store_span(cells, low, ps, window_, 0).ok;
+}
+
+bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err, bool held) {
     if (n_stores_ == 0 || from == to) return true;
     if (from < 0 || from > n_stores_ || to < 0 || to > n_stores_) { err = "mtp: no such K/V store"; return false; }
     if (!flush(from, err)) return false;
@@ -106,9 +124,17 @@ bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err) {
                                           to == cur_ || store_mapped(to) >= store_ring_[(size_t) to] ? INT64_MAX : store_mapped(to)});
     // the last pages both sides keep (a store its ring, the working state all)
     const int64_t keep = std::min(from == cur_ ? n1 : store_ring_[(size_t) from], to == cur_ ? n1 : store_ring_[(size_t) to]);
-    copy_pages(to, to == cur_, from, from == cur_, std::max<int64_t>(0, n1 - keep), n1, lay, na);
+    int64_t first = std::max<int64_t>(0, n1 - keep);
+    if (held) {   // a sequence past `cells` keeps only its last ring of pages (the working state a store's ring back)
+        if (cells > n1 * ps) { err = "mtp: the copy's draft cells are not backed"; return false; }
+        const StoreSpan s = store_span(cells, store_lo_[(size_t) from], ps, window_, keep);
+        if (!s.ok) { err = "mtp: the source sequence's draft window has left its store"; return false; }
+        first = s.first;   // the pages below are never read: the window starts above them
+    }
+    copy_pages(to, to == cur_, from, from == cur_, first, n1, lay, na);
     if (to == cur_) note_cells(0, cells);
     store_hi_[(size_t) to] = std::min<int64_t>({cells, st_.max_cells, store_pages_[(size_t) to] * ps});
+    store_lo_[(size_t) to] = std::max(first * ps, store_lo_[(size_t) from]);   // the pages copied, as the source held them
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: copying the K/V failed"; return false; }
     return true;
 }
@@ -119,13 +145,18 @@ bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::str
     const int prev = cur_;
     if (!pend_tok_[(size_t) id].empty()) {
         // its deferred rows are computed in the working state; the sequence there comes back whole within its ring
-        note_cells(0, store_hi_[(size_t) prev]);
+        note_cells(0, store_hi_[(size_t) prev], false);
         if (!flush(id, err)) return false;
     }
     // the image comes from the host copy, which a ring shares with every sequence: the one it holds puts its pages
     // back first (another sequence's come from its store, below)
     if (cur_ == id && !ring_to_host(err)) return false;
     if (!conversation_kv_save(out, st_, *g_, cells, false, err)) return false;
+    {
+        const int64_t ps = shapes_of(*g_).page_size, ring = store_ring_[(size_t) id];
+        const int64_t n1 = std::min<int64_t>({store_pages_[(size_t) id], (cells + ps - 1) / ps, store_mapped(id) < ring ? store_mapped(id) : INT64_MAX});
+        out.held_from = image_held_from(store_lo_[(size_t) id], cur_ != id, n1, ring, ps);
+    }
     if (cur_ != id) {   // the pages the store keeps, over the working state's
         const OnDevice on_device(device_);
         KvArr lay[4];

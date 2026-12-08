@@ -24,6 +24,7 @@
 #include <malloc.h>   // malloc_trim
 #include <linux/mman.h>   // MAP_HUGE_2MB
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -100,26 +101,41 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
                                 : quota_note + "; locked " + locked + " with the quota already in place";
     return r;
 #else
-    if (!progress) {
-        if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
-        r.ok = true;
-        r.locked_bytes = bytes;
-        r.note = "mlock";
-        return r;
-    }
+    // Chunked, so a refusal leaves the exact locked size. The soft locked-memory limit is raised to the hard one the
+    // first time it stops a chunk, as other servers do; only a hard limit below the region needs the user.
     const uint64_t chunk = 256ull << 20;
+    bool raised = false;
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
-        if (mlock((uint8_t*) p + off, (size_t) n) != 0) {
-            r.note = "mlock failed (raise ulimit -l)";
+        int rc = mlock((uint8_t*) p + off, (size_t) n);
+        if (rc != 0 && (errno == ENOMEM || errno == EPERM) && !raised) {
+            raised = true;
+            struct rlimit rl {};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < rl.rlim_max) {
+                rl.rlim_cur = rl.rlim_max;
+                if (setrlimit(RLIMIT_MEMLOCK, &rl) == 0) rc = mlock((uint8_t*) p + off, (size_t) n);
+            }
+        }
+        if (rc != 0) {
+            const int err = errno;
             r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
+            std::ostringstream o;
+            o << "mlock locked " << (r.locked_bytes >> 20) << " of " << (bytes >> 20) << " MiB: ";
+            struct rlimit rl {};
+            auto mib = [](rlim_t v) { return v == RLIM_INFINITY ? std::string("unlimited") : std::to_string((unsigned long long) (v >> 20)) + " MiB"; };
+            if ((err == ENOMEM || err == EPERM) && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+                o << "the locked-memory limit is " << mib(rl.rlim_cur) << " (hard " << mib(rl.rlim_max) << "); set it to at least "
+                  << (bytes >> 20) << " MiB plus the engine's other locks: `ulimit -l unlimited`, systemd LimitMEMLOCK=infinity, or memlock in /etc/security/limits.conf";
+            else
+                o << std::strerror(err);
+            r.note = o.str();
             return r;
         }
         r.locked_bytes = off + n;
-        progress(r.locked_bytes);
+        if (progress) progress(r.locked_bytes);
     }
     r.ok = true;
-    r.note = "mlock";
+    r.note = raised ? "mlock, soft limit raised to the hard limit" : "mlock";
     return r;
 #endif
 }
@@ -1200,6 +1216,10 @@ bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint6
 
 // ---------------------------------------------------------------------------------------------------- host regions
 
+#if !defined(_WIN32)
+std::string commit_headroom_note() { return {}; }
+#endif
+
 #if defined(_WIN32)
 namespace {
 // A size in GiB, for the notes that have to say how big something was.
@@ -1209,9 +1229,10 @@ std::string gib_size(uint64_t bytes) {
     return buf;
 }
 
-// What the OS could still commit, for the note that has to say why the arena did not fit.  The commit charge is the
-// sum of RAM and the page file, so its free part is the headroom the arena has to fit into.  Empty when the OS
-// gives no reading.
+}  // namespace
+
+// The commit charge is the sum of RAM and the page file, so its free part is the headroom an allocation has to fit
+// into.
 std::string commit_headroom_note() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
@@ -1220,7 +1241,6 @@ std::string commit_headroom_note() {
            gib_size((uint64_t) ms.ullTotalPageFile) + " (RAM plus page file), " +
            gib_size((uint64_t) ms.ullTotalPhys) + " of RAM";
 }
-}  // namespace
 
 
 static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,

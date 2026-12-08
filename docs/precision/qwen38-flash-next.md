@@ -54,7 +54,8 @@ GPU experts run the same kernels on every tier, so an expert gives the same bits
 ggml's `vec_dot_type` (Q8_K per 256 for i-quant gate/up, Q8_0 for down). They round about 1% of a layer's routed output differently, so
 which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks, or run both sides with
 `--reproducible`: it keeps the adaptive placement but takes its decisions from fixed costs, so greedy requests replayed one at a time
-place their experts the same way. It changes which path computes an expert, not the arithmetic of either path.
+place their experts the same way. Both settings return prompt loans before decode, so a copy's completion time does not pick the
+expert tier. This changes which path computes an expert, not the arithmetic of either path.
 
 ### Prefill
 

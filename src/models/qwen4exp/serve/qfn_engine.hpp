@@ -144,7 +144,8 @@ bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, co
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
+                            const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
+                            int64_t n_expert, const basalt::core::PeerExperts& peer);
 
 
 class QfnSession;
@@ -189,8 +190,8 @@ private:
     // ---- who borrows, and from whose cache.  One entry per prompt path: CUDA0's (layers [0, split_at[0]), which is
     // the whole model without a split) borrowing the tail of CUDA0's cache, then one per stage borrowing the tail
     // of its own cache.  A loan is sized by the exact `Prefill::bytes_needed` for the chunk, is laid out by
-    // `Prefill::relayout`, and is refilled before any window reads - so outside the prompt the whole cache is
-    // expert cache.  A stage may only lend the rows for its own layers: `host_res` is one table whose slot values
+    // `Prefill::relayout`. An expert stays nonresident until its slot is refilled. A stage may only lend the rows
+    // for its own layers: `host_res` is one table whose slot values
     // are indices into whichever cache owns the layer, so a loan that marked rows by slot number alone would hand
     // CUDA0 a slot belonging to another stage's cache.
     struct PfPart {
@@ -210,6 +211,27 @@ private:
         bool own_now = false;            // the prompt path's layout sits in `own` now
     };
     std::vector<PfPart> pf_parts{};
+    // The worker feeds copies; the serving thread alone publishes residency.
+    struct LoanReturn {
+        serve_loans::LoanReturnState state;
+        std::vector<cudaEvent_t> events;
+        std::atomic<size_t> recorded{0};
+        std::atomic<bool> done{false};
+        size_t windows = 0;
+        std::string copy_error;
+        cudaStream_t stream = nullptr;
+        cudaEvent_t tail = nullptr;   // drain fence for an incompletely submitted batch
+        bool residency_pending = false;   // reload from the host table before the next consumer
+        std::thread worker;
+
+        bool reserves(size_t expert) const { return state.reserves(expert); }
+    } loan_return_;
+    struct LoanEvents;
+    bool loan_return_ready_ = false;
+    bool loan_part_complete_ = false;   // the batched read and its side consumers drained
+    bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
+    void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
+    bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
@@ -308,6 +330,7 @@ private:
     int xq_stage{};
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
+    std::atomic<uint64_t> adapt_in_bytes{}, adapt_out_bytes{}, adapt_worker_ns{};
     int64_t xq_swapped{};
     int64_t xq_noplace{};
     // The landed words (Verifier::landed_words): a round's incoming copies are queued in layer order, each layer's
@@ -344,7 +367,7 @@ private:
         int32_t off = 0;               ///< its rotary offset: range * cells with a range, else its pictures' shift
         std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
     };
-    static constexpr int kVisMaxImages = 256;   ///< pictures a slot's running state names
+    static constexpr int kVisMaxImages = 4096;   ///< pictures a slot's running state names
     static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
@@ -371,6 +394,13 @@ private:
     static constexpr int64_t kKvWindowCells = 2* basalt::kernels::kVerifySegMaxT + 64;   // a decoding session's next window
     static constexpr int64_t kPeerTakeCells = 32768;   // a fit backing this many new cells hands its experts to the peer
     int64_t kv_moves{};
+    std::optional<int64_t> repro_kv_budget_;
+    std::atomic<uint64_t> repro_prompt_bytes_{0};   // own scratch can be allocated by a prompt worker
+    mutable std::atomic<bool> repro_kv_pressure_noted_{false};
+    void init_repro_kv_budget();
+    int64_t tracked_kv_vram() const;
+    int64_t kv_vram_room(int64_t live_free, int64_t reserve) const;
+    int64_t read_kv_vram_room(int64_t reserve) const;
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
@@ -523,6 +553,7 @@ private:
     int solo_b_ = -1;
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
+    bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
@@ -570,10 +601,11 @@ private:
     size_t slot_cells_bytes(int b, int64_t positions);
     bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
+    bool slot_copy_cells(int from, int to, int64_t positions, std::string& e);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self = nullptr);
-    bool read_finish(int b, std::string& e);
+    bool read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);
