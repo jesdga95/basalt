@@ -1302,11 +1302,13 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         if (pools.v_q51 == nullptr) return false;
         return launch<7>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
-    if (pools.k_q4 != nullptr) {   // Q4_0 K and V: mode 4; NVFP4: the v3 warp kernel
+    if (pools.k_q4 != nullptr) {   // Q4_0 K and V: mode 4; NVFP4: the pools' rotation domain routes - a rotated
+                                   // pool the v3 warp kernel (the caller hands it rotated q), an unrotated
+                                   // `nvfp4-direct` pool mode 5 (q as it is, like mode 4)
         if (pools.v_q4 == nullptr) return false;
         if (!pools.kv_fp4) return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
-        // NVFP4 rows run on the v3 warp kernel, which decodes the code bytes into its MMA fragments at use.
-        return launch_warp<KV3_NVFP4, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
+        if (pools.kv_rot) return launch_warp<KV3_NVFP4, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
+        return launch<5>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
         if (!pools.k_scale) return false;
