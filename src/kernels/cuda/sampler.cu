@@ -70,6 +70,15 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
     return logit;
 }
 
+__device__ __forceinline__ bool token_allowed(const SamplerParams& p, int v) {
+    return !p.allow_mask || ((p.allow_mask[v >> 5] >> (v & 31)) & 1u) != 0u;
+}
+
+__device__ __forceinline__ float masked_logit(const float* l, int v, const SamplerParams& p) {
+    if (!token_allowed(p, v)) return __int_as_float(0xff800000);
+    return p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
+}
+
 /// /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 /// ///
 /// /// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  The decode path has `n_tokens == 1`, so a grid over TOKENS
@@ -123,6 +132,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
     for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+        if (!token_allowed(p, v)) continue;
         const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
         if (s > bv) { bv = s; best = v; }
     }
@@ -683,6 +693,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
         float bv = __int_as_float(0xff800000);   // -inf
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+            if (!token_allowed(p, v)) continue;
             const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) { bv = s; best = v; }
         }
@@ -811,13 +822,13 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 #pragma unroll
     for (int j = 0; j < kSplitPerLane; ++j) {
         const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        s[j] = v < n_vocab ? masked_logit(l, v, p) : __int_as_float(0xff800000);
     }
     if (use_bits) {
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v))
                 s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
         }
     }
@@ -919,13 +930,13 @@ sampler_fused_kernel(const float* __restrict__ logits, int n_vocab, const int* _
 #pragma unroll
     for (int j = 0; j < kPer; ++j) {
         const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        s[j] = v < n_vocab ? masked_logit(l, v, p) : __int_as_float(0xff800000);
     }
     if (use_bits) {
 #pragma unroll
         for (int j = 0; j < kPer; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v))
                 s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
         }
     }
@@ -1295,10 +1306,10 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
 #pragma unroll
     for (int j = 0; j < kSortPer; ++j) {
         const int v = lo + 32 * j + lane;
-        float s = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        float s = v < n_vocab ? masked_logit(l, v, p) : __int_as_float(0xff800000);
         if (use_bits) {
             const int b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31)))) s = apply_penalties(s, history_count(hrow, hlen, v), p);
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v)) s = apply_penalties(s, history_count(hrow, hlen, v), p);
         }
         c[j] = s > __int_as_float(0xff800000) ? Cand{s, v} : Cand{__int_as_float(0xff800000), n_vocab};
     }
@@ -1513,8 +1524,8 @@ sampler_wide_keys_kernel(const float* __restrict__ logits, int n_vocab, const in
     int* ir = ids + (size_t) t * n_vocab;
     for (int b = threadIdx.x; b < kWideBlockSpan && blo + b < n_vocab; b += blockDim.x) {
         const int v = blo + b;
-        float s = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
-        if (use_bits && (bits[b >> 5] & (1u << (b & 31)))) s = apply_penalties(s, history_count(hrow, hlen, v), p);
+        float s = masked_logit(l, v, p);
+        if (use_bits && (bits[b >> 5] & (1u << (b & 31))) && token_allowed(p, v)) s = apply_penalties(s, history_count(hrow, hlen, v), p);
         kr[v] = wide_key(s);
         ir[v] = v;
     }
@@ -2063,7 +2074,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         // `sampler_greedy_cluster_kernel`.
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(shmem == 0 && p.logit_bias == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
+        if (!(shmem == 0 && p.logit_bias == nullptr && p.allow_mask == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
             ensure_dynamic_smem((const void*) sampler_greedy_kernel, 0, shmem);
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);

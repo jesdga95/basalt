@@ -135,9 +135,11 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     dstest::check(cudaStreamSynchronize(s), "run");
     const auto got = dout.down();
     const auto e = dstest::compare(got, ref, 1e-2);
-    // the same values as fp32 rows give the same bits
+    const bool tc_path = (c.wt == LatentType::Fp8 && (c.n_sel == 0 || c.ct == LatentType::Fp4)) ||
+                         (c.wt == LatentType::F16 && (c.n_sel == 0 || c.ct == LatentType::F16));
+    // the same values as fp32 rows give the same bits on the exact FP32 path
     bool same_f32 = true;
-    if (c.wt != LatentType::F32 || c.ct != LatentType::F32) {
+    if (!tc_path && (c.wt != LatentType::F32 || c.ct != LatentType::F32)) {
         MqaArgs b = a;
         b.win = wf.p; b.win_type = LatentType::F32; b.comp = cf.p; b.comp_type = LatentType::F32;
         Dev<float> o2((size_t) c.T * 64 * 512);
@@ -172,8 +174,8 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     uint64_t hash = 1469598103934665603ull;   // FNV-1a of the output bits: equal across kernel versions = bitwise
     for (float f : got) { uint32_t u; std::memcpy(&u, &f, 4); hash = (hash ^ u) * 1099511628211ull; }
     std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s  = fp32 rows %s  bits %016llx\n",
-                name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO", same_f32 ? "yes" : "NO",
-                (unsigned long long) hash);
+                name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO",
+                tc_path ? "tc" : (same_f32 ? "yes" : "NO"), (unsigned long long) hash);
     cudaStreamDestroy(s);
     return {e.max_abs, e.rms_rel, same && same_f32};
 }
@@ -200,8 +202,10 @@ int main() {
         if (std::string(r.name) == "nothing visible T2") {
             r.c.masked_ids = true;
         }
+        const bool tc_path = (r.c.wt == LatentType::Fp8 && (r.c.n_sel == 0 || r.c.ct == LatentType::Fp4)) ||
+                             (r.c.wt == LatentType::F16 && (r.c.n_sel == 0 || r.c.ct == LatentType::F16));
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);
-        v.expect(res.rms_rel < 2e-6, r.name);
+        v.expect(res.rms_rel < (tc_path ? 5e-4 : 2e-6), r.name);
         v.expect(res.token_independent, "token independence, packed rows equal fp32 rows");
     }
     run(rows[0].c, 7, true, "mqa T1 sel512 win128 f32");
@@ -210,6 +214,10 @@ int main() {
     run(h, 9, true, "mqa T1 sel512 win128 fp8/fp4");
     h.T = 4; h.win_n = {128, 128, 128, 128};
     run(h, 10, true, "mqa T4 sel512 win128 fp8/fp4");
+    h.T = 6; h.win_n = std::vector<int>(6, 128);
+    run(h, 11, true, "mqa T6 sel512 win128 fp8/fp4");
+    h.T = 8; h.win_n = std::vector<int>(8, 128);
+    run(h, 12, true, "mqa T8 sel512 win128 fp8/fp4");
     // RoPE: forward then inverse restores the rows; forward against the CPU rotation
     {
         const RopeTable rope = rope_table_compressed();

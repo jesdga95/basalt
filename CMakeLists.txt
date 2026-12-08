@@ -755,9 +755,9 @@ if(BUILD_TESTING)
   set_tests_properties(batch_graph_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the real adapters, through the program's registration (needs the CUDA runtime, not a GPU's work)
   add_executable(adapter_builtin_test tests/model/adapter_builtin_test.cpp)
-  target_link_libraries(adapter_builtin_test PRIVATE models grammar)
+  target_link_libraries(adapter_builtin_test PRIVATE models grammar tiers platform)
   basalt_embed_manifest(adapter_builtin_test)
-  basalt_gpu_test(NAME adapter_builtin_test COMMAND adapter_builtin_test)
+  basalt_gpu_test(NAME adapter_builtin_test COMMAND adapter_builtin_test ${CMAKE_CURRENT_SOURCE_DIR}/data/profiles)
   if(BASALT_MODEL_DEEPSEEK41)
   # the RAM tier's file reads land every blob byte for byte (no GPU)
   # the DeepSeek context: the refusals, the warning and the cache sizes (no GPU)
@@ -1232,7 +1232,7 @@ target_include_directories(trace_recorder PUBLIC include)
 target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/schema.cpp src/program/grammar/json_schema.cpp
-            src/program/grammar/schema_convert.cpp src/program/grammar/guard.cpp)
+            src/program/grammar/schema_convert.cpp src/program/grammar/guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
 target_link_libraries(grammar PRIVATE warnings)
 
@@ -2316,6 +2316,12 @@ basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
 set_tests_properties(grammar_tests PROPERTIES TIMEOUT 300)
 
+add_executable(script_guard_test tests/program/script_guard_test.cpp)
+target_link_libraries(script_guard_test PRIVATE grammar warnings)
+basalt_embed_manifest(script_guard_test)
+basalt_cpu_test(NAME script_guard_test COMMAND script_guard_test)
+set_tests_properties(script_guard_test PROPERTIES TIMEOUT 60)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(pinned_shared_test tests/core/pinned_shared_test.cpp)
   target_link_libraries(pinned_shared_test PRIVATE core ${_gpu_runtime_target})
@@ -2410,7 +2416,8 @@ if(BUILD_TESTING)
     tests/program/conv_cache_test.cpp
     tests/program/prefix_anchor_test.cpp
     tests/program/prompt_parts_test.cpp
-    tests/program/batch_plan_test.cpp)
+    tests/program/batch_plan_test.cpp
+    tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
   target_link_libraries(program_header_tests PRIVATE warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)

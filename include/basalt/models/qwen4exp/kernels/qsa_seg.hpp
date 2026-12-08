@@ -101,11 +101,13 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream);
 
-/// qsa_dec_attn over rows of different sequences (`kv_mode` is the kv_mode_of code: 0 FP16, 1 INT8, 6 NVFP4 = the
-/// rotated 4-bit pools of each row's slot, no gate in the merge - the merge output is H·o). Same outputs and scratch.
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
+/// qsa_dec_attn over rows of different sequences: `mode` is kv_mode_of's (0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4);
+/// rotate_out un-turns each head's output before the gate for the rotated modes (5/6), so the merge can gate and
+/// write the q8_1 rows there too. Same outputs and scratch.
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
+                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
+                      bool rotate_out = false);
 
 /// qsa_decode_attn_batch over rows of different sequences for K8V5 pools (bit-identical to solo K8V5).
 void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps,

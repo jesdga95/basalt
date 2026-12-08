@@ -49,7 +49,7 @@ public:
     }
     // Includes the old directory while reserve allocates its replacement.
     // Saturation makes an overflowing estimate fail admission before resize.
-    size_t allocation_peak(size_t n) const {
+    size_t allocation_peak(size_t n, bool compact_growth = false) const {
         size_t total = bytes();
         if (n <= size_) return total;
         const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
@@ -57,7 +57,7 @@ public:
         const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
         if (!add(total, full * segment_bytes)) return SIZE_MAX;
         if (tail && !add(total, segment_capacity(tail, full ? segment_bytes :
-                segments_.empty() ? 0 : segments_.back().capacity(), size_ != 0))) return SIZE_MAX;
+                segments_.empty() ? 0 : segments_.back().capacity(), size_ != 0, compact_growth))) return SIZE_MAX;
         size_t count = segments_.size();
         if (!add(count, full + (tail != 0))) return SIZE_MAX;
         if (count > segments_.capacity() &&
@@ -66,7 +66,9 @@ public:
     }
     void resize(size_t n, uint8_t value = 0) { grow_or_shrink(n, &value); }
     /// The same without writing the new bytes: for a caller that overwrites every one of them (a read from a file).
-    void resize_for_overwrite(size_t n, ConversationSegmentPool* pool = nullptr) { grow_or_shrink(n, nullptr, pool); }
+    void resize_for_overwrite(size_t n, ConversationSegmentPool* pool = nullptr, bool compact_growth = false) {
+        grow_or_shrink(n, nullptr, pool, compact_growth);
+    }
     void pop_back() { resize(size_ - 1); }
 
     // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
@@ -110,7 +112,7 @@ private:
     using Segment = std::vector<uint8_t, NoInit<uint8_t>>;
     friend class ConversationSegmentPool;
     static Segment take_segment(ConversationSegmentPool* pool, size_t capacity);
-    void grow_or_shrink(size_t n, const uint8_t* value, ConversationSegmentPool* pool = nullptr) {
+    void grow_or_shrink(size_t n, const uint8_t* value, ConversationSegmentPool* pool = nullptr, bool compact_growth = false) {
         if (n > size_) {
             const bool growing = size_ != 0;
             const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
@@ -125,7 +127,7 @@ private:
             while (size_ < n) {
                 const size_t count = std::min(segment_bytes, n - size_);
                 const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
-                const size_t capacity = segment_capacity(count, previous, growing);
+                const size_t capacity = segment_capacity(count, previous, growing, compact_growth);
                 Segment segment = take_segment(pool, capacity);
                 segment.reserve(capacity);
                 if (value) segment.resize(count, *value);
@@ -145,8 +147,10 @@ private:
     // A fresh capture allocates exactly its payload. Later appends reserve
     // geometrically growing segments, bounded by 16 MiB. Small chat turns then
     // extend the final allocation instead of adding one transfer per turn.
-    static size_t segment_capacity(size_t count, size_t previous, bool growing) {
+    static size_t segment_capacity(size_t count, size_t previous, bool growing, bool compact_growth = false) {
         if (!growing) return count;
+        // Retained media-sized tails must not fund another media-sized reserve for a short append.
+        if (compact_growth) return std::max(count, std::min<size_t>(segment_bytes, 256 * 1024));
         return std::max(count, std::min(segment_bytes, std::max<size_t>(65536, std::min(previous, segment_bytes/2)*2)));
     }
     static bool add(size_t& n, size_t extra) {
