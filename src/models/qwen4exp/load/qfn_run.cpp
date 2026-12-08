@@ -344,6 +344,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
+            if ((o.peer_device >= 1 || split_mode) && f.gu_type == 46) {   // the tiles and the prompt products are CUDA0's
+                char msg[224];
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are MXFP8: they run on one GPU only (not with peer or "
+                                               "split)", (long long) l);
+                return fatal_start_error(msg);
+            }
             // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU
             // dot): a pair or shape outside them is refused rather than routed to a general path.
             if ((f.gu_type == 14 || f.d_type == 14) &&
