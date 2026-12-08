@@ -145,7 +145,9 @@ public:
     static constexpr int kTasksPerThread = 12;
     static constexpr int kTasksPerThreadAvx2 = 8;   // the native multi-token path on AVX2
     /// Work for the parked workers between batches (not the host thread): `fn(ctx, worker, workers, stop)` runs once
-    /// per worker index and must return soon after `stop` reads true.  Returns at once.  The next batch, `idle_stop`
+    /// per worker index and must return soon after `stop` reads true.  Returns at once unless a driver holds the
+    /// batch gate (a batch in flight), which it waits for: the idle work must never overlap a batch, and the gate
+    /// is what keeps the `mode_` switch to idle from racing a batch's in-flight claims.  The next batch, `idle_stop`
     /// or the destructor raises `stop`, ends the claims and waits for every claimed job to return, so the work never
     /// overlaps a batch; it must not write anything a batch reads.
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
