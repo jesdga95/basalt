@@ -7,6 +7,7 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -284,6 +285,8 @@ public:
     /// Host milliseconds the last decode_window spent capturing and instantiating CUDA graphs; its time less these is what
     /// a window of its shape costs once captured.
     virtual double window_capture_ms() const { return 0.0; }
+    /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
+    virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
@@ -346,6 +349,12 @@ public:
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// The positional state below `positions` copied device to device from `from`, another session of this model whose
+    /// cells below `positions` hold the conversation to continue; copies_cells() says whether the model does.
+    virtual bool copies_cells() const { return false; }
+    /// Check source eligibility without changing either session or issuing device work.
+    virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
+    virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole

@@ -1031,15 +1031,16 @@ class HcFp8:
 
     SECTION = "hc_fp8"
 
-    def __init__(self, ck: "Checkpoint"):
-        n_layers = int(ck.text["num_hidden_layers"])
+    def __init__(self, ck: "Checkpoint", draft_only: bool = False):
+        """`draft_only`: the draft layer's matrices alone, the section's last tensors, at offsets from their first byte."""
+        n_layers = 0 if draft_only else int(ck.text["num_hidden_layers"])
         pre = "model.language_model."
         names = []
         for l in range(n_layers):
             for half, hf in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
                 for part in ("down", "up"):
                     names.append((f"blk.{l}.hc_{half}_{part}.weight", f"{pre}layers.{l}.{hf}.input_mix_weight_{part}.weight"))
-        for part in ("down", "up"):
+        for part in () if draft_only else ("down", "up"):
             names.append((f"output_hc_{part}.weight", f"{pre}hyper_connection_mixer.input_mix_weight_{part}.weight"))
         for hf in ("attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer"):   # the draft layer's
             for part in ("down", "up"):
@@ -1533,12 +1534,15 @@ class CheckpointMtp:
     tuned = None
     tuned_sha256 = None
 
-    def __init__(self, ck: Checkpoint):
+    def __init__(self, ck: Checkpoint, held_elsewhere=frozenset()):
+        """`held_elsewhere`: the mtp/dense names of tensors the pack keeps in another section alone (a --one-copy pack's
+        hyper-connection matrices, in hc_fp8); they stay out of mtp/dense."""
         tc = ck.text
         self.ck = ck
         self.h, self.ff, self.ne = int(tc["hidden_size"]), int(tc["moe_intermediate_size"]), int(tc["num_experts"])
         self.names = sorted(n for n in ck.t if n.startswith("mtp.") and not n.endswith("weight_scale_inv")
-                            and not re.match(r"mtp\.layers\.0\.mlp\.experts\.", n))
+                            and not re.match(r"mtp\.layers\.0\.mlp\.experts\.", n)
+                            and self.dense_name(n) not in held_elsewhere)
         if not self.names:
             raise S.ConvertError("the checkpoint has no mtp.* tensors")
         p = "mtp.layers.0.mlp.experts."
@@ -1573,11 +1577,16 @@ class CheckpointMtp:
             return _round_bf16(np.fromfile(p, dtype="<f4", count=nb // 4, offset=off).reshape(shape))
         raise S.ConvertError(f"{name} is {dt}; the drafter's tensors are read from BF16, F32 or block FP8")
 
+    @staticmethod
+    def dense_name(name: str) -> str:
+        """A checkpoint tensor's name in mtp/dense.index: without `mtp.` and the layer's `layers.0.`."""
+        short = name[len("mtp."):]
+        return short[len("layers.0."):] if short.startswith("layers.0.") else short
+
     def dense_chunks(self):
         off = 0
         for name in self.names:
-            short = name[len("mtp."):]
-            short = short[len("layers.0."):] if short.startswith("layers.0.") else short
+            short = self.dense_name(name)
             u16 = self._bf16(name)
             if u16.ndim == 1:      # norm weights: the Gemma RMSNorm "+1"
                 arr = S._bf16_to_f32(u16) + 1.0
