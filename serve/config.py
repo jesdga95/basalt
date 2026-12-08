@@ -160,6 +160,12 @@ def config_name(key) -> str:
     return str(key).strip().lower().replace("_", "-").removeprefix("--")
 
 
+def config_dir(path: str) -> Path:
+    """The directory a config file's relative paths resolve against: where the file is named, not where a symlink's
+    target lives. A config that is itself a symlink (a Hugging Face cache snapshot, say) finds the files beside it."""
+    return Path(os.path.abspath(path)).parent
+
+
 def read_config(path: str) -> dict:
     """The file's object, of this format and version; ValueError for anything else."""
     try:
@@ -177,7 +183,7 @@ def read_config(path: str) -> dict:
     if version > CONFIG_VERSION:
         raise ValueError(f"this is a v{version} config; this Basalt reads v{CONFIG_VERSION}")
     if version < CONFIG_VERSION or "models" not in raw or "v" in raw:
-        old = Path(path).resolve()
+        old = Path(os.path.abspath(path))
         new = old.with_name(f"{old.stem}.v{CONFIG_VERSION}{old.suffix}")
         raise ValueError(f"Basalt requires v{CONFIG_VERSION} config, please upgrade: "
                          f"python3 {ROOT / 'tools/migrations/config_v1_to_v2.py'} {old} -o {new}")
@@ -203,7 +209,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
                 raise ValueError("api-key can't be set in a config file; pass --api-key on the command line")
-    here = Path(path).resolve().parent
+    here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
     for key, value in server.items():

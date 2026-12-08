@@ -37,6 +37,13 @@ inline constexpr uint32_t kConversationFormat = 2;
 
 struct ConversationStoreBuffer;
 
+/// Whether the writer's queue takes an image of `bytes` behind `queued` bytes of images (waiting or being written):
+/// while they stay within `cap` together.  The cap is the RAM the images on their way to the disk hold at one time
+/// (--conversation-cache-disk-queue-mib), so an image larger than it is never taken.
+inline bool conversation_queue_takes(uint64_t queued, uint64_t bytes, uint64_t cap) {
+    return bytes <= cap && queued <= cap - bytes;
+}
+
 class ConversationStore {
 public:
     /// Cells behind one pooled row of a K/V layer's index (before open).
@@ -75,8 +82,12 @@ public:
     bool load(const Match& m, SavedConversation& out, std::string& error);
 
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
-    /// a turn back) are dropped.  False when the queue is over its byte cap (nothing queued).
+    /// a turn back) are dropped.  False, with nothing queued and a line that says why, when the image is larger than
+    /// the budget or than `queue_cap`, or the queue does not take it now (conversation_queue_takes).
     bool put(SavedConversation&& image, uint64_t queue_cap);
+    /// Whether the queue takes an image of `bytes` now (conversation_queue_takes): one that fits() may still wait for
+    /// the images ahead of it.  A caller asks before it copies a conversation off the card.
+    bool takes(uint64_t bytes, uint64_t queue_cap) const;
 
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
@@ -86,9 +97,10 @@ public:
 
     Stats stats() const;
     uint64_t queued_bytes() const;
-    /// Whether an image of `bytes` would be written: the volume keeps its floor free after the queue and the image. A
-    /// caller asks before it copies a conversation off the card, so a full disk costs no copy the writer then drops.
-    bool fits(uint64_t bytes) const;
+    /// Whether an image of `bytes` would be written: it is within the budget and within `queue_cap`, and the volume
+    /// keeps its floor free after the queue and the image.  A caller asks before it copies a conversation off the
+    /// card, so none is copied for the writer to drop.  Each refusal is said once, until it ends.
+    bool fits(uint64_t bytes, uint64_t queue_cap) const;
 
 private:
     struct Entry;
@@ -105,9 +117,17 @@ private:
     void drop_locked(size_t index);
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
+    /// Whether the budget holds an image of `bytes` at all.  One larger would push every other conversation out and
+    /// then itself: it is not written, which is said once until a conversation is written again.
+    bool within_budget(uint64_t bytes) const;
+    /// Whether `queue_cap` holds an image of `bytes` at all.  One larger is not written, which is said once until a
+    /// conversation is written again.
+    bool within_queue(uint64_t bytes, uint64_t queue_cap) const;
 
     std::string dir_;
     mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
+    mutable std::atomic<bool> over_said_{false};   ///< within_budget() said an image is larger than the budget
+    mutable std::atomic<bool> queue_said_{false};  ///< within_queue() said an image is larger than the queue's cap
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;
     mutable std::mutex mu_;

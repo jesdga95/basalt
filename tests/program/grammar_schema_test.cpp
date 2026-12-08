@@ -852,6 +852,15 @@ static void test_schema_regressions() {
         CHECK(dgg && ok(dgg, "<tool_call>\n<function=f>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>") &&
               !pre(dgg, "<tool_call>\n<function=f>\n<parameter=x>\nhello"));
     }
+
+    // Large array maxItems wraps a >kMaxRepetition group in (...)? and must parse cleanly
+    for (const char* schema_json : {
+             R"({"type":"array","items":{"type":"string"},"maxItems":2000})",
+             R"({"type":"array","items":{"type":"string"},"maxItems":2001})",
+         }) {
+        auto arr = build(schema_json);
+        CHECK(arr && ok(arr, "[]") && ok(arr, R"(["a"])") && ok(arr, R"(["a","b"])") && !ok(arr, "[1]"));
+    }
 }
 
 static void test_ernie55_tool_form() {

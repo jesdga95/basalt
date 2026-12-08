@@ -309,16 +309,16 @@ Result QfnSession::copy_logits(int row, float* out) {
     return {};
 }
 
-Result QfnSession::resample_row(int row, const uint32_t* allow_mask, int32_t& token) {
-    const size_t n_words = ((size_t) e_.n_vocab + 31u) / 32u;
+Result QfnSession::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
+    const size_t n_words = allow_mask != nullptr ? ((size_t) e_.n_vocab + 31u) / 32u : 0u;
     if (solo_now()) {
         std::string err;
-        if (!e_.ver.resample_row(row, e_.solo_pos_, allow_mask, n_words, token, err)) return {Status::Error, err};
+        if (!e_.ver.resample_row(row, e_.solo_pos_, allow_mask, n_words, bias, token, err)) return {Status::Error, err};
         return {};
     }
     if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
     std::string err;
-    if (!e_.ver.resample_row(r0_ + row, pos0_, allow_mask, n_words, token, err)) return {Status::Error, err};
+    if (!e_.ver.resample_row(r0_ + row, pos0_, allow_mask, n_words, bias, token, err)) return {Status::Error, err};
     e_.win_out[r0_ + row] = token;
     return {};
 }
@@ -367,9 +367,48 @@ Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
 
 size_t QfnSession::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
 
+size_t QfnSession::cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const {
+    size_t bytes = cells_bytes(positions);
+    if (!reuse) return bytes;
+    size_t i = 0;
+    for (size_t k = 0; k <= e_.stages.size(); ++k) {
+        const auto& u = e_.stage_state(k, b_);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+            if (i >= reuse->kv.size()) return SIZE_MAX;
+            const auto& st = u.qsa_states[u.qsa_ord0 + j];
+            size_t peak = 0;
+            std::string err;
+            if (!basalt::core::conversation_kv_capture_bytes(reuse->kv[i], st, e_.g, positions, true, peak, err, reuse->unchanged_tokens > 0))
+                return SIZE_MAX;
+            const size_t fresh = basalt::core::conversation_kv_bytes(st, e_.g, positions, true);
+            const size_t extra = peak > fresh ? peak - fresh : 0;
+            if (extra > SIZE_MAX - bytes) return SIZE_MAX;
+            bytes += extra;
+        }
+    }
+    return bytes;
+}
+
 Result QfnSession::save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    return save_park_cells(kv, positions, nullptr);
+}
+
+size_t QfnSession::park_cells_bytes(int64_t positions, size_t& full_segments) const {
+    full_segments = 0;
+    return e_.slot_cells_bytes(b_, positions, &full_segments);
+}
+
+Result QfnSession::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                  basalt::core::ConversationSegmentPool* pool) {
     std::string err;
-    if (!e_.slot_save_cells(b_, kv, positions, err)) return {Status::Error, err};
+    if (!e_.slot_save_cells(b_, kv, positions, err, pool)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                     basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    std::string err;
+    if (!e_.slot_save_cells(b_, kv, positions, err, nullptr, &reuse, reused_bytes)) return {Status::Error, err};
     return {};
 }
 
@@ -408,11 +447,15 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
+    // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
+    // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
+    if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
+    if (stopped == 2) return {Status::Refused, err};
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
     return {Status::Error, err};
 }

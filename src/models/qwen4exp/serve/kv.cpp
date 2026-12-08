@@ -56,16 +56,20 @@ int64_t QfnEngine::cache_floor_slots() {
 
 // The elastic KV's ceiling: the cells all sessions can back together before the expert cache would go below its
 // floor - what they back now, plus what the free VRAM above the reserve and the window graphs' headroom and the
-// cache's tail down to the floor pay for (kv_fit's test; past it a request is refused).  -1 without an elastic KV.
-int64_t QfnEngine::kv_ceiling() {
-    if (kv_floor <= 0) return -1;
-    int64_t spare = std::max<int64_t>(0, read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
+// cache's tail down to the floor pay for (kv_fit's test; past it a request is refused) - and the VRAM backing them
+// adds.  -1 cells without an elastic KV.
+basalt::program::KvCeiling QfnEngine::kv_ceiling_fit() {
+    if (kv_floor <= 0) return {-1, 0};
+    // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
+    // the tail pays for any cell
+    int64_t spare = read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
     if (xcache.segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         spare += gran * basalt::program::kv_cache_spare_granules(
                             xcache.mapped_bytes(), gran, cache_floor_slots(),
                             [&](int64_t keep) { return xcache.slots_after_shrink(keep); });
     }
+    spare = std::max<int64_t>(0, spare);
     std::vector<basalt::core::SessionState*> sess = {&ss};
     for (size_t b = 0; !bslot_ss.empty() && b < bslot_ss[0].size(); ++b)
         if (bslot_ss[0][b].get() != &ss) sess.push_back(bslot_ss[0][b].get());
@@ -74,10 +78,12 @@ int64_t QfnEngine::kv_ceiling() {
         backed.push_back(basalt::core::session_kv_cells(*s));
         max_cells.push_back(s->max_cells);
     }
-    return basalt::program::kv_ceiling_cells(backed, max_cells, spare, [&](size_t i, int64_t cells) {
+    return basalt::program::kv_ceiling(backed, max_cells, spare, [&](size_t i, int64_t cells) {
         return (int64_t) basalt::core::session_kv_grow_bytes(*sess[i], cells);
     });
 }
+
+int64_t QfnEngine::kv_ceiling() { return kv_ceiling_fit().cells; }
 
 // the server's copy of the ceiling, sent again whenever it moves
 void QfnEngine::kv_ceiling_note() {
@@ -446,6 +452,13 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
             if (xcache.slots_after_shrink(keep_slack) >= floor) keep = keep_slack;
         }
         const int64_t cache_before = xcache.mapped_bytes();
+        // The shortfall keep can stop just past a whole segment's start: `shrink` unmaps from the first
+        // segment at or past `keep`, so a keep past the last mapped segment's own start retains it whole
+        // and this pass gives the grow nothing.  One shrink at the nearest segment start below the mapped
+        // end - a boundary `shrink` selects exactly, so it always unmaps at least the last mapped segment -
+        // when the cache's floor allows it.  A refused shrink stays refused: the recheck decides, as before.
+        const int64_t cand = xcache.seg_start_below(cache_before);
+        if (keep > cand && xcache.slots_after_shrink(cand) >= floor) keep = cand;
         if (keep >= cache_before) return fail_room();
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xcache.shrink(keep, e)) return false;

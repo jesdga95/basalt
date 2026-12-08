@@ -489,13 +489,14 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const uint32_t* allow_mask, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         std::string e;
         if (row < 0 || row >= head_rows_) return {model::Status::Error, "gemma4: the row is not in the last window"};
-        if (!device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, "gemma4: " + e};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, "gemma4: " + e};
+        if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, "gemma4: " + e};
         bk::SamplerParams sp = sampling_;
-        sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
-        sp.allow_mask = d_mask_;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
                           history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 24, stream_);
@@ -1164,6 +1165,7 @@ private:
     std::vector<int32_t> hist_;
     bool stale_ = false;
     float* d_bias_ = nullptr;
+    float* d_resample_bias_ = nullptr;
     uint32_t* d_mask_ = nullptr;
     bool bias_on_ = false;
     int32_t* d_hist_ = nullptr;

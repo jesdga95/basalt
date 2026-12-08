@@ -986,13 +986,14 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const uint32_t* allow_mask, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         if (row < 0 || row >= last_window_n_) return {model::Status::Error, "ernie55: resample_row out of range"};
         const ToCard head{*this, m_.head_card()};   // the window's logits stand on the head card
         std::string err;
         if (allow_mask && !device_mask(d_mask_, allow_mask, err)) return {model::Status::Error, err};
+        if (bias && !device_bias(d_resample_bias_, bias, err)) return {model::Status::Error, err};
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
         sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         const int32_t* hrow = history_len_ > 0 ? d_hist_ + (size_t) row * (size_t) history_len_ : nullptr;
@@ -4253,7 +4254,7 @@ private:
             dfree(d_exp_out_);
             dfree(d_logits_); dfree(d_picks_); dfree(d_lp_scratch_); dfree(d_lp_out_); dfree(d_mmq_bounds_);
             dfree(d_mmq_iota_);
-            dfree(d_bias_); dfree(d_mask_); dfree(d_hist_); d_hist_cap_ = 0;
+            dfree(d_bias_); dfree(d_resample_bias_); dfree(d_mask_); dfree(d_hist_); d_hist_cap_ = 0;
             dfree(d_attn_part_); dfree(d_attn_qlat_); dfree(d_bf16_x_);
             dfree(d_xq_); dfree(d_xq_lat_); dfree(d_exp_scratch_); dfree(d_grp_ptr_); dfree(d_grp_start_);
             dfree(d_n_groups_);
@@ -4423,6 +4424,7 @@ private:
     float *d_logits_ = nullptr, *d_lp_scratch_ = nullptr, *d_lp_out_ = nullptr;
     int32_t* d_picks_ = nullptr;
     float* d_bias_ = nullptr;
+    float* d_resample_bias_ = nullptr;
     uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;

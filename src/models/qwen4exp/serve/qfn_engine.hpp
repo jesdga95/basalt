@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -258,7 +259,6 @@ private:
     // request without penalties gets a null buffer and takes the byte-for-byte neutral path (no upload, no buffer
     // handed to the sampler).
     static constexpr int kPenaltyWindowCap = basalt::program::serve::Runtime::kPenaltyWindowCap;
-    static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap* (size_t) basalt::kernels::kVerifyMaxT;
     int32_t* d_hist{};
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
@@ -303,23 +303,13 @@ private:
     bool peer_landing{};
     std::vector<uint8_t> xlanding{};
     std::vector<std::pair<int32_t, int32_t>> pending_spare{};   // the RAM places the incoming experts free once resident
-    // the VRAM tier follows the conversation
-    // the peer's experts are candidates too, so the ones a workload routes most move to
-    // CUDA0 (from their RAM copy, as any other swap) and its coldest go to the CPU
-    // routings a peer expert needs above CUDA0's victim before it moves
-    static constexpr float promote_margin = 10.0f;
-    // the count at which a CPU-tier expert routed about once lately takes a slot the round leaves unused
-    static constexpr float once_bar = 1.0f;
-    // at most this many of them a round: more copies cost the CPU tier host memory bandwidth on routing that rarely
-    // comes back (JSON output)
-    static constexpr size_t kOnceSwaps = 16;
-    // the round's swaps, best first: the most-routed missing experts against the least-routed resident ones, per
-    // layer, or over all layers (`across`: the incoming expert takes a slot of the outgoing one's layer `lout`)
-    struct Swap { float gain; int32_t layer, in, out, lout; };
     // a layer whose peer experts take more than this share of its 10 routed entries per token promotes them without
     // the margin (a layer's peer share, not the step's, sets how late the peer is)
     static constexpr float promote_load = 0.0f;
     std::vector<int32_t> prof_rank{};
+    SwapRanker swap_ranker_;
+    std::vector<Swap> ranked_swaps_;
+    std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
     struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
@@ -366,8 +356,9 @@ private:
         int32_t off = 0;               ///< its rotary offset: range * cells with a range, else its pictures' shift
         std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
     };
-    static constexpr int kVisMaxImages = 4096;   ///< pictures a slot's running state names
-    static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
+    static constexpr int kVisMaxImages = basalt::core::kRunningMaxImages;   ///< pictures a slot's running state names
+    static constexpr size_t kHeadBytes = basalt::core::kRunningHeadBytes;
+    static_assert(kHeadBytes == 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg), "the running state's head");
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
     void release_kept_own();
@@ -381,6 +372,10 @@ private:
     bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();
+    /// Moves every device's table pointer by `off` rows: the body of vis_select/vis_unselect, and the way the drafter's
+    /// prefill puts the base back while it captures (a capture bakes the pointer the kernels are given).
+    void vis_table_shift(int32_t off);
+    int32_t vis_sel_off_ = 0;          ///< the rows vis_select has moved the table by (0: the identity rows)
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
@@ -402,6 +397,7 @@ private:
     int64_t read_kv_vram_room(int64_t reserve) const;
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
+    std::string kv_room_info;       // the elastic KV's ceiling as the start stated it (state_kv_ceiling), for the INFO facts
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
@@ -477,11 +473,10 @@ private:
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
-    void rank_swaps(std::vector<Swap>& swaps, bool across);
-    void rank_once(std::vector<Swap>& swaps, size_t room);
+    bool rank_swaps(bool across, size_t base, size_t cap, size_t saturation);
     bool adapt();
     void xq_settle();
-    bool xq_round(std::vector<Swap>* ranked = nullptr);
+    bool xq_round();
     bool xq_advance(bool wait);
     bool xq_drain();
     void save_profile(const char* why);
@@ -491,6 +486,7 @@ private:
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
     int64_t cache_floor_slots();
+    basalt::program::KvCeiling kv_ceiling_fit();
     int64_t kv_ceiling();
     void kv_ceiling_note();
     bool move_routed_below(int64_t first, const char* why, std::string& e,
@@ -498,9 +494,19 @@ private:
     bool kv_drain(std::string& e);
     /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
-    static constexpr uint64_t kSoloGraphBytes = 48ull << 20;
     void warm_host_planned_graphs();
     void warm_solo_graphs();
+    /// The block drafter's commit kernels' first launch inside a live window wedges a turns/solo start: under the
+    /// default lazy module loading (cli/startup.cpp) that launch loads the window_gemm module — the commit's kernels
+    /// are the commit's — this engine's first use of the module on a turns/solo start — and a first launch synchronizes with the context behind the window just launched (the
+    /// hazard startup.cpp works around with EAGER for the batch reader, mtp/graphs.cpp with explicit uploads at
+    /// capture), while the window waits for this same host to serve it.  One throwaway commit at startup, on an idle
+    /// device, makes the first in-window launch an ordinary one.
+    void warm_dflash2_commit();
+    /// Set when the warm above failed: the taps early-commit would then be the commit kernels' first launch
+    /// beside a live window - the wedge this warm exists to prevent - so solo_window leaves it unset and every
+    /// commit takes the post-window fallback instead.
+    bool df_early_off = false;
     /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
     /// instead of shrinking the cache
     bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs",
@@ -521,6 +527,9 @@ private:
     /// first request pays no lazy module load or cuBLAS algorithm pick at its chunks' shapes.  The slot, its cells and the
     /// loan end as after any request.
     void warm_prompt_path(QfnSession& s);
+    /// The start states the elastic KV's ceiling once everything is loaded, warmed and reserved: the log line, and the word
+    /// the INFO facts carry for the server's KV line.
+    void state_kv_ceiling();
     bool cache_regrow(std::string& e);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);
@@ -545,6 +554,7 @@ private:
     int solo_b_ = -1;
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
+    bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
@@ -589,8 +599,10 @@ private:
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
     bool slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e);
-    size_t slot_cells_bytes(int b, int64_t positions);
-    bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
+    size_t slot_cells_bytes(int b, int64_t positions, size_t* full_segments = nullptr);
+    bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
+                         basalt::core::ConversationSegmentPool* pool,
+                         basalt::core::ConversationKvReuse* reuse = nullptr, size_t* reused_bytes = nullptr);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
     bool slot_copy_cells(int from, int to, int64_t positions, std::string& e);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);

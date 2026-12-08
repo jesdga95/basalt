@@ -383,16 +383,17 @@ int sessions(Context& context) {
             slot0_is_solo = false;
         } else {
             o.batch = fit;
-            for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session allocated, solo state included
+            for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session's state, the solo one's included
                 for (int b = 0; b < o.batch; ++b)
                 {
-                    const uint64_t sb = basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
-                                                                       k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
-                    const basalt::core::SessionState& u = *bslot_ss[k][(size_t) b];
+                    // what the slot backs now: its state, unless that is a range its first request maps, and its cells
+                    const SlotSession& u = bslot_ss[k][(size_t) b];
+                    const uint64_t sb = u.get_deleter().arena != nullptr ? 0
+                        : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
+                                                         k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
                     basalt::core::LoadProgress::kv(
                         basalt::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
-                        sb + basalt::core::session_kv_mapped_bytes(u), slot_cap[(size_t) b], "slot",
-                        sb + basalt::core::session_kv_bytes_for(u, u.max_cells));
+                        sb + basalt::core::session_kv_mapped_bytes(*u), slot_cap[(size_t) b], "slot");
                 }
             slot_cap.resize((size_t) fit);
             // the sessions' VRAM is the expert cache's: say what it costs (the slots carved on CUDA0 may be fewer than
@@ -414,8 +415,7 @@ int sessions(Context& context) {
     basalt::core::qsa_set_kv_elastic(kv_floor);
     if (!slot0_is_solo)
         basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(0),
-                                       solo_kv_bytes + basalt::core::session_kv_mapped_bytes(ss), o.max_context, "",
-                                       solo_kv_bytes + basalt::core::session_kv_bytes_for(ss, ss.max_cells));
+                                       solo_kv_bytes + basalt::core::session_kv_mapped_bytes(ss), o.max_context);
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts: the driver can
     // refuse the draft weights after mapping tens of GiB of host pages.
     basalt::core::MtpDrafter mtp;

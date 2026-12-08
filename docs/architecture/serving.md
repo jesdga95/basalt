@@ -36,6 +36,9 @@ work, running state and draft context have landed and shared prompt workspaces h
 The session driver parks a solo read in its own slot with the prompt cache enabled. A projected image block runs
 to completion before a yield, including a checkpoint that ends at its boundary. The parked prefix carries the image
 keys for committed rows, and the chunk partition is reused only when all image keys and token IDs match.
+Batch slots retain the checkpoint at the final media block's end alongside the root and recent turn ends, so a
+changed text suffix can reuse the projected rows. This anchor shares the ordinary checkpoint pool and may be evicted
+under pressure. Text-only requests retain their existing checkpoint policy.
 `INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
 A resumed image admission can yield again if the first turn went to the image encoder.
 Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
@@ -44,3 +47,12 @@ prompt; a changed suffix can reuse its valid prefix but does not inherit the par
 sixty-four batch rounds, applies leading active-slot stops, and gives pending control commands their place. It is
 best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in; other adapters keep their
 existing prompt scheduling.
+
+## Restored conversation buffers
+
+Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
+Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
+The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.
+Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
+Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
+image becomes reusable with the restored token extent as its initial unchanged prefix.

@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
+#include "slot_read.hpp"
 
 #include <system_error>
 
@@ -505,7 +506,15 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
-        if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
+        if (!ce.empty()) return false;
+        if (rt_.mtp_on && !batched) {
+            // The drafter stages offset + cell (the base table's convention), while its prefill graphs bake the
+            // table pointer they are given - and a picture read has moved it (see drafter_prefill_at_base).
+            const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
+                [&](int32_t off) { rt_.vis_table_shift(off); },
+                [&] { return rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce); });
+            if (!ok) return false;
+        }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
             const int64_t tail = p0 + T - nt;

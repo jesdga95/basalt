@@ -1,0 +1,179 @@
+// tests/program/script_guard_test.cpp - unit tests for Unicode script classification and ScriptGuard.
+#include "basalt/program/grammar/guard.hpp"
+#include "basalt/program/script_guard.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_fail;
+    }
+}
+
+using namespace basalt::program;
+
+void test_defaults() {
+    CommonOptions o;
+    check(o.script_filter == CommonOptions::ScriptFilter::off, "script_filter defaults to off (exact)");
+}
+
+void test_classify() {
+    check(classify_utf8_scripts("hello world 123") == 0, "ascii has no guarded scripts");
+    check(classify_utf8_scripts("Füllung Straße őűáé — “quote”") == 0, "German/Hungarian/em-dash/quotes are allowed");
+    check((classify_utf8_scripts("Привет мир") & kScriptCyrillic) != 0, "Cyrillic detected");
+    check((classify_utf8_scripts("สวัสดี") & kScriptThai) != 0, "Thai detected");
+    check((classify_utf8_scripts("مرحبا") & kScriptArabic) != 0, "Arabic detected");
+    check((classify_utf8_scripts("填充") & kScriptCJK) != 0, "CJK Unified Ideographs detected");
+    check((classify_utf8_scripts("abc中def") & kScriptCJK) != 0, "mixed ASCII+CJK detected");
+    check((classify_utf8_scripts("㐀") & kScriptCJK) != 0, "CJK Ext A detected");
+    check((classify_utf8_scripts("，。") & kScriptCJK) != 0, "CJK/fullwidth punctuation detected");
+    check((classify_utf8_scripts("（テスト）") & (kScriptCJK | kScriptKana)) == (kScriptCJK | kScriptKana),
+          "fullwidth parens + Katakana detected");
+    check((classify_utf8_scripts("처리") & kScriptHangul) != 0, "Hangul detected");
+    check((classify_utf8_scripts("あいうカタカナ") & kScriptKana) != 0, "Kana detected");
+
+    // Incomplete UTF-8 3-byte lead bytes split across BPE tokens
+    const std::string split_cjk = "\xE4\xB8";     // first 2 bytes of 中 (E4 B8 AD)
+    const std::string split_hangul = "\xEC\xB2";  // first 2 bytes of 처 (EC B2 98)
+    const std::string split_emdash = "\xE2\x80";  // first 2 bytes of — (E2 80 94): must NOT be flagged
+    check((classify_utf8_scripts(split_cjk) & kScriptCJK) != 0, "split UTF-8 CJK lead bytes detected");
+    check((classify_utf8_scripts(split_hangul) & kScriptHangul) != 0, "split UTF-8 Hangul lead bytes detected");
+    check(classify_utf8_scripts(split_emdash) == 0, "split UTF-8 em-dash lead bytes NOT flagged");
+}
+
+void test_decode_pack_bytes() {
+    const std::string vj = R"({"hello":0,"填充":1,"<|end|>":2})";
+    const std::string tj = "[1,1,3]";
+    std::vector<std::string> bytes;
+    grammar::PackVocab markers;
+    std::string err;
+    check(grammar::decode_pack_bytes(vj, tj, 3, {2}, bytes, markers, err), "decode_pack_bytes succeeds");
+    ScriptVocab sv;
+    sv.build(bytes, {2});
+    check(sv.token_script(0) == 0 && (sv.token_script(1) & kScriptCJK) != 0 && sv.token_script(2) == 0,
+          "decode_pack_bytes -> ScriptVocab classifies tokens and ignores control/EOS");
+}
+
+void test_vocab_and_guard() {
+    // 0: "hello", 1: "Füllung", 2: "填充" (CJK), 3: "처리" (Hangul), 4: "あ" (Kana),
+    // 5: "Привет" (Cyrillic), 6: "中あ" (CJK|Kana), 7: "填充" (EOS)
+    std::vector<std::string> bytes = {"hello", "Füllung", "填充", "처리", "あ", "Привет", "中あ", "填充"};
+    std::vector<int32_t> ends = {7};
+    ScriptVocab sv;
+    sv.build(bytes, ends);
+    check(!sv.empty() && sv.size() == 8, "ScriptVocab size");
+
+    const int64_t de_prompt[] = {0, 1};
+    const int64_t zh_prompt[] = {0, 2};
+    const int64_t ko_prompt[] = {0, 3};
+    const int64_t ja_prompt[] = {0, 4};
+    const int64_t ru_prompt[] = {0, 5};
+
+    // Soft, hard, and combined_bias
+    const auto soft = sv.bias(kAllGuardedScripts, false);
+    const auto hard = sv.bias(kScriptCJK | kScriptHangul, true);
+    check((*soft)[0] == 0.0f && (*soft)[2] == -10.0f && (*soft)[3] == -10.0f && (*soft)[5] == -10.0f, "soft bias");
+    check((*hard)[0] == 0.0f && std::isinf((*hard)[2]) && (*hard)[2] < 0.0f && (*hard)[5] == 0.0f, "hard bias");
+
+    std::vector<float> req_bias(8, 0.0f);
+    req_bias[1] = 2.5f;
+    req_bias[2] = 1.0f;
+    std::vector<float> comb;
+    sv.combined_bias(req_bias, kScriptCJK, false, comb);
+    check(comb[1] == 2.5f && comb[2] == -9.0f && comb[3] == 0.0f, "combined_bias preserves req_bias and adds penalty");
+
+    // Per-script prompt tracking
+    ScriptGuard g;
+    g.begin(CommonOptions::ScriptFilter::off, &sv, de_prompt, 2);
+    check(!g.on, "off disables guard");
+
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, de_prompt, 2);
+    check(g.on && !g.hard_ban && g.banned_mask == kAllGuardedScripts, "Latin prompt guards all non-Latin scripts");
+
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, ko_prompt, 2);
+    check(g.on && (g.banned_mask & kScriptHangul) == 0 && (g.banned_mask & kScriptCJK) != 0,
+          "Korean prompt allows Hangul while still guarding CJK");
+
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, ja_prompt, 2);
+    check(g.on && (g.banned_mask & (kScriptKana | kScriptCJK)) == 0 && (g.banned_mask & kScriptHangul) != 0,
+          "Japanese prompt allows Kana+CJK while guarding Hangul");
+
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, zh_prompt, 2);
+    check(g.on && (g.banned_mask & kScriptCJK) == 0 && (g.banned_mask & kScriptHangul) != 0,
+          "Chinese prompt allows CJK while guarding Hangul");
+
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, ru_prompt, 2);
+    check(g.on && (g.banned_mask & kScriptCyrillic) == 0 && (g.banned_mask & kScriptCJK) != 0,
+          "Russian prompt allows Cyrillic while guarding CJK");
+
+    g.begin(CommonOptions::ScriptFilter::ban_cjk, &sv, zh_prompt, 2);
+    check(g.on && g.hard_ban && g.banned_mask == (kScriptCJK | kScriptHangul), "ban-cjk stays on even with CJK prompt");
+
+    // EOS before trailing banned token: must NOT resample
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, de_prompt, 2);
+    int32_t out_eos[] = {0, 7, 2};
+    int emit_a = 2, a = 2, calls = 0;
+    const std::vector<int64_t> eos = {7};
+    const std::vector<float> no_bias;
+    check(g.check_window(&sv, out_eos, 0, emit_a, a, 3, eos, no_bias,
+                         [&](int, const std::vector<float>&, int32_t&) { ++calls; return true; }),
+          "EOS stops scan before trailing leak");
+    check(calls == 0 && emit_a == 2, "no resample after EOS");
+
+    // max_emit boundary: token at index >= max_emit is ignored
+    int32_t out_max[] = {0, 2};
+    emit_a = 1; a = 1;
+    check(g.check_window(&sv, out_max, 0, emit_a, a, 1, eos, no_bias,
+                         [&](int, const std::vector<float>&, int32_t&) { ++calls; return true; }),
+          "max_emit=1 ignores index 1");
+    check(calls == 0, "no resample past max_emit");
+
+    // Non-consecutive leaks (Latin token before 2nd leak) must NOT unlock!
+    int32_t out_l1[] = {2};
+    emit_a = 0; a = 0;
+    g.check_window(&sv, out_l1, 0, emit_a, a, 1, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 2; return true; });
+    check(g.streak[0] == 1 && (g.banned_mask & kScriptCJK) != 0, "1st leak sets CJK streak=1");
+
+    int32_t out_l2[] = {0, 2};  // Latin token 0 precedes leak 2 -> must reset streak before counting!
+    emit_a = 1; a = 1;
+    g.check_window(&sv, out_l2, 0, emit_a, a, 2, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 2; return true; });
+    check(g.streak[0] == 1 && (g.banned_mask & kScriptCJK) != 0,
+          "non-consecutive leak separated by Latin token resets streak and does NOT unlock");
+
+    // Multi-script token (CJK|Kana) followed by CJK token unlocks CJK cleanly
+    int32_t out_m1[] = {6};  // CJK | Kana
+    emit_a = 0; a = 0;
+    g.streak.fill(0);
+    g.check_window(&sv, out_m1, 0, emit_a, a, 1, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 6; return true; });
+    check(g.streak[0] == 1 && g.streak[2] == 1, "multi-script token increments both CJK and Kana streaks");
+
+    int32_t out_m2[] = {2};  // CJK only
+    emit_a = 0; a = 0;
+    g.check_window(&sv, out_m2, 0, emit_a, a, 1, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 2; return true; });
+    check((g.banned_mask & kScriptCJK) == 0 && (g.banned_mask & kScriptKana) != 0,
+          "2nd consecutive CJK token unlocks CJK while keeping Kana guarded");
+}
+
+}  // namespace
+
+int main() {
+    test_defaults();
+    test_classify();
+    test_decode_pack_bytes();
+    test_vocab_and_guard();
+    if (g_fail == 0) std::printf("script_guard_test: all passed\n");
+    return g_fail == 0 ? 0 : 1;
+}

@@ -844,8 +844,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
 // ---- the decode top-k on a thread-block cluster (needs thread-block clusters).  One CTA per query (block_topk_reg_kernel, or
 // block_topk_kernel above 33,792 blocks: a --max-context over ~135K) makes four radix passes and two scans over up to
 // 65,538 blocks on ONE SM while the rest of the GPU idles - a decode window has 1-5 queries.  Here a cluster of CL_N
-// CTAs shares a query: CTA r holds the keys of blocks [r * per, (r + 1) * per) in shared memory, builds the digit
-// histogram of its keys, and the CTAs total the histograms by a reduce-scatter in distributed shared memory (below), so all
+// CTAs shares a query: CTA r takes the blocks [r * per, (r + 1) * per), builds the digit
+// histogram of their keys, and the CTAs total the histograms by a reduce-scatter in distributed shared memory (below), so all
 // of them take the same digit. The emit pass needs each CTA's cells above / at the threshold: sent the same way, then
 // each CTA offsets its own by the ranks before it.
 // The one-CTA kernels' digit search is serial too: one thread over 256 bins per pass.
@@ -947,13 +947,14 @@ __device__ __forceinline__ void st_async2(uint32_t dst, unsigned long long v, ui
 // [32 o, 32 o + 32) of its histogram to CTA o as 16-bit block counts. CTA o expands to cells, corrects the partial
 // tail block, and sends its slice total to every CTA. All see which slice holds the threshold digit, whose owner finds
 // the digit and sends it (with the cells above it) to every CTA. The stores land on the receiver's mbarrier, so there is
-// no cluster barrier or release fence per pass. The host checks that each CTA's block count fits in 16 bits.
-// grid (CL_N, nq), cluster (CL_N, 1, 1), CL_T threads, dynamic shared memory: ceil(max_blocks / CL_N) keys
+// no cluster barrier or release fence per pass. The host checks that each CTA's block count fits in 16 bits. The keys
+// are read from the scores on every pass: nothing is staged, so the kernel's shared memory does not grow with the
+// capacity and a long --max-context runs the same kernel as a short one.
+// grid (CL_N, nq), cluster (CL_N, 1, 1), CL_T threads
 __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* __restrict__ scores,
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                   int64_t cap, int32_t* __restrict__ ids) {
 #if SEL_CLUSTER
-    extern __shared__ uint32_t keys[];                  // this CTA's blocks' keys
     __shared__ __align__(16) uint32_t hin[4][CL_N][16];   // per pass and sender: its counts for this CTA's 32 bins, 16 bits each
     __shared__ int stot[4][CL_N];                        // per pass: each CTA's slice total
     __shared__ __align__(8) int sdig[4][2];              // per pass: the threshold digit, the cells above it in this level
@@ -989,14 +990,13 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     // the tail block n_bid weighs its cells (0..3); with none it is not a candidate (the reference skips w == 0)
     const int wtail = (int) (n_kv - n_bid * R);
     const int64_t nbe = n_bid + (wtail > 0 ? 1 : 0);
-    const int64_t per = (nbe + CL_N - 1) / CL_N;       // <= ceil(max_blocks / CL_N), the keys the host sized
+    const int64_t per = (nbe + CL_N - 1) / CL_N;       // <= ceil(max_blocks / CL_N), which the host bounds
     const int64_t lo = (int64_t) rank * per < nbe ? (int64_t) rank * per : nbe;
     const int64_t hi = lo + per < nbe ? lo + per : nbe;
     const int n = (int) (hi - lo);
     const int tail_i = (wtail > 0 && n_bid >= lo && n_bid < hi) ? (int) (n_bid - lo) : -1;
     const float* sc = scores + qi * max_blocks;
     const uint32_t tail_key = wtail > 0 ? order_key(sc[n_bid]) : 0;
-    for (int i = t; i < n; i += CL_T) keys[i] = order_key(sc[lo + i]);
     for (int i = t; i < 2 * 256; i += CL_T) (&hloc[0][0])[i] = 0;
     __syncthreads();
     uint32_t prefix = 0;
@@ -1006,11 +1006,15 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
         const uint32_t hmask = pass == 0 ? 0u : (0xffffffffu << (shift + 8));
         int* hl = hloc[pass & 1];
         // warp-aggregated: the scores share their top bits, so plain atomics would queue on a few bins
+        // a thread loads its next score before it counts this one
+        float nx = t < n ? sc[lo + t] : 0.0f;
         for (int i0 = 0; i0 < n; i0 += CL_T) {
             const int i = i0 + t;
+            const float cur = nx;
+            if (i + CL_T < n) nx = sc[lo + i + CL_T];
             int bin = -1;
             if (i < n) {
-                const uint32_t k = keys[i];
+                const uint32_t k = order_key(cur);
                 if ((k & hmask) == prefix) bin = (int) ((k >> shift) & 255);
             }
             const unsigned same = __match_any_sync(0xffffffffu, bin);
@@ -1094,15 +1098,16 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     }
     const uint32_t thr = prefix;
     const int64_t eq_budget = width - above;           // cells at thr that fit, lowest index first
-    // each thread a contiguous run of the CTA's keys; an odd run length keeps the shared reads conflict-free
-    int seg = (n + CL_T - 1) / CL_T;
-    if ((seg & 1) == 0 && seg > 0) ++seg;
+    // each thread a contiguous run of the CTA's keys (at most 64: the host's 16-bit bound), read once: a bit per key
+    // above the threshold and a bit per key at it
+    const int seg = (n + CL_T - 1) / CL_T;
     const int s0 = t * seg < n ? t * seg : n, s1 = s0 + seg < n ? s0 + seg : n;
     uint32_t gt = 0, eq = 0;
+    unsigned long long m_gt = 0, m_eq = 0;
     for (int i = s0; i < s1; ++i) {
-        const uint32_t k = keys[i], w = i == tail_i ? (uint32_t) wtail : (uint32_t) R;
-        if (k > thr) gt += w;
-        else if (k == thr) eq += w;
+        const uint32_t k = order_key(sc[lo + i]), w = i == tail_i ? (uint32_t) wtail : (uint32_t) R;
+        if (k > thr) { gt += w; m_gt |= 1ull << (i - s0); }
+        else if (k == thr) { eq += w; m_eq |= 1ull << (i - s0); }
     }
     unsigned long long cta;
     const unsigned long long before =
@@ -1118,13 +1123,13 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     int64_t wpos = gt_off + (int64_t) (before & 0xffffffffu) + (eq_before < eq_budget ? eq_before : eq_budget);
     int64_t eq_left = eq_budget - eq_before;
     if (eq_left < 0) eq_left = 0;
-    for (int i = s0; i < s1; ++i) {
-        const uint32_t k = keys[i];
+    for (unsigned long long m = m_gt | m_eq; m != 0; m &= m - 1) {
+        const int j = __ffsll((long long) m) - 1, i = s0 + j;
         const int w = i == tail_i ? wtail : R;
         const int64_t b = lo + i;
-        if (k > thr) {
+        if ((m_gt >> j) & 1ull) {
             for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
-        } else if (k == thr) {
+        } else {
             for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
         }
     }
@@ -1319,13 +1324,11 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
     const int64_t per_cta = (max_blocks + CL_N - 1) / CL_N;
     if (per_cta > 0xffff) return false;   // at most this many blocks can land in a single 16-bit bin
-    const size_t smem = (size_t) per_cta * sizeof(uint32_t);
     const auto kern = block_topk_cluster_kernel;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not. It needs thread-block clusters (the
     // card's) AND code built for it: a build with only older code JIT-compiles their PTX, whose
-    // copy of this kernel is a trap - the function's PTX version says which. `opt`: the dynamic shared memory opted in.
+    // copy of this kernel is a trap - the function's PTX version says which.
     static std::atomic<int> ok[64];
-    static std::atomic<size_t> opt[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     int okv = ok[dev].load(std::memory_order_acquire);
@@ -1341,30 +1344,6 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
         ok[dev].store(okv, std::memory_order_release);
     }
     if (okv != 1) return false;
-    if (smem > opt[dev].load(std::memory_order_acquire)) {   // a larger capacity: opt in, and check that a cluster of CL_N such CTAs can be resident
-        std::lock_guard<std::mutex> lk(opt_in_mutex());
-        if (smem > opt[dev].load(std::memory_order_relaxed)) {
-            int clusters = 0;
-            cudaLaunchConfig_t q{};
-            cudaLaunchAttribute qa[1];
-            qa[0].id = cudaLaunchAttributeClusterDimension;
-            qa[0].val.clusterDim.x = CL_N;
-            qa[0].val.clusterDim.y = 1;
-            qa[0].val.clusterDim.z = 1;
-            q.gridDim = dim3(CL_N, 1, 1);
-            q.blockDim = dim3(CL_T, 1, 1);
-            q.dynamicSmemBytes = smem;
-            q.attrs = qa;
-            q.numAttrs = 1;
-            if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) !=
-                    cudaSuccess ||
-                cudaOccupancyMaxActiveClusters(&clusters, kern, &q) != cudaSuccess || clusters < 1) {
-                cudaGetLastError();
-                return false;    // this capacity takes the one-CTA kernels; a smaller one may still fit
-            }
-            opt[dev].store(smem, std::memory_order_release);
-        }
-    }
     cudaLaunchConfig_t cfg{};
     cudaLaunchAttribute at[2];
     at[0].id = cudaLaunchAttributeClusterDimension;
@@ -1373,7 +1352,6 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     at[0].val.clusterDim.z = 1;
     cfg.gridDim = dim3(CL_N, (unsigned) nq, 1);
     cfg.blockDim = dim3(CL_T, 1, 1);
-    cfg.dynamicSmemBytes = smem;
     cfg.stream = (cudaStream_t) stream;
     cfg.attrs = at;
     cfg.numAttrs = 1;
