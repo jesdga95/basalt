@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "table_puts.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -56,51 +57,31 @@ bool Verifier::dm_sync(std::string& err) {
     unsigned long long* const pin_ptab0 = (unsigned long long*) (pin + (pin ? (size_t) LE * 4 : 0));
     int32_t* const pin_res1 = (int32_t*) (pin + (pin ? (size_t) LE * 12 : 0));
     unsigned long long* const pin_ptab1 = (unsigned long long*) (pin + (pin ? (size_t) LE * 16 : 0));
-    auto blob_addr0 = [&](size_t i) {
-        const int32_t slot = d->shadow0[i];
+    auto slot_addr0 = [&](int32_t slot) {
         return slot >= 0 ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
                                                                                     : (size_t) slot * hits_.blob))
                          : 0ull;
     };
     std::vector<uint32_t>& ch = d->put_i;
     // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
-    // window's stream, in place of copies of the span between the first and the last.  res0's entries go as the
-    // aligned int32 pairs that hold them, both halves from the mirror.
-    ch.clear();
+    // window's stream, in place of copies of the span between the first and the last.
     const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
-    if (moved0 && LE % 2 == 0) {
-        for (size_t i = 0; i < LE; ++i)
-            if (hits_.h_res[i] != d->shadow0[i]) {
-                ch.push_back((uint32_t) i);
-                if (ch.size() > (size_t) basalt::kernels::kDmTablePutMax) break;
-            }
-    }
-    const bool put0 = !ch.empty() && ch.size() <= (size_t) basalt::kernels::kDmTablePutMax;
-    if (put0) {
-        decode_events().tag(1u << 4);
-        for (const uint32_t i : ch) d->shadow0[i] = hits_.h_res[i];
+    bool put0 = false;
+    if (moved0) {
         basalt::kernels::DmTablePut rp, tp;
         rp.tab = reinterpret_cast<unsigned long long*>(d->res0);
         tp.tab = d->ptab0;
-        for (const uint32_t i : ch) {
-            const uint32_t w = i / 2;
-            if (rp.n == 0 || rp.idx[rp.n - 1] != w) {
-                rp.idx[rp.n] = w;
-                rp.val[rp.n] = (unsigned long long) (uint32_t) d->shadow0[2 * (size_t) w] |
-                               ((unsigned long long) (uint32_t) d->shadow0[2 * (size_t) w + 1] << 32);
-                ++rp.n;
-            }
-            if (tp.tab != nullptr) {
-                tp.idx[tp.n] = i;
-                tp.val[tp.n] = blob_addr0(i);
-                ++tp.n;
-            }
-        }
         const OnDevice on(device_);
-        if (!basalt::kernels::dec_moe_table_put(rp, cs_) || (tp.tab != nullptr && !basalt::kernels::dec_moe_table_put(tp, cs_))) {
+        const TablePuts r = publish_table_puts(hits_.h_res, d->shadow0, slot_addr0, rp, tp, ch,
+                                               [&](const basalt::kernels::DmTablePut& p) {
+                                                   return basalt::kernels::dec_moe_table_put(p, cs_);
+                                               });
+        if (r == TablePuts::Failed) {
             err = "verify: device-planned MoE residency update";
             return false;
         }
+        put0 = r == TablePuts::Published;
+        if (put0) decode_events().tag(1u << 4);
     }
     const bool up0 = moved0 && !put0 && span(hits_.h_res, d->shadow0, a, b);
     if (up0) {
@@ -116,7 +97,7 @@ bool Verifier::dm_sync(std::string& err) {
         std::vector<unsigned long long> pv;
         unsigned long long* p = pin_ptab0 + a;
         if (!pin) { pv.resize(b - a); p = pv.data(); }
-        for (size_t i = a; i < b; ++i) p[i - a] = blob_addr0(i);
+        for (size_t i = a; i < b; ++i) p[i - a] = slot_addr0(d->shadow0[i]);
         if (copy_small(d->ptab0 + a, p, (b - a) * 8, cs_) != cudaSuccess) {
             err = "verify: glue table upload";
             return false;
