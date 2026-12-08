@@ -59,6 +59,9 @@ void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, 
 /// The window's activation rows (n_in floats each) quantized once to a per-token int8 plane kept for `key` (the q8_1
 /// buffer the head names); w8a8_head reads that plane.
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
+/// The plane w8a8_quantize keeps for `key` (codes [ncols][n_in], then the FP32 token scales, prefill/i8_gemm.hpp's form),
+/// null unless its last call for `key` had this shape.  Its address holds for the process.
+const void* w8a8_plane(const void* key, int n_in, int ncols);
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);

@@ -91,6 +91,11 @@ void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* s
                i8::plane_scales(pl.p, ncols, n_in), n_in, ncols);
 }
 
+const void* w8a8_plane(const void* key, int n_in, int ncols) {
+    const Plane& pl = scratch_of(key);
+    return pl.n_in == n_in && pl.ncols == ncols ? pl.p : nullptr;
+}
+
 std::size_t w8a8_plane_bytes(long long n_out, int n_in) { return basalt::prefill::i8::plane_bytes(n_out, n_in); }
 
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
