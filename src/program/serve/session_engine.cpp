@@ -1813,7 +1813,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (b.at >= to || b.at + b.n_rows > to) break;
                 const int64_t b_end = b.at + b.n_rows;
                 if (cap_span && !spans.empty() && b_end - at > mixed_target) break;
-                spans.push_back({b.at, b.rows.data(), b.n_rows, b.grid});
+                spans.push_back({b.at, b.rows ? b.rows->data() : nullptr, b.n_rows, b.grid});
                 last_img_end = b_end;
                 ++next_block_;
             }
