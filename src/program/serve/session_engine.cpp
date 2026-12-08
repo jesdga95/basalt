@@ -167,7 +167,7 @@ public:
     bool next_batch_window() override;
     bool swap_out(int b);
     bool swap_in(int b);
-    basalt::model::Result preempt_for(int b, int64_t positions);
+    basalt::model::Result preempt_for(int b, int64_t positions, basalt::model::Result refused);
     void sched_note();
     int sched_running_ = -1, sched_swapped_ = -1;
     int64_t preempted_total_ = 0;
@@ -1392,7 +1392,9 @@ bool SessionRuntime::swap_out(int b) {
 }
 // A request longer than every running slot's conversation that the pool cannot back takes its room from the newest running
 // slots (preempted: they resume, oldest first, once the pool backs them); a shorter one waits for a slot's end.
-basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions) {
+// `refused` is the pool's refusal of the request: returned as it is when no slot is preempted, so the request ends
+// with the pool's own reason.
+basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basalt::model::Result refused) {
     std::vector<int> order;
     int64_t longest = 0;
     for (int i = 0; i < (int) bs.size(); ++i)
@@ -1400,7 +1402,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions) {
             order.push_back(i);
             longest = std::max(longest, bs[(size_t) i].p);
         }
-    basalt::model::Result r{basalt::model::Status::Refused, "the KV pool has no room and no running slot to preempt"};
+    basalt::model::Result r = std::move(refused);
     if (order.empty() || positions <= longest) return r;
     std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return bs[(size_t) x].t0 > bs[(size_t) y].t0; });
     for (const int y : order) {
@@ -1538,7 +1540,7 @@ Flow SessionRequest::admit_room() {
     basalt::model::Result r;
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
     else r = rt_.pool_back(b, want, b != 0);
-    if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want);
+    if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
     if (r.ok()) return Flow::proceed;
     if (r.status != basalt::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
@@ -1550,7 +1552,9 @@ Flow SessionRequest::admit_room() {
         std::printf("BWAIT %d\n", b);
         runtime_.admit_slot = -1;
     } else {
-        std::printf("ERR the KV pool has no room for this prompt (%s)\n", r.message.c_str());
+        // the request's own size against this start's memory: a coded ERR, which the server answers as a prompt over
+        // the context (a 400), with the pool's reason
+        basalt::protocol::emit_text(basalt::protocol::context_kv_room_line((long long) n, r.message));
     }
     return Flow::next;
 }

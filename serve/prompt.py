@@ -29,6 +29,11 @@ def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
                       "model entry of the --config file) to shorten it to the room left")
 
 
+def kv_room_error(message: str) -> ValueError:
+    """`message` is the engine's: the prompt's tokens and the KV pool's reason."""
+    return ValueError(f"request exceeds the context window: {message}; requests are never truncated")
+
+
 class PromptText:
     def __init__(self, tokenizer, text: str, plain=(), tail: str = "", clip: bool = False, cuts=()):
         self.tok = tokenizer
@@ -125,6 +130,9 @@ class PromptText:
         if code == "context_no_room" and {"prompt", "context"} <= f.keys():
             self.n = f["prompt"]
             return str(room_error(f["prompt"], f["context"]))
+        if code == "context_kv_room" and "prompt" in f:
+            self.n = f["prompt"]
+            return str(kv_room_error(message))
         return message
 
 
