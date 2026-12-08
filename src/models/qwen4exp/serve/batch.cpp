@@ -21,6 +21,7 @@ uint64_t QfnEngine::row_hash(int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool QfnEngine::round_begin(int running, std::string& e) {
+    if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
     if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
         release_kept_own();
     }
@@ -108,10 +109,11 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
             const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
             basalt::log::info("basalt batch adapt", "window %lld: %lld swaps in %lld rounds, VRAM hits %.2f and CPU "
-                                 "experts %.2f per layer-window", (long long) ba_win, (long long) (ba_swaps - ba_swaps_l),
-                         (long long) (ba_rounds - ba_rounds_l), (double) (h - ba_h_l) / (2000.0 * g.n_layers),
-                         (double) (m - ba_m_l) / (2000.0 * g.n_layers));
-            ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
+                                 "experts %.2f per layer-window, %lld rounds ranked during the drafts", (long long) ba_win,
+                         (long long) (ba_swaps - ba_swaps_l), (long long) (ba_rounds - ba_rounds_l),
+                         (double) (h - ba_h_l) / (2000.0 * g.n_layers), (double) (m - ba_m_l) / (2000.0 * g.n_layers),
+                         (long long) (ba_ahead - ba_ahead_l));
+            ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m; ba_ahead_l = ba_ahead;
         }
     }
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
@@ -175,11 +177,13 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
+    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
+    if (loan_return_.state.active()) ++loan_return_.windows;
     win_rows = R;
     win_segs = n;
     measure_link();

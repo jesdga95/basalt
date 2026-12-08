@@ -61,7 +61,9 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
-        df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1), srcs.dflash2.bytes, head_bytes);
+        df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
+                                                            basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
+                                                            head_bytes);
     }
     // the DMTP drafter's bytes: the full-attention rings hold the context ceiling, capped at 262144 cells (v1)
     uint64_t dm_bytes = 0;

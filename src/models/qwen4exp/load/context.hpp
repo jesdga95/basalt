@@ -46,7 +46,6 @@ struct Context {
     double* peer_hot_share = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* profile_loaded = nullptr;
     const bool* pf_borrow = nullptr;
-    const int64_t* kWindowMib = nullptr;
     std::function<int64_t(int, bool, int64_t)> stage_room;
     const std::set<std::string>* skip_base = nullptr;
     const bool* stage_trim = nullptr;
@@ -82,6 +81,7 @@ struct Context {
     const bool* mtp_on = nullptr;
     basalt::core::Dflash2Drafter* dflash2 = nullptr;
     const bool* df_on = nullptr;
+    uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     basalt::core::DmtpDrafter* dmtp = nullptr;
     const bool* dm_on = nullptr;
     const basalt::core::QsaState *const* mtp_kv = nullptr;

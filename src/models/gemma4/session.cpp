@@ -489,12 +489,14 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         std::string e;
         if (row < 0 || row >= head_rows_) return {model::Status::Error, "gemma4: the row is not in the last window"};
-        if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, "gemma4: " + e};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, "gemma4: " + e};
+        if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, "gemma4: " + e};
         bk::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         bk::sample_tokens(logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
                           history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp, pick_ + 24, stream_);
@@ -1089,6 +1091,24 @@ private:
         return true;
     }
 
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (dev == nullptr) {
+            bool ok = true;
+            dev = (uint32_t*) alloc(bytes, ok);
+            if (!ok) {
+                cudaGetLastError();
+                err = "out of device memory for a grammar mask";
+                return false;
+            }
+        }
+        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "the grammar mask upload failed";
+            return false;
+        }
+        return true;
+    }
+
     // The draws of the `rows` rows of logits_, queued on `st`; the host array they land in, read once `st` has run.
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st) {
         bk::SamplerParams sp;
@@ -1144,7 +1164,9 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
-    float *d_bias_ = nullptr, *d_mask_ = nullptr;
+    float* d_bias_ = nullptr;
+    float* d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     bool bias_on_ = false;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

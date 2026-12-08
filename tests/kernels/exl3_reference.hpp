@@ -80,6 +80,13 @@ struct Ref {
         g.resize((size_t) H * FF);
         u.resize((size_t) H * FF);
         d.resize((size_t) H * FF);
+        // the two trellis codebooks decode to the same inner matrices: mul1 per state, PAIR1 per pair
+        if (cpu::stq_pair_supported(f.gu_type)) {
+            cpu::stq_dequant_inner(f.gu_type, blob, H, FF, g.data());
+            cpu::stq_dequant_inner(f.gu_type, blob + f.up_off, H, FF, u.data());
+            cpu::stq_dequant_inner(f.d_type, blob + f.down_off, FF, H, d.data());
+            return;
+        }
         cpu::exl3_dequant_inner(f.gu_type, blob, H, FF, g.data());
         cpu::exl3_dequant_inner(f.gu_type, blob + f.up_off, H, FF, u.data());
         cpu::exl3_dequant_inner(f.d_type, blob + f.down_off, FF, H, d.data());

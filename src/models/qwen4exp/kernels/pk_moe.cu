@@ -260,7 +260,7 @@ void pk_moe_experts(const NativeExpertLayout& L, const PkMoeArgs& a, void* scrat
     float* gate = (float*) scratch;
     float* up = gate + (size_t) kDmCap * L.n_ff;
     const int n = a.n_tok * a.k;
-    if (n > kDmCap || a.k != 10 || a.n_tok < 1 || L.up_type != L.gu_type) {
+    if (n > kDmCap || a.k != 10 || a.n_tok < 1 || a.n_tok > kDmMaxEnt || L.up_type != L.gu_type) {
         basalt::log::error("basalt", "pk_moe_experts: %d tokens, k %d, gate %d / up %d", a.n_tok, a.k, L.gu_type,
                            L.up_type);
         std::exit(1);

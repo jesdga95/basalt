@@ -24,6 +24,7 @@ from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
+from serve.engine.process import WakeEvent
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -324,7 +325,7 @@ def make_handler(target: Service | Router):
         def _client_cancel(self) -> threading.Event:
             """The event set when this request's client hangs up, watched from the first call."""
             if self.cancel is None:
-                self.cancel = threading.Event()
+                self.cancel = WakeEvent()
                 self._watch_client(self.cancel)
             return self.cancel
 
@@ -365,19 +366,57 @@ def make_handler(target: Service | Router):
             self.svc = self.turn.replica
 
         def _watch_client(self, cancel: threading.Event) -> None:
-            """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
-            read is EOF (the request is fully read, so data is not a hang-up)."""
-            done = self.watch_done = threading.Event()
+            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the
+            request is fully read, so data is not a hang-up). Uses a socketpair to wake on done/cancel without polling."""
+            done = self.watch_done = WakeEvent()
             sock = self.connection
 
             def watch():
+                wake_r = wake_w = None
+                detach_done = detach_cancel = None
+                try:
+                    wake_r, wake_w = socket.socketpair()
+                    def wake():
+                        try:
+                            wake_w.send(b"\x00")
+                        except OSError:
+                            pass
+                    done.add_callback(wake)
+                    detach_done = lambda: done.remove_callback(wake)
+                    if hasattr(cancel, "add_callback"):
+                        cancel.add_callback(wake)
+                        detach_cancel = lambda: cancel.remove_callback(wake)
+                    while not done.is_set() and not cancel.is_set():
+                        readable, _, _ = select.select([sock, wake_r], [], [])
+                        if wake_r in readable:
+                            return
+                        if sock in readable and sock.recv(1, socket.MSG_PEEK) == b"":
+                            cancel.set()
+                            return
+                except (ConnectionError, TimeoutError):
+                    cancel.set()
+                    return
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    if detach_done is not None:
+                        detach_done()
+                    if detach_cancel is not None:
+                        detach_cancel()
+                    for s in (wake_r, wake_w):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+                # Fallback if socketpair/select is unavailable (e.g. a mock connection without a socket fd)
                 while not done.wait(0.5) and not cancel.is_set():
                     try:
                         readable, _, _ = select.select([sock], [], [], 0)
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
-                    except (OSError, ValueError):            # socket closed: the request has ended
+                    except (OSError, ValueError):
                         return
                     if gone:
                         cancel.set()
@@ -503,7 +542,7 @@ def make_handler(target: Service | Router):
                 return
             if path == "/api/monitor":
                 if not self._authorized():
-                    return self._json(401, {"error": {"message": "unauthorized"}})
+                    return
                 q = parse_qs(urlsplit(self.path).query)
                 rid = (q.get("id") or [None])[0]
                 data = gather(router.services, rid)
@@ -571,10 +610,21 @@ def make_handler(target: Service | Router):
                 shown = router.shown()
                 with shown.status_lock:
                     s = dict(shown.status)
+                    live = list(shown.live_reqs.values())
+                    if live:                          # batch mode: self.status is a start-time copy;
+                        st = dict(live[-1][0])        # serve the newest request
+                        st.setdefault("started", shown.status.get("started"))
+                        s.update(st)
+                    elif not s.get("busy"):           # no request running: a finished copy is stale
+                        s.update(phase=None, generated=0)
+                    # the rate belongs to the service, as in metrics(): any running request decoding,
+                    # though the one shown may still be reading its prompt
+                    decoding = any(st.get("first_token") is not None for st, _ in live) or \
+                               (not live and s.get("first_token"))
                 now = time.time()
                 if s.get("busy"):
                     s["elapsed_s"] = round(now - s["started"], 1)
-                    if s.get("first_token"):
+                    if decoding:
                         s["tokens_per_s"] = round(shown._tok_s(), 1)
                         s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
                 for k in ("started", "first_token"):
@@ -660,7 +710,10 @@ def make_handler(target: Service | Router):
                     result = router.sleep_control(wake=path == "/wake")
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
-                    self._json(code, {"status": result})
+                    body = {"status": str(result)}
+                    if getattr(result, "reason", None):                 # a refusal: its numbers, then why
+                        body = {**result.fields, "status": str(result), "reason": result.reason}
+                    self._json(code, body)
                     return
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "

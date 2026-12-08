@@ -392,6 +392,7 @@ struct GemmArgs {
     int n;
     const int32_t* dst_ids;   // FLAT: output row r to dst row dst_ids[r] (null: r)
     float cg, cu;             // FLAT SWIGLU: the softcaps (each applied when > 0)
+    float swiglu_limit;       // FLAT SWIGLU: optional clamped SwiGLU limit (> 0: gate <= limit, up in [-limit, limit])
     int gelu;                 // FLAT SWIGLU: the tail-scaled GELU gate in place of the SwiGLU
 };
 
@@ -442,9 +443,17 @@ __device__ __forceinline__ float gelu_gate(float g, float u, float4 s) {
     g *= s.x;
     return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))) * (u * s.y) * s.z;
 }
-// The FLAT gate/up product's activation: the GELU gate or the softcapped SwiGLU
+// The FLAT gate/up product's activation: the GELU gate, clamped SwiGLU, or the softcapped SwiGLU
 __device__ __forceinline__ float flat_gate(const GemmArgs& a, float g, float u, float4 s, float inv_cg, float inv_cu) {
-    return a.gelu ? gelu_gate(g, u, s) : swiglu_cap(g, u, s, a.cg, a.cu, inv_cg, inv_cu);
+    if (a.gelu) return gelu_gate(g, u, s);
+    if (a.swiglu_limit > 0.0f) {
+        g *= s.x;
+        u *= s.y;
+        g = fminf(g, a.swiglu_limit);
+        u = fminf(fmaxf(u, -a.swiglu_limit), a.swiglu_limit);
+        return __fmul_rn(__fdividef(g, 1.0f + expf(-g)), u) * s.z;
+    }
+    return swiglu_cap(g, u, s, a.cg, a.cu, inv_cg, inv_cu);
 }
 
 __device__ __forceinline__ float swiglu_tail(float g, float u, float4 s) {
@@ -1273,16 +1282,22 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             const int row0 = a.bounds[j], cnt = a.bounds[j + 1] - row0, first = tp * S::kCols;
             const int ntiles = min(S::bt, (cnt - first + kTileTokens - 1) / kTileTokens);
             const CUtensorMap* wm = reinterpret_cast<const CUtensorMap*>(&maps.w[j]);
-            const uint8_t* code[S::bt * 2] = {};
+            // GATE: a lane pair copies whole 32-byte sectors of a row's codes (row (lane >> 1) + 16 i, the lane's
+            // 16-byte half lane & 1); a lane copies the scales of row lane + 32 i
+            int ctok[S::bt * 4] = {};
             const uint8_t* scale[S::bt * 2] = {};
             const uint8_t* a_src = nullptr;
             if constexpr (GATE) {
+                // a padded row reads the block's first token: its outputs are never stored
+#pragma unroll
+                for (int i = 0; i < S::bt * 4; ++i) {
+                    const int r = (lane >> 1) + 16 * i;
+                    ctok[i] = a.ids[row0 + first + (first + r < cnt ? r : 0)];
+                }
 #pragma unroll
                 for (int i = 0; i < S::bt * 2; ++i) {
                     const int r = lane + 32 * i;
-                    // a padded row reads the block's first token: its outputs are never stored
                     const int tok = a.ids[row0 + first + (first + r < cnt ? r : 0)];
-                    code[i] = a.a4 + (size_t) tok * (size_t) (a.k / 2);
                     scale[i] = a.a4s + (size_t) tok * (size_t) (a.k / 16);
                 }
             } else {
@@ -1300,22 +1315,30 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
                         tma_load_2d(bs + b * S::features * kStepBytes, wm, kt * kStepBytes,
                                     (b ? a.half : 0) + rb * S::features, full + stage);
                 }
+                if constexpr (GATE) {
+                    // a row's code bytes of the stage as four sectors: sector v holds 16-byte chunks 2 (v % 2) and 2 (v % 2) + 1 of k-tile v / 2
 #pragma unroll
-                for (int u = 0; u < 2; ++u) {
-                    const int ka = 2 * kt + u;
-                    if constexpr (GATE) {
+                    for (int i = 0; i < S::bt * 4; ++i) {
+                        const int r = (lane >> 1) + 16 * i;
+                        if (r >= ntiles * kTileTokens) continue;
+                        const int q = r % kTileTokens;
+                        const uint8_t* src = a.a4 + (size_t) ctok[i] * (size_t) (a.k / 2) + (size_t) kt * (kStep / 2) + 16 * (lane & 1);
 #pragma unroll
-                        for (int i = 0; i < S::bt * 2; ++i) {
-                            const int r = lane + 32 * i;
-                            if (r >= ntiles * kTileTokens) continue;
-                            const int q = r % kTileTokens;
+                        for (int v = 0; v < 4; ++v) {
+                            const int u = v >> 1, c = 2 * (v & 1) + (lane & 1);
                             uint8_t* dst = as + (u * S::bt + r / kTileTokens) * kAStage;
-#pragma unroll
-                            for (int c = 0; c < 4; ++c)
-                                cp_async16(dst + q * 64 + ((c ^ ((q >> 1) & 3)) << 4), code[i] + (size_t) ka * 64 + 16 * c);
-                            if (u == 0) cp_async16(bs + S::b_bytes + r * 16, scale[i] + (size_t) kt * 16);
+                            cp_async16(dst + q * 64 + ((c ^ ((q >> 1) & 3)) << 4), src + 32 * v);
                         }
-                    } else {
+                    }
+#pragma unroll
+                    for (int i = 0; i < S::bt * 2; ++i) {
+                        const int r = lane + 32 * i;
+                        if (r < ntiles * kTileTokens) cp_async16(bs + S::b_bytes + r * 16, scale[i] + (size_t) kt * 16);
+                    }
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        const int ka = 2 * kt + u;
                         for (int c = lane; c < ntiles * (kAStage / 16); c += 32) {
                             const int tt = c / (kAStage / 16), off = c % (kAStage / 16);
                             cp_async16(as + (u * S::bt + tt) * kAStage + 16 * off,
@@ -1558,7 +1581,7 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
     if (rows <= 0) return;
     const unsigned grid = (unsigned) ((rows + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (cols == 1152) quantize_f16_kernel<3><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+    if (cols == 1152 || cols == 1536) quantize_f16_kernel<3><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 512) quantize_f16_kernel<1><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else { basalt::log::error("basalt", "prefill fp4: %lld fp16 columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize_f16");
@@ -1585,6 +1608,7 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
         if (cols == 2304) quantize_kernel<5, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 2048) quantize_kernel<4, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 2816) quantize_kernel<6, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+        else if (cols == 1536) quantize_kernel<3, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else { basalt::log::error("basalt", "prefill fp4: %lld token columns (two terms)", (long long) cols); std::exit(1); }
     } else if (cols == 2560) quantize_kernel<5, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 2048) quantize_kernel<4, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
@@ -1647,7 +1671,7 @@ void run(const Product& p, void* stream) {
         a.tail_off = p.tail_off;
         a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) ((p.two ? 2 : 1) * p.w_cols / 2) : nullptr;
         a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
-        a.cg = p.gate_softcap; a.cu = p.up_softcap; a.gelu = p.gelu;
+        a.cg = p.gate_softcap; a.cu = p.up_softcap; a.swiglu_limit = p.swiglu_limit; a.gelu = p.gelu;
         const dim3 grid((unsigned) (p.w_rows / kRowsPerBlock), (unsigned) p.blocks, 1);
         if (p.two) {
             if (wide) {
