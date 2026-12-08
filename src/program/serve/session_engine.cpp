@@ -662,12 +662,17 @@ public:
         if (!to_disk && !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) {
-            // The RAM gate refused the whole image (R7.1, #1559).  A conversation on its way to the disk tier can
-            // still go in through one block slot at a time - the copy that used to end here, refused, was how the
+            // The host gate refused the whole image (R7.1, #1559).  The disk tier can still take the same
+            // conversation through one block slot at a time - the copy that used to end here, refused, was how the
             // longest conversation in the engine lost its only stored copy and cold re-prefilled its whole length on
-            // its next turn.  The outgoing conversation stays in VRAM either way, so this is only a copy; a refused
-            // stream or a model that cannot stream leaves the refusal exactly as it read before.
-            if (to_disk)
+            // its next turn.  Which tier *wanted* the copy is the question, not which tier the RAM tier's own
+            // accounting had room for: `ram_room` only says the image fits the cache's byte budget, and the budget is
+            // nothing like a promise that the host will still hold the floor under a snapshot of that size once the
+            // image is materialised.  A conversation the disk tier does not already hold identically (`disk_wants`)
+            // therefore streams out whether or not `to_disk` was ever set.  The outgoing conversation stays in VRAM
+            // either way, so this is only a copy; a refused stream or a model that cannot stream leaves the refusal
+            // exactly as it read before.
+            if (disk_wants && disk.fits(estimate))
                 (void) stream_copy_to_disk(0, live, live_imgs, checks, cvec_cached, positions,
                                            "the conversation being parked");
             return true;
