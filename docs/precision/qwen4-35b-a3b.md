@@ -23,6 +23,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Stage | Format |
 | --- | --- |
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
+| Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0 |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |

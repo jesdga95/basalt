@@ -36,6 +36,13 @@ checkpoint again with the converter's current rule: the table keeps its place in
 other section is copied byte for byte. `--ple-q q8_0` the same way builds the pack with its table as Q8_0 rows (about 10 GB larger,
 20.3 GiB of RAM with `--ple-io ram`); the other tensors of `gguf` keep their bytes and move with the larger table.
 
+`--splice PACK --experts-mxfp8 0-39 --checkpoint Qwen4-35B-A3B --out NEW.basalt` rounds the routed experts of the listed layers
+once from the checkpoint's BF16 weights to MXFP8 (type 46: per 32 values the UE8M0 scale that brings the largest magnitude within
+448, E4M3 codes to nearest; gate, up and down alike, no tail; 3,244,032 bytes an expert, 33.2 GB for all 40 layers). The other
+layers keep PACK's experts and every other section is copied byte for byte; a Q8_0 n-gram table is a separate `--ple-q q8_0`
+splice. Decode runs MXFP8 layers on the tensor-core tiles (W8A16, bf16 activations) in every window, the prompt path on the FP8
+block-scaled tensor cores; a peer card does not read them.
+
 `--splice PACK --mtp --checkpoint DIR --out NEW.basalt` converts the draft layer of a `--one-copy` pack again from DIR's `mtp.*`
 tensors, for a checkpoint revision that changes only its MTP weights: `mtp/dense`, `mtp/experts` and the draft layer's matrices in
 `hc_fp8` are written as the five steps write them, `meta.sources` follows DIR's shards, and every other section is copied byte for
