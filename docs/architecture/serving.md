@@ -36,6 +36,9 @@ work, running state and draft context have landed and shared prompt workspaces h
 The session driver parks a solo read in its own slot with the prompt cache enabled. A projected image block runs
 to completion before a yield, including a checkpoint that ends at its boundary. The parked prefix carries the image
 keys for committed rows, and the chunk partition is reused only when all image keys and token IDs match.
+Batch slots retain the checkpoint at the final media block's end alongside the root and recent turn ends, so a
+changed text suffix can reuse the projected rows. This anchor shares the ordinary checkpoint pool and may be evicted
+under pressure. Text-only requests retain their existing checkpoint policy.
 `INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
 A resumed image admission can yield again if the first turn went to the image encoder.
 Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens

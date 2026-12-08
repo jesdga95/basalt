@@ -1,5 +1,6 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
+#include "prompt_parts.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
@@ -406,16 +407,14 @@ bool Runtime::slot_turn_checkpoint(int b) {
         return true;
     }
     c.used = ++check_clock;
-    // the slot's shortest checkpoint stays (a system prompt other requests may share), and so do its latest turn ends
-    // (conv_cache::kSlotCheckpoints in all, as an admission leaves them: select_slot_checkpoints); its oldest turn end
-    // gives way to this one
-    while (sl.checks.size() >= basalt::program::conv_cache::kSlotCheckpoints) {
-        size_t root = 0;
-        for (size_t i = 1; i < sl.checks.size(); ++i)
-            if (sl.checks[i].ids.size() < sl.checks[root].ids.size()) root = i;
-        size_t oldest = root == 0 ? 1 : 0;
-        for (size_t i = 0; i < sl.checks.size(); ++i)
-            if (i != root && sl.checks[i].ids.size() < sl.checks[oldest].ids.size()) oldest = i;
+    // Keep the root, the latest turn ends and the final media edge under the shared pool budget.
+    const int64_t media_end = media_end_boundary(sl.imgs, sl.ids, o.image_pad_id, o.video_pad_id);
+    const bool has_media_end = std::any_of(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& k) {
+        return (int64_t) k.ids.size() == media_end && k.imgs == sl.imgs;
+    });
+    const size_t most = basalt::program::conv_cache::kSlotCheckpoints + (has_media_end ? 1 : 0);
+    while (sl.checks.size() >= most) {
+        const size_t oldest = slot_checkpoint_victim(sl.checks, media_end);
         sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
     sl.checks.push_back(std::move(c));
