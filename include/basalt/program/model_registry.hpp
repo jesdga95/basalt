@@ -3,7 +3,7 @@
 // A pack is identified from what every pack carries: its architecture and the shape in its GGUF metadata (layers, width,
 // routed experts), and its quant from the tensor formats it stores (the routed experts' format from experts.layout, else
 // the dense weights'). The UD packs quantize their blocks by difficulty, so their experts hold several types and no one
-// type names them: such a pack takes its quant from the UD tag in its name ("Qwen3.8-Flash-Next UD-IQ2_XS" is IQ2_XS),
+// type names them: such a pack takes its quant from the UD tag in its name ("Model UD-IQ2_XS" is IQ2_XS),
 // the tag the converter read off the source GGUF's file name, and a mix with no tag and no majority type is "Unknown".
 // A plain pack's quant is its one expert type. The name is read for that UD tag and nothing else. A pack that matches
 // no entry is "Unknown".
