@@ -89,7 +89,8 @@ python3 tools/convert/convert.py --sections-from Qwen4-35B-A3B-Q8_0.basalt --exl
 ```
 
 The published pack as BASE gives its IQ4_NL n-gram table (10.7 GiB, a 39.0 GiB pack) and the GGUF its Q8_0 one (20.3 GiB,
-48.6 GiB); KLD 0.0352 against 0.0312, the same decode speed ([precision](../precision/qwen4-35b-a3b.md#exl3-packs)).
+48.6 GiB); KLD 0.0360 against 0.0321, the same decode speed without drafting
+([precision](../precision/qwen4-35b-a3b.md#exl3-packs)).
 
 - The checkpoint's `ngram_embedding.safetensors` has rows of 128 values (`n_embd` 2048 / 16); the engine's EXL3 n-gram rows
   (`180 + K`) are 160, so `--ngram-from-base` keeps BASE's table.
