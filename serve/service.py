@@ -483,8 +483,7 @@ class Service:
     def _ensure_loaded(self):
         if self.stopping.is_set():
             raise EngineDied("the server is stopping")
-        if getattr(self.engine, "asleep", False) is True:
-            self._wake()
+        woke = getattr(self.engine, "asleep", False) is not True or self._wake()
         if self.loaded():
             if self._vision_down():
                 print("[server] restarting the vision encoder", flush=True)
@@ -520,7 +519,7 @@ class Service:
         if self.stopping.is_set():                      # shutdown began while the hook or the VRAM wait ran
             raise EngineDied("the server is stopping")
         again = bool(getattr(self.engine, "known_ctx", 0))   # a first load says nothing: the load bars do
-        if not again:
+        if not again or not woke:                            # (nor the load after a failed wake: _wake said it)
             pass
         elif getattr(self.engine, "unloaded", False):
             print("[server] loading the model again", flush=True)
@@ -775,8 +774,9 @@ class Service:
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
 
-    def _wake(self):
-        """Wake a sleeping engine (caller holds fifo); a failed wake ends it and the next start loads it again."""
+    def _wake(self) -> bool:
+        """Wake a sleeping engine (caller holds fifo). False: the wake failed and the engine was ended, so the caller
+        loads it again at once, with no wait; the one line here says so."""
         t = time.time()
         try:
             self.engine.wake(vram_check=self._wake_vram_check)
@@ -784,8 +784,10 @@ class Service:
             print(f"[server] error: the model cannot wake: {e}", flush=True)
             raise GpuBusy(f"the model cannot wake: {e}") from None
         except (ValueError, EngineDied) as e:
-            print(f"[server] warning: waking the model failed ({e}); loading it again", flush=True)
-            return
+            log = getattr(self.engine, "log_path", None)
+            print(f"[server] warning: waking the model failed ({e}); loading it again now{', log ' + log if log else ''}",
+                  flush=True)
+            return False
         print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
               flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept
@@ -793,6 +795,7 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
+        return True
 
     WAKE_VRAM_WAIT_S = 15.0                              # for memory just released elsewhere
 
