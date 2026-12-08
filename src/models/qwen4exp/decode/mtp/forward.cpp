@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
+#include "basalt/models/qwen4exp/kernels/i8_proxy.hpp"
 
 namespace basalt::core {
 
@@ -337,7 +338,14 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         }
         // The head, its argmax and the argmax's probability in one launch (the probability's sum in
         // another order: last bits)
-        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
+        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr && head_->i8() != nullptr) {
+            // the int8 rows: the copy's pass on the q8_1 row, the near-best rows rescored on the W8A8 head's int8 row
+            w8a8_quantize(sample_, xq_, (int) N, 1, cs);
+            if (basalt::kernels::i8_proxy_top1(proxy_, head_->i8(), (int) N, n_vocab_, xq_, w8a8_plane(xq_, (int) N, 1),
+                                               (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs))
+                return true;
+        }
+        if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr && head_->i8() == nullptr &&
             (head_->type() == 13
                  ? basalt::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
                                                    proxy_scratch_, cs)

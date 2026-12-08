@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
+#include "basalt/models/qwen4exp/kernels/i8_proxy.hpp"
 
 namespace basalt::core {
 
@@ -20,10 +21,22 @@ bool q80_planed(int64_t n_in) { return n_in == 2560 && basalt::kernels::q80p_sup
 bool draft_rows_mapped(int head_type, int64_t n_in) {
     return head_type == 14 || head_type == kI8Head || (head_type == GGML_Q8_0 && q80_planed(n_in));
 }
+// --exp mtp_i8screen: an int8 head's leading rows screened through a 2-bit copy too (i8_proxy.hpp)
+bool i8_screen() {
+    static const bool on = exp_flag("mtp_i8screen", 0) != 0;
+    return on;
+}
 // (the 2-bit copy only at the widths its kernels are built for; at others the subset's rows are scored as they are)
 bool draft_proxy(int head_type, int64_t n_in) {
     return ((head_type == 13 || head_type == 14) && basalt::kernels::q5k_proxy_supported((int) n_in)) ||
-           (head_type == GGML_Q8_0 && q80_planed(n_in));
+           (head_type == GGML_Q8_0 && q80_planed(n_in)) ||
+           (head_type == kI8Head && i8_screen() && basalt::kernels::i8_proxy_supported((int) n_in));
+}
+// the 2-bit copy of n_cap rows and its scratch
+uint64_t proxy_bytes(int head_type, int64_t n_in, int64_t n_cap) {
+    if (head_type == kI8Head)
+        return basalt::kernels::i8_proxy_bytes((int) n_in, n_cap) + basalt::kernels::i8_proxy_scratch_bytes(n_cap);
+    return basalt::kernels::q5k_proxy_bytes(n_cap) + basalt::kernels::q5k_proxy_scratch_bytes(n_cap);
 }
 }  // namespace
 
@@ -57,9 +70,7 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t 
                     int64_t n_base = size / 4;
                     for (int64_t i = 1; i < size / 4; ++i)
                         if (ids[i] < ids[i - 1]) { n_base = i; break; }
-                    if (draft_proxy(head_type, g_->n_embd))
-                        bytes += basalt::kernels::q5k_proxy_bytes(n_base + (int64_t) xr) +
-                                 basalt::kernels::q5k_proxy_scratch_bytes(n_base + (int64_t) xr);
+                    if (draft_proxy(head_type, g_->n_embd)) bytes += proxy_bytes(head_type, g_->n_embd, n_base + (int64_t) xr);
                 }
             }
         }
@@ -176,9 +187,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 // the map, the copy unless mapped, the context rows' ids and the leading rows' 2-bit copy
                 uint64_t need = map.size() * 4 + (uint64_t) n_xcap_ * 4;
                 if (!mapped) need += (uint64_t) (n_dvocab_ * row_bytes);
-                if (draft_proxy(head->type(), g_->n_embd))
-                    need += basalt::kernels::q5k_proxy_bytes(n_base + n_xcap_) +
-                            basalt::kernels::q5k_proxy_scratch_bytes(n_base + n_xcap_);
+                if (draft_proxy(head->type(), g_->n_embd)) need += proxy_bytes(head->type(), g_->n_embd, n_base + n_xcap_);
                 draft_head_hint(n_dvocab_, need);
                 return false;
             }
@@ -216,18 +225,27 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             if (exp_flag("spec_log", 0) != 0) diag_map_ = map;
             n_tier1_ = n_base + n_xcap_;
             if (draft_proxy(head->type(), g_->n_embd)) {   // the 2-bit copy of the leading rows: a fraction of the bytes
-                const size_t pb = basalt::kernels::q5k_proxy_bytes(n_tier1_);
-                const size_t sb = basalt::kernels::q5k_proxy_scratch_bytes(n_tier1_);
+                const bool i8 = head->type() == kI8Head;
+                const size_t pb = i8 ? basalt::kernels::i8_proxy_bytes((int) g_->n_embd, n_tier1_)
+                                     : basalt::kernels::q5k_proxy_bytes(n_tier1_);
+                const size_t sb = i8 ? basalt::kernels::i8_proxy_scratch_bytes(n_tier1_)
+                                     : basalt::kernels::q5k_proxy_scratch_bytes(n_tier1_);
                 if (cudaMalloc((void**) &proxy_, pb) == cudaSuccess && cudaMalloc(&proxy_scratch_, sb) == cudaSuccess) {
                     cudaMemset(proxy_, 0, pb);
                     if (head->type() == 13) basalt::kernels::q5k_proxy_pack(dhead_, 0, n_tier1_, proxy_, n_tier1_, nullptr);
                     else if (head->type() == GGML_Q8_0)   // the context rows (id -1) are packed as they fill
                         basalt::kernels::q80_proxy_pack(head->weights(), 0, n_tier1_, proxy_, n_tier1_, nullptr, dvocab_);
+                    else if (i8)   // likewise
+                        basalt::kernels::i8_proxy_pack(head->i8(), (int) g_->n_embd, n_vocab_, dvocab_, 0, n_tier1_, proxy_,
+                                                       n_tier1_, nullptr);
                     else if (mapped)
                         basalt::kernels::q6k_proxy_pack(head->weights(), 0, n_tier1_, proxy_, n_tier1_, nullptr, dvocab_);
                     else basalt::kernels::q6k_proxy_pack(dhead_, 0, n_tier1_, proxy_, n_tier1_, nullptr);
                     cudaDeviceSynchronize();
                     vram_ += pb + sb;
+                    if (i8)
+                        basalt::log::info("basalt mtp", "draft head: its %lld leading rows screened through a 2-bit copy "
+                                          "(%.1f MiB)", (long long) n_tier1_, (double) (pb + sb) / 1048576.0);
                 } else {
                     cudaGetLastError();
                     if (proxy_) cudaFree(proxy_);

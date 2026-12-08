@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/i8_proxy.hpp"
 
 namespace basalt::core {
 
@@ -53,9 +54,12 @@ void MtpDrafter::ctx_flush(cudaStream_t cs) {
     const int64_t n = (int64_t) xpend_.size();
     const int64_t at = xbase_ + n_xused_;
     cudaMemcpyAsync(dxids_, xpend_.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs);
-    if (rows_mapped_) {   // the rows are read through the map, so the ids (and a Q8_0 head's 2-bit rows) only
+    if (rows_mapped_) {   // the rows are read through the map, so the ids (and a Q8_0 or int8 head's 2-bit rows) only
         cudaMemcpyAsync(dvocab_ + at, dxids_, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
-        if (proxy_ != nullptr) basalt::kernels::q80_proxy_pack(head_->weights(), at, n, proxy_, n_tier1_, cs, dvocab_);
+        if (proxy_ != nullptr && head_->i8() != nullptr)
+            basalt::kernels::i8_proxy_pack(head_->i8(), (int) g_->n_embd, n_vocab_, dvocab_, at, n, proxy_, n_tier1_, cs);
+        else if (proxy_ != nullptr)
+            basalt::kernels::q80_proxy_pack(head_->weights(), at, n, proxy_, n_tier1_, cs, dvocab_);
     } else {
         const int64_t row_bytes = (int64_t) head_->row_bytes();
         basalt::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dxids_, n, dhead_ + at * row_bytes, cs);
