@@ -462,10 +462,13 @@ bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {
 // draft layer takes the windows' residuals
 bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
     basalt::model::ModelSession* ms = &self;
-    std::vector<int32_t> win((size_t) S), nxt((size_t) S);
+    // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
+    // graphs warm_graphs captured. A row's bits do not depend on its window's width.
+    const int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
+    std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
-        const int T = (int) std::min<int64_t>(S, b - q);
+        const int T = (int) std::min<int64_t>(W, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
             nxt[(size_t) t] = (int32_t) ids[q + t + 1];
