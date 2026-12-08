@@ -37,6 +37,7 @@
 #include <deque>
 #include <mutex>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -166,14 +167,26 @@ public:
                                                   has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
         bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
                   dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd));
-        ok = ok && dev(gu_, R * 2 * ff * 4);
+        const size_t gu_bytes = R * 2 * ff * 4;
+        ok = ok && dev(gu_, gu_bytes);
         ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
              dev(bnd_all_, bnd_cap * 4);
         if (has_stq_) {
+            stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
+            // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM).
+            int64_t lo = 0, hi = std::min<int64_t>((int64_t) E, 65535);
+            while (lo < hi) {
+                const int64_t mid = (lo + hi + 1) / 2;
+                if (kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp) <= gu_bytes) lo = mid;
+                else hi = mid - 1;
+            }
+            stq_v8_max_rows_ = lo;
             ok = ok && dev(tok_all_, E * 4) &&
                  dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
                  dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
-                 pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan));
+                 pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
+                 dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
+                 pin(h_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t));
             for (int i = 0; i < 2; ++i) {
                 ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
                      dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
@@ -553,18 +566,45 @@ private:
             }
             by[(size_t) h_ids_[p]].push_back(p);
         }
-        std::vector<int> used;
-        std::vector<int64_t> ex_pos;
-        int32_t tok_n = 0;
+        struct ActiveExp {
+            int e = 0;
+            int64_t pos = 0;
+            int64_t ne = 0;
+            uint64_t ebytes = 0;
+            kernels::NativeExpertLayout L{};
+            core::ExpertTier::Source src{};
+        };
+        std::vector<ActiveExp> res_small, other;
         for (int e = 0; e < NE; ++e) {
             if (by[(size_t) e].empty()) continue;
-            used.push_back(e);
-            ex_pos.push_back(tok_n);
-            for (int32_t p : by[(size_t) e]) {
-                map_h[(size_t) p] = tok_n;
-                tok_h[tok_n++] = p / K;
+            ActiveExp ae;
+            ae.e = e;
+            ae.ne = (int64_t) by[(size_t) e].size();
+            ae.L = kernels::exl3_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff);
+            ae.ebytes = el.blob_size(e);
+            if (ae.L.bytes != ae.ebytes) {
+                err = "deepseek41: layer " + std::to_string(il) + " expert " + std::to_string(e) +
+                      " blob size does not match STQ layout";
+                return false;
             }
+            if (tier_) ae.src = tier_->locate(tl, e);
+            if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+                res_small.push_back(ae);
+            else
+                other.push_back(ae);
         }
+        int32_t tok_n = 0;
+        auto assign_rows = [&](std::vector<ActiveExp>& list) {
+            for (ActiveExp& ae : list) {
+                ae.pos = tok_n;
+                for (int32_t p : by[(size_t) ae.e]) {
+                    map_h[(size_t) p] = tok_n;
+                    tok_h[tok_n++] = p / K;
+                }
+            }
+        };
+        assign_rows(res_small);
+        assign_rows(other);
         if (tok_n > 0) {
             cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
             cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
@@ -578,20 +618,107 @@ private:
         auto* const x_f16 = (uint16_t*) xq1_;
         auto* const h_f16 = (uint16_t*) xq2_;
 
-        for (size_t i = 0; i < used.size(); ++i) {
-            const int e = used[i];
-            const int64_t pos = ex_pos[i];
-            const int64_t ne = (int64_t) by[(size_t) e].size();
-            const kernels::NativeExpertLayout L =
-                kernels::exl3_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff);
-            const uint64_t ebytes = el.blob_size(e);
-            if (L.bytes != ebytes) {
-                err = "deepseek41: layer " + std::to_string(il) + " expert " + std::to_string(e) +
-                      " blob size does not match STQ layout";
-                return false;
+        // Phase 1: batch all VRAM-resident small experts (ne <= kStqFusedRows) into chunked exl3_expert_grouped_v8
+        // launches using `gu_` as zero-extra-VRAM scratch (strictly ordered on `st` before Phase 2 touches `gu_`).
+        if (!res_small.empty()) {
+            const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, ff);
+            uint32_t* const h_base = h_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
+            uint32_t* const d_base = stq_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
+            size_t plan_off = 0;
+            for (size_t b0 = 0; b0 < res_small.size();) {
+                size_t b1 = b0;
+                int64_t batch_rows = 0;
+                while (b1 < res_small.size() && batch_rows + res_small[b1].ne <= stq_v8_max_rows_) {
+                    batch_rows += res_small[b1].ne;
+                    ++b1;
+                }
+                const int ng = (int) (b1 - b0);
+                const int64_t batch_pos = res_small[b0].pos;
+                std::vector<unsigned long long> ptr((size_t) ng);
+                std::vector<int32_t> gstart((size_t) ng + 1);
+                std::vector<uint32_t> vec_off((size_t) ng), dn_off((size_t) ng);
+                std::vector<int32_t> gu_idx((size_t) ng), d_idx((size_t) ng);
+                std::vector<uint8_t> gdone((size_t) ng, 0), ddone((size_t) ng, 0);
+                int32_t row_cur = 0;
+                for (int g = 0; g < ng; ++g) {
+                    const ActiveExp& ae = res_small[b0 + (size_t) g];
+                    ptr[(size_t) g] = (unsigned long long) ae.src.dev;
+                    gstart[(size_t) g] = row_cur;
+                    row_cur += (int32_t) ae.ne;
+                    vec_off[(size_t) g] = (uint32_t) (ae.L.bytes - vec_bytes);
+                    dn_off[(size_t) g] = (uint32_t) ae.L.down_off;
+                }
+                gstart[(size_t) ng] = row_cur;
+                kernels::Exl3RateBucket gu_b[32], d_b[32];
+                int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+                for (int g0 = 0; g0 < ng; ++g0) {
+                    if (!gdone[(size_t) g0]) {
+                        if (n_gu >= 32) {
+                            err = "deepseek41: too many distinct STQ gate/up rates in prefill batch";
+                            return false;
+                        }
+                        const int t = res_small[b0 + (size_t) g0].L.gu_type;
+                        const int off = gpos;
+                        for (int g = g0; g < ng; ++g)
+                            if (!gdone[(size_t) g] && res_small[b0 + (size_t) g].L.gu_type == t) {
+                                gdone[(size_t) g] = 1;
+                                gu_idx[(size_t) gpos++] = g;
+                            }
+                        gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
+                    }
+                    if (!ddone[(size_t) g0]) {
+                        if (n_d >= 32) {
+                            err = "deepseek41: too many distinct STQ down rates in prefill batch";
+                            return false;
+                        }
+                        const int t = res_small[b0 + (size_t) g0].L.d_type;
+                        const int off = dpos;
+                        for (int g = g0; g < ng; ++g)
+                            if (!ddone[(size_t) g] && res_small[b0 + (size_t) g].L.d_type == t) {
+                                ddone[(size_t) g] = 1;
+                                d_idx[(size_t) dpos++] = g;
+                            }
+                        d_b[n_d++] = {t, off, dpos - off, 0};
+                    }
+                }
+                // Layout: [ptr(2*ng) | gstart(ng+1) | ng(1) | vec_off(ng) | dn_off(ng) | gu_idx(ng) | d_idx(ng)]
+                const size_t off_start = 2 * (size_t) ng;
+                const size_t off_ng = off_start + (size_t) ng + 1;
+                const size_t off_vec = off_ng + 1;
+                const size_t off_dn = off_vec + (size_t) ng;
+                const size_t off_gui = off_dn + (size_t) ng;
+                const size_t off_di = off_gui + (size_t) ng;
+                const size_t total_words = off_di + (size_t) ng;
+                uint32_t* const hp = h_base + plan_off;
+                uint32_t* const dp = d_base + plan_off;
+                std::memcpy(hp, ptr.data(), (size_t) ng * sizeof(unsigned long long));
+                std::memcpy(hp + off_start, gstart.data(), ((size_t) ng + 1) * sizeof(int32_t));
+                hp[off_ng] = (uint32_t) ng;
+                std::memcpy(hp + off_vec, vec_off.data(), (size_t) ng * sizeof(uint32_t));
+                std::memcpy(hp + off_dn, dn_off.data(), (size_t) ng * sizeof(uint32_t));
+                std::memcpy(hp + off_gui, gu_idx.data(), (size_t) ng * sizeof(int32_t));
+                std::memcpy(hp + off_di, d_idx.data(), (size_t) ng * sizeof(int32_t));
+                cudaMemcpyAsync(dp, hp, total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+                kernels::exl3_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                ident_ + batch_pos, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
+                                                (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                                (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, x, gu_, rows_, st,
+                                                limit);
+                plan_off = (plan_off + total_words + 1) & ~size_t(1);
+                b0 = b1;
             }
-            core::ExpertTier::Source src;
-            if (tier_) src = tier_->locate(tl, e);
+        }
+
+        // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM).
+        for (size_t i = 0; i < other.size(); ++i) {
+            const ActiveExp& ae = other[i];
+            const int e = ae.e;
+            const int64_t pos = ae.pos;
+            const int64_t ne = ae.ne;
+            const kernels::NativeExpertLayout& L = ae.L;
+            const uint64_t ebytes = ae.ebytes;
+            const core::ExpertTier::Source& src = ae.src;
             const void* blob_dev = nullptr;
             Stage* staged = nullptr;
             if (src.dev) {
@@ -1397,6 +1524,9 @@ private:
     cudaEvent_t dq_done_[2] = {nullptr, nullptr}, dq_free_[2] = {nullptr, nullptr};
     void* stq_fused_scr_ = nullptr;
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_fused_plan_ = nullptr;
+    uint32_t *stq_v8_plan_ = nullptr, *h_v8_plan_ = nullptr;
+    size_t stq_v8_plan_words_ = 0;
+    int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
 };
 
