@@ -165,7 +165,6 @@ int run_prompt_parts_test() {
               "the older turn end and the other branch stay in the chain, in order");
     }
     {
-<<<<<<< HEAD
         struct Image { int64_t start; };
         using basalt::program::serve::media_end_boundary;
         std::vector<Image> imgs{{10}, {30}};
