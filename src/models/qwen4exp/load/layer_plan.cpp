@@ -114,7 +114,6 @@ int layer_plan(Context& context) {
     }
 
     context.pf_borrow = &pf_borrow;
-    context.kWindowMib = &kWindowMib;
     context.stage_room = stage_room;
     context.skip_base = &skip_base;
     context.stage_trim = &stage_trim;

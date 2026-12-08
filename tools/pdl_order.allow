@@ -22,6 +22,8 @@ basalt::kernels::moe_plan_kernel p+16                                           
 basalt::kernels::head_topk::topk_sliced_kernel p+16,p+32,p+40                  # the head's row scales and draft-vocab row ids (map.per in the index): set at load
 
 # the grid and value tables
+basalt::kernels::dense_tc_kernel sym,p+24                                          # n_in
+basalt::kernels::dense_tc_tile_kernel sym
 basalt::kernels::dense_tc_one_kernel sym
 basalt::kernels::dense_tc_pair_kernel sym,p+16,p+44                                  # the second matrix's weights and rows
 basalt::kernels::mmvq_multi_kernel sym

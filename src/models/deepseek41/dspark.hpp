@@ -25,6 +25,19 @@ class DsModel;
 
 constexpr int kDsparkBlock = 5;     ///< rows of a block: the anchor and four mask tokens
 constexpr int kDsparkWindow = 128;  ///< positions before the block a stage attends
+constexpr int kDsparkStages = 3;    ///< DeepSeek-V4.1 stages the drafter runs
+constexpr int kDsparkExperts = 128; ///< routed experts of each stage
+
+/// The file in data/profiles that ranks each stage's experts, most routed first. It ranks the drafter's own experts, so
+/// every pack reads the same file whatever its own expert count, a pack with experts removed included.
+inline std::string dspark_ranking_file() {
+    return "deepseek41-dspark-" + std::to_string(kDsparkStages) + "x" + std::to_string(kDsparkExperts) + ".prof";
+}
+
+/// That file under `profile_dir`; empty when there is no folder.
+inline std::string dspark_ranking_path(const std::string& profile_dir) {
+    return profile_dir.empty() ? std::string() : profile_dir + "/" + dspark_ranking_file();
+}
 
 struct DsparkDraft {
     int n = 0;                                   ///< the drafts the block made

@@ -75,7 +75,7 @@ struct PooledAlloc {
                     Block& c = p.blocks[at];
                     T* r = static_cast<T*>(c.ptr);
                     const size_t take = (bytes + kAlign - 1) / kAlign * kAlign;
-                    if (c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
+                    if (c.bytes >= take && c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
                         c.ptr = static_cast<uint8_t*>(c.ptr) + take;
                         c.bytes -= take;
                         p.out[r] = take;
@@ -509,6 +509,9 @@ public:
     ConversationKvReuse take_reuse(const void* owner = nullptr) {
         drop_reuse_unless(owner);
         return std::exchange(reuse_, {});
+    }
+    const ConversationKvReuse* peek_reuse(const void* owner) const {
+        return owner == reuse_owner_ && !reuse_.kv.empty() ? &reuse_ : nullptr;
     }
     size_t retained_bytes() const { return reuse_.bytes(); }
     bool can_fit(size_t incoming, size_t held = 0) const {
