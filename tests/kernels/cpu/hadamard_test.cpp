@@ -7,9 +7,9 @@
 //   3. hadamard_parse accepts the shape a tools/convert run writes and refuses every malformed or unusable
 //      variant: a newer version, a block that is not a power of two, signs that are not +/-1, a signs line longer
 //      than its width, a width that is not a whole number of blocks, a layer that folds gate but not up.
-//   4. The layout and the transform must agree: a v7 layout with no transform loaded, a transform with a v6 layout,
-//      and a folded layer whose input width is not a whole number of blocks are all refused; the flags land on the
-//      right layers.
+//   4. The layout and the transform must agree: a v9 layout with no transform loaded, a transform with a v6 layout,
+//      per-expert lines beside a transform, and a folded layer whose input width is not a whole number of blocks
+//      are all refused; the flags land on the right layers.
 //   5. native_quant_act / native_quant_h quantize the *rotated* activation: bitwise the same bytes as quantizing a
 //      pre-rotated copy through an unfolded format, and the caller's activation is untouched.
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -248,12 +248,12 @@ std::string trellis_layout(int version, int64_t n_layers) {
 
 void layout_agreement() {
     // The base carries the transform in the section text it hands the layout loader (which sets the process-wide
-    // spec itself), so every case here passes it explicitly: v8 needs it and an older layout refuses it, which is
+    // spec itself), so every case here passes it explicitly: v9 needs it and an older layout refuses it, which is
     // the whole point -- folded weights must never run on unrotated activations.
     std::string err;
     const std::string none;
-    check(!basalt::kernels::cpu::expert_layout_load_text(trellis_layout(8, 3), 3, NE, err, H, FF, 0.f, none),
-          "a v8 layout with no transform section is refused: " + err);
+    check(!basalt::kernels::cpu::expert_layout_load_text(trellis_layout(9, 3), 3, NE, err, H, FF, 0.f, none),
+          "a v9 layout with no transform section is refused: " + err);
 
     err.clear();
     check(basalt::kernels::cpu::expert_layout_load_text(trellis_layout(6, 3), 3, NE, err, H, FF, 0.f, none),
@@ -263,12 +263,12 @@ void layout_agreement() {
 
     const std::string folded = gyros_text(3);
     err.clear();
-    check(basalt::kernels::cpu::expert_layout_load_text(trellis_layout(8, 3), 3, NE, err, H, FF, 0.f, folded),
-          "a v8 layout with its transform section loads: " + err);
+    check(basalt::kernels::cpu::expert_layout_load_text(trellis_layout(9, 3), 3, NE, err, H, FF, 0.f, folded),
+          "a v9 layout with its transform section loads: " + err);
     const auto& L = basalt::kernels::cpu::expert_layout();
-    check(L.version == 8 && L.fmt[0].had_gu && L.fmt[0].had_d && L.fmt[0].had_block == 128 &&
+    check(L.version == 9 && L.fmt[0].had_gu && L.fmt[0].had_d && L.fmt[0].had_block == 128 &&
               L.fmt[0].gu_signs != nullptr && L.fmt[0].d_signs != nullptr && L.fmt[2].had_gu && L.fmt[2].had_d,
-          "v8 marks every folded layer, with its block and its signs");
+          "v9 marks every folded layer, with its block and its signs");
 
     err.clear();
     check(!basalt::kernels::cpu::expert_layout_load_text(trellis_layout(6, 3), 3, NE, err, H, FF, 0.f, folded),
@@ -286,11 +286,26 @@ void layout_agreement() {
     err.clear();
     check(basalt::kernels::cpu::native_fmt(145, 146, 2560, 128, odd, err), "a 128-wide layer describes: " + err);
     std::ostringstream t;
-    t << "# experts v8: (n_expert " << NE << ", total " << odd.bytes * NE << ")\n";
+    t << "# experts v9: (n_expert " << NE << ", total " << odd.bytes * NE << ")\n";
     t << "0 145 146 0 " << odd.bytes << " 145\n";
     err.clear();
     check(!basalt::kernels::cpu::expert_layout_load_text(t.str(), 1, NE, err, 2560, 128, 0.f, wide_text),
           "a folded layer whose n_ff is not a whole rotation block is refused: " + err);
+
+    // Per-expert lines carry their own types; the fold wires the layer's format, so a pack carrying both is refused.
+    err.clear();
+    NativeFmt f;
+    check(basalt::kernels::cpu::native_fmt(145, 146, H, FF, f, err), "the trellis format describes: " + err);
+    std::ostringstream both;
+    both << "# experts v9: (n_expert " << NE << ", total " << f.bytes * NE * 3 << ")\n";
+    uint64_t off = 0;
+    for (int64_t l = 0; l < 3; ++l) {
+        both << l << " 145 146 " << off << " " << f.bytes << " 145\n";
+        for (int64_t e = 0; e < NE; ++e) both << "e " << l << " " << e << " 145 146 145 " << f.bytes << "\n";
+        off += f.bytes * (uint64_t) NE;
+    }
+    check(!basalt::kernels::cpu::expert_layout_load_text(both.str(), 3, NE, err, H, FF, 0.f, folded),
+          "per-expert lines beside a transform section are refused: " + err);
 }
 
 // ---- 5. the activation is quantized after the rotation

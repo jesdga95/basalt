@@ -10,7 +10,7 @@
 // rotated experts is refused by an engine path that cannot apply it.
 //
 // tools/convert/convert.py reads the metadata and writes the model's `experts.hadamard` section (and the expert
-// layout as v6, so an engine without the rotation refuses the model).  The format:
+// layout as v9, so an engine without the rotation refuses the model).  The format:
 //
 //   # basalt hadamard v1 ...                      (comment lines start with #)
 //   block 128                                     the rotation block (a power of two)
