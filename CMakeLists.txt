@@ -1299,6 +1299,16 @@ if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(stdin_stop_test PROPERTIES TIMEOUT 600)
 endif()
 
+# a conversation's next turn after a sleep gives the tokens it gave before it, its state held by the driver's process
+# checkpoint meanwhile (runs the real engine on a model pack: -DBASALT_SLEEP_WAKE_MODEL=<pack>, with python3; on a
+# card that holds only a part of the experts, -DBASALT_SLEEP_WAKE_ARGS="--expert-cache;N;--adapt-swaps;0")
+if(BASALT_SLEEP_WAKE_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME sleep_wake_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/sleep_wake_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_SLEEP_WAKE_MODEL} ${BASALT_SLEEP_WAKE_ARGS})
+  set_tests_properties(sleep_wake_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+
 # the engine enforces a request grammar on what it samples (runs the real engine on a model pack:
 # -DBASALT_GRAMMAR_MODEL=<pack>, with python3)
 if(BASALT_GRAMMAR_MODEL AND Python3_Interpreter_FOUND)
@@ -2095,6 +2105,12 @@ target_include_directories(trace_reply_test PRIVATE src/program/serve include)
 target_link_libraries(trace_reply_test PRIVATE warnings)
 basalt_cpu_test(NAME trace_reply_test COMMAND trace_reply_test)
 set_tests_properties(trace_reply_test PROPERTIES TIMEOUT 60)
+# the order of a SLEEP's and a WAKE's steps: sleep_order.hpp over recording steps (CPU only)
+add_executable(sleep_order_test tests/program/sleep_order_test.cpp)
+target_include_directories(sleep_order_test PRIVATE src/program/serve include)
+target_link_libraries(sleep_order_test PRIVATE warnings)
+basalt_cpu_test(NAME sleep_order_test COMMAND sleep_order_test)
+set_tests_properties(sleep_order_test PROPERTIES TIMEOUT 60)
 
 # basalt-probe's report: rates block and layout (CPU only)
 add_executable(probe_report_test tests/program/probe_report_test.cpp)
