@@ -178,9 +178,15 @@ uint8_t* reserve(uint64_t bytes) {
     return reinterpret_cast<uint8_t*>(va);
 }
 
-void release_range(uint8_t* va, uint64_t bytes) {
+bool release_range(uint8_t* va, uint64_t bytes) {
+    if (va == nullptr || bytes == 0) return true;
     const Fns& v = fns();
-    if (v.ok && va != nullptr && bytes > 0) v.address_free(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
+    if (!v.ok) return false;
+    const CUresult r = v.address_free(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
+    if (r == CUDA_SUCCESS) return true;
+    basalt::log::error("basalt memory", "cuMemAddressFree failed: %s (%d) for %llu B",
+                       error_name(r), (int) r, (unsigned long long) bytes);
+    return false;
 }
 
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
@@ -256,14 +262,25 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return false;
 }
 
-void unmap_only(uint8_t* va, uint64_t bytes) {
+bool unmap_only(uint8_t* va, uint64_t bytes) {
+    if (va == nullptr || bytes == 0) return true;
     const Fns& v = fns();
-    if (v.ok && va != nullptr && bytes > 0) v.unmap(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
+    if (!v.ok) return false;
+    const CUresult r = v.unmap(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
+    if (r == CUDA_SUCCESS) return true;
+    basalt::log::error("basalt memory", "cuMemUnmap failed: %s (%d) for %llu B",
+                       error_name(r), (int) r, (unsigned long long) bytes);
+    return false;
 }
 
-void release(unsigned long long handle) {
+bool release(unsigned long long handle) {
+    if (handle == 0) return true;
     const Fns& v = fns();
-    if (v.ok && handle != 0) v.release((CUmemGenericAllocationHandle) handle);
+    if (!v.ok) return false;
+    const CUresult r = v.release((CUmemGenericAllocationHandle) handle);
+    if (r == CUDA_SUCCESS) return true;
+    basalt::log::error("basalt memory", "cuMemRelease failed: %s (%d)", error_name(r), (int) r);
+    return false;
 }
 
 }  // namespace basalt::core::vmm

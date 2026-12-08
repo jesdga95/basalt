@@ -264,18 +264,19 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
 }
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's
-size_t QfnEngine::slot_cells_bytes(int b, int64_t positions) {
+size_t QfnEngine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments) {
     size_t n = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::SessionState& u = stage_state(k, b);
         for (int64_t j = 0; j < u.qsa_alloc; ++j)
-            n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true);
+            n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true, full_segments);
     }
     if (draft_cells()) n += basalt::core::conversation_kv_bytes(mtp.kv_state(), g, positions, false);
     return n;
 }
 
-bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
+bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
+                               basalt::core::ConversationSegmentPool* pool) {
     solo_leave(e);
     if (!ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
     kv.clear();
@@ -284,7 +285,8 @@ bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; j < u.qsa_alloc; ++j) {
             kv.emplace_back();
-            if (!basalt::core::conversation_kv_save(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+            if (!basalt::core::conversation_kv_save(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e,
+                                                   0, nullptr, pool)) return false;
         }
     }
     if (draft_cells()) {
@@ -460,10 +462,13 @@ bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {
 // draft layer takes the windows' residuals
 bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
     basalt::model::ModelSession* ms = &self;
-    std::vector<int32_t> win((size_t) S), nxt((size_t) S);
+    // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
+    // graphs warm_graphs captured. A row's bits do not depend on its window's width.
+    const int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
+    std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
-        const int T = (int) std::min<int64_t>(S, b - q);
+        const int T = (int) std::min<int64_t>(W, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
             nxt[(size_t) t] = (int32_t) ids[q + t + 1];

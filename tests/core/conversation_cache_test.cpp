@@ -1,4 +1,5 @@
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_prefault.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -24,6 +25,111 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 }
 
 int run_conversation_cache_test() {
+    {
+        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        ConversationSegmentPool pool;
+        ConversationBuffer recycled;
+        recycled.resize_for_overwrite(segment);
+        pool.recycle(recycled, segment);
+
+        ConversationPrefault ahead(1);
+        ahead.grow_to(3);
+        size_t headroom = segment;
+        const auto admit = [&](size_t need) {
+            if (need > headroom) return false;
+            headroom -= need;
+            return true;
+        };
+        check(ahead.fill_one(admit) && !ahead.fill_one(admit), "prefault stops at RAM headroom");
+        headroom = 2 * segment;
+        check(ahead.fill_one(admit) && ahead.full() && !ahead.fill_one(admit),
+              "prefault counts recycled segments and stops at the target");
+        check(ahead.close(&pool) == 2 * segment && pool.bytes() == 3 * segment,
+              "closing transfers only finished segments to the park");
+        check(!ahead.fill_one(admit) && ahead.close(&pool) == 0, "a closed job cannot refill");
+
+        ConversationPrefault pressured(0);
+        pressured.grow_to(1);
+        check(pressured.fill_one(admit) && pressured.close() == segment, "shedding drops published segments");
+        check(pressured.close(&pool) == 0 && !pressured.fill_one(admit), "shed segments cannot reach a later park");
+
+        ConversationPrefault cancelled(0);
+        cancelled.grow_to(1);
+        check(!cancelled.fill_one([&](size_t) { cancelled.close(); return true; }) && cancelled.close(&pool) == 0,
+              "cancellation after admission prevents publication");
+    }
+    {
+        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        ConversationSegmentPool pool;
+        ConversationBuffer old;
+        old.resize_for_overwrite(2 * segment + 17);
+        const uint8_t* address = nullptr;
+        old.visit(0, 1, [&](uint8_t* p, size_t, size_t) { *p = 11; address = p; return true; });
+        pool.recycle(old, segment + 17);
+        check(old.empty() && pool.bytes() == segment, "pool returns only one full segment within the byte limit");
+
+        ConversationBuffer tail;
+        tail.resize_for_overwrite(17, &pool);
+        check(pool.bytes() == segment, "a fresh tail does not borrow a full segment");
+        ConversationBuffer fresh;
+        const size_t admitted = fresh.allocation_peak(segment + 17);
+        fresh.resize_for_overwrite(segment + 17, &pool);
+        fresh.visit(0, 1, [&](uint8_t* p, size_t, size_t) {
+            check(p == address, "take transfers the same allocation");
+            *p = 29;
+            return true;
+        });
+        check(pool.bytes() == 0 && fresh.bytes() <= admitted, "take drains the pool without inflating the capture");
+        uint8_t first = 0;
+        check(fresh.read(&first, 0, 1) && first == 29, "fresh writes replace old image bytes");
+
+        pool.recycle(fresh, 2 * segment);
+        check(pool.bytes() == segment, "return keeps the full chunk but not the tail");
+        old.resize_for_overwrite(2 * segment);
+        pool.recycle(old, 3 * segment);
+        pool.trim(1);
+        check(pool.bytes() == segment, "trim leaves only the segments the next capture can use");
+        pool.clear();
+        check(pool.bytes() == 0, "shedding empties the pool");
+    }
+    {
+        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        auto recyclable = [&](int32_t id) {
+            auto parked = image({id});
+            parked.recycle_segments = true;
+            parked.kv.emplace_back().k.resize_for_overwrite(segment);
+            return parked;
+        };
+        ConversationCache cache(0, 1);
+        cache.put_slot(recyclable(1), 1);
+        cache.put_slot(recyclable(2), 1, segment);
+        check(cache.segment_pool().bytes() == segment && cache.size() == 1,
+              "ordinary replacement recycles the discarded image without occupying a cache slot");
+        auto incoming = cache.take(0);
+        check(incoming.kv[0].k.size() == segment, "take leaves incoming bytes intact until restore ends");
+        cache.recycle_slot(std::move(incoming), segment);
+        check(cache.segment_pool().bytes() == segment && incoming.kv[0].k.empty(),
+              "consuming a restore replaces, rather than grows, the pool");
+        cache.put_slot(recyclable(3), 1);
+        const size_t evictions = cache.evictions();
+        check(cache.drop_untiered_park(2 * segment) && cache.size() == 0 && cache.evictions() == evictions + 1 &&
+              cache.segment_pool().bytes() == 2 * segment, "the old park supplements the existing pool for its replacement");
+        ConversationBuffer replacement;
+        replacement.resize_for_overwrite(2 * segment, &cache.segment_pool());
+        check(cache.segment_pool().bytes() == 0, "the next capture uses both warm segments");
+        cache.segment_pool().recycle(replacement, segment);
+        cache.put_slot(recyclable(3), 1);
+        cache.evict_until_fits([&] { return cache.size() == 0; });
+        check(cache.segment_pool().bytes() == 0, "pressure eviction does not restock the pool");
+        auto superseded = recyclable(4);
+        superseded.checkpoints.push_back(superseded.live);
+        cache.put_slot(std::move(superseded), 1);
+        cache.put_slot(recyclable(4), 1, segment);
+        check(cache.segment_pool().bytes() == segment && cache.superseded() == 1,
+              "supersession also recycles the discarded image");
+        cache.clear();
+        check(cache.segment_pool().bytes() == 0, "cache clear releases pooled segments");
+    }
     {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;

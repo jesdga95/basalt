@@ -33,6 +33,10 @@ using engine_local::peer_hot_share_order;
 std::string gib_text(uint64_t bytes);
 int fatal_start_error(const std::string& text);
 std::string vram_free_note();
+// A checkpoint's bytes over every session (the primary, then each stage's) and each session's part the checkpoint pool
+// reserves page-locked blocks of (0: none, for a session whose sizes are unknown or a part too small to pool).
+void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
+                      const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts);
 bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f);
 int argmax(const std::vector<float>& v);
 double pcie_frac_for_gbps(double gbps, double base);

@@ -61,7 +61,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + kVerifyMaxT, QsaSeg{});
-    // the QSA chain's segment kernels need unrotated INT8 K/V in every slot, resident or streamed (--kv-resident)
+    // the QSA chain's segment kernels need INT8 K/V (unrotated, resident or streamed) or resident NVFP4 (rotated, mode 6)
+    // in every slot; a batch's slots must all share one of these formats
     if (!(qsa_dec_fused_supported(s))) {
         err = "verify: batch windows need the native QSA kernels";
         return false;
@@ -71,10 +72,18 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         if (!is_qsa_layer(*g_, l)) continue;
         int64_t qi = 0;
         for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
+        int mode0 = -1;   // slot 0's K/V format code for this QSA layer
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
-            if (st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) {
-                err = "verify: batch windows need INT8, K8V5 or resident FP16 K/V";
+            if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) &&
+                !(st.kv_q4 && st.kv_fp4 && st.kv_rot && st.kv_mode == 0 && !st.kv_hybrid && !st.kv_k8v5)) {
+                err = "verify: batch windows need INT8, K8V5, resident FP16 or resident NVFP4 K/V";
+                return false;
+            }
+            const int mode = qsa_kv_mode_code(st);
+            if (mode0 < 0) mode0 = mode;
+            else if (mode != mode0) {
+                err = "verify: batch slots must share one K/V format";
                 return false;
             }
             // FP16 is supported by the batch chain only resident: the streamed resolve copies INT8 or K8V5 pools.
@@ -127,6 +136,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
                 e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.k_q80 = st.k_q80; e.v_q51 = st.v_q51;
                 e.page_table = st.page_table; e.host = st.host;
+                e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.kv_fp4 = st.kv_fp4;   // null unless the pools are 4-bit
                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
                 e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;

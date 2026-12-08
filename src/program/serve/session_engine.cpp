@@ -191,6 +191,7 @@ public:
         } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
             // the experts sit as at READY again: a request after this reads its whole prompt, as after a load (the
             // slots are idle: the command is refused while any decodes)
+            shed_park_pool();
             ckd_finish();
             live.clear();
             live_imgs.clear();
@@ -467,14 +468,15 @@ public:
     }
     /// The session's conversation as an image: its running state and its positional state by layer.
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                 const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e) {
+                 const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
+                 basalt::core::ConversationSegmentPool* pool = nullptr) {
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
         state_refused = false;
         basalt::model::Result r = save_running_now(image.live.state_a, positions);
         if (!r.ok()) state_refused = true;   // a model that keeps no running state, or none at this position
-        if (r.ok()) r = session().save_cells(image.kv, positions);
+        if (r.ok()) r = pool ? session().save_park_cells(image.kv, positions, pool) : session().save_cells(image.kv, positions);
         if (!r.ok() && r.status == basalt::model::Status::NotImplemented) state_refused = true;
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
@@ -553,33 +555,49 @@ public:
     bool park_untiered() {
         if (bs.size() != 1) return true;
         const auto t0 = Clock::now();
-        size_t est = session().running_bytes() + session().cells_bytes((int64_t) live.size()) + live.size() * sizeof(int32_t) +
-                     live_imgs.size() * sizeof(ImgKey);
+        size_t full_segments = 0;
+        const size_t cells = session().park_cells_bytes((int64_t) live.size(), full_segments);
+        size_t est = session().running_bytes() + cells + live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
         for (const ConvCheckpoint& c : checks) est += c.bytes();
-        const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
-        const bool dropped = conversations->drop_untiered_park();
-        if (dropped) basalt::platform::release_free_heap();
-        if (!capture_admit_shedding(est, floor)) {
+        est += park_prefault_inflight_bytes();   // cancellation can leave a segment in flight
+        const uint64_t floor = untiered_park_floor();
+        auto& pool = conversations->segment_pool();
+        constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
+        const size_t target = std::min(full_segments, est / segment);
+        pool.trim(target, /*reclaim_heap=*/false);
+        const bool dropped = conversations->drop_untiered_park(target * segment);
+        if (dropped && !pool.bytes()) basalt::platform::release_free_heap();
+        if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
+            basalt::platform::release_free_heap();
             if (dropped) report_conversations();
+            else report_park_pool();
             return true;
         }
+        const size_t warm_bytes = pool.bytes();
         basalt::core::SavedConversation image;
         bool captured = false;
         try {
-            captured = capture(image, live, live_imgs, checks, cvec_cached, err);
+            captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
         } catch (const std::bad_alloc&) {
             err = "out of memory";
         }
+        const size_t reused = warm_bytes - pool.bytes();
+        pool.clear(/*reclaim_heap=*/false);
         if (!captured) {
+            image = {};
+            basalt::platform::release_free_heap();
             note_state_refused("parking an untiered conversation", err);
             err.clear();
             if (dropped) report_conversations();
+            else report_park_pool();
             return true;
         }
+        image.recycle_segments = full_segments != 0;
         const size_t bytes = image.bytes();
         conversations->put_slot(std::move(image), bs.size());
         basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                           live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);
         report_conversations();
         return true;
     }
@@ -1234,7 +1252,9 @@ public:
         }
     }
     void mark_after_window() {}
-    void mark_loop_end() {}
+    void mark_loop_end() {
+        if (ppl == nullptr && !batch_first) rt_.prefault_during_decode((int64_t) consumed.size());
+    }
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
     void decode_end() {}
@@ -1245,7 +1265,9 @@ private:
     Flow decode() override {
         using Host = basalt::core::DecodeHostTiming;
         const Host::Scope scope(basalt::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
-        return decode_loop(*this);
+        const Flow flow = decode_loop(*this);
+        rt_.finish_park_prefault(true);
+        return flow;
     }
     Flow complete_begin() override;
     Flow make_room() override {

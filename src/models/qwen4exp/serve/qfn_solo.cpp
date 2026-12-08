@@ -64,6 +64,26 @@ void QfnEngine::warm_solo_graphs() {
     solo_leave(e);
 }
 
+// The block drafter's commit kernels' first launch is taken here, at the start and on an idle device.  The engine
+// loads kernels lazily (CUDA_MODULE_LOADING=LAZY unless overridden, cli/startup.cpp) and the commit's kernels are
+// the commit is this engine's first use of the window_gemm module on a turns/solo start — whose first prompt is read
+// through the verify windows, skipping the prompt-path warm — that first launch runs inside the first window's
+// begin (the taps hook) and loads the module, which synchronizes with the context behind the window just launched
+// (the hazard startup.cpp works around with EAGER for the batch reader, and the reason the MTP drafter's graphs
+// upload explicitly at capture, mtp/graphs.cpp) — while the window waits for this host to serve it.  The launch
+// waits for the window, the window for the launch; the stall watchdog is the only way out.  One committed row
+// (session 0, position 0, the taps zeroed at load) takes the module load before any window exists; the first
+// window's commit of the same position overwrites the row before any draft reads it.  Lane 1's commit returns once
+// its kernels ran, so the warm is over before serving starts.  A skip logs a warning and serving goes on as before.
+void QfnEngine::warm_dflash2_commit() {
+    if (!df_on) return;
+    std::string e;
+    if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e)) {
+        df_early_off = true;   // the warm failed: leave the taps hook unset, so commits take the post-window
+        basalt::log::warn("basalt serve", "the block drafter's commit warm skipped: %s", e.c_str());
+    }
+}
+
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void QfnEngine::solo_leave(std::string& e) {
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
@@ -138,7 +158,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     // not with rotated K/V, whose window then never gets past its first layer
     solo_early_ = false;
     solo_early_err_.clear();
-    if (df_on && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
+    if (df_on && !df_early_off && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
