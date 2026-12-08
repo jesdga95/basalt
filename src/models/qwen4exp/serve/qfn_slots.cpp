@@ -382,12 +382,83 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    const bool has_mixed_images = r.images != nullptr && r.n_images > 0;
+    if (has_mixed_images && mrope_host.empty()) {
+        e = "qwen4exp: started without --vision";
+        return 1;
+    }
+    std::vector<VisImg> prev_imgs;
+    bool prev_rows = false;
+    bool restore_vis = false;
     if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
         std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
         const size_t had = imgs.size();
-        imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos && !(embedding_read_ && im.start == r.pos); }), imgs.end());
-        if (imgs.size() != had && !vis_set(b, std::move(imgs), vis_slot[(size_t) b].range != 0, e)) return 1;
+        imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) {
+            return im.start >= r.pos && !(embedding_read_ && im.start == r.pos);
+        }), imgs.end());
+        if (has_mixed_images) {
+            prev_imgs = imgs;
+            prev_rows = vis_slot[(size_t) b].range != 0;
+            if ((int64_t) imgs.size() + r.n_images > kVisMaxImages) {
+                e = "the conversation holds " + std::to_string(kVisMaxImages) + " pictures already";
+                return 2;
+            }
+            for (int k = 0; k < r.n_images; ++k) {
+                const basalt::model::PrefillImageSpan& spn = r.images[k];
+                if (spn.n_rows <= 0) continue;
+                if (spn.pos < r.pos || spn.pos + spn.n_rows > r.pos + r.n_tokens || spn.pos + spn.n_rows > o.max_context) {
+                    e = "qwen4exp: the picture passes the context";
+                    return 1;
+                }
+                imgs.push_back({(int32_t) spn.pos, spn.n_rows, spn.grid.nx, spn.grid.ny});
+            }
+            if (!vis_set(b, std::move(imgs), true, e)) return 2;
+            restore_vis = true;
+        } else if (imgs.size() != had && !vis_set(b, std::move(imgs), vis_slot[(size_t) b].range != 0, e)) {
+            return 2;
+        }
     }
+    bool committed = false;
+    struct VisRollback {
+        QfnEngine& eng;
+        int slot;
+        bool& active;
+        bool& done;
+        std::vector<VisImg>& imgs;
+        bool rows;
+        std::string& err;
+        ~VisRollback() {
+            if (active && !done) {
+                std::string restore_error;
+                if (!eng.vis_set(slot, std::move(imgs), rows, restore_error))
+                    err += "; restoring image state failed: " + restore_error;
+            }
+        }
+    } vis_rollback{*this, b, restore_vis, committed, prev_imgs, prev_rows, e};
+    if (has_mixed_images) {
+        const int64_t need_rows = r.pos + r.n_tokens;
+        if ((int64_t) row_ptr.size() < need_rows) row_ptr.resize((size_t) need_rows, nullptr);
+        for (int k = 0; k < r.n_images; ++k) {
+            const basalt::model::PrefillImageSpan& spn = r.images[k];
+            for (int j = 0; j < spn.n_rows; ++j)
+                row_ptr[(size_t) (spn.pos + j)] = spn.rows + (size_t) j * (size_t) g.n_embd;
+        }
+        sp.embd_rows = row_ptr.data();
+    }
+    struct MixedRowsGuard {
+        QfnEngine& eng;
+        const basalt::model::PrefillRequest& req;
+        bool active;
+        ~MixedRowsGuard() {
+            if (!active) return;
+            for (int k = 0; k < req.n_images; ++k) {
+                const basalt::model::PrefillImageSpan& spn = req.images[k];
+                for (int j = 0; j < spn.n_rows; ++j)
+                    eng.row_ptr[(size_t) (spn.pos + j)] = nullptr;
+            }
+            eng.sp.embd_rows = nullptr;
+        }
+    } mixed_rows_guard{*this, r, has_mixed_images};
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
     read_no_split_ = own_table || sp.embd_rows != nullptr;
@@ -423,7 +494,8 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
-    const bool window = self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens);
+    const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
+                        read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
         // The last batched part is done: hand its loan back before these forced verifier windows. The
         // CPU-backed path can use the cache a batch at a time as the returned slots become resident.
@@ -447,6 +519,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     }, read_window, read_prompt);
     sp.should_stop = nullptr;
     read_no_split_ = false;
+    committed = ok;
     return ok ? 0 : 1;
 }
 
