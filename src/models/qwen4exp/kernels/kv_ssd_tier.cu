@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -544,6 +545,8 @@ public:
             sh.stop.store(false, std::memory_order_release);
             sh.running = true;
             sh.th = std::thread(&KvSsdSharedWorker::loop, this, sid);
+        } else {
+            sh.cv.notify_one();
         }
     }
 
@@ -567,6 +570,7 @@ public:
                 sh.stop.store(true, std::memory_order_release);
                 sh.running = false;
                 to_join = std::move(sh.th);
+                sh.cv.notify_one();
             }
         }
         if (to_join.joinable()) to_join.join();
@@ -574,7 +578,11 @@ public:
 
     ~KvSsdSharedWorker() {
         for (int s = 0; s < kMaxShards; ++s) {
-            shards_[s].stop.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(shards_[s].mu);
+                shards_[s].stop.store(true, std::memory_order_release);
+            }
+            shards_[s].cv.notify_one();
         }
         for (int s = 0; s < kMaxShards; ++s) {
             if (shards_[s].th.joinable()) shards_[s].th.join();
@@ -584,6 +592,7 @@ public:
 private:
     struct Shard {
         std::mutex mu;
+        std::condition_variable cv;
         std::vector<KvSsdTier*> tiers;
         std::atomic<bool> stop{false};
         bool running = false;
@@ -665,9 +674,11 @@ private:
     void loop(int sid) {
         Shard& sh = shards_[sid];
         int idle_spins = 0;
+        bool sleeping = false;
         std::vector<KvSsdTier*> inflight;
         inflight.reserve(32);
         using Clk = std::chrono::steady_clock;
+        Clk::time_point idle_since{};
         auto ms_since = [](Clk::time_point a) {
             return std::chrono::duration<double, std::milli>(Clk::now() - a).count();
         };
@@ -708,11 +719,24 @@ private:
             }
             if (did_work) {
                 idle_spins = 0;
+                sleeping = false;
+            } else if (sleeping) {
+                std::unique_lock<std::mutex> lk(sh.mu);
+                sh.cv.wait_for(lk, std::chrono::milliseconds(15), [&] {
+                    return sh.stop.load(std::memory_order_acquire);
+                });
             } else {
                 ++idle_spins;
                 if (idle_spins < 4000) {
                     basalt::platform::cpu_relax();
                 } else {
+                    if (idle_spins == 4000) {
+                        idle_since = Clk::now();
+                    } else if ((idle_spins & 255) == 0 &&
+                               Clk::now() - idle_since >= std::chrono::seconds(2)) {
+                        sleeping = true;
+                        continue;
+                    }
                     std::this_thread::yield();
                 }
             }
@@ -1284,192 +1308,5 @@ void kv_ssd_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t*
     ssd_ack_seg_kernel<<<nseg, 1, 0, cs>>>(t);
     check_cuda("ssd_ack_seg");
 }
-
-// Process-wide shared RAM L2 pool across all QSA layers (MFlashKV §6.1-6.2):
-// retrieval-heavy layers naturally claim more RAM L2 slots while local/sliding-window layers use fewer.
-class KvSsdSharedRamPool {
-public:
-    static KvSsdSharedRamPool& get() {
-        static KvSsdSharedRamPool p;
-        return p;
-    }
-
-    bool acquire(int64_t total_slots, uint8_t*& h_out, uint8_t*& d_out, int64_t& actual_slots) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (ref_count_ == 0) {
-            const int64_t want = std::max<int64_t>(1024, total_slots);
-            if (!alloc_mapped_4k<uint8_t>((size_t) want * kKvSsdCodeBytes, h_codes_, d_codes_)) {
-                return false;
-            }
-            n_slots_ = want;
-            slot_owner_.assign((size_t) want, nullptr);
-            slot_block_.assign((size_t) want, -1);
-            slot_ref_.assign((size_t) want, 0);
-            slot_dirty_.assign((size_t) want, 0);
-            hand_ = 0;
-        }
-        ++ref_count_;
-        h_out = h_codes_;
-        d_out = d_codes_;
-        actual_slots = n_slots_;
-        return true;
-    }
-
-    void release_owner(KvSsdTier* owner) {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (int64_t i = 0; i < n_slots_; ++i) {
-            if (slot_owner_[(size_t) i] == owner) {
-                slot_owner_[(size_t) i] = nullptr;
-                slot_block_[(size_t) i] = -1;
-                slot_ref_[(size_t) i] = 0;
-                slot_dirty_[(size_t) i] = 0;
-            }
-        }
-        if (ref_count_ > 0 && --ref_count_ == 0) {
-            free_mapped_4k(h_codes_, d_codes_);
-            n_slots_ = 0;
-            slot_owner_.clear();
-            slot_block_.clear();
-            slot_ref_.clear();
-            slot_dirty_.clear();
-            hand_ = 0;
-        }
-    }
-
-    void clear_owner(KvSsdTier* owner) {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (int64_t i = 0; i < n_slots_; ++i) {
-            if (slot_owner_[(size_t) i] == owner) {
-                slot_owner_[(size_t) i] = nullptr;
-                slot_block_[(size_t) i] = -1;
-                slot_ref_[(size_t) i] = 0;
-                slot_dirty_[(size_t) i] = 0;
-            }
-        }
-    }
-
-    int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block, bool dirty) {
-        std::lock_guard<std::mutex> lk(mu_);
-        const int64_t n = n_slots_;
-        for (;;) {
-            const int64_t idx = hand_;
-            hand_ = (hand_ + 1) % n;
-            if (slot_owner_[(size_t) idx] == nullptr || slot_block_[(size_t) idx] < 0) {
-                slot_owner_[(size_t) idx] = owner;
-                slot_block_[(size_t) idx] = new_block;
-                slot_ref_[(size_t) idx] = 1;
-                slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
-                return (int32_t) idx;
-            }
-            if (slot_ref_[(size_t) idx] == 0) {
-                KvSsdTier* prev = slot_owner_[(size_t) idx];
-                const int32_t old = slot_block_[(size_t) idx];
-                const bool was_dirty = slot_dirty_[(size_t) idx] != 0;
-                if (prev != nullptr && old >= 0) prev->on_shared_evict(old, (int32_t) idx, was_dirty);
-                slot_owner_[(size_t) idx] = owner;
-                slot_block_[(size_t) idx] = new_block;
-                slot_ref_[(size_t) idx] = 1;
-                slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
-                return (int32_t) idx;
-            }
-            slot_ref_[(size_t) idx] = 0;
-        }
-    }
-
-    ~KvSsdSharedRamPool() {
-        free_mapped_4k(h_codes_, d_codes_);
-    }
-
-private:
-    std::mutex mu_;
-    int ref_count_ = 0;
-    int64_t n_slots_ = 0;
-    uint8_t* h_codes_ = nullptr;
-    uint8_t* d_codes_ = nullptr;
-    std::vector<KvSsdTier*> slot_owner_;
-    std::vector<int32_t> slot_block_;
-    std::vector<uint8_t> slot_ref_;
-    std::vector<uint8_t> slot_dirty_;
-    int64_t hand_ = 0;
-};
-
-// Single shared CPU I/O worker thread for all active KvSsdTier instances (QSA layers run sequentially,
-// so 1 thread services all layers without stealing CPU cores from the expert pool).
-class KvSsdSharedWorker {
-public:
-    static KvSsdSharedWorker& get() {
-        static KvSsdSharedWorker w;
-        return w;
-    }
-
-    void add(KvSsdTier* t) {
-        std::lock_guard<std::mutex> lk(mu_);
-        tiers_.push_back(t);
-        if (!running_) {
-            stop_.store(false, std::memory_order_release);
-            running_ = true;
-            th_ = std::thread(&KvSsdSharedWorker::loop, this);
-        }
-    }
-
-    void remove(KvSsdTier* t) {
-        std::thread to_join;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            tiers_.erase(std::remove(tiers_.begin(), tiers_.end(), t), tiers_.end());
-            if (tiers_.empty() && running_) {
-                stop_.store(true, std::memory_order_release);
-                running_ = false;
-                to_join = std::move(th_);
-            }
-        }
-        if (to_join.joinable()) to_join.join();
-    }
-
-    ~KvSsdSharedWorker() {
-        stop_.store(true, std::memory_order_release);
-        if (th_.joinable()) th_.join();
-    }
-
-private:
-    void loop() {
-        int idle_spins = 0;
-        std::vector<KvSsdTier*> inflight;
-        inflight.reserve(64);
-        while (!stop_.load(std::memory_order_acquire)) {
-            bool did_work = false;
-            inflight.clear();
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                for (KvSsdTier* t : tiers_) {
-                    if (t->poll_promote()) did_work = true;
-                    if (t->submit_pending_read()) {
-                        inflight.push_back(t);
-                        did_work = true;
-                    }
-                }
-                for (KvSsdTier* t : inflight) {
-                    t->finish_pending_read();
-                }
-            }
-            if (did_work) {
-                idle_spins = 0;
-            } else {
-                ++idle_spins;
-                if (idle_spins < 4000) {
-                    basalt::platform::cpu_relax();
-                } else {
-                    std::this_thread::yield();
-                }
-            }
-        }
-    }
-
-    std::mutex mu_;
-    std::vector<KvSsdTier*> tiers_;
-    std::atomic<bool> stop_{false};
-    bool running_ = false;
-    std::thread th_;
-};
 
 }  // namespace basalt::kernels
