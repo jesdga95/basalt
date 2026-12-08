@@ -314,8 +314,8 @@ bool test_invalid_args(cudaStream_t s) {
             ok = false;
         }
     };
-    expect_throw("null stream", [&] { K::native_mmvq(14, buf, buf, reinterpret_cast<float*>(buf), 256, 32, 16, nullptr); });
-    expect_throw("misaligned w", [&] { K::native_mmvq(14, buf + 2, buf, reinterpret_cast<float*>(buf), 256, 32, 16, s); });
+    expect_throw("null stream", [&] { K::native_mmvq(13, buf, buf, reinterpret_cast<float*>(buf), 256, 32, 16, nullptr); });
+    expect_throw("misaligned w", [&] { K::native_mmvq(13, buf + 2, buf, reinterpret_cast<float*>(buf), 256, 32, 16, s); });
     expect_throw("n_out=0", [&] { K::native_mmvq(14, buf, buf, reinterpret_cast<float*>(buf), 256, 0, 16, s); });
     expect_throw("bad n_in", [&] { K::native_mmvq(14, buf, buf, reinterpret_cast<float*>(buf), 128, 32, 16, s); });
     cudaFree(buf);
