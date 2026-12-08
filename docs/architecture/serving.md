@@ -44,3 +44,20 @@ prompt; a changed suffix can reuse its valid prefix but does not inherit the par
 sixty-four batch rounds, applies leading active-slot stops, and gives pending control commands their place. It is
 best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in; other adapters keep their
 existing prompt scheduling.
+
+### Image embedding handles
+
+The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with
+`--vision dynamic`. `INFO media_cache=1` advertises `ENCM`, which writes the same
+verified SVE output as `ENC` and adds an opaque `media=<handle>` to each reply.
+`GENI` also accepts an `SVM1` file: its first line is `SVM1`, followed by one
+handle per image in prompt order. The engine retains up to 256 MiB in an LRU.
+Active requests share ownership of the rows independently of that budget.
+
+A missing handle returns `ERR media cache miss` before prompt evaluation. The
+server retries once from the immutable bytes verified when the encoder published
+them, then drops the affected handles so later requests use those bytes directly.
+Attaching another engine also drops handles. The verified Python bytes share the
+existing image cache budget and eviction lifetime. Engines without the capability,
+sidecar vision and videos retain the SVE protocol. Mixed image/video requests use
+SVE for every record. The existing KV checkpoint policy applies.
