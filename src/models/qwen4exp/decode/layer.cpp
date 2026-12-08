@@ -146,6 +146,14 @@ bool qsa_kv_k8v5() { return g_kv_k8v5; }
 namespace { bool g_idx_fp8 = false; }   // the indexer's pooled keys as plain E4M3 codes (--indexer-fp8)
 void qsa_set_indexer_fp8(bool enabled) { g_idx_fp8 = enabled; }
 bool qsa_indexer_fp8() { return g_idx_fp8; }
+int64_t qsa_idx_top_k_budget(int64_t pack_top_k) {
+    // E4M3's rounding is a scale-free few percent of noise on every pooled value, and a block score moves
+    // with it - exactly where deep-context selections are marginal: 512 blocks of budget against ~130k
+    // candidate blocks at 520k, and the needle gate's failures are blocks the FP32 scorer keeps comfortably
+    // inside the cut while the coded scorer drops below it.  The budget is the compensation; the storage
+    // stays the official unscaled E4M3, and the fp32 path keeps the pack's own value.
+    return qsa_indexer_fp8() ? 2 * pack_top_k : pack_top_k;
+}
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
 // x_q8k
 (uint64_t) (g.n_embd / 32) * 34,
@@ -519,7 +527,11 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
-int64_t qsa_kv_resident_min() { return 20480; }
+int64_t qsa_kv_resident_min() {
+    // one verify window's selections must fit at once (8 queries x the selection width in whole blocks, with
+    // room to spare): the width follows the budget, and --indexer-fp8 doubles the budget
+    return qsa_indexer_fp8() ? 40960 : 20480;
+}
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
