@@ -50,13 +50,6 @@ inline bool conversation_queue_takes(uint64_t queued, uint64_t bytes, uint64_t c
     return bytes <= cap && queued <= cap - bytes;
 }
 
-/// One K/V layer's bytes per cell (k, v and their scales) and per pooled row, as the model knows them.  A streamed
-/// write is given these instead of the cells themselves: the full K/V never lives in host memory.
-struct ConversationRate {
-    uint64_t cell[4] = {0, 0, 0, 0};
-    uint64_t row = 0;
-};
-
 /// Fills `dst` (slot_bytes) with one K/V block's payload for a streamed write: every layer's k, v, k_scale, v_scale
 /// cells over the block's range and its pooled rows, in section order (layer 0's k, v and scales, pooled, then the
 /// next layer's, ...).  False with `error` on failure; the store reads the slot after this returns.
