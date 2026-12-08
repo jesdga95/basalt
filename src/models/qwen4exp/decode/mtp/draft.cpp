@@ -105,6 +105,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         run_launch_hook();
         prefetch_ple(tokens[a]);
         if (async_) {   // fire-and-forget: the caller's stream waits on done_event(), the host reads nothing here
+            chain_steps_ = 1;   // the first mapped id is available after done_event() for DMTP PLE prefetch
             cs_busy_ = true;   // the next round's staging syncs the stream first
         } else {
             auto wait_step = [&](int j) {

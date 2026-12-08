@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 // src/models/qwen4exp/serve/qfn_solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
 // the window's rows, all behind the same session hooks as a slot.
@@ -260,6 +261,10 @@ Result QfnEngine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     const int a = solo_kept_ - 1;
     solo_out[a] = anchor;
     mtp.set_cum_th(0.0f);   // the first draft always runs; its chance joins the window's
+    auto* state = solo_bound_ ? solo_bound_ : &ss;
+    // A prompt read may have restored the main session. Use the verifier's slot history for the anchor.
+    const bool issue = state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct;
+    if (issue) mtp.set_ple_session(state);
     mtp.set_async(true);
     if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
     bool flushed = true;
@@ -273,8 +278,19 @@ Result QfnEngine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     if (!drafted) return {Status::Error, e};
     if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
     const cudaStream_t s = ver.stream();
-    if (cudaEvent_t ev = mtp.done_event()) cudaStreamWaitEvent(s, ev, 0);   // the block reads the MTP's outputs
+    cudaEvent_t done = mtp.done_event();
+    if (done) cudaStreamWaitEvent(s, done, 0);   // the block reads the MTP's outputs
     if (!dmtp.draft(sess, anchor, pos, s, e)) return {Status::Error, e};
+    // Queue the block first. While it runs, append T1 to the anchor prefix. Verify rechecks the row keys.
+    if (issue && done && cudaEventSynchronize(done) == cudaSuccess) {
+        int32_t ids[basalt::core::kMtpChainMax]{};
+        if (mtp.draft_more(0, ids, nullptr) > 0) {
+            int32_t prev[2] = {state->ple_prev[1], anchor};
+            uint32_t rows[basalt::kernels::PLE_N_HEADS];
+            basalt::kernels::ngram_rows(ids, prev, 1, state->ple.consts, rows);
+            state->ple.table->prefetch_rows(rows);
+        }
+    }
     solo_n_ = dmtp.take(s, solo_draft_, solo_conf_, 1 + dmtp.drafts());
     return {};
 }
