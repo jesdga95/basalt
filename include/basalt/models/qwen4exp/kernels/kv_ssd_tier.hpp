@@ -75,6 +75,7 @@ struct KvSsdCounters {
     uint64_t ssd_calls = 0;
     uint64_t ssd_io_errors = 0;
     bool using_ioring = false;
+    bool ioring_registered = false;
 };
 
 /// Owns the backing SSD file (KvSsdStore), pinned RAM L2 cache, scales, staging buffer, and CPU I/O thread
@@ -138,6 +139,12 @@ public:
     /// Called by the shared I/O worker thread: non-blocking RAM L2 promotion once GPU acks staging_codes.
     bool poll_promote();
 
+    /// Shared I/O worker thread only: true while a finished read waits for its RAM L2 promotion.
+    bool promote_pending() const { return pending_promote_seq_ != 0; }
+
+    /// Shared I/O worker thread only: NVMe requests submitted so far.
+    uint64_t worker_nvme_requests() const { return worker_nvme_reqs_; }
+
     /// Called by the shared I/O worker thread: coalesce contiguous misses and submit async IoRing read batch.
     bool submit_pending_read();
 
@@ -186,6 +193,7 @@ private:
     uint32_t inflight_count_ = 0;
     bool inflight_submit_ok_ = true;
     std::vector<basalt::platform::KvSsdStore::ReadReq> worker_reqs_;
+    uint64_t worker_nvme_reqs_ = 0;
     std::atomic<uint64_t> io_errors_{0};
 };
 

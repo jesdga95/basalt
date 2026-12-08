@@ -33,9 +33,15 @@ public:
 
     bool is_open() const;
     bool using_ioring() const;
+    bool ioring_registered() const;
     uint64_t block_bytes() const { return block_bytes_; }
     uint64_t max_blocks() const { return max_blocks_; }
     const std::string& path() const { return path_; }
+
+    /// Pre-register a contiguous 4 KiB-aligned read buffer with Win11 IoRing so subsequent
+    /// read SQEs use IoRingBufferRefFromIndexAndOffset without per-SQE kernel page pinning.
+    /// Pass `(nullptr, 0)` to unregister before freeing the buffer. No-op on non-IoRing backends.
+    bool register_read_buffer(void* base_aligned, size_t bytes);
 
     /// Write `n_blocks` contiguous blocks starting at `first_block`.
     /// `src_aligned` must be 4 KiB-aligned and hold `n_blocks * block_bytes()` bytes.

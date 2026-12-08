@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 namespace basalt::kernels {
 namespace {
@@ -517,102 +518,193 @@ private:
     int64_t hand_ = 0;
 };
 
-// Single shared CPU I/O worker thread for all active KvSsdTier instances (QSA layers run sequentially,
-// so 1 thread services all layers without stealing CPU cores from the expert pool).
+// Sharded CPU I/O worker pool for all active KvSsdTier instances.
+// Each KvSsdTier is pinned to one shard (round-robin on add) so multi-slot batches (e.g. 10 slots
+// resolving the same QSA layer simultaneously) dispatch Windows IoRing SubmitIoRing IRPs in parallel
+// across CPU cores instead of serializing on a single core's ~270K IOPS NTFS/NVMe dispatch ceiling.
 class KvSsdSharedWorker {
 public:
+    static constexpr int kMaxShards = 4;
+
     static KvSsdSharedWorker& get() {
         static KvSsdSharedWorker w;
         return w;
     }
 
     void add(KvSsdTier* t) {
-        std::lock_guard<std::mutex> lk(mu_);
-        tiers_.push_back(t);
-        if (!running_) {
-            stop_.store(false, std::memory_order_release);
-            running_ = true;
-            th_ = std::thread(&KvSsdSharedWorker::loop, this);
+        const int sid = next_shard_.fetch_add(1, std::memory_order_relaxed) % kMaxShards;
+        Shard& sh = shards_[sid];
+        {
+            std::lock_guard<std::mutex> lk(map_mu_);
+            tier_shard_[t] = sid;
+        }
+        std::lock_guard<std::mutex> lk(sh.mu);
+        sh.tiers.push_back(t);
+        if (!sh.running) {
+            sh.stop.store(false, std::memory_order_release);
+            sh.running = true;
+            sh.th = std::thread(&KvSsdSharedWorker::loop, this, sid);
         }
     }
 
     void remove(KvSsdTier* t) {
+        int sid = -1;
+        {
+            std::lock_guard<std::mutex> lk(map_mu_);
+            auto it = tier_shard_.find(t);
+            if (it != tier_shard_.end()) {
+                sid = it->second;
+                tier_shard_.erase(it);
+            }
+        }
+        if (sid < 0) return;
+        Shard& sh = shards_[sid];
         std::thread to_join;
         {
-            std::lock_guard<std::mutex> lk(mu_);
-            tiers_.erase(std::remove(tiers_.begin(), tiers_.end(), t), tiers_.end());
-            if (tiers_.empty() && running_) {
-                stop_.store(true, std::memory_order_release);
-                running_ = false;
-                to_join = std::move(th_);
+            std::lock_guard<std::mutex> lk(sh.mu);
+            sh.tiers.erase(std::remove(sh.tiers.begin(), sh.tiers.end(), t), sh.tiers.end());
+            if (sh.tiers.empty() && sh.running) {
+                sh.stop.store(true, std::memory_order_release);
+                sh.running = false;
+                to_join = std::move(sh.th);
             }
         }
         if (to_join.joinable()) to_join.join();
     }
 
     ~KvSsdSharedWorker() {
-        stop_.store(true, std::memory_order_release);
-        if (th_.joinable()) th_.join();
+        for (int s = 0; s < kMaxShards; ++s) {
+            shards_[s].stop.store(true, std::memory_order_release);
+        }
+        for (int s = 0; s < kMaxShards; ++s) {
+            if (shards_[s].th.joinable()) shards_[s].th.join();
+        }
     }
 
 private:
-    void loop() {
+    struct Shard {
+        std::mutex mu;
+        std::vector<KvSsdTier*> tiers;
+        std::atomic<bool> stop{false};
+        bool running = false;
+        std::thread th;
+
+        // Per-shard timing accumulators protected by stat_mu_ when snapshotting every 10 s.
+        double io_ms = 0.0;
+        double promote_ms = 0.0;
+        double submit_ms = 0.0;
+        double wait_ms = 0.0;
+        uint64_t io_rounds = 0;
+    };
+
+    void maybe_log_stats() {
+        using Clk = std::chrono::steady_clock;
+        std::unique_lock<std::mutex> lk(stat_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        const Clk::time_point now_tp = Clk::now();
+        if (!stat_init_) {
+            stat_at_ = now_tp;
+            stat_init_ = true;
+            return;
+        }
+        if (now_tp - stat_at_ < std::chrono::seconds(10)) return;
+
+        KvSsdCounters now{};
+        uint64_t nvme_now = 0;
+        int total_tiers = 0;
+        int reg_tiers = 0;
+        int active_shards = 0;
+        double max_io_ms = 0.0, max_submit_ms = 0.0, max_wait_ms = 0.0, max_promote_ms = 0.0;
+        uint64_t max_rounds = 0;
+
+        for (int s = 0; s < kMaxShards; ++s) {
+            Shard& sh = shards_[s];
+            std::lock_guard<std::mutex> slk(sh.mu);
+            if (!sh.tiers.empty()) ++active_shards;
+            for (KvSsdTier* t : sh.tiers) {
+                const KvSsdCounters c = t->counters();
+                now.ram_hits += c.ram_hits;
+                now.ssd_misses += c.ssd_misses;
+                now.ssd_calls += c.ssd_calls;
+                nvme_now += t->worker_nvme_requests();
+                ++total_tiers;
+                if (c.ioring_registered) ++reg_tiers;
+            }
+            if (sh.io_ms > max_io_ms) max_io_ms = sh.io_ms;
+            if (sh.submit_ms > max_submit_ms) max_submit_ms = sh.submit_ms;
+            if (sh.wait_ms > max_wait_ms) max_wait_ms = sh.wait_ms;
+            if (sh.promote_ms > max_promote_ms) max_promote_ms = sh.promote_ms;
+            if (sh.io_rounds > max_rounds) max_rounds = sh.io_rounds;
+            sh.io_ms = sh.promote_ms = sh.submit_ms = sh.wait_ms = 0.0;
+            sh.io_rounds = 0;
+        }
+
+        const uint64_t nvme = nvme_now - std::min(nvme_now, nvme_last_);
+        const double secs = std::chrono::duration<double>(now_tp - stat_at_).count();
+        const uint64_t ram = now.ram_hits - std::min(now.ram_hits, stat_last_.ram_hits);
+        const uint64_t ssd = now.ssd_misses - std::min(now.ssd_misses, stat_last_.ssd_misses);
+        if (ram + ssd > 0) {
+            const double mib = (double) ssd * kKvSsdCodeBytes / 1048576.0;
+            basalt::log::info("basalt", "KV SSD %.0fs: VRAM misses %llu from RAM L2, %llu from SSD (%.0f%%, "
+                              "%.1f MiB, %.1f MiB/s) in %llu rounds; SSD wait %.0f ms (%.1f%% of the time, "
+                              "%.2f ms a round; split: SSD %.0f ms, submit %.0f ms, RAM promote %.0f ms; "
+                              "%.1f NVMe requests/round; workers=%d, reg=%d/%d)",
+                              secs, (unsigned long long) ram, (unsigned long long) ssd,
+                              100.0 * (double) ssd / (double) (ram + ssd), mib, mib / secs,
+                              (unsigned long long) max_rounds, max_io_ms, 100.0 * max_io_ms / (secs * 1000.0),
+                              max_rounds ? max_io_ms / (double) max_rounds : 0.0,
+                              max_wait_ms, max_submit_ms, max_promote_ms,
+                              max_rounds ? (double) nvme / (double) max_rounds : 0.0,
+                              active_shards, reg_tiers, total_tiers);
+        }
+        stat_last_ = now;
+        nvme_last_ = nvme_now;
+        stat_at_ = now_tp;
+    }
+
+    void loop(int sid) {
+        Shard& sh = shards_[sid];
         int idle_spins = 0;
         std::vector<KvSsdTier*> inflight;
-        inflight.reserve(64);
-        // every 10 s with traffic: the VRAM misses served from RAM L2 and from the SSD, and the time the worker
-        // spent on SSD reads (the GPU spins on them), summed over every QSA layer's tier
+        inflight.reserve(32);
         using Clk = std::chrono::steady_clock;
-        Clk::time_point stat_at = Clk::now();
-        double io_ms = 0.0;
-        uint64_t io_rounds = 0;
-        KvSsdCounters last{};
-        while (!stop_.load(std::memory_order_acquire)) {
+        auto ms_since = [](Clk::time_point a) {
+            return std::chrono::duration<double, std::milli>(Clk::now() - a).count();
+        };
+        while (!sh.stop.load(std::memory_order_acquire)) {
             bool did_work = false;
             inflight.clear();
             {
-                std::lock_guard<std::mutex> lk(mu_);
+                std::lock_guard<std::mutex> lk(sh.mu);
                 const Clk::time_point t0 = Clk::now();
-                for (KvSsdTier* t : tiers_) {
-                    if (t->poll_promote()) did_work = true;
+                double r_promote = 0.0, r_submit = 0.0;
+                for (KvSsdTier* t : sh.tiers) {
+                    if (t->promote_pending()) {
+                        const Clk::time_point tp = Clk::now();
+                        if (t->poll_promote()) did_work = true;
+                        r_promote += ms_since(tp);
+                    }
+                    const Clk::time_point ts = Clk::now();
                     if (t->submit_pending_read()) {
                         inflight.push_back(t);
                         did_work = true;
+                        r_submit += ms_since(ts);
                     }
                 }
+                const Clk::time_point tw = Clk::now();
                 for (KvSsdTier* t : inflight) {
                     t->finish_pending_read();
                 }
                 if (!inflight.empty()) {
-                    io_ms += std::chrono::duration<double, std::milli>(Clk::now() - t0).count();
-                    ++io_rounds;
+                    sh.wait_ms += ms_since(tw);
+                    sh.submit_ms += r_submit;
+                    sh.io_ms += ms_since(t0);
+                    ++sh.io_rounds;
                 }
-                if (Clk::now() - stat_at >= std::chrono::seconds(10)) {
-                    KvSsdCounters now{};
-                    for (KvSsdTier* t : tiers_) {
-                        const KvSsdCounters c = t->counters();
-                        now.ram_hits += c.ram_hits;
-                        now.ssd_misses += c.ssd_misses;
-                        now.ssd_calls += c.ssd_calls;
-                    }
-                    const double secs = std::chrono::duration<double>(Clk::now() - stat_at).count();
-                    const uint64_t ram = now.ram_hits - std::min(now.ram_hits, last.ram_hits);
-                    const uint64_t ssd = now.ssd_misses - std::min(now.ssd_misses, last.ssd_misses);
-                    if (ram + ssd > 0) {
-                        const double mib = (double) ssd * kKvSsdCodeBytes / 1048576.0;
-                        basalt::log::info("basalt", "KV SSD %.0fs: VRAM misses %llu from RAM L2, %llu from SSD (%.0f%%, "
-                                          "%.1f MiB, %.1f MiB/s) in %llu reads; SSD wait %.0f ms (%.1f%% of the time, "
-                                          "%.2f ms a read)",
-                                          secs, (unsigned long long) ram, (unsigned long long) ssd,
-                                          100.0 * (double) ssd / (double) (ram + ssd), mib, mib / secs,
-                                          (unsigned long long) io_rounds, io_ms, 100.0 * io_ms / (secs * 1000.0),
-                                          io_rounds ? io_ms / (double) io_rounds : 0.0);
-                    }
-                    last = now;
-                    stat_at = Clk::now();
-                    io_ms = 0.0;
-                    io_rounds = 0;
-                }
+                sh.promote_ms += r_promote;
+            }
+            if (sid == 0) {
+                maybe_log_stats();
             }
             if (did_work) {
                 idle_spins = 0;
@@ -627,11 +719,16 @@ private:
         }
     }
 
-    std::mutex mu_;
-    std::vector<KvSsdTier*> tiers_;
-    std::atomic<bool> stop_{false};
-    bool running_ = false;
-    std::thread th_;
+    Shard shards_[kMaxShards];
+    std::atomic<int> next_shard_{0};
+    std::mutex map_mu_;
+    std::unordered_map<KvSsdTier*, int> tier_shard_;
+
+    std::mutex stat_mu_;
+    bool stat_init_ = false;
+    std::chrono::steady_clock::time_point stat_at_{};
+    KvSsdCounters stat_last_{};
+    uint64_t nvme_last_ = 0;
 };
 
 }  // namespace
@@ -674,6 +771,7 @@ bool KvSsdTier::init(const std::string& ssd_dir, int64_t n_blocks, int64_t n_ram
         shutdown();
         return false;
     }
+    store_.register_read_buffer(h_staging_codes_, (size_t) max_miss * kKvSsdCodeBytes);
 
     if (cudaMalloc(&d_scratch_, ((size_t) max_miss * 3 + 4) * sizeof(int32_t)) != cudaSuccess) {
         if (err) *err = "kv_ssd_tier: cudaMalloc scratch failed";
@@ -732,6 +830,7 @@ void KvSsdTier::shutdown() {
     h_write_scratch_ = nullptr;
     free_mapped_4k(h_req_vram_slots_, dev_.req_vram_slots);
     free_mapped_4k(h_req_blocks_, dev_.req_blocks);
+    store_.register_read_buffer(nullptr, 0);
     free_mapped_4k(h_staging_codes_, dev_.staging_codes);
     free_mapped_4k(h_ram_v_scale_, dev_.ram_v_scale);
     free_mapped_4k(h_ram_k_scale_, dev_.ram_k_scale);
@@ -1045,6 +1144,7 @@ KvSsdCounters KvSsdTier::counters() const {
     c.ssd_calls = h_ring_->total_ssd_calls;
     c.ssd_io_errors = io_errors_.load(std::memory_order_acquire);
     c.using_ioring = store_.using_ioring();
+    c.ioring_registered = store_.ioring_registered();
     return c;
 }
 
@@ -1099,6 +1199,7 @@ bool KvSsdTier::submit_pending_read() {
         worker_reqs_.push_back({start_blk, dst, run});
         i += run;
     }
+    worker_nvme_reqs_ += worker_reqs_.size();
 
     inflight_seq_ = cur_seq;
     inflight_count_ = n_req;

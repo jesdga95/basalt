@@ -172,7 +172,9 @@ int main() {
         std::fprintf(stderr, "KvSsdTier::put_blocks_bulk_host failed\n");
         return 1;
     }
-    std::printf("KvSsdTier initialized (IoRing=%s)\n", tier.counters().using_ioring ? "YES" : "NO (IOCP fallback)");
+    std::printf("KvSsdTier initialized (IoRing=%s, pre-registered=%s)\n",
+                tier.counters().using_ioring ? "YES" : "NO (IOCP fallback)",
+                tier.counters().ioring_registered ? "YES" : "NO");
 
     // Query + attention scratch & outputs
     const size_t q_elems = (size_t) (n_q * s.n_head * s.head_dim);
