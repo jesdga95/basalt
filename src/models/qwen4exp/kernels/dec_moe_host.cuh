@@ -35,7 +35,8 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
         default: break;
     }
     const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
-    return (tg || t1) && td && (t1 || gu2_usable(L)) && L.n_ff == 640 && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
+    const bool width = L.n_ff == 640 || (L.n_ff == 512 && L.n_embd == 2048 && L.gu_type == 40 && L.d_type == 40 && L.up_type == L.gu_type);
+    return (tg || t1) && td && (t1 || gu2_usable(L)) && width && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
            native_expert_phase() == 0;
 }
 
@@ -270,9 +271,10 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_PAIR_OK
         default: break;
     }
-    // the peer's persistent kernel is built for 640-wide experts (its SwiGLU rows and down items); CUDA0's own share
-    // runs the grouped kernels, which take the widths native_expert_supported names
-    const bool width = peer ? n_ff == 640 : native_expert_supported(gu_type, d_type, n_embd, n_ff);
+    // the peer kernel's down item is the 640-wide dot, or NVFP4 at 2048 x 512 (32 calls, 16 q8_1 blocks an entry).
+    // CUDA0's own share runs the grouped kernels, which take the widths native_expert_supported names
+    const bool nvfp4_512 = n_ff == 512 && n_embd == 2048 && gu_type == 40 && d_type == 40;
+    const bool width = peer ? (n_ff == 640 || nvfp4_512) : native_expert_supported(gu_type, d_type, n_embd, n_ff);
     return pair && gu && d && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 

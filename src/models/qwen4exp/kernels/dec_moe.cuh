@@ -750,14 +750,61 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
     }
 }
 
+// NVFP4 down at n_ff 512: native_down_sub8_kernel's 32-call row (row_dot_sub8<..., 32>), four rows a warp.
+// Entry e sits at s_hq + (e - e0) * 16. Kept out of line so the 640-wide item's registers stay as they are.
+template<int TD>
+__device__ __noinline__ void dm_down_nvfp4_512(const uint8_t* rows, int e0, int e1, const block_q8_1* s_hq,
+                                               const NativeExpertLayout& L, int rb, float* s_out, int tid, int ROWS,
+                                               unsigned long long blob) {
+    static_assert(TD == 40, "512-wide down items are the NVFP4 sub-8 dot");
+    constexpr int HB = 16, K = 32;
+    const int rl = tid >> 3, r = rb * 32 + rl, t = tid & 7;
+    if (r >= L.n_embd) return;
+    const uint8_t* wr = rows + (size_t) rl * L.d_row;
+    const float sc = expert_out_scale<TD>(blob, L, 2);
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e), b = (e - e0) * HB;
+        if (n == 1) {
+            const int off1[1] = { b };
+            float s1[1];
+            row_dot_sub8<TD, 1, true, K>(wr, s_hq, off1, 1, K, t, s1);
+            tail_scale<TD>(s1, sc);
+            if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
+        } else if (n == 2) {
+            const int off2[2] = { b, b + HB };
+            float s2[2];
+            row_dot_sub8<TD, 2, true, K>(wr, s_hq, off2, 2, K, t, s2);
+            tail_scale<TD>(s2, sc);
+            if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
+        } else {
+            int off[GRP_NC];
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * HB;
+            float s[GRP_NC];
+            row_dot_sub8<TD, GRP_NC, false, K>(wr, s_hq, off, n, K, t, s);
+            tail_scale<TD>(s, sc);
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n && t == c) s_out[(e - e0 + c) * ROWS + rl] = s[c];
+        }
+    }
+}
+
 // native_down_multi_kernel's body (hb == 20) for block row `rb` of one group (`rows`: the address of its first row),
 // from the group's q8_1 rows in s_hq
 // (entry e at s_hq + (e - e0) * 20); row r of entry e lands in s_out[(e - e0) * ROWS + r - rb * R], R the item's
 // rows (dm_down_rows) and ROWS the stride of s_out's entries.  `blob` is the expert's blob (expert_out_scale).
+// n_ff 512 NVFP4 takes dm_down_nvfp4_512 (16 q8_1 blocks an entry).
 template<int TD>
 __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1, const block_q8_1* s_hq,
                                              const NativeExpertLayout& L, int rb, float* s_out, int tid, int ROWS,
                                              unsigned long long blob) {
+    if constexpr (TD == 40) {
+        if (L.n_ff == 512) {
+            dm_down_nvfp4_512<TD>(rows, e0, e1, s_hq, L, rb, s_out, tid, ROWS, blob);
+            return;
+        }
+    }
     const int nb = (int) (L.n_ff / Fmt<TD>::qk);
     (void) nb;
     [[maybe_unused]] const float sc = expert_out_scale<TD>(blob, L, 2);
@@ -859,7 +906,7 @@ constexpr int kDmSpan = 64;               // down rows per work item
 
 struct DmShared {
     alignas(16) uint32_t grid[2048];                       // the format's codebook grid (stage_iq_grid)
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (n_ff == 640)
+    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (20 q8_1 blocks: n_ff 640; n_ff 512 uses 16)
     alignas(16) float out[kDmMaxEnt * kDmSpan];            // one item's rows per entry
     int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
     int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];
