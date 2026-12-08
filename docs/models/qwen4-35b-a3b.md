@@ -97,9 +97,9 @@ one (below), else and with several cards with its MTP drafter. Greedy output is 
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head. With an int8 head (`head_i8`, the published pack) a step reads the listed base
-tokens and the context rows through a 2-bit copy of them (25 MiB of VRAM) and scores the rows near the copy's best exactly,
-so its draft is the head's own unless that row's screened score falls outside them (`--exp mtp_i8screen=0` scores every
-row). A pack converted without the list drafts over the whole head and is slower.
+tokens and the context rows through a 2-bit copy of them (25 MiB of VRAM) and scores every row within 8 of the copy's best
+exactly (the 64 best when more are), so its draft is the head's own unless that row's screened score falls outside them. A
+pack converted without the list drafts over the whole head and is slower.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
