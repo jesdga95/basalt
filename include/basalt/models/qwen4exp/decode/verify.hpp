@@ -432,6 +432,7 @@ public:
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
+    /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
     void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
         df_taps_ = taps;
         df_ld_ = ld;
@@ -445,6 +446,8 @@ public:
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
     /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
+    /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
+    void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
     /// `guess` runs once this window's stage 0 has served its last ring: it writes the next window's tokens to `tokb` and
     /// returns their count, or 0 for no guess (then this is `run`).  `tb` gets that count.

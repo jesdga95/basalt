@@ -69,15 +69,29 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
-        // the pack's block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
-        // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
+        // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
+        // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split)
+        const bool has_dmtp = !srcs.dmtp.empty();
         const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
-        const bool block = !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
+        const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
+                             (o.drafter == "dmtp" || (o.drafter.empty() && one_card));
+        // the pack's plain block drafter on one card (its taps are read on the card that runs the whole stack), the MTP with
+        // several cards or when --drafter mtp asks for it; --drafter dflash2 also takes the block drafter beside a peer
+        const bool block = !dmtp_on && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
                            (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
+        if (o.drafter == "dmtp") {
+            if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
+            if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");
+            if (o.gpus.mode == basalt::program::GpuMode::Split) return fatal_start_error("--drafter dmtp runs without a layer split");
+        }
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
-        if (block) o.dflash2 = o.model;
+        if (dmtp_on) {
+            o.dmtp = o.model;
+            o.mtp = o.model;   // the DMTP round runs the MTP for T1 beside the block
+        }
+        else if (block) o.dflash2 = o.model;
         else if (has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;

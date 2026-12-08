@@ -499,6 +499,15 @@ int sessions(Context& context) {
         return 1;
     }
     const bool df_on = dflash2.on();
+    // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
+    basalt::core::DmtpDrafter dmtp;
+    if (!o.dmtp.empty() && o.spec >= 2 &&
+        !dmtp.load(srcs.dmtp, model_file.meta(), g, std::max(o.batch, 1), std::min(o.max_context, (int64_t) 262144),
+                   basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
+        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+        return 1;
+    }
+    const bool dm_on = dmtp.on();
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
     const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
@@ -580,6 +589,8 @@ int sessions(Context& context) {
     context.mtp_head = &mtp_head;
     context.dflash2 = &dflash2;
     context.df_on = &df_on;
+    context.dmtp = &dmtp;
+    context.dm_on = &dm_on;
     context.d_logits = &d_logits;
     return sources(context);
 }

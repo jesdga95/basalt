@@ -145,6 +145,15 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         }
         if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
     }
+    if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
+        int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
+        int64_t p0[basalt::kernels::kVerifyMaxT];
+        for (int i = 0; i < n; ++i) {
+            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+        }
+        if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+    }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
         if (!rt.ver.commit_slots_begin(nk, err)) return {Status::Error, err};
@@ -185,6 +194,40 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         return ss[x1]->acc_ + 0.05 * (double) ss[x1]->since_draft_ > ss[x2]->acc_ + 0.05 * (double) ss[x2]->since_draft_;
     });
     const int nfull = std::min(count, MR - count);
+    if (rt.dm_on) {   // the MTP proposes T1 per slot, the DMTP block drafts T2..T7 behind it: proposals [T1, d1..d6]
+        const cudaStream_t st = rt.ver.stream();
+        const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
+        if (Rw == nullptr) return {Status::Error, err};
+        const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
+        for (int ci = 0; ci < count; ++ci) {
+            QfnSession& s = *ss[ord[ci]];
+            const float* rows = Rw + (size_t) s.r0_ * HCN;
+            int32_t picks[MR] = {};
+            for (int r = 0; r < s.rows_; ++r) picks[r] = rt.win_out[s.r0_ + r];
+            if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
+            rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
+            s.n_dr_ = 0;
+            if (ci < nfull) {
+                rt.mtp.set_cum_th(0.0f);   // the first draft always runs; its chance joins the window's
+                rt.mtp.set_async(true);   // fire-and-forget: the block's graph waits on the event, not the host
+                if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, nullptr, nullptr))
+                    return {Status::Error, err};
+                rt.mtp.set_async(false);
+                s.since_draft_ = 0;
+                if (cudaEvent_t ev = rt.mtp.done_event()) cudaStreamWaitEvent(st, ev, 0);   // the block reads the MTP's outputs
+                if (!rt.dmtp.draft(s.b_, picks[s.kept_ - 1], pos[ord[ci]], st, err)) return {Status::Error, err};
+                s.n_dr_ = rt.dmtp.take(st, s.dr_, s.dp_, MR);   // T1 first, then the block's drafts
+            } else {
+                ++s.since_draft_;
+                if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};
+            }
+        }
+        rt.mtp.set_ple_session(rt.rsp);
+        if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
+        rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        if (!rt.commit_settle(err)) return {Status::Error, err};
+        return {};
+    }
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
         const cudaStream_t st = rt.ver.stream();
         // every drafting slot's block in one call of the drafter (its passes)
@@ -313,11 +356,14 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
-    const int cap = e_.df_on ? e_.S : e_.S_mtp;
-    if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
+    const int cap = (e_.df_on || e_.dm_on) ? e_.S : e_.S_mtp;
+    if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
-    while (T < cap && T - 1 < n && cum.keep(chance, T - 1)) ++T;
+    // DMTP has already paid for both T1 and the parallel block. Keep more of
+    // that block when the extra verification rows cost less than another round.
+    const float threshold = e_.dm_on ? 0.65f * cum.th() : cum.th();
+    while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
 

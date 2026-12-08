@@ -93,6 +93,11 @@ public:
     void note_candidates(const int32_t* ids, int n);
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    /// With one draft a round, its forward also copies the draft row's pre-head hidden (the row that proposed T1)
+    /// into the buffer `draft_hidden` reads; set before `prewarm`, so the copy is in the captured graphs.
+    void set_capture_hidden(bool on) { capture_h_ = on; }
+    /// The captured row, device [n_embd]; null while the capture is off.
+    const float* draft_hidden() const { return capture_h_ ? draft_h_ : nullptr; }
     /// Captures every conditional draft graph (each draft-head tier, each window width) now rather than at its first
     /// use. After `bind` and `set_max_drafts`.
     bool prewarm(std::string& err);
@@ -104,6 +109,15 @@ public:
     void set_host_th(float th) { host_th_ = th; }
     /// The cost-aware rule for the next chains in place of the cumulative threshold (nullptr: the threshold again).
     void set_rule(const DraftRule* r) { rule_ = r != nullptr ? *r : DraftRule{}; }
+    /// Fire-and-forget rounds (the DMTP round): draft() launches the round and returns before it runs; the caller
+    /// orders its work behind done_event().  The host reads nothing (the first draft's id and chance are read on
+    /// the device, see draft_tok_dev / draft_prob_dev).
+    void set_async(bool on) { async_ = on; }
+    /// The first draft's token id on the device (the round's step end leaves it here): fixed location, read by
+    /// whoever waits for done_event().
+    const int32_t* draft_tok_dev() const { return tok_; }
+    /// The first draft's chance on the device (the mapped staging the round's step end writes).
+    const float* draft_prob_dev() const { return m_prob_; }
     /// An event behind everything queued on the drafter's stream so far (a window on this card waits for it: the chain's
     /// kernels and a window's co-resident kernels must not share the card's SMs).
     cudaEvent_t done_event();
@@ -412,6 +426,7 @@ private:
     float cum_th_ = -1.0f;   // < 0: the rule's own threshold
     float host_th_ = -1.0f;  // < 0: cum_th_
     DraftRule rule_{};       // on: the chain's rule (set_rule)
+    bool async_ = false;     ///< set_async: the round goes out without a host wait (the DMTP round)
     int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     float* diag_ = nullptr;                         ///< spec_log: the draft head's logits per chain step (pinned)
@@ -464,6 +479,8 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;
+    float* draft_h_ = nullptr;   ///< set_capture_hidden: the draft row's pre-head hidden, one row
+    bool capture_h_ = false;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr, *out_ids_ = nullptr;
     uint8_t* hit_xq_ = nullptr;
     unsigned long long* grp_ptr_ = nullptr;

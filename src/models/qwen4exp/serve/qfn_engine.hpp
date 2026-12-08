@@ -160,7 +160,7 @@ public:
     ~QfnEngine();
     /// The draft-length rule's bins: those of the drafter the pack carries (the block drafter in place of the MTP).
     basalt::core::DraftCumTable draft_table() const {
-        return df_on ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;
+        return (df_on || dm_on) ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;
     }
     int init_before_input();
     int init_after_input();
@@ -605,6 +605,7 @@ private:
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
+    basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
     basalt::model::Result solo_bias(const float* bias);
     basalt::model::Result slot_bias(int b, const float* bias);

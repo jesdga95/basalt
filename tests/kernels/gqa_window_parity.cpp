@@ -484,6 +484,32 @@ int main(int argc, char** argv) {
         std::printf("gqa_window_attn_segs wide: %d segments' rows, mixed depths, = each alone: %s (%d differ)\n", NS, seg_diff ? "NO" : "yes",
                     seg_diff);
         if (seg_diff) ++fails;
+        // the captured form: the same window through a device pos0 (hi = T, pos0 = 0 on the host) must be bitwise the
+        // host call's rows, at a depth where the ring has long since wrapped
+        {
+            const int64_t pos = segs[0].pos0;
+            int32_t* dpos = dev<int32_t>(1);
+            ck(cudaMemcpy(dpos, &pos, 4, cudaMemcpyHostToDevice), "copy");
+            basalt::kernels::GqaWindowSeg gd = {};
+            gd.k_cache = dc.dk;
+            gd.v_cache = dc.dv;
+            gd.pos_dev = dpos;
+            gd.T = DT;
+            gd.hi = DT;
+            gd.window = dwin;
+            gd.cap = dcap;
+            basalt::kernels::gqa_window_attn_segs(ddq, DH, NKV, HD, &gd, 1, dscr2, scells, dall, S, true);
+            ck(cudaStreamSynchronize(S), "wide attention (pos_dev)");
+            std::vector<float> devout(blk);
+            ck(cudaMemcpy(devout.data(), dall, devout.size() * 4, cudaMemcpyDeviceToHost), "copy");
+            basalt::kernels::gqa_window_attn_segs(ddq, DH, NKV, HD, &segs[0], 1, dscr2, scells, done, S, true);
+            ck(cudaStreamSynchronize(S), "wide attention");
+            ck(cudaMemcpy(one.data(), done, blk * 4, cudaMemcpyDeviceToHost), "copy");
+            const bool bits = !std::memcmp(one.data(), devout.data(), blk * 4);
+            std::printf("gqa_window_attn_segs pos_dev: bitwise the host call's rows: %s\n", bits ? "yes" : "NO");
+            if (!bits) ++fails;
+            cudaFree(dpos);
+        }
         if (bench) {
             // 96 MiB written before a cold call: the ring leaves L2 as a verify pass between drafts makes it
             uint8_t* flush = dev<uint8_t>((size_t) 96 << 20);

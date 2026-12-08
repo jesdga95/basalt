@@ -578,6 +578,10 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
             if (nt < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
             if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce)) return false;
         }
+        if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows
+            const int64_t nt = rt_.sp.dflash2_tap_rows(T);
+            if (!rt_.dmtp.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
+        }
         if (progress_) progress_(p0 + T);
         basalt::core::progress_at("reading the prompt (batched), done up to token", p0 + T);
         basalt::core::progress_beat();
