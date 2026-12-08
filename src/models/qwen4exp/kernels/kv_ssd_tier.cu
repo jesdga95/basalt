@@ -1160,6 +1160,89 @@ bool KvSsdTier::stage_to_device(const KvHostPools& stage, int64_t n_blocks, void
     return true;
 }
 
+bool KvSsdTier::read_blocks_split_host(int64_t first_block, int64_t n_blocks,
+                                       uint8_t* k_dst, uint8_t* v_dst,
+                                       uint16_t* k_scale_dst, uint16_t* v_scale_dst) const {
+    if (!ready_ || first_block < 0 || n_blocks < 0 || first_block + n_blocks > dev_.n_blocks) return false;
+    if (n_blocks == 0) return true;
+    if (!k_dst || !v_dst || !k_scale_dst || !v_scale_dst) return false;
+
+    while (h_ring_->promote_seq < h_ring_->gpu_seq && h_ring_->abort == 0) {
+        basalt::platform::cpu_relax();
+    }
+
+    const int64_t committed = (int64_t) h_ring_->committed_blocks;
+    const int64_t end_block = first_block + n_blocks;
+    const int64_t comm_end = std::min<int64_t>(end_block, committed);
+
+    if (first_block < comm_end) {
+        const int64_t n_comm = comm_end - first_block;
+        std::memcpy(k_scale_dst, h_ram_k_scale_ + (size_t) first_block * 32, (size_t) n_comm * kKvSsdScaleBytes);
+        std::memcpy(v_scale_dst, h_ram_v_scale_ + (size_t) first_block * 32, (size_t) n_comm * kKvSsdScaleBytes);
+
+        constexpr int64_t kChunk = 256;
+        uint8_t* tmp_packed = static_cast<uint8_t*>(alloc_aligned_4k((size_t) kChunk * kKvSsdCodeBytes));
+        if (!tmp_packed) return false;
+        for (int64_t b0 = first_block; b0 < comm_end; b0 += kChunk) {
+            const int64_t nb = std::min<int64_t>(kChunk, comm_end - b0);
+            bool any_ssd = false;
+            for (int64_t i = 0; i < nb; ++i) {
+                if (h_ram_table_[b0 + i] < 0) { any_ssd = true; break; }
+            }
+            if (any_ssd) {
+                basalt::platform::KvSsdStore::ReadReq req{(uint64_t) b0, tmp_packed, (uint32_t) nb};
+                if (!const_cast<basalt::platform::KvSsdStore&>(store_).read_blocks_batch(&req, 1)) {
+                    free_aligned_4k(tmp_packed);
+                    return false;
+                }
+            }
+            for (int64_t i = 0; i < nb; ++i) {
+                const int64_t out_idx = (b0 - first_block) + i;
+                const int32_t rsl = h_ram_table_[b0 + i];
+                const uint8_t* src = (rsl >= 0) ? (h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes)
+                                                : (tmp_packed + (size_t) i * kKvSsdCodeBytes);
+                std::memcpy(k_dst + (size_t) out_idx * kKvSsdHalfBytes, src, kKvSsdHalfBytes);
+                std::memcpy(v_dst + (size_t) out_idx * kKvSsdHalfBytes, src + kKvSsdHalfBytes, kKvSsdHalfBytes);
+            }
+        }
+        free_aligned_4k(tmp_packed);
+    }
+
+    const int64_t tail_start = std::max<int64_t>(first_block, committed);
+    if (tail_start < end_block) {
+        const int64_t rb = dev_.write_ring.ring_blocks;
+        if (rb <= 0 || !h_ring_k_q_ || !h_ring_v_q_ || !h_ring_k_scale_ || !h_ring_v_scale_) return false;
+        for (int64_t b = tail_start; b < end_block; ++b) {
+            const int64_t out_idx = b - first_block;
+            const int64_t wr = b % rb;
+            std::memcpy(k_dst + (size_t) out_idx * kKvSsdHalfBytes,
+                        h_ring_k_q_ + (size_t) wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+            std::memcpy(v_dst + (size_t) out_idx * kKvSsdHalfBytes,
+                        h_ring_v_q_ + (size_t) wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+            std::memcpy(k_scale_dst + (size_t) out_idx * 32,
+                        h_ring_k_scale_ + (size_t) wr * 32, kKvSsdScaleBytes);
+            std::memcpy(v_scale_dst + (size_t) out_idx * 32,
+                        h_ring_v_scale_ + (size_t) wr * 32, kKvSsdScaleBytes);
+        }
+    }
+    return true;
+}
+
+bool KvSsdTier::write_ring_put_block_host(int64_t block_id, const uint8_t* k_src, const uint8_t* v_src,
+                                          const uint16_t* k_scale_src, const uint16_t* v_scale_src) {
+    const int64_t rb = dev_.write_ring.ring_blocks;
+    if (!ready_ || rb <= 0 || block_id < 0 || block_id >= dev_.n_blocks) return false;
+    if (!h_ring_k_q_ || !h_ring_v_q_ || !h_ring_k_scale_ || !h_ring_v_scale_) return false;
+    if (!k_src || !v_src || !k_scale_src || !v_scale_src) return false;
+    const int64_t wr = block_id % rb;
+    std::memcpy(const_cast<int8_t*>(h_ring_k_q_) + (size_t) wr * kKvSsdHalfBytes, k_src, kKvSsdHalfBytes);
+    std::memcpy(const_cast<int8_t*>(h_ring_v_q_) + (size_t) wr * kKvSsdHalfBytes, v_src, kKvSsdHalfBytes);
+    std::memcpy(const_cast<uint16_t*>(h_ring_k_scale_) + (size_t) wr * 32, k_scale_src, kKvSsdScaleBytes);
+    std::memcpy(const_cast<uint16_t*>(h_ring_v_scale_) + (size_t) wr * 32, v_scale_src, kKvSsdScaleBytes);
+    std::atomic_thread_fence(std::memory_order_release);
+    return true;
+}
+
 KvSsdCounters KvSsdTier::counters() const {
     KvSsdCounters c{};
     if (!h_ring_) return c;

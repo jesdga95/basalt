@@ -127,6 +127,16 @@ public:
     /// Stage `[0 .. n_blocks)` from SSD/RAM L2 + write-ring into a device staging pool (for prefill chunks).
     bool stage_to_device(const KvHostPools& stage, int64_t n_blocks, void* stream) const;
 
+    /// Read `[first_block .. first_block + n_blocks)` from SSD/RAM L2 + write-ring into caller-provided
+    /// split host buffers (K codes: n*2048 B, V codes: n*2048 B, K scales: n*32 u16, V scales: n*32 u16).
+    bool read_blocks_split_host(int64_t first_block, int64_t n_blocks,
+                                uint8_t* k_dst, uint8_t* v_dst,
+                                uint16_t* k_scale_dst, uint16_t* v_scale_dst) const;
+
+    /// Write a single (e.g. partial trailing) block into the pinned write-ring without advancing `committed_blocks`.
+    bool write_ring_put_block_host(int64_t block_id, const uint8_t* k_src, const uint8_t* v_src,
+                                   const uint16_t* k_scale_src, const uint16_t* v_scale_src);
+
     int64_t committed_blocks() const { return h_ring_ ? (int64_t) h_ring_->committed_blocks : 0; }
 
     /// Read cumulative counters.
