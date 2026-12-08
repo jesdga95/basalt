@@ -184,11 +184,8 @@ int decode(Context& context) {
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
-            const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
-                const uint64_t* soff = xcache.slot_offsets();
-                const size_t cap = soff ? (size_t) ((slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot])
-                                        : (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
-                const size_t nbytes = std::min<size_t>((size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer), cap);
+            const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
+                const size_t nbytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
                 return cudaMemcpyAsync(dst, xcache.device_slot(slot), nbytes,
                                        cudaMemcpyDeviceToHost, adapt_stream) == cudaSuccess;
             };

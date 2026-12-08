@@ -209,7 +209,7 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
         for (size_t i = first; i < last; ++i) {
             const auto& [expert, slot] = job.state.entries[i];
             if (!xcache.fill_slot(slot, blobs[i], job.stream, job.copy_error,
-                                  (int64_t) layout.blob_bytes(expert / g.n_expert)))
+                                  (int64_t) layout.blob_size(expert / g.n_expert, expert % g.n_expert)))
                 break;
         }
         if (!job.copy_error.empty()) break;

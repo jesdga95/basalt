@@ -383,7 +383,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (v8_descs_ != nullptr) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         std::vector<basalt::kernels::Exl3ExpertDesc> hd((size_t) g.n_layers * (size_t) g.n_expert);
-        for (int64_t l = 0; l < g.n_layers; ++l) {
+        for (int64_t l = 0; lay.native && l < g.n_layers && l < lay.n_layers; ++l) {
             if (!lay.has_per_expert(l) || !basalt::kernels::cpu::stq_pair_supported(lay.gu_type(l, 0))) continue;
             const auto& f = lay.fmt[(size_t) l];
             for (int64_t e = 0; e < g.n_expert; ++e) {

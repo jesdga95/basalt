@@ -326,8 +326,12 @@ __device__ __forceinline__ void exl3_in_stage(unsigned bx, unsigned by, unsigned
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     const int nb = n_embd / kHad, m = bx / nb, b = bx % nb, i = b * kHad + tx;
-    const size_t vo = descs ? (size_t) descs[ent_expert_ids[ent_dst[e]]].vec_off
-                            : (grp_vec_off ? (size_t) grp_vec_off[g] : vec_off);
+    size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
+    if (descs) {
+        const int ex = ent_expert_ids[ent_dst[e]];
+        if (ex < 0) return;
+        vo = (size_t) descs[ex].vec_off;
+    }
     const __half* suh = (const __half*) (grp_ptr[g] + vo) + (m ? n_embd + n_ff : 0);
     const float v = fwht128(x[(size_t) ent_tok[e] * n_embd + i] * __half2float(suh[i]), sm, tx);
     split128(v, smax, xa, (size_t) m * cap + e, n_embd, b, tx);
@@ -377,8 +381,12 @@ __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigne
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     const int i = bx * kHad + tx;
-    const size_t vo = descs ? (size_t) descs[ent_expert_ids[ent_dst[e]]].vec_off
-                            : (grp_vec_off ? (size_t) grp_vec_off[g] : vec_off);
+    size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
+    if (descs) {
+        const int ex = ent_expert_ids[ent_dst[e]];
+        if (ex < 0) return;
+        vo = (size_t) descs[ex].vec_off;
+    }
     const __half* vec = (const __half*) (grp_ptr[g] + vo);
     float gv = fwht128(gu[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
     float uv = fwht128(gu[((size_t) cap + e) * n_ff + i], sm, tx) * __half2float(vec[2 * n_embd + n_ff + i]);
@@ -430,8 +438,12 @@ __device__ __forceinline__ void exl3_out_stage(unsigned bx, unsigned by, unsigne
     const int e = by, g = group_of(grp_start, *n_groups, e);
     if (g < 0) return;
     const int i = bx * kHad + tx;
-    const size_t vo = descs ? (size_t) descs[ent_expert_ids[ent_dst[e]]].vec_off
-                            : (grp_vec_off ? (size_t) grp_vec_off[g] : vec_off);
+    size_t vo = grp_vec_off ? (size_t) grp_vec_off[g] : vec_off;
+    if (descs) {
+        const int ex = ent_expert_ids[ent_dst[e]];
+        if (ex < 0) return;
+        vo = (size_t) descs[ex].vec_off;
+    }
     const __half* svh = (const __half*) (grp_ptr[g] + vo) + 2 * (n_embd + n_ff) + n_ff;
     out[(size_t) ent_dst[e] * n_embd + i] = fwht128(dn[(size_t) e * n_embd + i], sm, tx) * __half2float(svh[i]);
 }
@@ -903,6 +915,7 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
         const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
         if (e0 >= e1) continue;
         const int ex = a.ent_expert_ids[a.ent_dst[e0]];
+        if (ex < 0) continue;
         const Exl3ExpertDesc& d = a.descs[ex];
         const int n = a.is_down ? (int) d.d_n : (int) d.gu_n;
         const uint32_t mult = a.is_down ? d.d_mult : d.gu_mult;

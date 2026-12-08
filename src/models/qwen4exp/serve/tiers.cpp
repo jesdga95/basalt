@@ -66,7 +66,7 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
         uint64_t off = 0;
         uint8_t* dst = src.spare_take(s.layer, off);
         if (dst == nullptr) continue;
-        if (!copy_back(s.layer, slot, dst)) {
+        if (!copy_back(s.layer, s.out, slot, dst)) {
             basalt::log::error("basalt serve", "adaptive spare copy failed at layer %d slot %d (%s)",
                                (int) s.layer, (int) slot, cudaGetErrorString(cudaPeekAtLastError()));
             (void) wait();
@@ -226,16 +226,13 @@ bool Engine::adapt() {
             return lay_sw.blob_size(s.layer, s.in) > cap;
         }), swaps.end());
     }
-    const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
+    const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
         const int stn = multi_gpu ? stage_of(layer) : 0;
         GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
         const basalt::core::ExpertCache& c = gs ? gs->cache : xcache;
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
         staged_on.push_back(gs ? gs->dev : -1);
-        const uint64_t* soff = c.slot_offsets();
-        const size_t cap = soff ? (size_t) ((slot + 1 < c.full_slots() ? soff[slot + 1] : (uint64_t) c.full_bytes()) - soff[slot])
-                                : (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
-        const size_t bytes = std::min<size_t>((size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer), cap);
+        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
         if (cudaMemcpyAsync(dst, c.device_slot(slot), bytes,
                             cudaMemcpyDeviceToHost, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) return false;
         if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);

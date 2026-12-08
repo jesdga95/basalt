@@ -222,7 +222,7 @@ int cache_size(Context& context) {
             pf.cache_room = (uint64_t) std::max<int64_t>((int64_t) free_b - base_b, 0);
             pf.profile_blobs.reserve(profile.size());
             for (const auto& pr : profile)
-                pf.profile_blobs.push_back((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(pr.first));
+                pf.profile_blobs.push_back((int64_t) basalt::kernels::cpu::expert_layout().blob_size(pr.first, pr.second));
             pf.prompt_lends = o.prefill_chunk > 0 && pf_borrow;
             pf.lend_auto = o.prefill_auto;
             pf.kv_tail_bytes = kv_unbacked;

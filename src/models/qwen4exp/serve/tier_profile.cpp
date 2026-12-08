@@ -138,7 +138,7 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
             const uint64_t* off = c.slot_offsets();
             if (off == nullptr) return true;
             const uint64_t end = sl + 1 < (size_t) c.full_slots() ? off[sl + 1] : (uint64_t) c.full_bytes();
-            return lay.blob_bytes(i / n_expert) <= end - off[sl];
+            return lay.blob_size(i / n_expert, i % n_expert) <= end - off[sl];
         };
     };
     const auto pair_up = [](const std::vector<std::pair<int32_t, int32_t>>& want, const std::vector<int32_t>& res,
@@ -201,7 +201,8 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
                         if (mv.empty()) { e = "PROBE adapt: no free RAM place for an evicted expert"; return false; }
                         break;
                     }
-                    if (cudaMemcpyAsync(dst, xcache.device_slot(slot), (size_t) lay.blob_bytes(out / g.n_expert),
+                    if (cudaMemcpyAsync(dst, xcache.device_slot(slot),
+                                        (size_t) lay.blob_size(out / g.n_expert, out % g.n_expert),
                                         cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                         e = std::string("PROBE adapt: an eviction copy failed: ") + cudaGetErrorString(cudaGetLastError());
                         (void) cudaStreamSynchronize(adapt_stream);
@@ -234,7 +235,8 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
             for (const Mv& m : mv) {
                 const int64_t li = m.in / g.n_expert;
                 const uint8_t* b = srcp->blob(li, m.in % g.n_expert);
-                if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(m.slot), b, (size_t) lay.blob_bytes(li),
+                if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(m.slot), b,
+                                                    (size_t) lay.blob_size(li, m.in % g.n_expert),
                                                     cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
                     (void) cudaStreamSynchronize(adapt_stream);
                     res_upload();

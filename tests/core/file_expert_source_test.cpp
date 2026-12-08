@@ -3,8 +3,10 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
@@ -699,6 +701,76 @@ void test_host_memory_namespaced() {
     }
 }
 
+void test_arena_v8_mixed_layout() {
+    if constexpr (!basalt::platform::kX86) return;
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 2;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t40 = kStqPairTypeBase + (40 - 24) / 2;
+    const int t32 = kStqPairTypeBase + (32 - 24) / 2;
+    const int t24 = kStqPairTypeBase + (24 - 24) / 2;
+    NativeFmt f40, f32_24, f24;
+    std::string err;
+    require(native_fmt(t40, t40, embedding, feed_forward, f40, err) &&
+                native_fmt(t32, t24, embedding, feed_forward, f32_24, err) &&
+                native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for ArenaExpertSource v8 test: " + err);
+    require(f40.bytes > f32_24.bytes && f32_24.bytes > f24.bytes, "PAIR1 mixed sizes not strictly ordered");
+
+    const uint64_t l0_bytes = (uint64_t) f40.bytes + f32_24.bytes + f24.bytes;
+    const uint64_t l1_bytes = (uint64_t) f24.bytes + f40.bytes + f24.bytes;
+    const uint64_t total = l0_bytes + l1_bytes;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t40 << ' ' << t40 << " 0 " << f40.bytes << ' ' << t40 << '\n';
+    os << "e 0 0 " << t40 << ' ' << t40 << ' ' << t40 << ' ' << f40.bytes << '\n';
+    os << "e 0 1 " << t32 << ' ' << t24 << ' ' << t32 << ' ' << f32_24.bytes << '\n';
+    os << "e 0 2 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    os << "1 " << t40 << ' ' << t40 << ' ' << l0_bytes << ' ' << f40.bytes << ' ' << t40 << '\n';
+    os << "e 1 0 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    os << "e 1 1 " << t40 << ' ' << t40 << ' ' << t40 << ' ' << f40.bytes << '\n';
+    os << "e 1 2 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    require(expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward),
+            "could not load synthetic v8 layout for ArenaExpertSource: " + err);
+    const ExpertLayout& lay = expert_layout();
+
+    std::vector<std::pair<uint64_t, char>> markers;
+    const char head_marks[6] = {'A', 'B', 'C', 'D', 'E', 'F'};
+    const char tail_marks[6] = {'a', 'b', 'c', 'd', 'e', 'f'};
+    for (int64_t l = 0; l < layers; ++l) {
+        for (int64_t e = 0; e < experts; ++e) {
+            const uint64_t off = lay.blob_offset(l, e);
+            const uint64_t sz = lay.blob_size(l, e);
+            markers.emplace_back(off, head_marks[l * experts + e]);
+            markers.emplace_back(off + sz - 1, tail_marks[l * experts + e]);
+        }
+    }
+    create_experts(dir.path, total, markers);
+
+    ExpertFiles files;
+    files.experts = FileRange((dir.path / "experts.bin").string());
+    ArenaExpertSource arena;
+    require(arena.open(files, layers, experts, 2, err), "ArenaExpertSource::open failed on v8 mixed layout: " + err);
+    require(arena.mapped() && arena.blobs() == layers * experts, "ArenaExpertSource v8 state mismatch");
+    for (int64_t l = 0; l < layers; ++l) {
+        for (int64_t e = 0; e < experts; ++e) {
+            const uint8_t* p = arena.blob(l, e);
+            const uint64_t sz = lay.blob_size(l, e);
+            require(p != nullptr && p == arena.resident_blob(l, e), "ArenaExpertSource v8 blob pointer mismatch");
+            require((char) p[0] == head_marks[l * experts + e] &&
+                        (char) p[sz - 1] == tail_marks[l * experts + e],
+                    "ArenaExpertSource v8 blob marker mismatch (layer overlap or truncation)");
+        }
+    }
+    arena.close();
+}
+
 }  // namespace
 
 int main() {
@@ -716,6 +788,7 @@ int main() {
         test_host_memory_namespaced();
         test_native_variable_layout();
         test_v8_mixed_layout();
+        test_arena_v8_mixed_layout();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {
