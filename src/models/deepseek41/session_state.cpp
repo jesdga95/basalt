@@ -194,7 +194,11 @@ uint64_t Session::kv_room_wanted(int64_t) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         size_t free_b = 0, total_b = 0;
-        if (t && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+        if (t) {
+            bool read_ok = false;
+            const uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
+            if (read_ok) want += t->closed_wanted(free_b);
+        }
     }
     return want;
 }

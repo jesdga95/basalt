@@ -58,8 +58,14 @@ int ErnieSession::ring_target_cap(uint64_t lend_bytes) const {
 // kRingMinExperts; false (and nothing allocated) when even that does not fit.
 bool ErnieSession::ring_open(int want_cap, bool allow_shrink) {
     const size_t past = expert_past();
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return false;
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable reading
+    // opens no ring, as the failed host-truth read did
+    bool known = false;
+    const uint64_t free_b = [&] {
+        const uint64_t room = basalt::core::vram_room(&known);
+        return known ? room : 0;
+    }();
+    if (!known) return false;
     const uint64_t floor = kMmqHeadroom + (64ull << 20);
     if (stride_ == 0 || free_b <= floor + past) return false;
     int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
@@ -71,8 +77,14 @@ bool ErnieSession::ring_open(int want_cap, bool allow_shrink) {
     }
     while (cap >= kRingMinExperts) {
         if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) == cudaSuccess) {
-            size_t after_free = 0;
-            if (basalt::core::gpu_mem_info(&after_free, &total_b) == cudaSuccess && after_free >= kMmqHeadroom) break;
+            // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable
+            // reading keeps the ring out, as the failed host-truth read did
+            bool after_known = false;
+            const uint64_t after_free = [&] {
+                const uint64_t room = basalt::core::vram_room(&after_known);
+                return after_known ? room : 0;
+            }();
+            if (after_known && after_free >= kMmqHeadroom) break;
             cudaFree(ring_);   // MMQ still needs its own room beside the ring
             ring_ = nullptr;
         } else {
