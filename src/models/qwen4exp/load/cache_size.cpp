@@ -6,6 +6,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "window_rows.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include <chrono>
@@ -167,17 +168,13 @@ int cache_size(Context& context) {
             late_b += (int64_t) (basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes);
         }
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
-        // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows
+        // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         {
             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-            const int floor_rows = std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
-            int rows = floor_rows;
-            for (int r = want; r > floor_rows; r -= basalt::kernels::kVerifySegMaxT)
-                if ((int64_t) free_b - fixed - window_b(r) >= (int64_t) expert_total_bytes) {
-                    rows = r;
-                    break;
-                }
+            const bool peers = o.peer_device >= 1 || !o.peer_devices.empty();
+            const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, peers,
+                                              (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
             o.window_rows = rows;
             context.window_arena_planned = (uint64_t) window_b(rows);
             late_b += window_b(rows);
