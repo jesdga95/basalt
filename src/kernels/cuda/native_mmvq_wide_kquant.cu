@@ -36,23 +36,21 @@ using detail::wide_load_int_b2;
 using detail::wide_part_smem_bytes;
 using detail::wide_reduce_epilogue;
 
-// ---- Q6_K --------------------------------------------------------------------------------------
+// ---- Q6_K (8 or 16 cols/CTA, 4 warps, 16 or 32 KiB SMEM, 0 spills) -----------------------------
 
-template <int NTILES_WG, int NGROUPS>
-__global__ void __launch_bounds__(128 * NGROUPS, NGROUPS == 1 ? (NTILES_WG == 1 ? 4 : 3) : 1)
+template <int NTILES>
+__global__ void __launch_bounds__(128, NTILES == 1 ? 4 : 2)
 native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Block* __restrict__ x,
                            float* __restrict__ y, int n_in, int n_out, int ncols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int NT_TOT = NTILES_WG * NGROUPS;
-    constexpr int SLOTS = 128 * NT_TOT;
+    constexpr int SLOTS = 128 * NTILES;
     extern __shared__ float s_part[];   // [32][SLOTS]
 
     pdl_launch_dependents();
     pdl_wait();
 
     const int wp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31), g = lane >> 2, t = lane & 3;
-    const int wg = wp >> 2;             // 0..NGROUPS-1
-    const int hs = wp & 3;              // 0..3
+    const int hs = wp;                  // 0..3
     const int half = hs >> 1;
     const int sub = hs & 1;
     const int bq8_0 = 4 * half + sub;
@@ -62,8 +60,8 @@ native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Bloc
     const int sc_base = 8 * half + 2 * sub;
 
     const int row0 = int(blockIdx.x) * 16;
-    const int c0 = int(blockIdx.y) * (8 * NT_TOT);
-    const int nc = min(8 * NT_TOT, ncols - c0);
+    const int c0 = int(blockIdx.y) * (8 * NTILES);
+    const int nc = min(8 * NTILES, ncols - c0);
     const int nb = n_in / detail::kWideQK;
     const int x_stride = n_in / detail::kWideQ8K;
     const WideQ6KBlock* wa = w + std::size_t(min(row0 + g, n_out - 1)) * nb;
@@ -71,9 +69,9 @@ native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Bloc
 
 #pragma unroll
     for (int yy = 0; yy < 4; ++yy) {
-        float acc[NTILES_WG][8][4];
+        float acc[NTILES][8][4];
 #pragma unroll
-        for (int nt = 0; nt < NTILES_WG; ++nt)
+        for (int nt = 0; nt < NTILES; ++nt)
 #pragma unroll
             for (int q = 0; q < 8; ++q)
 #pragma unroll
@@ -110,9 +108,8 @@ native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Bloc
 
             const int x_blk0 = kbx * 8 + bq8_0;
 #pragma unroll
-            for (int nt = 0; nt < NTILES_WG; ++nt) {
-                const int tt = wg * NTILES_WG + nt;
-                const int cb = c0 + 8 * tt;
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int cb = c0 + 8 * nt;
                 if (cb >= ncols) continue;
                 const int cg = cb + g;
                 const WideQ81Block* xg0 = cg < ncols ? x + std::size_t(cg) * x_stride + x_blk0 : nullptr;
@@ -153,15 +150,14 @@ native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Bloc
         }
 
 #pragma unroll
-        for (int nt = 0; nt < NTILES_WG; ++nt) {
-            const int tt = wg * NTILES_WG + nt;
-            if (c0 + 8 * tt >= ncols) continue;
+        for (int nt = 0; nt < NTILES; ++nt) {
+            if (c0 + 8 * nt >= ncols) continue;
 #pragma unroll
             for (int q = 0; q < 8; ++q) {
                 const int L = 8 * hs + q;
 #pragma unroll
                 for (int f = 0; f < 4; ++f) {
-                    const int slot = (tt * 4 + f) * 32 + lane;
+                    const int slot = (nt * 4 + f) * 32 + lane;
                     const int idx = L * SLOTS + slot;
                     s_part[idx] = yy == 0 ? acc[nt][q][f] : s_part[idx] + acc[nt][q][f];
                 }
@@ -169,7 +165,7 @@ native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Bloc
         }
     }
     __syncthreads();
-    wide_reduce_epilogue<NT_TOT, 128 * NGROUPS>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
+    wide_reduce_epilogue<NTILES, 128>(s_part, y, row0, c0, nc, n_out, std::size_t(n_out));
 #elif defined(__CUDA_ARCH__)
     __trap();
 #endif
@@ -370,31 +366,28 @@ int kquant_wide_mma_ready() {
         v = state[dev].load(std::memory_order_relaxed);
         if (v == 0) {
             int major = 0, sms = 0;
-            cudaFuncAttributes fa[9]{};
+            cudaFuncAttributes fa[8]{};
             const bool ok =
                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                 cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[0], native_q6k_mma_wide_kernel<1, 1>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[1], native_q6k_mma_wide_kernel<2, 1>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[2], native_q6k_mma_wide_kernel<2, 2>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[3], native_q45k_mma_wide_kernel<true, 1>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[4], native_q45k_mma_wide_kernel<true, 2>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[5], native_q45k_mma_wide_kernel<true, 4>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[6], native_q45k_mma_wide_kernel<false, 1>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[7], native_q45k_mma_wide_kernel<false, 2>) == cudaSuccess &&
-                cudaFuncGetAttributes(&fa[8], native_q45k_mma_wide_kernel<false, 4>) == cudaSuccess &&
+                cudaFuncGetAttributes(&fa[0], native_q6k_mma_wide_kernel<1>) == cudaSuccess &&
+                cudaFuncGetAttributes(&fa[1], native_q6k_mma_wide_kernel<2>) == cudaSuccess &&
+                cudaFuncGetAttributes(&fa[2], native_q45k_mma_wide_kernel<true, 1>) == cudaSuccess &&
+                cudaFuncGetAttributes(&fa[3], native_q45k_mma_wide_kernel<true, 2>) == cudaSuccess &&
+                cudaFuncGetAttributes(&fa[4], native_q45k_mma_wide_kernel<true, 4>) == cudaSuccess &&
+                cudaFuncGetAttributes(&fa[5], native_q45k_mma_wide_kernel<false, 1>) == cudaSuccess &&
+                cudaFuncGetAttributes(&fa[6], native_q45k_mma_wide_kernel<false, 2>) == cudaSuccess &&
+                cudaFuncGetAttributes(&fa[7], native_q45k_mma_wide_kernel<false, 4>) == cudaSuccess &&
                 major >= 8 && sms > 0 &&
                 fa[0].ptxVersion >= 80 && fa[1].ptxVersion >= 80 && fa[2].ptxVersion >= 80 &&
                 fa[3].ptxVersion >= 80 && fa[4].ptxVersion >= 80 && fa[5].ptxVersion >= 80 &&
-                fa[6].ptxVersion >= 80 && fa[7].ptxVersion >= 80 && fa[8].ptxVersion >= 80;
+                fa[6].ptxVersion >= 80 && fa[7].ptxVersion >= 80;
             if (!ok) {
                 (void) cudaGetLastError();
                 v = -1;
             } else {
                 const int smem64 = int(wide_part_smem_bytes<4>());
                 const bool s64 =
-                    cudaFuncSetAttribute(native_q6k_mma_wide_kernel<2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         smem64) == cudaSuccess &&
                     cudaFuncSetAttribute(native_q45k_mma_wide_kernel<true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          smem64) == cudaSuccess &&
                     cudaFuncSetAttribute(native_q45k_mma_wide_kernel<false, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -453,23 +446,16 @@ bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, 
         const auto* w = static_cast<const WideQ6KBlock*>(weights);
         const auto* x = static_cast<const WideQ81Block*>(x_q8_1);
         const unsigned gx = unsigned((n_out + 15) / 16);
-        const unsigned gy32 = unsigned((ncols + 31) / 32);
         const unsigned gy16 = unsigned((ncols + 15) / 16);
         const unsigned gy8 = unsigned((ncols + 7) / 8);
-        if (cap >= 2 && ncols > 16 && gy32 <= 65535u && std::size_t(gx) * gy32 >= std::size_t(sms)) {
-            launch_pdl(native_q6k_mma_wide_kernel<2, 2>, dim3(gx, gy32), dim3(256), wide_part_smem_bytes<4>(), s,
-                       w, x, y, n_in, n_out, ncols);
-            wide_launch_check();
-            return true;
-        }
         if (gy16 <= 65535u && std::size_t(gx) * gy16 >= std::size_t(sms)) {
-            launch_pdl(native_q6k_mma_wide_kernel<2, 1>, dim3(gx, gy16), dim3(128), wide_part_smem_bytes<2>(), s,
+            launch_pdl(native_q6k_mma_wide_kernel<2>, dim3(gx, gy16), dim3(128), wide_part_smem_bytes<2>(), s,
                        w, x, y, n_in, n_out, ncols);
             wide_launch_check();
             return true;
         }
         if (gy8 <= 65535u) {
-            launch_pdl(native_q6k_mma_wide_kernel<1, 1>, dim3(gx, gy8), dim3(128), wide_part_smem_bytes<1>(), s,
+            launch_pdl(native_q6k_mma_wide_kernel<1>, dim3(gx, gy8), dim3(128), wide_part_smem_bytes<1>(), s,
                        w, x, y, n_in, n_out, ncols);
             wide_launch_check();
             return true;
