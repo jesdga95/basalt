@@ -13,4 +13,7 @@ __pycache__/
 /packs/
 /mtp/
 /.ccache/
+/basalt_config*.json
+/basalt_config*.json.bak-*
+/data/profiles/qwen4exp-dq6k.prof
 .DS_Store
