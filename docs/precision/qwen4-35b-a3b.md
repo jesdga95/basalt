@@ -105,12 +105,12 @@ n-gram table is the Q8_0 one; the EXL3 rounding is the same in all three, so the
 
 | n-gram table | From | Pack | KLD, drafting off / DFlash 2 | Same top-1, drafting off / DFlash 2 |
 |---|---|---|---|---|
-| `EXL3R_8`, 19.4 GiB | the checkpoint | 47.7 GiB with the published pack as BASE | 0.0316 ± 0.0019 / 0.0317 ± 0.0020 | 92.49% / 92.52% |
+| `EXL3R_8`, 19.4 GiB | the checkpoint | 47.7 GiB with the published pack as BASE | 0.0316 ± 0.0019 / 0.0316 ± 0.0020 | 92.49% / 92.52% |
 | IQ4_NL, 10.7 GiB | the published pack | 39.0 GiB | 0.0360 ± 0.0023 / 0.0357 ± 0.0021 | 92.30% / 92.17% |
 | Q8_0, 20.3 GiB | the GGUF | 48.6 GiB | 0.0321 ± 0.0021 / 0.0314 ± 0.0018 | 92.50% / 92.84% |
 
-Paired over the same chunks with drafting off, `EXL3R_8` is 0.0004 ± 0.0009 KLD below the Q8_0 table and 0.0044 ± 0.0011 below
+Paired over the same chunks with drafting off, `EXL3R_8` is 0.0005 ± 0.0009 KLD below the Q8_0 table and 0.0045 ± 0.0011 below
 IQ4_NL. Decode without drafting is the same for all three: 179-180 tok/s from a short prompt, 161-163 after 126K tokens. With
-DFlash 2, `EXL3R_8` decodes 236 tok/s short and 200 after 126K, against 243 and 208 with IQ4_NL and 256 and 202 with Q8_0
-(drafts accepted 65%, 66% and 70% short). Decode is 800 tokens at temperature 0, two runs of each pack in ABCCBA order on one
-build, with the same expert placement.
+DFlash 2, `EXL3R_8` decodes 236 tok/s from a short prompt, against 243 with IQ4_NL and 256 with Q8_0 (drafts accepted 65%, 66%
+and 71%); after 126K tokens all three are 200-208 tok/s, within run-to-run noise. Decode is 800 tokens at temperature 0, two
+runs of each pack in ABCCBA order on one build, with the same expert placement.
