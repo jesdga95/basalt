@@ -1862,43 +1862,80 @@ __device__ __forceinline__ void qm_mma(int (&d)[4], uint32_t a0, uint32_t a1, ui
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
+__device__ __forceinline__ void qm_copy16(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
+                 : "memory");
+}
+__device__ __forceinline__ void qm_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template<int N> __device__ __forceinline__ void qm_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
 #endif
 struct QmA { int a0, a1, a2, a3; float da, db; };   // rows g and g + 8: ints t and 4 + t of a block, and the scales
 
 __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
                                              float* __restrict__ y, int n_in, int n_out, int ncols, int bx) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    __shared__ float s_part[8 * 16 * 33];
-    const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    constexpr int NS = 3;            // 2 stages in flight + 1 free slot -> 1 __syncthreads() per 16-block step
+    constexpr int kInFlight = 2;
+    constexpr int kRowStride = 560;  // 16 Q80Blocks = 544 B (17 * 32B sectors), +16B pad -> 140 words (0 bank conflicts)
+    __shared__ union {
+        float part[8 * 16 * 33];
+        alignas(16) uint8_t w[NS][16][kRowStride];
+    } smem;
+    const int tid = int(threadIdx.x);
+    const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int row0 = bx * 16, nb = n_in / 32;
-    const Q80Block* wa = w + (size_t) min(row0 + g, n_out - 1) * nb;
-    const Q80Block* wb = w + (size_t) min(row0 + g + 8, n_out - 1) * nb;
-    auto load_a = [&](int kbx) {
+    const int np0 = (nb + 31) / 32, np1 = (nb + 15) / 32;
+    const int total_steps = np0 + np1;
+    auto step_k0 = [&](int s) -> int { return s < np0 ? 32 * s : 16 + 32 * (s - np0); };
+    const int r1 = tid >> 4, c1 = tid & 15;
+    const uint8_t* p1 = reinterpret_cast<const uint8_t*>(w + (size_t) min(row0 + r1, n_out - 1) * nb) + c1 * 16;
+    const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(w) & 15u) == 0u) && ((nb & 7) == 0);
+    auto request = [&](int k0, int slot) {
+        if (aligned16 && k0 + 16 <= nb) {
+            const size_t boff = (size_t) k0 * sizeof(Q80Block);
+            qm_copy16(&smem.w[slot][r1][c1 * 16], p1 + boff);
+            qm_copy16(&smem.w[slot][r1][256 + c1 * 16], p1 + boff + 256);
+            if (c1 < 2) qm_copy16(&smem.w[slot][r1][512 + c1 * 16], p1 + boff + 512);
+        } else {
+            const int rem = min(16, nb - k0);
+            const int n16 = rem * (int) (sizeof(Q80Block) / 2);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(p1 - c1 * 16 + (size_t) k0 * sizeof(Q80Block));
+            uint16_t* dst = reinterpret_cast<uint16_t*>(smem.w[slot][r1]);
+            for (int i = c1; i < n16; i += 16) dst[i] = src[i];
+        }
+    };
+    auto load_smem = [&](int slot, int half_blk) {
+        const int off = (half_blk * 8 + wp) * (int) sizeof(Q80Block);
+        const uint8_t* pa = smem.w[slot][g] + off;
+        const uint8_t* pb = smem.w[slot][g + 8] + off;
         QmA r;
-        r.a0 = load_int_b2(wa[kbx].qs, t);
-        r.a2 = load_int_b2(wa[kbx].qs, 4 + t);
-        r.a1 = load_int_b2(wb[kbx].qs, t);
-        r.a3 = load_int_b2(wb[kbx].qs, 4 + t);
-        r.da = wa[kbx].d;
-        r.db = wb[kbx].d;
+        r.a0 = load_int_b2(reinterpret_cast<const int8_t*>(pa + 2), t);
+        r.a2 = load_int_b2(reinterpret_cast<const int8_t*>(pa + 2), 4 + t);
+        r.a1 = load_int_b2(reinterpret_cast<const int8_t*>(pb + 2), t);
+        r.a3 = load_int_b2(reinterpret_cast<const int8_t*>(pb + 2), 4 + t);
+        r.da = __half2float(*reinterpret_cast<const half*>(pa));
+        r.db = __half2float(*reinterpret_cast<const half*>(pb));
         return r;
     };
-    QmA pre[3];   // chain y = 0: kbx = wp, wp + 32, wp + 64
-#pragma unroll
-    for (int j = 0; j < 3; ++j)
-        if (wp + 32 * j < nb) pre[j] = load_a(wp + 32 * j);
+    for (int s = 0; s < kInFlight; ++s) {
+        if (s < total_steps) request(step_k0(s), s);
+        qm_commit();
+    }
     pdl_launch_dependents();
     pdl_wait();
-    const Q81Block* xg = x + (size_t) min(g, ncols - 1) * nb;
-    const Q81Block* xc0 = x + (size_t) min(2 * t, ncols - 1) * nb;
-    const Q81Block* xc1 = x + (size_t) min(2 * t + 1, ncols - 1) * nb;
+    const int xoff_g = min(g, ncols - 1) * nb;
+    const int xoff_c0 = min(2 * t, ncols - 1) * nb;
+    const int xoff_c1 = min(2 * t + 1, ncols - 1) * nb;
     float v[4][4];
     // grp 0: k 0-7 (ints 0, 1: lanes t < 2, a0 a1); 1: k 8-15 (t >= 2, a0 a1); 2: k 16-23 (t < 2, a2 a3); 3: t >= 2, a2 a3
     const bool lo = t < 2;
     auto block = [&](const QmA& A, int kbx, float (&acc)[4][4]) {
-        const uint32_t b0 = g < ncols ? (uint32_t) reinterpret_cast<const int*>(xg[kbx].qs)[t] : 0u;
-        const uint32_t b1 = g < ncols ? (uint32_t) reinterpret_cast<const int*>(xg[kbx].qs)[4 + t] : 0u;
-        const float dx0 = __low2float(xc0[kbx].ds), dx1 = __low2float(xc1[kbx].ds);
+        const Q81Block& xgb = x[xoff_g + kbx];
+        const uint32_t b0 = g < ncols ? (uint32_t) reinterpret_cast<const int*>(xgb.qs)[t] : 0u;
+        const uint32_t b1 = g < ncols ? (uint32_t) reinterpret_cast<const int*>(xgb.qs)[4 + t] : 0u;
+        const float dx0 = __low2float(x[xoff_c0 + kbx].ds), dx1 = __low2float(x[xoff_c1 + kbx].ds);
 #pragma unroll
         for (int grp = 0; grp < 4; ++grp) {
             const bool mine = (grp & 1) ? !lo : lo, hi = grp >= 2;
@@ -1912,39 +1949,50 @@ __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, con
             acc[grp][3] += A.db * dx1 * float(si[3]);
         }
     };
-#pragma unroll
-    for (int yy = 0; yy < 4; ++yy) {   // chain c = 8 yy + wp
-        float acc[4][4];
+    int st = 0, slot_r = 0, slot_w = 2;
+#pragma unroll 1
+    for (int pp = 0; pp < 2; ++pp) {   // pp=0: chains (0,1); pp=1: chains (2,3)
+        float acc0[4][4], acc1[4][4];
 #pragma unroll
         for (int a = 0; a < 4; ++a)
 #pragma unroll
-            for (int q = 0; q < 4; ++q) acc[a][q] = 0.0f;
-        const int c = 8 * yy + wp;
-        if (yy == 0) {
-#pragma unroll
-            for (int j = 0; j < 3; ++j)
-                if (c + 32 * j < nb) block(pre[j], c + 32 * j, acc);
-            for (int kbx = c + 96; kbx < nb; kbx += 32) block(load_a(kbx), kbx, acc);
-        } else {
-            for (int kbx = c; kbx < nb; kbx += 32) block(load_a(kbx), kbx, acc);
+            for (int q = 0; q < 4; ++q) {
+                acc0[a][q] = 0.0f;
+                acc1[a][q] = 0.0f;
+            }
+        for (int k0 = 16 * pp; k0 < nb; k0 += 32, ++st) {
+            qm_wait<kInFlight - 1>();
+            __syncthreads();
+            if (st + kInFlight < total_steps) request(step_k0(st + kInFlight), slot_w);
+            qm_commit();
+            const int kbx0 = k0 + wp;
+            if (kbx0 < nb) block(load_smem(slot_r, 0), kbx0, acc0);
+            const int kbx1 = k0 + 8 + wp;
+            if (kbx1 < nb) block(load_smem(slot_r, 1), kbx1, acc1);
+            slot_w = slot_r;
+            slot_r = (slot_r == 2) ? 0 : slot_r + 1;
         }
 #pragma unroll
         for (int a = 0; a < 4; ++a)
 #pragma unroll
-            for (int q = 0; q < 4; ++q) v[a][q] = yy == 0 ? acc[a][q] : v[a][q] + acc[a][q];
+            for (int q = 0; q < 4; ++q)
+                v[a][q] = pp == 0 ? __fadd_rn(acc0[a][q], acc1[a][q])
+                                  : __fadd_rn(__fadd_rn(v[a][q], acc0[a][q]), acc1[a][q]);
     }
+    qm_wait<0>();
+    __syncthreads();
     // lane L = 4 wp + grp's sums, [column][row][L]
 #pragma unroll
     for (int grp = 0; grp < 4; ++grp)
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int row = g + 8 * (q >> 1), col = 2 * t + (q & 1);
-            s_part[(col * 16 + row) * 33 + 4 * wp + grp] = v[grp][q];
+            smem.part[(col * 16 + row) * 33 + 4 * wp + grp] = v[grp][q];
         }
     __syncthreads();
-    if ((int) threadIdx.x < 16 * ncols) {   // warp_sum's butterfly (16, 8, 4, 2, 1) as lane 0 sees it
-        const int row = threadIdx.x % 16, col = threadIdx.x / 16;
-        const float* p = s_part + (col * 16 + row) * 33;
+    if (tid < 16 * ncols) {   // warp_sum's butterfly (16, 8, 4, 2, 1) as lane 0 sees it
+        const int row = tid % 16, col = tid / 16;
+        const float* p = smem.part + (col * 16 + row) * 33;
         float r16[16], r8[8], r4[4];
 #pragma unroll
         for (int L = 0; L < 16; ++L) r16[L] = p[L] + p[L + 16];
