@@ -384,6 +384,77 @@ void host_image_layer_test() {
                                          error),
           "an image-backed layer is not restored back through the seam");
 }
+
+// The tiling the streamed disk files depend on: every whole block drawn through the seam, laid end to end in the slot's
+// section order, then the captured tail, is the whole-image park's own K, V and pooled bytes - for the layer with an
+// indexer and for the draft layer without one.  block_seam_test pins one block's slot and tail_capture_test one tail's
+// slice; this pins that the blocks and the tail cover the extent with no gap, no repeat and no wrong stride, which is
+// what makes a streamed park write the files a whole-image park writes (#1559).
+void streamed_park_parity_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    const int64_t upto = 14, ib = 4, bs = 4;   // page_size 4: three whole blocks of 4 cells, then a 2-cell tail
+    const int64_t tail_from = (upto / bs) * bs;
+    const auto ramp = [](int k, int layer, uint64_t pos) { return (uint8_t) (pos + 1 + k * 101 + layer * 37); };
+    Pools qsa(g, 0), draft(g, 0);   // one layer whose attention indexes, one that does not
+    for (int k : {0, 1, 4}) for (size_t j = 0; j < qsa.data[k].size(); ++j) qsa.data[k][j] = ramp(k, 0, j);
+    for (int k : {0, 1}) for (size_t j = 0; j < draft.data[k].size(); ++j) draft.data[k][j] = ramp(k, 1, j);
+    ConversationKvLayer layers[2] = {{&qsa.st, true}, {&draft.st, false}};
+    std::vector<ConversationRate> rates(2);
+    for (auto& r : rates) { r.cell[0] = 128; r.cell[1] = 128; }
+    rates[0].row = 32;
+    const auto unit = [&](int i, int k) -> uint64_t { return k < 4 ? rates[i].cell[k] : rates[i].row; };
+    const auto count = [&](int k) -> uint64_t { return k < 4 ? (uint64_t) bs : (uint64_t) (bs / ib); };
+    const auto section = [&](int i, int k) -> uint64_t {   // one buffer's bytes at their place in one block's slot
+        uint64_t at = 0;
+        for (int j = 0; j < i; ++j) for (int b = 0; b < 5; ++b) at += unit(j, b) * count(b);
+        for (int b = 0; b < k; ++b) at += unit(i, b) * count(b);
+        return at;
+    };
+    uint64_t slot_bytes = 0;
+    for (int i = 0; i < 2; ++i) for (int k = 0; k < 5; ++k) slot_bytes += unit(i, k) * count(k);
+    auto bytes = [](const ConversationBuffer& b) {
+        std::vector<uint8_t> out(b.size());
+        b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t at) { std::memcpy(out.data() + at, p, n); return true; });
+        return out;
+    };
+    const auto append = [](std::vector<uint8_t>& into, const std::vector<uint8_t>& from, uint64_t at, uint64_t n) {
+        into.insert(into.end(), from.begin() + (long) at, from.begin() + (long) (at + n));
+    };
+    std::string error;
+    ConversationKv whole[2];
+    check(conversation_kv_save(whole[0], qsa.st, g, upto, true, error), "whole-image park of the layer with an indexer");
+    check(conversation_kv_save(whole[1], draft.st, g, upto, false, error), "whole-image park of the draft layer");
+    std::vector<uint8_t> streamed_k[2], streamed_v[2], streamed_p[2];
+    std::vector<uint8_t> slot(slot_bytes, 0xCC);   // 0xCC: a section the seam leaves unwritten stays visible
+    for (int64_t start = 0; start < tail_from; start += bs) {
+        std::fill(slot.begin(), slot.end(), 0xCC);
+        check(conversation_kv_block_save(slot.data(), layers, 2, g, rates, ib, start, bs, upto, error),
+              "a whole block drawn through the seam");
+        for (int i = 0; i < 2; ++i) {
+            append(streamed_k[i], slot, section(i, 0), unit(i, 0) * count(0));
+            append(streamed_v[i], slot, section(i, 1), unit(i, 1) * count(1));
+            if (rates[i].row) append(streamed_p[i], slot, section(i, 4), unit(i, 4) * count(4));
+        }
+    }
+    ConversationKv tail[2];
+    check(conversation_kv_save_tail(tail[0], qsa.st, g, tail_from, upto, true, error), "the indexing layer's tail");
+    check(conversation_kv_save_tail(tail[1], draft.st, g, tail_from, upto, false, error), "the draft layer's tail");
+    for (int i = 0; i < 2; ++i) {
+        const auto tk = bytes(tail[i].k), tv = bytes(tail[i].v), tp = bytes(tail[i].pooled);
+        streamed_k[i].insert(streamed_k[i].end(), tk.begin(), tk.end());
+        streamed_v[i].insert(streamed_v[i].end(), tv.begin(), tv.end());
+        streamed_p[i].insert(streamed_p[i].end(), tp.begin(), tp.end());
+        const bool idx = i == 0;
+        check(streamed_k[i] == bytes(whole[i].k),
+              idx ? "the blocks and the tail are the whole image's K" : "the draft layer's K tiles the same way");
+        check(streamed_v[i] == bytes(whole[i].v),
+              idx ? "the blocks and the tail are the whole image's V" : "the draft layer's V tiles the same way");
+        check(streamed_p[i] == bytes(whole[i].pooled),
+              idx ? "the pooled rows tile the extent without a repeat or a gap"
+                  : "the draft layer streams no pooled rows at all");
+    }
+}
 #endif
 
 // The rates a streamed park is given are pure geometry: the layout's bytes over its cells and rows.  Checked
@@ -410,6 +481,7 @@ int main() {
     block_seam_test();
     tail_capture_test();
     host_image_layer_test();
+    streamed_park_parity_test();
 #endif
     rates_test();
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);
