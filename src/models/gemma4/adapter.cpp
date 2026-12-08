@@ -69,7 +69,7 @@ public:
     program::GpuModes gpu_modes() const override { return {0, 2, 0}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
-    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool && o.gpu_mode != "split"; }
+    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool; }
     // a split reads its prompts between the decode windows: its prefill and its batch forward share both cards' scratch
     // and streams, so a chunk cannot read beside a window
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode != "split"; }
