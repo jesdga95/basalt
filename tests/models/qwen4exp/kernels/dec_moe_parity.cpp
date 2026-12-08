@@ -3,7 +3,8 @@
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
-//                                                 experts, 256 experts top-8, windows of 1..16 rows, peer and VRAM too)
+//                                                 experts, 256 experts top-8, windows of 1..16 rows; the fused VRAM check
+//                                                 at windows of up to kVerifyDmMaxT rows, the most a peer window routes)
 //     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant pairs of the Unsloth files, CUDA0's tail only)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
@@ -695,7 +696,7 @@ int main(int argc, char** argv) {
         ck(cudaSetDevice(0), "dev0");
 
         // ---- peer math: groups of 1..8 entries, scattered destinations
-        if (!peer_ok) std::printf("  peer math, fused VRAM, two-card window: skipped (peer kernel: 640-wide, or NVFP4 2048 x 512)\n");
+        if (!peer_ok) std::printf("  peer math, fused VRAM, two-card window: skipped (their kernels take experts up to 640 wide, in 32-value steps)\n");
         for (int d = 0; peer_ok && d < (two ? 2 : 1); ++d) {
             ck(cudaSetDevice(d), "dev");
             Groups G;
@@ -1427,13 +1428,9 @@ int main(int argc, char** argv) {
                 ck(cudaMemcpy(d_plan, &P, sizeof P, cudaMemcpyHostToDevice), "plan back");   // the checks below read it
             }
 
-            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows).
-            // the kernel's shared rows hold one group of kVerifyDmMaxT entries; a wider group stays on the grouped kernels
-            int widest = 0;
-            for (int g = 0; g < P.counts[0]; ++g) widest = std::max(widest, P.start[g + 1] - P.start[g]);
-            if (peer_ok && widest > K::kVerifyDmMaxT)
-                std::printf("  fused VRAM T=%d: skipped (a group of %d entries, the shared rows hold %d)\n", T, widest, K::kVerifyDmMaxT);
-            if (peer_ok && widest <= K::kVerifyDmMaxT) {
+            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows); its shared rows hold
+            // kDmMaxEnt entries a group, the most a peer window routes (--a3b windows of 16 rows are CUDA0-only)
+            if (peer_ok && T <= K::kVerifyDmMaxT) {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
