@@ -40,6 +40,15 @@ class ServeLauncher(unittest.TestCase):
     def test_option_values_pass_through(self):
         self.assertEqual(self.served("--config", "c.json", "--parallel", "4"), ["--config", str(self.dir / "c.json"), "--parallel", "4"])
 
+    @unittest.skipUnless(os.name == "posix", "symlinks")
+    def test_a_symlinked_config_keeps_its_name(self):
+        # the server resolves the config's relative paths against the directory of this path: the link's, not its target's
+        real = self.dir / "real"
+        real.mkdir()
+        (real / "c.json").write_text("{}")
+        (self.dir / "link.json").symlink_to(real / "c.json")
+        self.assertEqual(self.served("--config", "link.json"), ["--config", str(self.dir / "link.json")])
+
     def test_first_bare_argument_is_the_model(self):
         self.assertEqual(self.served("m.basalt", "--parallel", "4"), ["--model", str(self.dir / "m.basalt"), "--parallel", "4"])
 
