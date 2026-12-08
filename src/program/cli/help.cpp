@@ -249,7 +249,7 @@ void usage() {
                  "                       lowered so the workers and the host thread fit a cgroup CPU quota\n"
                  "                       (container CPU limit).  On a hybrid CPU with neither pool flag set,\n"
                  "                       most models' first decode windows measure that count against the one\n"
-                 "                       with half the E-cores and keep the faster.\n"
+                 "                       with half the E-cores and keep the faster (within 2%%: the smaller).\n"
                  "  --pool-affinity MODE Which cores size the worker pool (workers are not pinned): all (one\n"
                  "                       worker per physical core), auto (hybrid CPUs: the P-cores minus the\n"
                  "                       host's, plus the E-cores) or p-cores (the P-cores minus the host's).\n"
