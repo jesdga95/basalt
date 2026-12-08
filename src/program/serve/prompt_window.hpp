@@ -101,10 +101,11 @@ inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, in
     return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
 }
 
+/// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
-                                        int window_rows, int alone_rows, int beside_rows) {
+                                        int window_rows, int alone_rows, int beside_rows, bool one_part = false) {
     PromptGridSlice s;
-    s.grid = gridded ? (batch_running ? window_rows : alone_rows) : 0;
+    s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
     s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;

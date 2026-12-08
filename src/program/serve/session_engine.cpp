@@ -1764,6 +1764,7 @@ Flow SessionRequest::read_to(int64_t to) {
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
+    const bool one_part = to - at < rt_.session().prefill_between_min_rows();
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
@@ -1841,7 +1842,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 at, text_end,
                 admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle, runtime_.o.prompt_cache),
                 rt_.batch_running(), rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
-                rt_.session().prefill_beside_rows());
+                rt_.session().prefill_beside_rows(), one_part);
             const int grid = gs.grid;
             const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
