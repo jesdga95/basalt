@@ -1,6 +1,8 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -9,12 +11,18 @@ namespace basalt::core::verify_detail {
 
 enum class TablePuts { Skipped, Published, Failed };
 
+// A mirror entry no host table holds: the device's entry is unknown, so the next sync writes it.
+inline constexpr int32_t kMirrorUnknown = INT32_MIN;
+
+// Marks every entry of a mirror unknown after a failed upload: a launch may have written part of the tables, and
+// the next sync then copies both tables whole whatever the host table holds by then.
+inline void mirror_unknown(std::vector<int32_t>& mirror) { std::fill(mirror.begin(), mirror.end(), kMirrorUnknown); }
+
 // Publishes a few changed residency entries as table puts: `want` (the host table, n entries, n even) against
 // `mirror` (what the device tables hold).  `rp.tab` is the residency table, written as the aligned int32 pairs that
 // hold each change; `tp.tab`, when set, is the blob-address table, addr(slot) per changed entry.  Both are built
-// from `want`, and the mirror takes the changes only once every launch has been accepted: a failed launch leaves
-// it as it was, so the next call publishes the same changes again.  Skipped: no change, or more than one put
-// carries (the caller copies the span instead).
+// from `want`; the mirror takes the changes once every launch has been accepted, and after a failed launch it is
+// all unknown (mirror_unknown).  Skipped: no change, or more than one put carries (the caller copies the span).
 template <class Addr, class Launch>
 TablePuts publish_table_puts(const int32_t* want, std::vector<int32_t>& mirror, Addr addr,
                              basalt::kernels::DmTablePut& rp, basalt::kernels::DmTablePut& tp,
@@ -45,7 +53,10 @@ TablePuts publish_table_puts(const int32_t* want, std::vector<int32_t>& mirror, 
             ++tp.n;
         }
     }
-    if (!launch(rp) || (tp.tab != nullptr && !launch(tp))) return TablePuts::Failed;
+    if (!launch(rp) || (tp.tab != nullptr && !launch(tp))) {
+        mirror_unknown(mirror);
+        return TablePuts::Failed;
+    }
     for (const uint32_t i : ch) mirror[i] = want[i];
     return TablePuts::Published;
 }

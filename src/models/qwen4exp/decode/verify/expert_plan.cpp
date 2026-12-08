@@ -89,6 +89,7 @@ bool Verifier::dm_sync(std::string& err) {
         const int32_t* src = d->shadow0.data() + a;
         if (pin) { std::memcpy(pin_res0 + a, src, (b - a) * 4); src = pin_res0 + a; }
         if (copy_small(d->res0 + a, src, (b - a) * 4, cs_) != cudaSuccess) {
+            mirror_unknown(d->shadow0);
             err = "verify: device-planned MoE residency upload";
             return false;
         }
@@ -99,6 +100,7 @@ bool Verifier::dm_sync(std::string& err) {
         if (!pin) { pv.resize(b - a); p = pv.data(); }
         for (size_t i = a; i < b; ++i) p[i - a] = slot_addr0(d->shadow0[i]);
         if (copy_small(d->ptab0 + a, p, (b - a) * 8, cs_) != cudaSuccess) {
+            mirror_unknown(d->shadow0);
             err = "verify: glue table upload";
             return false;
         }
