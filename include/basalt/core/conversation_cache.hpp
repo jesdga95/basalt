@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <set>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -26,6 +28,11 @@ struct HostPin {
     bool (*pin)(void* p, size_t bytes);
     void (*unpin)(void* p);
 };
+
+/// Monotonic nanoseconds for the value policy's idle-time weight (SavedConversation's parked_at / last_hit).
+inline uint64_t conversation_monotonic_ns() {
+    return (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+}
 
 /// Byte storage for a checkpoint's running state.  Large blocks go back to a small shared pool instead of the OS and
 /// are handed out again without being zeroed: a fresh block of this size costs more in page faults and zero-fill
@@ -170,6 +177,14 @@ struct PooledAlloc {
         }
         return n;
     }
+    /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
+    static size_t reserved_bytes() {
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        size_t n = 0;
+        for (const auto& r : p.reserved) n += r.second;
+        return n;
+    }
     /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
     static size_t locked_bytes() {
         Pool& p = pool();
@@ -249,11 +264,26 @@ struct ConversationCheckpoint {
     }
 };
 
+// A shared root alone is not a continuation of the outgoing turn.
+inline bool conversation_keeps_latest_turn(const std::vector<ConversationCheckpoint>& checkpoints, int64_t kept) {
+    int64_t root = 0, turn = 0;
+    for (const auto& c : checkpoints) {
+        const int64_t pos = (int64_t) c.ids.size();
+        if (pos > kept) return false;
+        if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, pos);
+        if (c.source == ConversationCheckpoint::kTurnEnd) turn = std::max(turn, pos);
+    }
+    return turn > root;
+}
+
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
 // source is the authoritative host pool, NOT the replaceable VRAM slots.
 struct ConversationKv {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
+    /// A draft layer whose pages may hold another sequence's cells below some cell: the first cell they hold as
+    /// written (-1: not known; such an image proves no draft window)
+    int64_t held_from = -1;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
@@ -341,6 +371,9 @@ struct SavedConversation {
     bool cvec = true;
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
     bool from_slot = false;
+    // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
+    // monotonic nanoseconds it parked and was last taken (0: never stamped)
+    uint64_t hits = 0, parked_at = 0, last_hit = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
@@ -386,6 +419,25 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     return (int64_t) n;
 }
 
+// The returning request must still follow the shared turn, not just the shared system prompt.
+inline bool untiered_shares_turn(const std::vector<ConversationCheckpoint>& outgoing,
+                                 const std::vector<ConversationCheckpoint>& incoming,
+                                 const std::vector<int32_t>& prompt, const std::vector<ConversationImageKey>& images,
+                                 int64_t restored) {
+    int64_t root = 0;
+    for (const auto* chain : {&outgoing, &incoming})
+        for (const auto& c : *chain)
+            if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, (int64_t) c.ids.size());
+    for (const auto& c : incoming) {
+        const int64_t pos = (int64_t) c.ids.size();
+        if (c.source != ConversationCheckpoint::kTurnEnd || pos <= root || pos > restored ||
+            !conversation_prefix(c, prompt, images)) continue;
+        for (const auto& old : outgoing)
+            if (old.source == ConversationCheckpoint::kTurnEnd && old.ids == c.ids && old.imgs == c.imgs) return true;
+    }
+    return false;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -394,7 +446,8 @@ public:
         bool live = false;
     };
 
-    ConversationCache(size_t budget, size_t slots) : budget_(budget), slots_(slots) {}
+    ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
+        : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     size_t size() const { return entries_.size(); }
@@ -402,6 +455,13 @@ public:
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t evictions() const { return evictions_; }
+    /// the entry at `index` was just taken for a request: it paid for its RAM, so the value policy weighs its
+    /// reuse. Out-of-range indices are ignored.
+    void note_hit(size_t index) {
+        if (index >= entries_.size()) return;
+        entries_[index].hits += 1;
+        entries_[index].last_hit = conversation_monotonic_ns();
+    }
 
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
@@ -453,6 +513,35 @@ public:
         return best;
     }
 
+    /// Index of a budgeted park that can restore the outgoing conversation and its checkpoints.
+    /// A longer image needs a checkpoint at the exact live boundary; matching a slice of its tokens is not enough.
+    std::optional<size_t> covers_park(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                                     const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        if (ids.empty()) return std::nullopt;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& e = entries_[i];
+            if (e.from_slot || e.cvec != cvec || e.live.ids.size() < ids.size()) continue;
+            const auto live_key = [&](const ConversationCheckpoint& c) { return c.ids == ids && c.imgs == images; };
+            if (!live_key(e.live) && !std::any_of(e.checkpoints.begin(), e.checkpoints.end(), live_key)) continue;
+            if (std::all_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& wanted) {
+                    return std::any_of(e.checkpoints.begin(), e.checkpoints.end(), [&](const ConversationCheckpoint& c) {
+                        return c.source == wanted.source && c.ids == wanted.ids && c.imgs == wanted.imgs;
+                    });
+                })) return i;
+        }
+        return std::nullopt;
+    }
+
+    /// Re-park the image found by covers_park without copying its payload or losing its hits.
+    size_t refresh_park(size_t index, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                        const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        const auto at = entries_.begin() + (std::ptrdiff_t) index;
+        std::rotate(at, at + 1, entries_.end());
+        auto& newest = entries_.back();
+        newest.parked_at = newest.last_hit = conversation_monotonic_ns();
+        return drop_superseded(ids, images, checkpoints, cvec, /*keep_newest=*/true);
+    }
+
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
     /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
     /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry
@@ -469,6 +558,14 @@ public:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         forget(out);
         return out;
+    }
+
+    // Release the old one-slot park before allocating its replacement.
+    bool drop_untiered_park() {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
+        (void) take(0);
+        ++evictions_;
+        return true;
     }
 
     // Reserve before allocating a snapshot. held is an incoming image removed
@@ -498,6 +595,7 @@ public:
             return;
         }
         image.from_slot = true;
+        image.parked_at = image.last_hit = conversation_monotonic_ns();
         entries_.push_back(std::move(image));
         bytes_ += n;
         slot_bytes_ += n;
@@ -505,8 +603,9 @@ public:
     }
 
     /// The caller's own PHYSICAL-RAM admission of a snapshot `need` it knows
-    /// and the cache does not: shed the oldest parked conversations (never the
-    /// idle slots' -- those answer to their own keep rule) until the caller's
+    /// and the cache does not: shed the oldest parked conversations, the
+    /// budgeted ones first and then the idle slots' (a shared KV pool parks
+    /// only those, and its keep rule counts slots, not RAM), until the caller's
     /// recheck passes or the park tier is gone; returns how many were shed.
     /// make_room evicts this way for the CONTAINER budget; without this loop
     /// the RAM gate refuses every new session while every old park stays.
@@ -521,7 +620,7 @@ public:
     size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
-            if (!evict_oldest(false)) break;
+            if (!evict_oldest(false) && !evict_oldest(true)) break;
             ++n;
             if (spill_) drain();
         }
@@ -538,9 +637,9 @@ public:
     // checkpoints older than that one.  A subagent's successive turns parked one such copy each, and make_room's
     // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
-    // shares the system prompt's root with it), is kept.  Returns how many were dropped.
+    // shares the system prompt's root with it), is kept. keep_newest preserves the image being re-parked.
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, bool keep_newest = false) {
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -548,7 +647,7 @@ public:
             return false;
         };
         size_t dropped = 0;
-        for (size_t i = 0; i < entries_.size();) {
+        for (size_t i = 0; i + size_t(keep_newest) < entries_.size();) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
@@ -588,6 +687,7 @@ public:
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
         image.from_slot = false;
+        image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
         entries_.push_back(std::move(image));
         bytes_ += n;
         return true;
@@ -601,22 +701,46 @@ private:
         bytes_ -= n;
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }
-    // the oldest entry of one kind (an idle slot's or a budgeted one) leaves; false when there is none
+    // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
+    // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
+    // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
+    // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
+    // that kind.
     bool evict_oldest(bool from_slot) {
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].from_slot != from_slot) continue;
-            SavedConversation gone = std::move(entries_[i]);
-            entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
-            forget(gone);
-            if (spill_) spilled_.push_back(std::move(gone));
-            ++evictions_;
-            return true;
+        size_t pick = entries_.size();
+        double best = 0;
+        if (value_eviction_) {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (entries_[i].from_slot != from_slot) continue;
+                const double score = eviction_score(entries_[i]);
+                if (pick == entries_.size() || score < best) { pick = i; best = score; }
+            }
+        } else {
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                if (entries_[i].from_slot != from_slot) continue;
+                pick = i;
+                break;
+            }
         }
-        return false;
+        if (pick == entries_.size()) return false;
+        SavedConversation gone = std::move(entries_[pick]);
+        entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
+        forget(gone);
+        if (spill_) spilled_.push_back(std::move(gone));
+        ++evictions_;
+        return true;
+    }
+    /// the value policy's eviction score: expected prefill tokens saved per MiB of RAM kept, damped by idle time
+    static double eviction_score(const SavedConversation& e) {
+        const double hours = (double) (conversation_monotonic_ns() - e.last_hit) / 3600e9;
+        const double weight = (double) (1 + e.hits) / (1.0 + hours);
+        const double mib = (double) e.bytes() / (1024.0 * 1024.0);
+        return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
-    std::deque<SavedConversation> entries_; // least recently active first
+    bool value_eviction_ = false;
+    std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;
     ConversationKvReuse reuse_;

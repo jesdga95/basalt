@@ -73,9 +73,11 @@ basalt::model::Result QfnEngine::probe_env(basalt::program::ProbeEnv& penv) {
 
 bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // Every peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
-    // checkpoint would map the copy into every context again on restore); WAKE registers it again while
-    // all caches refill from the ranges already back.  A tier or a registration that cannot come back
-    // fails WAKE: the server then starts the engine again.
+    // checkpoint would map the copy into every context again on restore), once every card is idle: nothing queued
+    // may still read the copy, and an error a card holds fails the SLEEP here instead of the WAKE after it.  WAKE
+    // registers the copy again while all caches refill from the ranges already back.  A tier or a registration
+    // that cannot come back fails WAKE: the server then starts the engine again.
+    if (!finish_loan_return(true, verr)) return false;
     std::string reply, uerr;
     const auto tp = Clock::now();
     const bool repin = !down && src.complement_unpinned();
@@ -98,7 +100,7 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && src.complement_ready()) {
+    if (down && verr.empty() && cards_idle("SLEEP", verr) && src.complement_ready()) {
         const auto tu = Clock::now();
         if (src.unpin_complement(uerr))
             basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
@@ -125,22 +127,26 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
                           down ? "gave VRAM back" : "is back",
                           std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
+    vram_line_ = reply;
     slots_now = gpu_slots();
     return verr.empty();
 }
 
 bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
-    const bool ok = vram_command(mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(mib), e, false, nullptr);
+    const bool ok = vram_command(mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(mib), e, false, &vram_line_);
     slots_now = gpu_slots();
     return ok;
 }
 
 QfnEngine::~QfnEngine() {
+    if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
+        for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
+        if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
@@ -177,6 +183,8 @@ QfnEngine::~QfnEngine() {
 }
 
 void QfnEngine::at_exit() {
+    std::string e;
+    (void) finish_loan_return(true, e);
     ba_join();
     apply_pending(true);
     (void) xq_drain();

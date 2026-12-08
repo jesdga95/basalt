@@ -16,7 +16,7 @@ public:
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override { return 0; }
-    basalt::model::Result prepare() override { return {}; }
+    basalt::model::Result prepare() override;
     int batch_rows() const override;
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;
@@ -38,6 +38,7 @@ public:
     basalt::model::Result copy_logits(int row, float* out) override;
     basalt::model::Result resample_row(int row, const uint32_t* allow_mask, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
+    basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
 
@@ -50,12 +51,16 @@ public:
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
+    std::string take_vram_line() override;
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override;
+    bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;
+    basalt::model::Result copy_cells_from(basalt::model::ModelSession& from, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 
@@ -104,7 +109,7 @@ private:
     bool own_ = false;
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
-    basalt::core::DraftCumAdapt cum_;
+    basalt::core::DraftCumAdapt cum_{e_.draft_table()};
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};

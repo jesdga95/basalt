@@ -22,7 +22,7 @@ import time
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, ServerStarting
 from serve.live import LiveRequests
 from serve.parking import ModelCache
-from serve.service import available_ram_mib
+from serve.service import Outcome, available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
@@ -345,7 +345,7 @@ class Router:
         """An external owner takes or returns the GPU between turns; no swap or request may overlap."""
         with self.cv:
             if self.stopping or self.swap or self._unloading or self.running or self.queue:
-                return "busy"
+                return Outcome("busy", "another model is swapping, unloading or serving a request")
             if (self.multi or self.pools) and self.external_sleep is None and self.current is None:
                 return "not loaded"
             svc = self.external_sleep or self.current or self.front
@@ -517,7 +517,7 @@ class Router:
                 if best[0]:
                     preferred = candidate
             turn.replica = least
-            if preferred is not None and self.in_flight[preferred] < self.in_flight[least] + 2:
+            if preferred is not None and self._affinity_takes(preferred, least):
                 turn.replica = preferred
             if turn.session:
                 sessions[turn.session] = turn.replica
@@ -532,6 +532,19 @@ class Router:
             self.in_flight[turn.replica] += 1
         turn.state = GRANTED
         self.running += bool(turn.holds)
+
+    def _affinity_takes(self, preferred, least) -> bool:
+        """Whether the replica a session or a prompt head prefers takes the turn from the least loaded one. It does
+        while it has a free slot; once it is full the turn goes to a sibling with room, and only when every replica
+        is full does the queue on the warm cache keep the turn."""
+        if self.in_flight[preferred] < self._replica_slots(preferred):
+            return True
+        return self.in_flight[least] >= self._replica_slots(least)
+
+    def _replica_slots(self, replica) -> int:
+        """The slots a replica generates at once, as its engine reports them; one until it says otherwise."""
+        batch = getattr(getattr(replica, "engine", None), "batch", 0)
+        return batch if isinstance(batch, int) and batch > 0 else 1
 
     def _grant_batch(self, svc) -> None:
         """Every queued request for `svc` goes now. Caller holds the lock."""

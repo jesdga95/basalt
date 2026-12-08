@@ -424,8 +424,7 @@ inline void row_dot_iq2s(const uint8_t* row, int nblocks, const block_q8_K* cons
 // shifts, a xor and ggml's bit_helper pshufb) and the per-half sign vectors come out of shuffles of one
 // 32-byte load.  The 8 scale bytes become all 16 half-scales with ggml's unpack trick.  The grid lookups
 // stay scalar loads into set_epi64x (ggml does the same).  Every token still only pays a load, a sign,
-// a maddubs, a madd and an add per half, into alternating accumulators (or a single accumulator at NT >= 3
-// so up to 6 tokens stay register-resident in one pass).
+// a maddubs, a madd and an add per half, into alternating accumulators (a single accumulator at NT >= 3).
 template <int NT, bool Exact = false>
 inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     static const uint8_t bit_sel[32] = {
@@ -588,23 +587,19 @@ template <int TY, int M>
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
-    // Gathered M == 1 rows keep two int32 accumulators per token (acc[NT][2]), so keep them <= 4 tokens;
-    // single-accumulator formats keep up to 6 tokens in AVX2's 16 YMM registers without spilling.
-    constexpr bool kCap4 = (M == 1);
+    // Eight tokens a pass decode each weight block once for all of them (a window's tokens, or a prompt's, on the
+    // pool's eight-token jobs); a narrower tile decodes it again for the next tokens.
     for (int t0 = 0; t0 < nt;) {
-        const int rem = nt - t0;
-        const int k = kCap4 ? (rem < 4 ? rem : 4) : (rem >= 7 ? 4 : rem);
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
         switch (k) {
             case 1: gu_rows<TY, 1, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
             case 2: gu_rows<TY, 2, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
             case 3: gu_rows<TY, 3, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
             case 4: gu_rows<TY, 4, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
-            case 5:
-                if constexpr (!kCap4) gu_rows<TY, 5, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
-                break;
-            case 6:
-                if constexpr (!kCap4) gu_rows<TY, 6, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
-                break;
+            case 5: gu_rows<TY, 5, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 6: gu_rows<TY, 6, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 7: gu_rows<TY, 7, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
+            case 8: gu_rows<TY, 8, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
             default: break;
         }
         t0 += k;

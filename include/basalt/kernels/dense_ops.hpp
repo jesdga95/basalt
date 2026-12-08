@@ -29,6 +29,8 @@ void scale_values(float* y, const float* scale, int64_t n, void* stream);
 /// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
 void swiglu_scaled(const float* g, const float* u, const float* sg, const float* su, float* h, int64_t rows,
                    int64_t width, int64_t ld_gu, void* stream);
+/// swiglu_scaled without scales, the rows as bf16 [rows][width] (bitwise swiglu_scaled then wgemm::pack).
+void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream);
 /// The SwiGLU of the packs that carry a clamp: h[i] = silu(min(g, limit)) * clamp(u, -limit, limit) (rows x width of g and
 /// u at the row stride ld_gu, h packed). A pack with no clamp for a layer leaves the model on swiglu_scaled; the clamp
 /// follows the same side of each factor as the checkpoint's own gate (the gate above, the rest below).
@@ -119,6 +121,12 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
 /// segment's first row), one launch.
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                int group, void* stream, const WindowSegs* segs = nullptr);
+/// dyn_conv2 added into `out` (bitwise dyn_conv2 then add_scaled without a scale).
+void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
+                   int group, void* stream, const WindowSegs* segs = nullptr);
+/// dyn_conv2's rows as bf16 rows [T][H] in `out` (bitwise dyn_conv2 then wgemm::pack).
+void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
+                    int group, void* stream, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
@@ -128,6 +136,15 @@ struct CandidateDraw {
     int64_t pos0 = 0;
     int32_t* q_ids = nullptr;
     float* q_p = nullptr;
+};
+/// A selector's shortlisted codebooks: pred and succ hold the listed tokens' rows only, token id's at row col_of[id]; a token
+/// not listed (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
+/// memory).  The rows are the same values either way, so the scores are the same bits.  Null col_of: pred and succ are
+/// the whole tables.
+struct SelectorRows {
+    const int32_t* col_of = nullptr;
+    const uint16_t* pred_all = nullptr;
+    const uint16_t* succ_all = nullptr;
 };
 /// A block drafter's candidate path (DFlash 2's selector): for positions 0 .. n-1 in turn, among the row's candidates
 /// (rows of row_logprobs output, `top` each: ids and log probabilities) scored
@@ -139,14 +156,16 @@ struct CandidateDraw {
 /// walk alone.
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr);
+                    void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
+                    const SelectorRows& sel = {});
 size_t candidate_path_pair_floats(int n, int top);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
 /// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call (the
 /// default `draw`: no sampling, no q outputs).
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
-                          int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream);
+                          int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
+                          const SelectorRows& sel = {});
 
 /// Compact UBTree proposal (up to 32 nodes, node 0 = anchor) built on the GPU from depth-conditioned bigram scores.
 struct DraftTree {

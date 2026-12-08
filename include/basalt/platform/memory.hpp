@@ -211,6 +211,10 @@ uint64_t available_memory();
 /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
 /// fails.
 uint64_t pinnable_memory();
+/// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
+/// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
+/// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
+std::string commit_headroom_note();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
@@ -352,6 +356,10 @@ void release_free_heap();
 /// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
 void ram_guard_reclaim_view(const void* base, uint64_t bytes);
+
+/// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
+/// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
+void ram_guard_reclaim_now();
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`

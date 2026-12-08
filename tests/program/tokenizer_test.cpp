@@ -83,53 +83,66 @@ void synthetic() {
     t.set_pretokenize(kQwen35);
     CHECK(t.load(vocab, merges, types, err));
     std::vector<int32_t> ids;
-    CHECK(t.encode("abc", false, {}, ids, err));
+    CHECK(t.encode("abc", false, {}, {}, ids, err));
     // lowest rank first: b+c (0) beats a+b (1), so a, bc
     CHECK((ids == std::vector<int32_t>{'a', 258}));
     // the winning merge is the last pair of a 2-byte and of a 3-byte piece
-    CHECK(t.encode("ab", false, {}, ids, err));
+    CHECK(t.encode("ab", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{256}));
-    CHECK(t.encode("bc", false, {}, ids, err));
+    CHECK(t.encode("bc", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{258}));
-    CHECK(t.encode("aab", false, {}, ids, err));
+    CHECK(t.encode("aab", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'a', 256}));
-    CHECK(t.encode("xbc", false, {}, ids, err));
+    CHECK(t.encode("xbc", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 258}));
-    CHECK(t.encode("aaa", false, {}, ids, err));
+    CHECK(t.encode("aaa", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{260}));
-    CHECK(t.encode("aaaa", false, {}, ids, err));
+    CHECK(t.encode("aaaa", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{259, 259}));
     // a long run takes the heap path and must equal the rescanning path piece by piece
     std::string longw(200, 'a');
-    CHECK(t.encode(longw, false, {}, ids, err));
+    CHECK(t.encode(longw, false, {}, {}, ids, err));
     size_t total = 0;
     for (int32_t id : ids) total += t.token_bytes(id).size();
     CHECK(total == 200);
-    CHECK(t.encode("x<|ctl|>y<usr>", false, {}, ids, err));
+    CHECK(t.encode("x<|ctl|>y<usr>", false, {}, {}, ids, err));
     CHECK(ids.back() == 262 && std::find(ids.begin(), ids.end(), 261) == ids.end());
-    CHECK(t.encode("x<|ctl|>y<usr>", true, {}, ids, err));
+    CHECK(t.encode("x<|ctl|>y<usr>", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
-    CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, ids, err));
+    CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, {}, ids, err));
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
+    // a cut: each side pre-tokenized on its own (ab, c instead of a, bc), also after a literal
+    CHECK(t.encode("abc", false, {}, {2}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 'c'}));
+    CHECK(t.encode("abc<|ctl|>abc", true, {}, {2, 12}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 'c', 261, 256, 'c'}));
     CHECK(t.is_special(261) && t.is_special(262));
     CHECK(!t.is_special('a') && !t.is_special(256) && !t.is_special(-1) && !t.is_special(99999));
-    CHECK(t.encode("", true, {}, ids, err) && ids.empty());
+    CHECK(t.encode("", true, {}, {}, ids, err) && ids.empty());
     // the same piece twice: the memo returns the same ids
-    CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
-    CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
+    CHECK(t.encode("abcabc abcabc", false, {}, {}, ids, err));
+    CHECK(t.encode("abcabc abcabc", false, {}, {}, ids, err));
     // ignore_merges: a piece that is an entry is that token (abc, which the merges build as a, bc); others still merge
     Tokenizer whole;
     whole.set_pretokenize(kQwen35);
     whole.set_ignore_merges(true);
     CHECK(whole.load(vocab, merges, types, err));
-    CHECK(whole.encode("abc", false, {}, ids, err));
+    CHECK(whole.encode("abc", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{257}));
-    CHECK(whole.encode("abcx", false, {}, ids, err));
+    CHECK(whole.encode("abcx", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
-    CHECK(whole.encode("x<|ctl|>y", true, {}, ids, err));
+    CHECK(whole.encode("x<|ctl|>y", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
+    // a merges.txt saved with CRLF line ends reads like the LF one
+    Tokenizer crlf;
+    crlf.set_pretokenize(kQwen35);
+    CHECK(crlf.load(vocab, "b c\r\na b\r\nab c\r\na a\r\naa a\r\n", types, err));
+    CHECK(crlf.encode("abc", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'a', 258}));
+    CHECK(crlf.encode("aaa", false, {}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{260}));
 
     // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
     auto pieces = [](std::string_view s) {
@@ -265,6 +278,15 @@ int parity(const std::string& dir, const std::string& golden) {
             }
         }
         pos = sl + 1;
+        const size_t cl = g.find('\n', pos);
+        std::vector<size_t> cuts;
+        for (const char* p = g.c_str() + pos; p < g.c_str() + cl;) {
+            char* e = nullptr;
+            cuts.push_back((size_t) std::strtoull(p, &e, 10));
+            p = *e == ',' ? e + 1 : e;
+            if (e == p && p < g.c_str() + cl) break;
+        }
+        pos = cl + 1;
         const size_t il = g.find('\n', pos);
         std::vector<int32_t> want;
         {
@@ -280,7 +302,7 @@ int parity(const std::string& dir, const std::string& golden) {
         pos = il + 1;
         std::vector<int32_t> got;
         ++cases;
-        const bool ok = t.encode(text, special != 0, plain, got, err);
+        const bool ok = t.encode(text, special != 0, plain, cuts, got, err);
         std::string back;
         for (int32_t id : got) back += t.token_bytes(id);
         if (!ok || got != want || back != text) {

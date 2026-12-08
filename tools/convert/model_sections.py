@@ -65,6 +65,8 @@ FLOAT = {"BF16", "F32", "F16"}
 ROLES = ("gate", "up", "down")
 ALIGN = 64                      # between the tensors of `dense`
 EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
+EXPERT_ANY_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.")
+STANDARD_META_PREFIXES = frozenset({"general", "tokenizer", "split", "quantize", "imatrix"})
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 QWEN = for_architecture("qwen4exp")
 
@@ -122,12 +124,22 @@ class SourceModel:
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
+        arch_name = self.files[0].metadata.get("general.architecture")
+        resolved_arch = for_architecture(arch_name).name
+        allowed_prefixes = STANDARD_META_PREFIXES | {resolved_arch} | ({arch_name} if isinstance(arch_name, str) and arch_name else set())
+        for p, g in zip(self.paths, self.files):
+            unknown_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] not in allowed_prefixes)
+            if unknown_keys:
+                shown = ", ".join(unknown_keys[:4]) + (f", and {len(unknown_keys) - 4} more" if len(unknown_keys) > 4 else "")
+                raise ConvertError(f"{p.name}: unsupported GGUF metadata ({shown})")
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
         self._maps: dict[pathlib.Path, np.ndarray] = {}
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
+                if EXPERT_ANY_RE.match(t.name) and not EXPERT_RE.match(t.name):
+                    raise ConvertError(f"{p.name}: unsupported expert tensor {t.name}")
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
@@ -634,27 +646,57 @@ def fp8_e4m3_table() -> np.ndarray:
     return _FP8_E4M3_TABLE.copy()
 
 
-# The IQ4_NL codebook: ggml's 16 fp4 values, one fp16 scale per 32 values, d = amax / 127.
+# The IQ4_NL codebook: ggml's 16 fp4 values, one signed fp16 scale per 32 values (see iq4_nl).
 IQ4_NL_TABLE = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float32)
+_IQ4_NL_MID = (IQ4_NL_TABLE[:-1] + IQ4_NL_TABLE[1:]) * np.float32(0.5)
+# the inverse-scale lanes iq4_nl tries: lane 0 maps the block's largest-magnitude value to +127 (clipped to +113 when
+# it is positive), lanes 1..15 map it to -134..-120, past and onto the -127 end of the codebook
+_IQ4_NL_LANES = np.concatenate([[127.0], np.arange(-134, -119)]).astype(np.float32)
 PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
 PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
 # how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
 PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
-                  "iq4_nl": "blocks of 32 (nearest codebook entry, d = amax / 127)"}
+                  "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)"}
 
 
-def iq4_nl(x: np.ndarray, chunk: int = 8192) -> bytes:
-    """float32 values (a multiple of 32) -> IQ4_NL blocks of 18 bytes: the nearest codebook entry per value against a
-    per-32 scale of amax / 127, the layout of ggml block_iq4_nl. Bounded to `chunk` blocks at a time: the codebook
-    distance pass is 32 x 16 per block, and the PLE job's rows run into millions."""
+def iq4_nl(x: np.ndarray, chunk: int = 4096) -> bytes:
+    """float32 values (a multiple of 32) -> IQ4_NL blocks of 18 bytes (ggml block_iq4_nl: fp16 d, then 16 bytes of
+    nibbles low-first). Per block of 32: each of 16 inverse scales (_IQ4_NL_LANES over the signed largest-magnitude
+    value) picks the nearest codebook entries, a least-squares fit weighted by x^2 gives each its scale, the lane of
+    least weighted error wins, and the codes are picked again against its scale. The scale is signed, so the -127 end
+    of the codebook serves a block whose largest value is positive. Adapted from ggml's quantize_iq4_nl without
+    importance weights (quantize_row_iq4_nl_impl, ntry 7; ggml-quants.c, MIT, Copyright (c) 2023-2026 The ggml
+    authors). Bounded to `chunk` blocks at a time: the lanes make 16 x 32 values per block."""
     b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
     out = np.empty((b.shape[0], 18), np.uint8)
+    rows = np.arange(min(chunk, b.shape[0]))
     for i in range(0, b.shape[0], chunk):
         blk = b[i:i + chunk]
-        d = (np.abs(blk).max(axis=1) / 127).astype(np.float16)
-        q = np.abs(blk[:, :, None] - IQ4_NL_TABLE[None, None, :] * d.astype(np.float32)[:, None, None]).argmin(axis=2).astype(np.uint8)
-        out[i:i + chunk, :2] = d.view(np.uint8).reshape(-1, 2)
-        out[i:i + chunk, 2:] = q[:, :16] | (q[:, 16:] << 4)
+        n = blk.shape[0]
+        mx = blk[rows[:n], np.abs(blk).argmax(axis=1)]                     # the first value of the largest magnitude
+        live = np.abs(mx) >= np.float32(1e-15)
+        safe = np.where(live, mx, np.float32(1))
+        idt = np.empty((n, 16), np.float32)
+        idt[:, 0] = np.float32(1) / (-safe / IQ4_NL_TABLE[0])
+        idt[:, 1:] = _IQ4_NL_LANES[None, 1:] / safe[:, None]
+        q = IQ4_NL_TABLE[np.searchsorted(_IQ4_NL_MID, idt[:, :, None] * blk[:, None, :], side="right")]
+        wq = (blk * blk)[:, None, :] * q
+        # summed in order over the 32 values, as ggml does, so the lane comparisons round the same way
+        sqx = np.cumsum(wq * blk[:, None, :], axis=2)[:, :, -1]
+        sq2 = np.cumsum(wq * q, axis=2)[:, :, -1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            d = np.where(sq2[:, 0] > 0, sqx[:, 0] / sq2[:, 0], np.float32(0)).astype(np.float32)
+            best = d * sqx[:, 0]
+            for t in range(1, 16):
+                take = (sq2[:, t] > 0) & (sqx[:, t] * sqx[:, t] > best * sq2[:, t])
+                dt = np.where(take, sqx[:, t] / sq2[:, t], d).astype(np.float32)
+                best = np.where(take, dt * sqx[:, t], best).astype(np.float32)
+                d = dt
+            d = np.where(live, d, np.float32(0)).astype(np.float32)
+            inv = np.where(d != 0, np.float32(1) / d, np.float32(0)).astype(np.float32)
+        codes = np.searchsorted(_IQ4_NL_MID, inv[:, None] * blk, side="right").astype(np.uint8)
+        out[i:i + n, :2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+        out[i:i + n, 2:] = codes[:, :16] | (codes[:, 16:] << 4)
     return out.tobytes()
 
 

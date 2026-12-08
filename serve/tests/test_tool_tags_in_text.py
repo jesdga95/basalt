@@ -1,10 +1,13 @@
 """A call tag written as text: a `</tool_call>`, `</parameter>` or `</function>` inside a parameter value (code being
 written) does not end the call, and prose that quotes `<tool_call>` stays prose. Every case is read whole and one
-character at a time, with thinking off and after a thinking block, by Qwen4's parser and Qwen's."""
+character at a time, with thinking off and after a thinking block, by Qwen4's parser (the call's own tags and the
+thinking's end as control tokens, the rest as text) and Qwen's."""
 import unittest
 
 from serve.models.qwen import Qwen
-from serve.models.qwen4 import Qwen4
+from serve.models.qwen4 import MARK, Qwen4
+
+OPEN, CLOSE, THINK = "\x00open\x00", "\x00close\x00", "\x00think\x00"   # a call's own tags and the thinking's end
 
 TOOLS = [{"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"},
                                                                                 "content": {"type": "string"}}}},
@@ -13,7 +16,7 @@ TOOLS = [{"name": "write_file", "parameters": {"type": "object", "properties": {
 
 def call(name, **params):
     body = "".join(f"<parameter={k}>\n{v}\n</parameter>\n" for k, v in params.items())
-    return f"<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
+    return f"{OPEN}\n<function={name}>\n{body}</function>\n{CLOSE}"
 
 
 def written(content, path="a.py", lead=""):
@@ -41,9 +44,12 @@ PROSE = {
 
 
 class ToolTagsInText(unittest.TestCase):
-    DIALECTS = (("qwen4", Qwen4(), "</think>"), ("qwen", Qwen(), "\n</think>\n\n"))
+    DIALECTS = (("qwen4", Qwen4(), {OPEN: MARK["<tool_call>"], CLOSE: MARK["</tool_call>"], THINK: MARK["</think>"]}),
+                ("qwen", Qwen(), {OPEN: "<tool_call>", CLOSE: "</tool_call>", THINK: "\n</think>\n\n"}))
 
-    def read(self, dialect, thinking, text, chars):
+    def read(self, dialect, thinking, text, chars, tags):
+        for placeholder, tag in tags.items():
+            text = text.replace(placeholder, tag)
         p = dialect.parser(thinking, TOOLS)
         events = []
         for piece in (list(text) if chars else [text]):
@@ -53,12 +59,12 @@ class ToolTagsInText(unittest.TestCase):
         return calls, "".join(e.text for e in events if e.kind == "content").strip()
 
     def check(self, text, calls, answer):
-        for name, dialect, close in self.DIALECTS:
+        for name, dialect, tags in self.DIALECTS:
             for thinking in (False, True):
-                reply = ("Thinking it over." + close if thinking else "") + text
+                reply = ("Thinking it over." + THINK if thinking else "") + text
                 for chars in (False, True):
                     with self.subTest(dialect=name, thinking=thinking, chars=chars):
-                        self.assertEqual(self.read(dialect, thinking, reply, chars), (calls, answer))
+                        self.assertEqual(self.read(dialect, thinking, reply, chars, tags), (calls, answer))
 
     def test_a_close_tag_inside_a_value_does_not_end_the_call(self):
         for what, value in VALUES.items():
@@ -81,11 +87,11 @@ class ToolTagsInText(unittest.TestCase):
                 self.check(text, [], text)
 
     def test_thinking_that_quotes_the_call_tag_stays_thinking(self):
-        for name, dialect, close in self.DIALECTS:
+        for name, dialect, tags in self.DIALECTS:
             for thinking in ("Hmm, I would emit <tool_call> here, but no tool fits.",
                              "The syntax is `<tool_call>\n<function=run>` then params."):
                 with self.subTest(dialect=name, thinking=thinking):
-                    self.assertEqual(self.read(dialect, True, thinking + close + "Answer.", True), ([], "Answer."))
+                    self.assertEqual(self.read(dialect, True, thinking + THINK + "Answer.", True, tags), ([], "Answer."))
 
 
 if __name__ == "__main__":

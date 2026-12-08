@@ -115,6 +115,17 @@ __global__ void swiglu_scaled_kernel(const float* g, const float* u, const float
     h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
+// swiglu_scaled_kernel without scales, its rows as bf16 (bitwise swiglu_scaled then window_gemm's pack)
+__global__ void swiglu_bf16_kernel(const float* g, const float* u, uint16_t* h, int64_t rows, int64_t width, int64_t ld) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    const float gv = g[r * ld + c] * 1.0f, uv = u[r * ld + c] * 1.0f;
+    h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(gv / (1.0f + expf(-gv)) * uv));
+}
+
 __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limit, float* h, int64_t rows,
                                       int64_t width, int64_t ld) {
     pdl_launch_dependents();
@@ -650,8 +661,11 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     }
 }
 
+// Mode 0: out = the convolution; 1: out += it (bitwise add_scaled after mode 0); 2: its bf16 rows into out16
+// (bitwise window_gemm's pack after mode 0)
+template <int Mode>
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 int64_t T, int64_t H, int group, WindowSegs segs) {
+                                 uint16_t* out16, int64_t T, int64_t H, int group, WindowSegs segs) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -661,7 +675,9 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     const float* dr = dyn + t * ld_dyn;
     float acc = (base[c] + dr[c / group]) * x[i];
     if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
-    out[i] = acc;
+    if constexpr (Mode == 0) out[i] = acc;
+    else if constexpr (Mode == 1) out[i] += acc;
+    else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
 }
 
 // candidate k's score at position p: its log probability plus the selector's dot v (0 without a predecessor)
@@ -673,14 +689,24 @@ __device__ __forceinline__ float candidate_score(const float* row, int k, float 
     return cand >= 0 ? us * row[3 + 2 * k] + cs * v : -INFINITY;
 }
 
+// token id's selector row: its shortlisted row, else the whole table's (SelectorRows)
+__device__ __forceinline__ const uint16_t* selector_row(const uint16_t* rows, const uint16_t* all, const int32_t* col_of,
+                                                        int32_t id, int rank) {
+    if (col_of == nullptr) return rows + (size_t) id * rank;
+    const int32_t c = __ldg(col_of + id);
+    return c >= 0 ? rows + (size_t) c * rank : all + (size_t) id * rank;
+}
+
 // the selector's dot of candidate `cand` after `prev` at position p, on one warp: lane L adds its ranks L, L + 32, ..
 // in order (ph = pred * h rounded, then one FMA), then the warp's xor tree
 __device__ __forceinline__ float candidate_dot(const float* h, const uint16_t* pred, const uint16_t* succ, int rank,
-                                               int32_t prev, int32_t cand, int p, int lane) {
+                                               int32_t prev, int32_t cand, int p, int lane, const SelectorRows& sel) {
+    const uint16_t* pr = selector_row(pred, sel.pred_all, sel.col_of, prev, rank);
+    const uint16_t* sr = selector_row(succ, sel.succ_all, sel.col_of, cand, rank);
     float v = 0.0f;
     for (int i = lane; i < rank; i += 32) {
-        const float ph = __fmul_rn(__uint_as_float((uint32_t) pred[(size_t) prev * rank + i] << 16), h[(size_t) p * rank + i]);
-        v = __fmaf_rn(ph, __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16), v);
+        const float ph = __fmul_rn(__uint_as_float((uint32_t) pr[i] << 16), h[(size_t) p * rank + i]);
+        v = __fmaf_rn(ph, __uint_as_float((uint32_t) sr[i] << 16), v);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -753,7 +779,8 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
                                       const int32_t* __restrict__ anchor, int n, int32_t* __restrict__ ids,
                                       float* __restrict__ conf, CandidateDraw draw,
                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale,
-                                      int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot) {
+                                      int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot,
+                                      SelectorRows sel) {
     __shared__ float score[64];
     __shared__ int32_t prev_s;
     const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
@@ -769,7 +796,7 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
         const int32_t prev = prev_s;
         for (int k = warp; k < top; k += warps) {
             const int32_t cand = __float_as_int(row[2 + 2 * k]);
-            const float v = cand >= 0 && prev >= 0 ? candidate_dot(h, pred, succ, rank, prev, cand, p, lane) : 0.0f;
+            const float v = cand >= 0 && prev >= 0 ? candidate_dot(h, pred, succ, rank, prev, cand, p, lane, sel) : 0.0f;
             if (lane == 0) score[k] = candidate_score(row, k, v, p, u_scale, c_scale);
         }
         __syncthreads();
@@ -786,7 +813,8 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
 // is missing).  The walk then only reads them.
 __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                        const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
-                                       const int32_t* __restrict__ anchor, float* __restrict__ pairs) {
+                                       const int32_t* __restrict__ anchor, float* __restrict__ pairs, SelectorRows sel) {
+    pdl_wait();
     const int kp = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     if (p == 0 && kp > 0) return;
     const int32_t prev = p == 0 ? *anchor : __float_as_int(lp_rows[(size_t) (p - 1) * stride + 2 + 2 * kp]);
@@ -796,7 +824,7 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
     for (int k = warp; k < top; k += warps) {
         const int32_t cand = __float_as_int(row[2 + 2 * k]);
         if (cand < 0) continue;
-        const float v = candidate_dot(h, pred, succ, rank, prev, cand, p, lane);
+        const float v = candidate_dot(h, pred, succ, rank, prev, cand, p, lane, sel);
         if (lane == 0) out[k] = v;
     }
 }
@@ -807,6 +835,7 @@ __global__ void candidate_walk_kernel(const float* __restrict__ lp_rows, int str
                                       const int32_t* __restrict__ anchor, int n, const float* __restrict__ pairs,
                                       int32_t* __restrict__ ids, float* __restrict__ conf, CandidateDraw draw,
                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale) {
+    pdl_wait();
     __shared__ float score[64];
     __shared__ int32_t prev_s;
     __shared__ int prev_k;
@@ -966,6 +995,13 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
     launch_pdl(swiglu_scaled_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, sg, su, h, rows, width,
                ld_gu);
     check("swiglu_scaled");
+}
+
+void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(swiglu_bf16_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, (uint16_t*) h, rows,
+               width, ld_gu);
+    check("swiglu_bf16");
 }
 
 void swiglu_clamped(const float* g, const float* u, float limit, float* h, int64_t rows, int64_t width, int64_t ld_gu,
@@ -1145,14 +1181,30 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_kernel, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group,
-               segs ? *segs : WindowSegs{});
+    launch_pdl(dyn_conv2_kernel<0>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
+               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{});
     check("dyn_conv2");
+}
+
+void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
+                   int group, void* stream, const WindowSegs* segs) {
+    if (T <= 0) return;
+    launch_pdl(dyn_conv2_kernel<1>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
+               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{});
+    check("dyn_conv2_add");
+}
+
+void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
+                    int group, void* stream, const WindowSegs* segs) {
+    if (T <= 0) return;
+    launch_pdl(dyn_conv2_kernel<2>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
+               (float*) nullptr, (uint16_t*) out, T, H, group, segs ? *segs : WindowSegs{});
+    check("dyn_conv2_bf16");
 }
 
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, const float* u_scale, const float* c_scale, float* pairs) {
+                    void* stream, const float* u_scale, const float* c_scale, float* pairs, const SelectorRows& sel) {
     if (n <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path: %d candidates of rank %d", top, rank);
@@ -1160,12 +1212,13 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     }
     const cudaStream_t st = (cudaStream_t) stream;
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
-        candidate_pairs_kernel<<<dim3((unsigned) top, (unsigned) n), (unsigned) (std::min(top, 32) * 32), 0, st>>>(
-            lp_rows, stride, top, h, pred, succ, rank, anchor, pairs);
-        candidate_walk_kernel<<<1, 32, 0, st>>>(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw, u_scale, c_scale);
+        launch_pdl(candidate_pairs_kernel, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
+                   lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel);
+        launch_pdl(candidate_walk_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
+                   conf, draw, u_scale, c_scale);
     } else {
         candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
-                                                  u_scale, c_scale, 0, 0, 0, 0);
+                                                  u_scale, c_scale, 0, 0, 0, 0, sel);
     }
     check("candidate_path");
 }
@@ -1174,7 +1227,8 @@ size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * to
 
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
-                          int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream) {
+                          int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
+                          const SelectorRows& sel) {
     if (n <= 0 || nslots <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
@@ -1182,7 +1236,7 @@ void candidate_path_slots(const float* lp_rows, int stride, int top, const float
     }
     candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
         lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, nullptr, lp_slot, h_slot,
-        anchor_slot, out_slot);
+        anchor_slot, out_slot, sel);
     check("candidate_path_slots");
 }
 

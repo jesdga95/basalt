@@ -39,6 +39,7 @@ std::mutex g_fail_mu;
 constexpr uint64_t kHeader = 192;   // misaligned offset so rows straddle 4 KiB pages
 constexpr uint32_t kRows = 300000;
 constexpr int kHeads = 16;
+constexpr int kMinTickets = 8;   // per hammer thread, whatever the host's scheduling
 
 void expected_row(uint32_t row, uint32_t rb, uint8_t* out) {
     for (uint32_t b = 0; b < rb; ++b) out[b] = (uint8_t) ((row * 2654435761u + b * 97u) >> 7);
@@ -87,10 +88,12 @@ std::vector<uint32_t> window_rows(std::mt19937_64& rng, size_t tokens) {
     return rows;
 }
 
-// Threads that each keep up to three tickets in flight and collect them in a random order. Returns the number
-// of tickets collected; `ids` receives every ticket id seen, so a duplicate shows.
+// Threads that each keep up to three tickets in flight and collect them in a random order, for `secs` and at least
+// kMinTickets tickets each: a thread the host starts after `secs` still issues its share, so every call reads, and
+// a later call's thread `w` (the same seed) asks again for the rows an earlier one cached. Returns the number of
+// tickets collected; `ids` receives every ticket id seen, so a duplicate shows.
 uint64_t hammer(ng::PleReader& rd, uint32_t rb, int threads, double secs, std::set<uint32_t>& ids, const char* what) {
-    std::atomic<bool> stop{false};
+    std::atomic<bool> stop{secs <= 0};   // 0 s: the timer has ended before any thread runs
     std::atomic<uint64_t> issued{0}, collected{0};
     std::mutex ids_mu;
     std::vector<std::thread> ts;
@@ -110,7 +113,7 @@ uint64_t hammer(ng::PleReader& rd, uint32_t rb, int threads, double secs, std::s
                 mine.push_back(p.t.id);
                 ++collected;
             };
-            while (!stop.load(std::memory_order_relaxed)) {
+            for (int k = 0; k < kMinTickets || !stop.load(std::memory_order_relaxed); ++k) {
                 Pending p;
                 // mostly decode windows (1..8 tokens), sometimes a prompt chunk much larger than the in-flight window
                 const size_t tokens = (rng() % 16) == 0 ? 64 + rng() % 128 : 1 + rng() % 8;
@@ -173,6 +176,9 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             CHECK(rd.open(path.string(), kHeader, kRows, inflight, cache, err, rb), "open: %s", err.c_str());
             rd.set_keepalive(1.0, 5.0);
             ids.clear();
+            total += hammer(rd, rb, 4, 0.0, ids, "timer ended first");
+            CHECK(rd.snapshot().reads > 0, "the hammer issued nothing when its timer ended first");
+            ids.clear();
             total += hammer(rd, rb, 4, 0.4, ids, "concurrent");
             rd.set_injected_delay_us(300);
             ids.clear();
@@ -181,6 +187,17 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
             ids.clear();
             total += hammer(rd, rb, 3, 0.3, ids, "delay 4 ms");
             rd.set_injected_delay_us(0);
+            // the hammer's random rows need not repeat in a short run on a slow host: read one window twice
+            if (cache > 0) {
+                std::vector<uint32_t> rows(kHeads);
+                for (int i = 0; i < kHeads; ++i) rows[i] = 1000u + 7u * (uint32_t) i;
+                std::vector<uint8_t> out(rows.size() * rb);
+                for (int pass = 0; pass < 2; ++pass) {
+                    const auto t = rd.issue(rows.data(), rows.size(), out.data());
+                    CHECK(rd.collect(t, err), "repeat window: %s", err.c_str());
+                    rows_match(rows, out.data(), rb, "repeat window");
+                }
+            }
             const ng::ReaderStats s = rd.snapshot();
             CHECK(s.reads > 0, "no SSD read went out");
             if (cache > 0) CHECK(s.cache_hits > 0, "the row cache never hit");

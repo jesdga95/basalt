@@ -178,8 +178,14 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
     return true;
 }
 
-// The pool array i (K, V, their scales: 0..3) of `st` holding `bytes` of image: its page bytes and its pages' stride.
+// The pool array i (K, V, their scales: 0..3; 4 the pooled indexer keys) of `st` holding `bytes` of image: its page bytes
+// (a pooled row for 4) and its pages' stride.
 void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size_t& page, size_t& stride) {
+    if (i == 4) {
+        page = l.pooled_rows > 0 && bytes ? bytes / (size_t) l.pooled_rows : 0;
+        stride = page != 0 ? (size_t) st.idx_pooled_stride * sizeof(float) : 0;
+        return;
+    }
     page = l.cells > 0 && bytes ? bytes / (size_t) (l.cells / l.page_size) : 0;
     stride = i < 4 && st.page_mul > 1 && st.kv_group != nullptr ? page * (size_t) st.page_mul : page;
 }
@@ -226,6 +232,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.page_size = l.page_size;
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
+    image.held_from = -1;   // a draft store's save sets it
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};

@@ -1,6 +1,7 @@
 #include <vector>
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -335,7 +336,7 @@ bool Gemm::prepare_handle(std::string& err) {
     // long one).  Warm a short and the long sizes a prompt chunk reaches; the long ones when the card has the room.
     const int64_t T16 = 256, N16 = 8192, K16 = 2048, E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
     size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
+    basalt::core::gpu_mem_info(&free_b, &total_b);
     std::vector<int64_t> warm_t = {4096};
     for (const int64_t t : {16384, 32768}) {
         const size_t need = (size_t) t * std::max(HD, E) * 4 + (size_t) t * std::max(K16, E) * 2 + (size_t) std::max(N16 * K16, HD * E) * 2 + (96u << 20);
@@ -660,15 +661,22 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
                        int64_t ldy) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
-    const int64_t tb = nat_ != nullptr ? nat_elems_ / N : 0;
-    if (tb <= 0) {
-        basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld rows", (long long) N);
+    // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
+    // chunk against them, as many at a time as the FP32 buffer holds
+    const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
+    if (rows <= 0 || scratch_ == nullptr || nat_ == nullptr || nat_elems_ < rows) {
+        basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld x %lld", (long long) N, (long long) K);
         std::exit(1);
     }
-    for (int64_t t0 = 0; t0 < T; t0 += tb) {
-        const int64_t n = std::min<int64_t>(tb, T - t0);
-        native(X + t0 * K, ggml_type, W_blocks, nat_, n, N, K, N);
-        narrow_bf16_kernel<<<blocks_of(n * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy, n, N, ldy);
+    for (int64_t r0 = 0; r0 < N; r0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, N - r0);
+        basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        const int64_t tb = nat_elems_ / n;
+        for (int64_t t0 = 0; t0 < T; t0 += tb) {
+            const int64_t m = std::min<int64_t>(tb, T - t0);
+            f16(X + t0 * K, scratch_, nat_, m, n, K, n);
+            narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
+        }
     }
 }
 

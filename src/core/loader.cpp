@@ -385,12 +385,13 @@ struct Loader::Impl {
             for (Slot& s : w->slot) {
                 if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign)) {
                     err = std::string("no ") + (pinned ? "pinned " : "") + "memory for the file read staging (" +
-                          std::to_string(workers.size() * 2 * (cap + 2 * kAlign) >> 20) + " MiB): free memory or load again";
+                          std::to_string(workers.size() * 2 * (cap + 2 * kAlign) >> 20) +
+                          " MiB): free memory or load again" + platform::commit_headroom_note();
                     free_staging();
                     return false;
                 }
                 if (out_cap > 0 && s.out == nullptr && !alloc(s.out_alloc, s.out, out_cap)) {
-                    err = "no memory for the file read staging";
+                    err = "no memory for the file read staging" + platform::commit_headroom_note();
                     free_staging();
                     return false;
                 }

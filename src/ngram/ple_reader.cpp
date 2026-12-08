@@ -125,7 +125,8 @@ struct PleReader::Impl {
     std::mutex ram_mu;
     bool ram_mode = false;
     bool locked = false;
-    std::thread collapse_thread;   // gives a table filled on base pages its huge pages, off the load's path
+    RamHold hold;                  // what keeps the staged table in physical memory
+    uint64_t held_bytes = 0;       // of `ram_region`, to release before it is freed
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
@@ -499,8 +500,8 @@ struct PleReader::Impl {
     }
 
     // Populates the RAM table on first use (into anonymous THP/large-page memory, falling back to a read-only file
-    // mapping if allocation fails) and, when `lock_pages` is true, locks its pages afterwards so Linux THP PMDs are
-    // already faulted in before mlock() sets VM_LOCKED.
+    // mapping if allocation fails) and, when `lock_pages` is true, has `hold` keep its pages in physical memory
+    // afterwards, once the pages filled as base pages have their huge pages.
     void stage_or_lock_ram(bool lock_pages) {
         std::lock_guard<std::mutex> rlk(ram_mu);
         if (!ram_mode) return;
@@ -578,27 +579,25 @@ struct PleReader::Impl {
                 return;
             }
             const uint64_t span = ram_mapping_bytes ? ram_mapping_bytes : need;
-            const platform::LockResult lr = platform::lock_resident(ram_region, span);
-            locked = lr.ok && lr.locked_bytes >= span;
-            if (!locked) {
-                basalt::log::warn("basalt", "PLE table lock incomplete (%s): anonymous pages remain resident but unlocked",
-                                  lr.note.c_str());
-            }
             // The fill ran on base pages when the kernel's defrag policy would have stalled it on compaction; every
-            // token's row gathers read this table, so the pages are collapsed once it is in, while the engine starts.
+            // token's row gathers read this table, so the pages are collapsed once it is in and before it is held:
+            // held pages do not move.
             if (platform::hugepage_hint_withheld()) {
-                void* region = ram_region;
-                collapse_thread = std::thread([region, span] {
-                    const auto t0 = std::chrono::steady_clock::now();
-                    const platform::Collapse c = platform::collapse_hugepages(region, span);
-                    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    basalt::log::info("basalt", "PLE table %s (%.1f s)",
-                                      c == platform::Collapse::Done       ? "collapsed into transparent huge pages"
-                                      : c == platform::Collapse::Deferred ? "left to khugepaged for huge pages"
-                                                                          : "stays on base pages (the kernel refused)",
-                                      s);
-                });
+                const auto t0 = std::chrono::steady_clock::now();
+                const platform::Collapse c = platform::collapse_hugepages(ram_region, span);
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                basalt::log::info("basalt", "PLE table %s (%.1f s)",
+                                  c == platform::Collapse::Done       ? "collapsed into transparent huge pages"
+                                  : c == platform::Collapse::Deferred ? "left to khugepaged for huge pages"
+                                                                      : "stays on base pages (the kernel refused)",
+                                  s);
             }
+            std::string note = "the open gave no hold";
+            locked = hold.hold != nullptr && hold.hold(ram_region, span, note);
+            if (locked) held_bytes = span;
+            else
+                basalt::log::warn("basalt", "PLE table not held in RAM (%s); its pages stay resident but can be paged out",
+                                  note.c_str());
             return;
         }
 
@@ -684,7 +683,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 }
 
 bool PleReader::open_ram(const std::string& path, uint64_t table_offset, uint64_t n_rows, std::string& err,
-                         uint32_t row_bytes, bool lock) {
+                         uint32_t row_bytes, bool lock, const RamHold& hold) {
     close();
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (n_rows > UINT64_MAX / (uint64_t) row_bytes) {
@@ -716,6 +715,7 @@ bool PleReader::open_ram(const std::string& path, uint64_t table_offset, uint64_
     m.row_bytes = row_bytes;
     m.ram_mode = true;
     m.locked = false;
+    m.hold = hold;
     m.ram_loaded.store(need == 0, std::memory_order_release);
     m.error.clear();
     reset_stats();
@@ -741,7 +741,6 @@ void PleReader::lock_ram() {
 
 void PleReader::close() {
     Impl& m = *impl_;
-    if (m.collapse_thread.joinable()) m.collapse_thread.join();   // before the table is released
     if (m.worker.joinable()) {
         {
             std::lock_guard<std::mutex> lk(m.mu);
@@ -767,6 +766,9 @@ void PleReader::close() {
     {
         std::lock_guard<std::mutex> rlk(m.ram_mu);
         m.ram_loaded.store(false, std::memory_order_release);
+        if (m.held_bytes > 0 && m.hold.release != nullptr) m.hold.release(m.ram_region, m.held_bytes);
+        m.held_bytes = 0;
+        m.hold = RamHold{};
         if (m.ram_mapping_base != nullptr) platform::free_region(m.ram_mapping_base, m.ram_mapping_bytes);
         m.ram_region = nullptr;
         m.ram_mapping_base = nullptr;
@@ -1005,7 +1007,11 @@ bool PleReader::collect(Ticket t, std::string& err) {
     }
     it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-    if (!m.error.empty()) { err = m.error; return false; }
+    if (!m.error.empty()) {   // the ticket's reads are done: it goes, as on success
+        err = m.error;
+        m.tickets.erase(it);
+        return false;
+    }
     for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);

@@ -40,10 +40,11 @@ public:
     size_t vocab_size() const { return raw_.size(); }
 
     /// Tokenizes UTF-8 `text` into `out`. Type-4 literals always become their token, type-3 ones only with
-    /// `parse_special`; a literal that starts inside a `plain` span is text. False with `err` if a piece cannot be built
-    /// from the vocabulary.
-    bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain, std::vector<int32_t>& out,
-                std::string& err);
+    /// `parse_special`; a literal that starts inside a `plain` span is text. At each byte offset of `cuts` (ascending)
+    /// pre-tokenizing starts afresh, as if the text on each side were tokenized on its own (an encoder's segments).
+    /// False with `err` if a piece cannot be built from the vocabulary.
+    bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
+                const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err);
 
     /// The raw bytes one token stands for (empty for an id without a token).
     const std::string& token_bytes(int32_t id) const { return raw_[(size_t) id]; }
