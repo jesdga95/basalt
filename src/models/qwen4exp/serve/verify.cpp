@@ -205,7 +205,9 @@ int QfnEngine::init_verify() {
         split_drive.plan[st] = stage_ver(st).plan_sink();
         if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
     }
-    // each stage's verifier takes its own side's graph room (side st = stage st, its card's cache)
+    // each stage's verifier takes its own side's graph room (side st = stage st, its card's cache); kv_side() hands out
+    // pointers into stage_evicted, so it is sized here before the lambdas can call it
+    stage_evicted.assign(stages.size(), {});
     for (int st = 1; st < n_stages; ++st) {
         const int side = st;
         stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };

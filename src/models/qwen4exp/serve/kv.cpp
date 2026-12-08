@@ -107,6 +107,10 @@ QfnEngine::KvSide QfnEngine::kv_side(int k) {
     if (k == 0) return (void) home_dev(), KvSide{&xcache, -1, 0, stages.empty() ? g.n_layers : stages[0]->lb, &vram_evicted, 0};
     if (k < 0 || (size_t) k > stages.size()) return KvSide{};
     GpuStage& st = *stages[(size_t) (k - 1)];
+    if ((size_t) (k - 1) >= stage_evicted.size()) {   // init_verify sizes it; a caller before that is a bug, so say so and repair
+        basalt::log::error("basalt serve", "elastic KV: stage %d's eviction list was not sized", k);
+        stage_evicted.resize(stages.size());
+    }
     return KvSide{&st.cache, st.dev, st.lb, st.le, &stage_evicted[(size_t) (k - 1)], k};
 }
 

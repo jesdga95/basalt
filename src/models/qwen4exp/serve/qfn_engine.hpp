@@ -388,7 +388,7 @@ private:
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
-    // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized by kv_side()
+    // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_evicted{};
     // CUDA0's ordinal (the engine's own card, which need not be 0), read once on the engine's thread
     int home_dev_ = -1;
