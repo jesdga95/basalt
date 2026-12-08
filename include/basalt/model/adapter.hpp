@@ -289,8 +289,10 @@ public:
     virtual void set_control_vector(bool on) { (void) on; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
-    /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
-    virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
+    /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
+    /// (`(n_vocab + 31) / 32` words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the
+    /// session's active logit bias for this draw; pass `nullptr` to keep it).
+    virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;

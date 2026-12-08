@@ -1765,15 +1765,17 @@ public:
         return {};
     }
 
-    // a draw of one row again, with the tokens the mask bans
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    // a draw of one row again, with optional allow mask and/or bias override
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         const core::OnDevice on(m_.device());
         std::string e;
         if (row < 0 || row >= last_rows_) return {model::Status::Error, "hy4flash: the row is not in the last window"};
         ToCard head(*this, m_.head_card());
-        if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, "hy4flash: " + e};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, "hy4flash: " + e};
+        if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, "hy4flash: " + e};
         bk::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         if (!sp.greedy && sp.temperature > 0.f &&
             bk::sampler_list_len(sp.top_k, g_.n_vocab) > bk::kSamplerNarrowMax &&
@@ -4919,6 +4921,18 @@ private:
         return true;
     }
 
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (dev == nullptr) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess) { cudaGetLastError(); err = "out of device memory for a grammar mask"; return false; }
+            bufs_.push_back(v);
+            dev = (uint32_t*) v;
+        }
+        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
+        return true;
+    }
+
     // The picks of the last `rows` rows of logits_ (row t of the window is draw counter + t0 + t).
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
         if (!draw(r, t0, rows, stream_, err)) return false;
@@ -5108,7 +5122,9 @@ private:
         int32_t *pick = nullptr, *pick_h = nullptr;
         float *h_x = nullptr, *h_rows = nullptr, *d_x = nullptr, *d_rows = nullptr;   // the tier's staging, per card
         int* d_hist = nullptr;                       // the sampler's history, on the head card
-        float *d_bias = nullptr, *d_mask = nullptr;  // ... with its bias and mask
+        float* d_bias = nullptr;
+        float* d_resample_bias = nullptr;
+        uint32_t* d_mask = nullptr;  // ... with its bias and mask
         size_t d_hist_len = 0;
         basalt::prefill::mmq::Context* mmq = nullptr;
         core::ExpertTier* lossy = nullptr;
@@ -5146,7 +5162,7 @@ private:
         a.ra_mark = ra_mark_; a.rope_dev = rope_dev_;
         a.fin = fin_; a.logits = logits_; a.lp = lp_; a.pick = pick_; a.pick_h = pick_h_;
         a.h_x = h_x_; a.h_rows = h_rows_; a.d_x = d_x_; a.d_rows = d_rows_;
-        a.d_hist = d_hist_; a.d_bias = d_bias_; a.d_mask = d_mask_; a.d_hist_len = d_hist_len_;
+        a.d_hist = d_hist_; a.d_bias = d_bias_; a.d_resample_bias = d_resample_bias_; a.d_mask = d_mask_; a.d_hist_len = d_hist_len_;
         a.mmq = mmq_; a.lossy = lossy_; a.lent = lent_; a.tier_lo = tier_lo_c_; a.tier_n = tier_n_c_;
         std::swap(a.sc, sc_); std::swap(a.tier, tier_); std::swap(a.away, away_); std::swap(a.big, big_);
         for (int i = 0; i < 2; ++i) {
@@ -5166,7 +5182,7 @@ private:
         ra_mark_ = b.ra_mark; rope_dev_ = b.rope_dev;
         fin_ = b.fin; logits_ = b.logits; lp_ = b.lp; pick_ = b.pick; pick_h_ = b.pick_h;
         h_x_ = b.h_x; h_rows_ = b.h_rows; d_x_ = b.d_x; d_rows_ = b.d_rows;
-        d_hist_ = b.d_hist; d_bias_ = b.d_bias; d_mask_ = b.d_mask; d_hist_len_ = b.d_hist_len;
+        d_hist_ = b.d_hist; d_bias_ = b.d_bias; d_resample_bias_ = b.d_resample_bias; d_mask_ = b.d_mask; d_hist_len_ = b.d_hist_len;
         mmq_ = b.mmq; lossy_ = b.lossy; lent_ = b.lent; tier_lo_c_ = b.tier_lo; tier_n_c_ = b.tier_n;
         std::swap(b.sc, sc_); std::swap(b.tier, tier_); std::swap(b.away, away_); std::swap(b.big, big_);
         for (int i = 0; i < 2; ++i) {
@@ -5203,7 +5219,9 @@ private:
     int64_t backed_ = 0;   // positions every card's memory is backed for
     std::vector<int32_t> hist_, picks_;
     bool bias_on_ = false;
-    float *d_bias_ = nullptr, *d_mask_ = nullptr;
+    float* d_bias_ = nullptr;
+    float* d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     int history_len_ = 0;

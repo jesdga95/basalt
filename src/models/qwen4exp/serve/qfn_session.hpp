@@ -38,7 +38,7 @@ public:
     basalt::model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     basalt::model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     basalt::model::Result copy_logits(int row, float* out) override;
-    basalt::model::Result resample_row(int row, const float* bias, int32_t& token) override;
+    basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }

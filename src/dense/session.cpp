@@ -1317,13 +1317,15 @@ public:
         return {};
     }
 
-    Result resample_row(int row, const float* bias, int32_t& token) override {
+    Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
         row = output_row_[row];
         std::string e;
-        if (!device_bias(d_mask_, bias, e)) return fail(e);
+        if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return fail(e);
+        if (bias && !device_bias(d_resample_bias_, bias, e)) return fail(e);
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         sp.n_drawn = 0;   // the row is drawn again under the mask, whatever its draft was
         kernels::sample_tokens(st_.logits + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
@@ -1520,6 +1522,18 @@ private:
         return true;
     }
 
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (dev == nullptr) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a grammar mask"; return false; }
+            owned_.emplace_back(v);
+            dev = (uint32_t*) v;
+        }
+        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
+        return true;
+    }
+
     bool lp_buffers(std::string& err) {
         if (lp_buf_) return true;
         const size_t f = kernels::row_logprobs_scratch_floats(kWindow, g_.n_vocab) + (size_t) kWindow * (kernels::kLogprobStride + 1);
@@ -1615,7 +1629,8 @@ private:
     kernels::SamplerParams sampling_{};
     bool bias_on_ = false;
     int history_len_ = 0;
-    float *d_bias_ = nullptr, *d_mask_ = nullptr, *lp_buf_ = nullptr;
+    float *d_bias_ = nullptr, *d_resample_bias_ = nullptr, *lp_buf_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;
     std::vector<int> lp_scratch_;

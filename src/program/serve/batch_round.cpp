@@ -218,7 +218,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (!sl.script_guard.check_window(
                 script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
                 [&](int miss, const std::vector<float>& bias, int32_t& t) {
-                    const basalt::model::Result r = s.resample_row(miss, bias.data(), t);
+                    const basalt::model::Result r = s.resample_row(miss, nullptr, bias.data(), t);
                     if (!r.ok()) why = r.message;
                     return r.ok();
                 }))
@@ -228,7 +228,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         std::shared_ptr<const std::vector<float>> g_sb;
         std::vector<float> g_comb;
         const std::vector<float>* g_bias_ptr = &sl.bias;
-        if (sl.script_guard.on && script_vocab) {
+        const bool script_bias_on = sl.script_guard.on && script_vocab;
+        if (script_bias_on) {
             if (sl.bias.empty()) {
                 g_sb = script_vocab->bias(sl.script_guard.banned_mask, sl.script_guard.hard_ban);
                 g_bias_ptr = g_sb.get();
@@ -237,6 +238,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                 g_bias_ptr = &g_comb;
             }
         }
+        const float* redraw_bias = (script_bias_on && g_bias_ptr->size() == (size_t) n_vocab)
+                                       ? g_bias_ptr->data()
+                                       : nullptr;
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
         const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
         int scan_from = 0;
@@ -259,8 +263,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
                 *g_bias_ptr,
-                [&](const std::vector<float>& bias, int32_t& t) {
-                    const basalt::model::Result r = s.resample_row(miss, bias.data(), t);
+                [&](const uint32_t* allow_mask, size_t, int32_t& t) {
+                    const basalt::model::Result r = s.resample_row(miss, allow_mask, redraw_bias, t);
                     if (!r.ok()) why = r.message;
                     return r.ok();
                 },

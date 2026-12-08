@@ -143,7 +143,7 @@ Flow Request::decode_loop(B& b) {
             if (!script_guard.check_window(
                     runtime_.script_vocab.get(), outv.data(), e0, emit_a, a, max_emit, eos_ids, req_bias,
                     [&](int miss, const std::vector<float>& bias, int32_t& t) {
-                        return b.resample_row(miss, p, bias, t, runtime_.err);
+                        return b.resample_row(miss, p, nullptr, 0, bias.data(), t, runtime_.err);
                     })) {
                 std::printf("ERR %s\n", runtime_.err.empty() ? "the script filter draw failed" : runtime_.err.c_str());
                 return Flow::error;
@@ -153,7 +153,8 @@ Flow Request::decode_loop(B& b) {
             std::shared_ptr<const std::vector<float>> g_sb;
             std::vector<float> g_user_bias;
             const std::vector<float>* g_bias_ptr = &req_bias;
-            if (script_guard.on && runtime_.script_vocab) {
+            const bool script_bias_on = script_guard.on && runtime_.script_vocab;
+            if (script_bias_on) {
                 if (req_bias.empty()) {
                     g_sb = runtime_.script_vocab->bias(script_guard.banned_mask, script_guard.hard_ban);
                     g_bias_ptr = g_sb.get();
@@ -163,6 +164,9 @@ Flow Request::decode_loop(B& b) {
                     g_bias_ptr = &g_user_bias;
                 }
             }
+            const float* redraw_bias = (script_bias_on && g_bias_ptr->size() == (size_t) runtime_.n_vocab)
+                                           ? g_bias_ptr->data()
+                                           : nullptr;
             bool cont_ok = false;
             if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_temperature <= 0.0f);
             int scan_from = e0;
@@ -178,7 +182,9 @@ Flow Request::decode_loop(B& b) {
                 int32_t gtok = 0;
                 const basalt::program::grammar::Redraw verdict = gguard->redraw(
                     *g_bias_ptr,
-                    [&](const std::vector<float>& bias, int32_t& t) { return b.resample_row(miss, p, bias, t, runtime_.err); },
+                    [&](const uint32_t* allow_mask, size_t n_words, int32_t& t) {
+                        return b.resample_row(miss, p, allow_mask, n_words, redraw_bias, t, runtime_.err);
+                    },
                     [&](std::vector<float>& lg) {
                         lg.resize((size_t) runtime_.n_vocab);
                         return b.copy_logits(miss, lg.data());

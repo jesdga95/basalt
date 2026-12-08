@@ -887,14 +887,16 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         ToCard hc(*this, head_);   // the logits and draws live with the head card
         const cudaStream_t st = stream_;
         ensure_exact_head(st);
         std::string e;
-        if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, e};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, e};
+        if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, e};
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         sp.n_drawn = 0;
         sp.drafts = nullptr;
@@ -1542,6 +1544,19 @@ private:
         }
         // on the sampling stream, so the draw that reads it is ordered after the upload
         if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { err = "the logit bias upload failed"; return false; }
+        return true;
+    }
+
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        ToCard hc(*this, head_);   // the mask rides the head card's stream into its draw
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (dev == nullptr) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a grammar mask"; return false; }
+            allocs_.push_back(v);
+            dev = (uint32_t*) v;
+        }
+        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
         return true;
     }
 
@@ -2638,7 +2653,8 @@ private:
     bool has_sampling_ = false, draw_kernel_ = false, bias_on_ = false;
     int history_len_ = 0;
     float* d_bias_ = nullptr;
-    float* d_mask_ = nullptr;
+    float* d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     DrawnPack* h_drawn_ = nullptr;   // pinned staging for drawn drafts (per session, uploaded to head_ on sample stream)
     DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)
