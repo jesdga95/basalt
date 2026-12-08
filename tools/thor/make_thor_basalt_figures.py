@@ -27,8 +27,11 @@ C_STRATA = "#c0392b"
 plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False})
 
 
-def save(fig, name):
-    fig.tight_layout()
+def save(fig, name, rect=None):
+    if rect is not None:
+        fig.tight_layout(rect=rect)
+    else:
+        fig.tight_layout()
     fig.savefig(os.path.join(OUT, name), dpi=170)
     plt.close(fig)
     print("wrote", os.path.join(OUT, name))
@@ -85,16 +88,16 @@ def fig_vs_spark():
         ax.set_ylim(0, max([v for v in t + s if v is not None] + [1]) * 1.25)
     axes[0].set_ylabel("tok/s")
     import matplotlib.patches as mp
-    handles = [mp.Patch(color=C_THOR, label="Jetson AGX Thor sm_110 (this machine, 23.9 GB/s RAM, 130 W)"),
+    handles = [mp.Patch(color=C_THOR, label="Jetson AGX Thor sm_110 (this machine, 128.6 GB/s RAM, 130 W)"),
                mp.Patch(color=C_SPARK, label="DGX Spark GB10 (upstream community rows, ~87-107 GB/s RAM)")]
     fig.legend(handles=handles, loc="lower center", ncol=2, frameon=False, fontsize=8.5)
     fig.suptitle("Basalt, same engine and same quant: Jetson AGX Thor vs DGX Spark (community-1 protocol, both cold)", fontsize=10.5)
-    save(fig, "thor-vs-spark-basalt.png")
+    save(fig, "thor-vs-spark-basalt.png", rect=[0, 0.08, 1, 0.94])
 
 
 def fig_vs_strata():
     rows = DATA["vs_strata"]
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.6))
+    fig, axes = plt.subplots(1, 2, figsize=(11.6, 5.2))
     idx = range(len(rows))
     for ax, key, title in ((axes[0], "prompt", "Prompt / prefill throughput on the same Thor (tok/s)"),
                            (axes[1], "decode", "Single-stream decode on the same Thor (tok/s)")):
@@ -108,7 +111,7 @@ def fig_vs_strata():
                 else:
                     ax.text(bb.get_x() + bb.get_width() / 2, v, f"{v:,.0f}", ha="center", va="bottom", fontsize=7.5)
         ax.set_xticks(list(idx))
-        ax.set_xticklabels([f"{r['model']}\n{r['note']}" for r in rows], rotation=20, ha="right", fontsize=8)
+        ax.set_xticklabels([f"{r['model']}\n{r['note']}" for r in rows], rotation=18, ha="right", fontsize=7.8)
         ax.set_title(title, fontsize=10)
         ax.grid(axis="y", alpha=0.25)
         ax.set_ylim(0, max([v for v in b + s if v is not None] + [1]) * 1.25)
@@ -118,7 +121,7 @@ def fig_vs_strata():
                mp.Patch(color=C_STRATA, label="Strata 0.1.75.2-sor (standard-v1 16K cell, 4 slots, or serving-smoke serial)")]
     fig.legend(handles=handles, loc="lower center", ncol=1, frameon=False, fontsize=8.5)
     fig.suptitle("Two engines, one Jetson AGX Thor: basalt vs Strata (different protocols, both measured here)", fontsize=10.5)
-    save(fig, "thor-basalt-vs-strata.png")
+    save(fig, "thor-basalt-vs-strata.png", rect=[0, 0.12, 1, 0.94])
 
 
 if __name__ == "__main__":
