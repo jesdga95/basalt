@@ -729,6 +729,15 @@ private:
                 cudaStreamWaitEvent(copy_, B.done, 0);
                 if (src.pinned) {
                     cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                } else if (src.peer && tier_ && tier_->peer_for(tl)) {
+                    int main_dev = 0;
+                    cudaGetDevice(&main_dev);
+                    const cudaError_t pe =
+                        cudaMemcpyPeerAsync(B.blobs, main_dev, src.peer, tier_->peer_for(tl)->device(), (size_t) ebytes, copy_);
+                    if (pe != cudaSuccess) {
+                        err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") + cudaGetErrorString(pe);
+                        return false;
+                    }
                 } else {
                     cudaEventSynchronize(B.copied);
                     const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);

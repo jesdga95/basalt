@@ -434,23 +434,30 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     auto is_exl3_or_stq = [](int t) {
         return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
     };
-    for (const ExpertTierSpec::Layer& el : s_.layers) {
-        bool unsupported = is_exl3_or_stq(el.gu_type) || is_exl3_or_stq(el.d_type);
-        if (!unsupported)
-            for (int t : el.expert_gu_type)
-                if (is_exl3_or_stq(t)) { unsupported = true; break; }
-        if (!unsupported)
-            for (int t : el.expert_d_type)
-                if (is_exl3_or_stq(t)) { unsupported = true; break; }
-        if (unsupported) {
-            err = s_.name + ": peer experts: EXL3/STQ experts are not supported (use single GPU or --gpu-mode split)";
-            return false;
-        }
-    }
     std::string pe;
     auto p = std::make_unique<core::PeerExperts>();
     bool ok = p->open_plain(device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe);
     if (ok) {
+        const auto& lay = kernels::cpu::expert_layout();
+        for (int l = 0; l < n_layers_; ++l) {
+            const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+            std::vector<int> gu_types, d_types;
+            if (el.has_per_expert()) {
+                gu_types = el.expert_gu_type;
+                d_types = el.expert_d_type;
+            } else if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(l)) {
+                gu_types = lay.expert_gu_type[(size_t) l];
+                d_types = lay.expert_d_type[(size_t) l];
+            }
+            bool layer_stq = is_exl3_or_stq(el.gu_type) || is_exl3_or_stq(el.d_type);
+            if (!layer_stq)
+                for (int t : gu_types)
+                    if (is_exl3_or_stq(t)) { layer_stq = true; break; }
+            if (!layer_stq)
+                for (int t : d_types)
+                    if (is_exl3_or_stq(t)) { layer_stq = true; break; }
+            if (layer_stq) p->set_stq_layer(l, std::move(gu_types), std::move(d_types));
+        }
         peers_.push_back(std::move(p));
         ok = open_share(card - 1, pe);
     }
@@ -505,6 +512,25 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     // A model that states no prompt chunk has no prompt share: the peer holds and computes experts, and the model's own
     // prompt path reads them the way it reads the rest, so no staging goes on that card.
     if (!s_.share_max_tokens) return true;
+    // EXL3/STQ packs use their own prompt path instead of MMQ PeerShare; skip staging so the peer keeps all VRAM for slots.
+    auto is_exl3_or_stq = [](int t) {
+        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+    };
+    const auto& lay = kernels::cpu::expert_layout();
+    for (int l = 0; l < n_layers_; ++l) {
+        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+        if (is_exl3_or_stq(el.gu_type) || is_exl3_or_stq(el.d_type)) return true;
+        for (int t : el.expert_gu_type)
+            if (is_exl3_or_stq(t)) return true;
+        for (int t : el.expert_d_type)
+            if (is_exl3_or_stq(t)) return true;
+        if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(l)) {
+            for (int t : lay.expert_gu_type[(size_t) l])
+                if (is_exl3_or_stq(t)) return true;
+            for (int t : lay.expert_d_type[(size_t) l])
+                if (is_exl3_or_stq(t)) return true;
+        }
+    }
     prefill::PeerShare::Dims d;
     d.n_embd = s_.n_embd;
     d.n_ff = s_.n_ff;
