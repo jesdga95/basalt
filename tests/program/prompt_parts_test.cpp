@@ -26,6 +26,21 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 }  // namespace
 
 int run_prompt_parts_test() {
+    {
+        struct Image { int64_t start; uint64_t hash; };
+        using basalt::program::serve::media_prefix_boundary;
+        std::vector<Image> imgs{{10, 100}, {30, 200}};
+        check(media_prefix_boundary(imgs, 0, 60) == 30, "media prefix stops before the last image, excluding its identity");
+        imgs.back().hash = 300;
+        check(media_prefix_boundary(imgs, 0, 60) == 30, "changing a same-sized final image leaves the cut unchanged");
+        check(media_prefix_boundary(imgs, 30, 60) == -1, "an already restored media prefix is not read again");
+        check(media_prefix_boundary(imgs, 40, 60) == -1, "a cut never moves behind the restored prefix or root");
+        check(media_prefix_boundary(imgs, 0, 30) == -1, "a media cut stays below the turn boundary");
+        imgs.resize(1);
+        check(media_prefix_boundary(imgs, 0, 60) == -1, "one image retains only the existing after-media checkpoint");
+        imgs.clear();
+        check(media_prefix_boundary(imgs, 0, 60) == -1, "text requests add no checkpoint");
+    }
     // Qwen: the turn token opens every turn, the reply's too
     std::vector<int64_t> chat;
     turn(chat, kSystem, 3000);
@@ -148,6 +163,25 @@ int run_prompt_parts_test() {
               "a slot keeps its root and its two latest turn ends, shortest first");
         check(checks.size() == 2 && checks[0].ids.size() == 3 && checks[1].ids == std::vector<int32_t>({1, 9}),
               "the older turn end and the other branch stay in the chain, in order");
+    }
+    {
+        const std::vector<int32_t> live(60, 1);
+        auto ck = [](size_t n) { return FakeCk{std::vector<int32_t>(n, 1), {}}; };
+        std::vector<FakeCk> checks{ck(5), ck(10), ck(30), ck(40), ck(50)}, kept;
+        basalt::program::serve::select_slot_checkpoints(checks, live, eq, kept, 30);
+        check(kept.size() == 4 && kept[0].ids.size() == 5 && kept[1].ids.size() == 30 &&
+                  kept[2].ids.size() == 40 && kept[3].ids.size() == 50,
+              "media admission keeps root, before-last, after-media and turn in the existing pool");
+        check(basalt::program::serve::slot_checkpoint_victim(kept, 30) == 2,
+              "a later turn rotates a leaf while preserving the media prefix");
+        kept.erase(kept.begin() + 2);
+        kept.push_back(ck(60));
+        check(basalt::program::serve::slot_checkpoint_victim(kept, 30) == 2,
+              "media prefix survives repeated turn rotation");
+        std::vector<FakeCk> text{ck(5), ck(10), ck(30), ck(40), ck(50)}, text_kept;
+        basalt::program::serve::select_slot_checkpoints(text, live, eq, text_kept);
+        check(text_kept.size() == 3 && text_kept[1].ids.size() == 40,
+              "text admission retains its unchanged three-checkpoint policy");
     }
     {
         // a chain whose root is not first: the slot still takes it first
