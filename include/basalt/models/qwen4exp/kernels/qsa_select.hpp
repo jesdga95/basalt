@@ -69,6 +69,54 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
                          const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
                          int64_t active_blocks);
 
+/// ---- THE SELECTION WATCH (BASALT_QSA_WATCH_BLOCK): an env-gated diagnostic for the needle-selection
+/// question - where a watched block ranks in each QSA layer's selection, and by how much it makes or misses
+/// the cut.  With `BASALT_QSA_WATCH_BLOCK=<block>` set, every decode selection (and the prompt path's last
+/// row) launches a one-CTA kernel beside the top-k that reads the same scores, steps and ids and writes one
+/// row per (layer, window row) into mapped pinned host memory; nothing else changes - no numerics, no
+/// layout, and no kernel at all when the variable is unset.  The host reads the rows in
+/// `qsa_watch_flush`, which the window's end calls after its stream sync.
+///
+/// The watch row of one selection call.  `rank` counts the completed blocks with a higher score than the
+/// watched block's (`tied_below`: equal-score blocks at a lower index, which the tie rule ranks ahead) -
+/// the block makes the cut when `4 * rank + 4 * (tied_below + 1)` fits the `width`-cell budget, and
+/// `watch_sel` says whether it actually did.  `cut_score` is the lowest full-block score among the selected
+/// cells' blocks, i.e. the selection's threshold in score terms.
+struct QsaWatchOut {
+    float watch_score;   ///< the watched block's score of this row, as the scorer wrote it
+    float cut_score;     ///< the lowest full-block score among the selected cells' blocks
+    int32_t rank;        ///< completed blocks ranked ahead of the watched block
+    int32_t tied_below;  ///< equal-score blocks at a lower index (the tie rule ranks them ahead)
+    int32_t sel_blocks;  ///< distinct full blocks among the selected cells
+    int32_t watch_sel;   ///< 1 when the watched block's cells are among the selection
+    int32_t n_bid;       ///< the row's completed blocks
+    int32_t n_kv;        ///< the row's cached cells
+    int32_t width;       ///< the row's selection width in cells
+    int32_t pos;         ///< the row's position
+    int32_t layer;       ///< the QSA layer's index in the model
+    int32_t row;         ///< the row's index within the call
+};
+
+/// Whether the watch is on (the env var parsed and the mapped rows allocated once).  Call it once before
+/// any graph capture runs - `Verifier::init`, the prefill layer, the first decode layer - the allocation
+/// must not happen inside one.
+bool qsa_watch_on();
+/// The watched block, or -1 when the watch is off.
+int64_t qsa_watch_block();
+/// The watch row of `nq` selection rows into the mapped rows `[slot0, slot0 + nq)` of `layer`.  Env-gated:
+/// returns immediately when the watch is off.  `scores` is `[nq, max_blocks]` as the scorer wrote it,
+/// `ids` `[nq, cap]` as the selection wrote it; both stay untouched.
+void qsa_block_watch(int64_t layer, int64_t slot0, const float* scores, const int32_t* steps, const int32_t* ids,
+                     int64_t nq, int64_t max_blocks, int64_t cap, void* stream);
+/// The watch row slot of the prompt path's last row (the watch leaves the window rows `[0, 31)` to the
+/// decode calls of up to 31 rows).
+inline constexpr int64_t kQsaWatchPrefillSlot = 31;
+/// Logs the watch rows the finished window's decode calls wrote: rows `[0, rows)` of every layer that has
+/// any (the QSA layers; the others stay zero).  `tag` names the caller in the lines.  One line per layer
+/// (the last row of the call), or every row when `BASALT_QSA_WATCH_SCORES=1`; the prompt path's last-row
+/// rows go out once, at the first decode flush.  No-op when the watch is off.
+void qsa_watch_flush(int rows, const char* tag);
+
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,
