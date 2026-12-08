@@ -1534,7 +1534,6 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_tile_kernel(const floa
 
     constexpr int NG = SmemT<KV_MODE>::NG, KPG = HD / 16 / NG;   // groups, 16-dim MMA steps per group
     constexpr int GPW = NG / 2, JPG = 16 / GPW;                  // scale groups per warp's V half, dim tiles per group
-    constexpr int GPB = NG / (HD / 32);                          // scale groups per 32-value block (2: nvfp4, 1: q4_0)
     const int8_t* K = &S.st[warp].k[0][0];
     const float* KSC = &S.st[warp].ks[0][0];
     const int8_t* V = &S.vst[warp].v[0][0];
