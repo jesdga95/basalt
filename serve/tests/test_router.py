@@ -848,7 +848,8 @@ class Startup(unittest.TestCase):
             conf.write_text(json.dumps(cfg))
             for entry in cfg.get("models", []):                  # the launch check wants every model file to exist
                 (Path(d) / entry["model"]).write_bytes(b"")
-            args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--lazy", *argv]
+            # port 0: the start's port probe never meets a server already running on the box
+            args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--lazy", "--port", "0", *argv]
             tok = {"vocab.json": b"{}", "merges.txt": b"", "token_type.json": b"[]"}
             with mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", sys.stdout), \
                     mock.patch("serve.engine.modelfile.model_config", side_effect=lambda spec, binary: {
