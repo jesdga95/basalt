@@ -57,10 +57,14 @@ public:
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
+    bool reuses_restored_cells() const override { return true; }
+    size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     size_t park_cells_bytes(int64_t positions, size_t& full_segments) const override;
     basalt::model::Result save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                          basalt::core::ConversationSegmentPool* pool) override;
+    basalt::model::Result save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                              basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     bool copies_cells() const override;
     bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;

@@ -44,3 +44,12 @@ prompt; a changed suffix can reuse its valid prefix but does not inherit the par
 sixty-four batch rounds, applies leading active-slot stops, and gives pending control commands their place. It is
 best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in; other adapters keep their
 existing prompt scheduling.
+
+## Restored conversation buffers
+
+Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
+Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
+The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.
+Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
+Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
+image becomes reusable with the restored token extent as its initial unchanged prefix.

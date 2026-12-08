@@ -510,6 +510,9 @@ public:
         drop_reuse_unless(owner);
         return std::exchange(reuse_, {});
     }
+    const ConversationKvReuse* peek_reuse(const void* owner) const {
+        return owner == reuse_owner_ && !reuse_.kv.empty() ? &reuse_ : nullptr;
+    }
     size_t retained_bytes() const { return reuse_.bytes(); }
     bool can_fit(size_t incoming, size_t held = 0) const {
         return enabled() && held <= budget_ && incoming <= budget_ - held &&

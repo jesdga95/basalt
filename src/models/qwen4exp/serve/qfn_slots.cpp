@@ -276,17 +276,36 @@ size_t QfnEngine::slot_cells_bytes(int b, int64_t positions, size_t* full_segmen
 }
 
 bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
-                               basalt::core::ConversationSegmentPool* pool) {
+                               basalt::core::ConversationSegmentPool* pool,
+                               basalt::core::ConversationKvReuse* reuse, size_t* reused_bytes) {
     solo_leave(e);
     if (!ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
+    if (reused_bytes) *reused_bytes = 0;
+    size_t layers = 0;
+    for (size_t k = 0; k <= stages.size(); ++k) layers += size_t(stage_state(k, b).qsa_alloc);
+    // Validate geometry before moving storage. The draft window is always saved afresh.
+    bool keep = reuse && reuse->kv.size() == layers + (draft_cells() ? 1 : 0) &&
+                reuse->unchanged_tokens > 0 && reuse->unchanged_tokens <= reuse->captured_tokens &&
+                reuse->unchanged_tokens <= positions;
+    size_t i = 0;
+    if (keep) for (size_t k = 0; k <= stages.size(); ++k) {
+        const auto& u = stage_state(k, b);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+            std::string why;
+            if (!basalt::core::conversation_kv_validate(reuse->kv[i], u.qsa_states[u.qsa_ord0 + j], g,
+                                                       reuse->captured_tokens, true, why)) keep = false;
+        }
+    }
     kv.clear();
+    if (keep) kv = std::move(reuse->kv);
+    kv.resize(layers);
+    i = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; j < u.qsa_alloc; ++j) {
-            kv.emplace_back();
-            if (!basalt::core::conversation_kv_save(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e,
-                                                   0, nullptr, pool)) return false;
+            if (!basalt::core::conversation_kv_save(kv[i++], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e,
+                                                   keep ? reuse->unchanged_tokens : 0, reused_bytes, pool, keep)) return false;
         }
     }
     if (draft_cells()) {
