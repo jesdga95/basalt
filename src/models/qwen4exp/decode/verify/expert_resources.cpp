@@ -74,7 +74,7 @@ bool Verifier::dm_init(std::string& err) {
         const auto& f = lay.fmt[(size_t) l];
         if (!dec_moe_layer_ok(f, peers || split)) why = "an expert format the kernels do not cover";
         // a split stage with no peer keeps the 640-wide tail: its slot table covers its own cache. NVFP4 2048 x 512
-        // joins when a peer card is present, which is the width that kernel now runs.
+        // joins when a peer card is present.
         else if (split && !peers && f.n_ff != 640) why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
