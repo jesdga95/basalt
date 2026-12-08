@@ -255,16 +255,18 @@ public:
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-            if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
-            if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
+            if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops: both shapes write the whole set
             // The copy of a conversation this pass asks the disk tier to hold goes in one of two shapes: the whole
             // image, or - when the host will not keep its floor under a snapshot of that size, or the model will not
             // hand its state over whole - the same conversation streamed through one block slot (#1559 R7.2).  Until
             // the second shape existed the refusal was the end of the story: this warm-standby write, and the exit
             // write below it, were the only copies a live conversation ever got, so a refused one had nothing to
-            // come back to but a cold re-prefill of its whole length.
+            // come back to but a cold re-prefill of its whole length.  The writer's RAM queue is asked per shape: a
+            // whole image asks for its own bytes, a stream only for its small parts, its tail and one block slot, so
+            // one conversation's queue refusal is the other's admission and must not decide for it.
             const std::string subject = "conversation " + std::to_string(b) + " going to the disk tier";
-            if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) {
+            if (!disk.takes(snapshot, disk_queue_cap()) ||
+                !admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) {
                 if (stream_copy_to_disk(b, ids, imgs, cks, cvec, positions, subject)) ++written;
                 return;
             }
@@ -394,7 +396,7 @@ public:
     bool stream_copy_to_disk(int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                              const std::vector<ConvCheckpoint>& cks, bool cvec, int64_t positions,
                              const std::string& subject) {
-        if (!disk.enabled() || positions < disk_min_tokens()) return false;
+        if (!disk.enabled() || positions < disk_min_floor()) return false;
         uint64_t stream_bytes = 0;
         const auto t0 = Clock::now();
         if (stream_park_idle(b, ids, imgs, cks, cvec, positions, subject, stream_bytes) != StreamPark::streamed)
@@ -446,7 +448,7 @@ public:
             // when the disk tier can take it, stream it there in block-sized pieces instead -- the whole image
             // never lands in host RAM, only its small parts, its tail, and one block slot at a time.
             StreamPark sp = StreamPark::unsupported;
-            if (disk.enabled() && positions >= disk_min_tokens())
+            if (disk.enabled() && positions >= disk_min_floor())
                 sp = stream_park_idle(b, ids, imgs, cks, cvec, positions, who + "'s idle conversation", stream_bytes);
             if (sp == StreamPark::streamed) {
                 streamed = true;
@@ -672,7 +674,7 @@ public:
             // therefore streams out whether or not `to_disk` was ever set.  The outgoing conversation stays in VRAM
             // either way, so this is only a copy; a refused stream or a model that cannot stream leaves the refusal
             // exactly as it read before.
-            if (disk_wants && disk.fits(estimate))
+            if (disk_wants && disk.fits(estimate, disk_queue_cap()))
                 (void) stream_copy_to_disk(0, live, live_imgs, checks, cvec_cached, positions,
                                            "the conversation being parked");
             return true;
@@ -995,7 +997,7 @@ public:
         // keeps the conversation, where holding it in VRAM does neither.
         bool streamed = false;
         uint64_t stream_bytes = 0;
-        if (!to_ram && !on_disk && keep && disk.enabled() && tokens >= disk_min_tokens())
+        if (!to_ram && !on_disk && keep && disk.enabled() && tokens >= disk_min_floor())
             switch (stream_park_idle(b, ids, imgs, cks, cvec, tokens, who + "'s idle conversation", stream_bytes)) {
             case StreamPark::streamed:
                 streamed = true;
