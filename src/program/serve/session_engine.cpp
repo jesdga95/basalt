@@ -490,14 +490,29 @@ public:
     /// The session's conversation as an image: its running state and its positional state by layer.
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-                 basalt::core::ConversationSegmentPool* pool = nullptr) {
+                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false) {
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
         state_refused = false;
         basalt::model::Result r = save_running_now(image.live.state_a, positions);
         if (!r.ok()) state_refused = true;   // a model that keeps no running state, or none at this position
-        if (r.ok()) r = pool ? session().save_park_cells(image.kv, positions, pool) : session().save_cells(image.kv, positions);
+        if (r.ok()) {
+            // Only callers admitting the retained buffers' allocation peak may reuse them.
+            auto reuse = conversations->take_reuse(&session());
+            if (!reuse_restored) reuse = {};
+            size_t reused = 0;
+            r = pool ? session().save_park_cells(image.kv, positions, pool)
+                     : reuse_restored ? session().save_reusing_cells(image.kv, positions, reuse, &reused)
+                                      : session().save_cells(image.kv, positions);
+            if (r.ok() && reused) {
+                size_t payload = 0;
+                for (const auto& layer : image.kv)
+                    payload += layer.k.size() + layer.v.size() + layer.k_scale.size() + layer.v_scale.size() + layer.pooled.size();
+                basalt::log::info("basalt serve", "park KV: retained_bytes=%zu copied_bytes=%zu unchanged_tokens=%lld",
+                                  reused, payload - reused, (long long) reuse.unchanged_tokens);
+            }
+        }
         if (!r.ok() && r.status == basalt::model::Status::NotImplemented) state_refused = true;
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
@@ -531,7 +546,12 @@ public:
         bool to_disk = !ram_on;
         if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
-        size_t estimate = session().running_bytes() + session().cells_bytes(positions) +
+        size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
+        if (cell_peak == SIZE_MAX) {
+            (void) conversations->take_reuse(&session());
+            cell_peak = session().cells_bytes(positions);
+        }
+        size_t estimate = session().running_bytes() + cell_peak +
                           live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
         for (const ConvCheckpoint& c : checks) estimate += c.bytes();
         const bool ram_room = !to_disk && conversations->make_room(estimate, held);
@@ -554,7 +574,7 @@ public:
             to_disk = true;
         if (!admit_parking(estimate, to_disk ? guard : floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {
+        if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
             if (!state_refused) return false;
             // not a failure of the request: the conversation is read again if it comes back
             note_state_refused("parking a conversation", err);
@@ -1368,6 +1388,7 @@ private:
                                         : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
         if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
         if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
+        rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
         if (!r.ok()) {
             basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
             incoming.reset();
@@ -1379,6 +1400,11 @@ private:
         }
         return Flow::proceed;
     }
+    void retain_image() override {
+        if (rt_.session().reuses_restored_cells())
+            rt_.conversations->retain(std::move(incoming->kv), (int64_t) runtime_.live.size(), {}, &rt_.session());
+    }
+    void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }

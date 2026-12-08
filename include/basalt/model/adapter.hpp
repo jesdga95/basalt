@@ -33,6 +33,7 @@ class GgufFile;
 }
 namespace basalt::core {
 struct ConversationKv;
+struct ConversationKvReuse;
 class ConversationSegmentPool;
 struct Json;
 class LoadPlan;
@@ -351,6 +352,9 @@ public:
     /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
+    virtual size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse*) const {
+        return cells_bytes(positions);
+    }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// An untiered park can fund its fresh capture with this many interchangeable full segments.
     virtual size_t park_cells_bytes(int64_t positions, size_t& full_segments) const {
@@ -358,6 +362,13 @@ public:
         return cells_bytes(positions);
     }
     virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
+        return save_cells(kv, positions);
+    }
+    virtual bool reuses_restored_cells() const { return false; }
+    /// Reuse only buffers physically restored into this session, bounded by the first subsequent rewrite.
+    virtual Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse&, size_t* reused_bytes) {
+        if (reused_bytes) *reused_bytes = 0;
         return save_cells(kv, positions);
     }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
