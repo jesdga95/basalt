@@ -39,6 +39,7 @@ for raw in sys.stdin:
     if raw.startswith("QUIT"):
         break
 '''
+TWO_ROOMS = ROOM.replace("kv_room=cuda0:2147483648:150000", "kv_room=cuda0:2147483648:150000 kv_room=cuda1:1073741824:150000")
 
 
 class EngineInfo(unittest.TestCase):
@@ -79,6 +80,21 @@ class EngineInfo(unittest.TestCase):
                 self.addCleanup(engine.close)
             engine.close()
             self.assertIn("[server] kv       0.0/2.0GiB cuda0 elastic ceiling=150000", console.getvalue().splitlines())
+
+    def test_two_kv_room_words_give_two_kv_lines_with_one_ceiling(self):
+        with tempfile.TemporaryDirectory() as d:
+            script, log = Path(d) / "fake_engine.py", Path(d) / "engine.log"
+            script.write_text(TWO_ROOMS, encoding="utf-8")
+            real = subprocess.Popen
+            console = io.StringIO()
+            with contextlib.redirect_stdout(console), mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}), \
+                    mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+                engine = ProcessEngine("basalt", [], log=str(log))
+                self.addCleanup(engine.close)
+            engine.close()
+            lines = console.getvalue().splitlines()
+            self.assertIn("[server] kv       0.0/2.0GiB cuda0 elastic ceiling=150000", lines)
+            self.assertIn("[server] kv       0.0/1.0GiB cuda1 elastic ceiling=150000", lines)
 
 
 if __name__ == "__main__":
