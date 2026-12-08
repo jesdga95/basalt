@@ -60,7 +60,7 @@ Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against deco
 | Attention projections | about 2e-3 relative RMS per layer |
 | Compressed rows | the same packed rows as decode (bitwise on random inputs); selected ids identical |
 | Sparse attention | fp16 tensor cores over the decoded rows (exact in fp16), 2.1e-4 relative RMS against fp32; bitwise independent of token count |
-| Router logits | 3.5e-4 relative RMS against llama.cpp's batched path |
+| Router logits | `f32_rows_dot` tiled FP32 kernel for chunks >= 256 tokens (1.6e-5 max abs vs double ref; 10-chunk KLD 0.25891 vs 0.26042, PPL 1.8583 vs 1.8688); 3.5e-4 relative RMS against llama.cpp's batched path |
 
 With a second card, each layer's experts split between the cards, both on MMQ. An expert gives the same bits on either card for
 the same launch, but MMQ's stream-k split depends on how many experts share a launch, so moving experts between launches moves the
