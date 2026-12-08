@@ -228,7 +228,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     if (sl.guard != nullptr && sl.guard->on()) {
         static const std::vector<float> kNoBias;
         const std::vector<float>& g_user_bias = (sl.script_guard.on && script_vocab)
-                                                    ? script_vocab->bias(sl.script_guard.hard_ban)
+                                                    ? script_vocab->bias(sl.script_guard.banned_mask,
+                                                                         sl.script_guard.hard_ban)
                                                     : kNoBias;
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
         const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);

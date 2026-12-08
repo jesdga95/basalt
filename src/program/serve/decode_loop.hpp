@@ -153,9 +153,11 @@ Flow Request::decode_loop(B& b) {
             std::vector<float> g_user_bias;
             const std::vector<float>* g_bias_ptr = &req_bias;
             if (script_guard.on && runtime_.script_vocab) {
-                if (req_bias.empty()) g_bias_ptr = &runtime_.script_vocab->bias(script_guard.hard_ban);
+                if (req_bias.empty())
+                    g_bias_ptr = &runtime_.script_vocab->bias(script_guard.banned_mask, script_guard.hard_ban);
                 else {
-                    runtime_.script_vocab->combined_bias(req_bias, script_guard.hard_ban, g_user_bias);
+                    runtime_.script_vocab->combined_bias(req_bias, script_guard.banned_mask, script_guard.hard_ban,
+                                                         g_user_bias);
                     g_bias_ptr = &g_user_bias;
                 }
             }
