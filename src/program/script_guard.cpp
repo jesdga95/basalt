@@ -28,6 +28,20 @@ bool is_kana(uint32_t cp) {
            (cp >= 0xFF65u && cp <= 0xFF9Fu);
 }
 
+bool is_cyrillic(uint32_t cp) {
+    return (cp >= 0x0400u && cp <= 0x052Fu);
+}
+
+bool is_thai(uint32_t cp) {
+    return (cp >= 0x0E00u && cp <= 0x0E7Fu);
+}
+
+bool is_arabic(uint32_t cp) {
+    return (cp >= 0x0600u && cp <= 0x06FFu) ||
+           (cp >= 0x0750u && cp <= 0x077Fu) ||
+           (cp >= 0x08A0u && cp <= 0x08FFu);
+}
+
 constexpr float kAutoPenalty = -10.0f;
 
 }  // namespace
@@ -39,6 +53,9 @@ uint8_t classify_utf8_scripts(std::string_view text) {
         if (is_cjk_ideograph(cp)) mask |= kScriptCJK;
         else if (is_hangul(cp)) mask |= kScriptHangul;
         else if (is_kana(cp)) mask |= kScriptKana;
+        else if (is_cyrillic(cp)) mask |= kScriptCyrillic;
+        else if (is_thai(cp)) mask |= kScriptThai;
+        else if (is_arabic(cp)) mask |= kScriptArabic;
     }
     return mask;
 }
@@ -65,34 +82,32 @@ void ScriptVocab::build(const grammar::Vocab& vocab) {
     }
 }
 
-bool ScriptVocab::prompt_has_cjk(const int64_t* ids, size_t n) const {
-    if (ids == nullptr || scripts_.empty()) return false;
-    constexpr uint8_t kAnyCJK = kScriptCJK | kScriptHangul | kScriptKana;
+uint8_t ScriptVocab::prompt_scripts(const int64_t* ids, size_t n) const {
+    if (ids == nullptr || scripts_.empty()) return 0;
+    uint8_t mask = 0;
     for (size_t i = 0; i < n; ++i) {
         const int64_t id = ids[i];
-        if (id >= 0 && (size_t) id < scripts_.size() && (scripts_[(size_t) id] & kAnyCJK) != 0) return true;
+        if (id >= 0 && (size_t) id < scripts_.size()) mask |= scripts_[(size_t) id];
     }
-    return false;
+    return mask;
 }
 
-const std::vector<float>& ScriptVocab::bias(bool hard_ban) const {
-    auto fill = [&](std::vector<float>& dst, float val) {
-        dst.assign(scripts_.size(), 0.0f);
-        constexpr uint8_t kLeak = kScriptCJK | kScriptHangul;
-        for (size_t i = 0; i < scripts_.size(); ++i) {
-            if ((scripts_[i] & kLeak) != 0) dst[i] = val;
-        }
-    };
-    if (hard_ban) {
-        std::call_once(hard_once_, [&] { fill(hard_bias_, -std::numeric_limits<float>::infinity()); });
-        return hard_bias_;
+const std::vector<float>& ScriptVocab::bias(uint8_t banned_mask, bool hard_ban) const {
+    const uint16_t key = (uint16_t) banned_mask | (hard_ban ? 0x100u : 0u);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = bias_cache_.find(key);
+    if (it != bias_cache_.end()) return it->second;
+    std::vector<float> dst(scripts_.size(), 0.0f);
+    const float val = hard_ban ? -std::numeric_limits<float>::infinity() : kAutoPenalty;
+    for (size_t i = 0; i < scripts_.size(); ++i) {
+        if ((scripts_[i] & banned_mask) != 0) dst[i] = val;
     }
-    std::call_once(soft_once_, [&] { fill(soft_bias_, kAutoPenalty); });
-    return soft_bias_;
+    return bias_cache_.emplace(key, std::move(dst)).first->second;
 }
 
-void ScriptVocab::combined_bias(const std::vector<float>& req_bias, bool hard_ban, std::vector<float>& out) const {
-    const std::vector<float>& sb = bias(hard_ban);
+void ScriptVocab::combined_bias(const std::vector<float>& req_bias, uint8_t banned_mask, bool hard_ban,
+                                std::vector<float>& out) const {
+    const std::vector<float>& sb = bias(banned_mask, hard_ban);
     out = req_bias;
     if (out.size() < sb.size()) out.resize(sb.size(), 0.0f);
     for (size_t i = 0; i < sb.size(); ++i) {
@@ -104,11 +119,20 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
     on = false;
     hard_ban = false;
     banned_mask = 0;
+    streak_script = 0;
+    streak_count = 0;
     if (mode == CommonOptions::ScriptFilter::off || sv == nullptr || sv->empty()) return;
-    if (mode == CommonOptions::ScriptFilter::auto_mode && sv->prompt_has_cjk(prompt, n_prompt)) return;
-    on = true;
-    hard_ban = (mode == CommonOptions::ScriptFilter::ban_cjk);
-    banned_mask = kScriptCJK | kScriptHangul;
+    if (mode == CommonOptions::ScriptFilter::ban_cjk) {
+        on = true;
+        hard_ban = true;
+        banned_mask = kScriptCJK | kScriptHangul;
+        return;
+    }
+    const uint8_t pmask = sv->prompt_scripts(prompt, n_prompt);
+    uint8_t allowed = pmask & kAllGuardedScripts;
+    if ((pmask & kScriptKana) != 0) allowed |= kScriptCJK;  // Japanese uses Kanji alongside Kana
+    banned_mask = (uint8_t) (kAllGuardedScripts & ~allowed);
+    on = banned_mask != 0;
 }
 
 }  // namespace basalt::program
