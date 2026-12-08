@@ -144,6 +144,19 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+struct ImageGrid {
+    int nx = 0, ny = 0;
+};
+
+/// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
+struct PrefillImageSpan {
+    int64_t pos = 0;                      ///< absolute token position where this image's rows start
+    const float* rows = nullptr;          ///< n_rows * n_embd host FP32 embedding rows
+    int n_rows = 0;
+    ImageGrid grid{};
+};
+
 struct PrefillRequest {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
@@ -164,11 +177,8 @@ struct PrefillRequest {
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
-};
-
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
-struct ImageGrid {
-    int nx = 0, ny = 0;
+    const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
+    int n_images = 0;                    ///< count of image blocks in `images`
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -190,6 +200,10 @@ public:
     virtual int prefill_beside_rows() const { return 1; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
+    /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
+    virtual bool prefill_mixed_images() const { return false; }
+    /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
+    virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many

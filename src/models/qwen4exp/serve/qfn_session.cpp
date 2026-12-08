@@ -456,6 +456,7 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
+    if (stopped == 2) return {Status::Refused, err};
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
     return {Status::Error, err};
 }

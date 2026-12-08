@@ -1761,11 +1761,74 @@ Flow SessionRequest::read_to(int64_t to) {
     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
     if (at < to) rt_.pool_yield_read(rt_.active_slot(), n - at);
     bool after_image = false;
+    const bool mixed_capable = rt_.session().prefill_mixed_images();
+    const int64_t mixed_target = rt_.session().prefill_mixed_chunk_rows() > 0
+                                     ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
+                                     : 16384;
+    const bool cap_span = can_yield || blocks_.size() > 64;
     while (at < to) {
-        const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
+        const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
+                                       blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
+        const bool coalesce_mixed = mixed_capable && has_block_in_span &&
+                                    (!cap_span || blocks_[next_block_].at - at < mixed_target);
+        bool image = !coalesce_mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
         basalt::model::Result r;
-        if (image) {
+        if (coalesce_mixed) {
+            std::vector<basalt::model::PrefillImageSpan> spans;
+            int64_t last_img_end = at;
+            while (next_block_ < blocks_.size()) {
+                const Block& b = blocks_[next_block_];
+                if (b.at >= to || b.at + b.n_rows > to) break;
+                const int64_t b_end = b.at + b.n_rows;
+                if (cap_span && !spans.empty() && b_end - at > mixed_target) break;
+                spans.push_back({b.at, b.rows.data(), b.n_rows, b.grid});
+                last_img_end = b_end;
+                ++next_block_;
+            }
+            int64_t end = to;
+            if (cap_span) {
+                if (next_block_ < blocks_.size() && blocks_[next_block_].at < to) {
+                    const int64_t next_at = blocks_[next_block_].at;
+                    end = next_at - at <= mixed_target + 256
+                              ? next_at
+                              : std::min(next_at, std::max(last_img_end, at + mixed_target));
+                } else {
+                    end = std::min(to, std::max(last_img_end, at + mixed_target));
+                }
+            }
+            image = true;
+            after_image = true;
+            basalt::model::PrefillRequest pr;
+            pr.tokens = ids32.data() + at;
+            pr.n_tokens = (int) (end - at);
+            pr.pos = at;
+            pr.total_tokens = (int) (n - 1 - at);
+            pr.rows_after = to - end;
+            pr.more = end < n - 1;
+            pr.images = spans.data();
+            pr.n_images = (int) spans.size();
+            pr.others = rt_.batch_running();
+            const int64_t base = at;
+            pr.progress = [this, base](int k) {
+                runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
+                progress_line("PP", base + k);
+                basalt::core::progress_beat();
+            };
+            pr.live = [this, base](int k) {
+                basalt::core::progress_beat();
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+                if (ms - live_ms_ < 500.0 && ms >= live_ms_) return;
+                live_ms_ = ms;
+                progress_line("PL", base + k);
+            };
+            pr.stop = [this] { return runtime_.halted(); };
+            {
+                const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                r = rt_.session().prefill_chunk(pr);
+            }
+            if (!runtime_.halted()) at = end;
+        } else if (image) {
             const Block& b = blocks_[next_block_++];
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
             at += b.n_rows;
