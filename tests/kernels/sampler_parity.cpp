@@ -1145,6 +1145,102 @@ int drawn_parity() {
                     keep_want, ok ? "" : "  FAIL");
         bad += ok ? 0 : 1;
     }
+    // Wide drawn drafts (top_k > 64 and top_k = 0 across 248,320 logits): verified against sample_wide's qprob over
+    // multi-pass windows (rows = 15 > kWideRows = 8), plus per-call timing on 8 rows vs plain sample_wide.
+    {
+        std::vector<float> wone = one;
+        const int wtop[10] = {101, 2002, 30003, 77, 123456, 248000, 5, 6, 7, 8};
+        const float wboost[10] = {16.2f, 15.8f, 15.4f, 15.0f, 14.5f, 14.1f, 13.5f, 13.0f, 12.4f, 11.8f};
+        for (int i = 0; i < 10; ++i) wone[(size_t) wtop[i]] = wboost[i];
+        std::vector<float> wl((size_t) rows * vocab);
+        for (int t = 0; t < rows; ++t) std::copy(wone.begin(), wone.end(), wl.begin() + (size_t) t * vocab);
+        check(cudaMemcpy(dl, wl.data(), wl.size() * sizeof(float), cudaMemcpyHostToDevice), "wide drawn logits upload");
+        for (const int top_k : {256, 0}) {
+            basalt::kernels::SamplerParams p;
+            p.top_k = top_k; p.top_p = 0.90f; p.temperature = 0.9f; p.seed = 137;
+            std::vector<int> ids = qid;
+            std::vector<double> pw(ids.size(), 0.0);
+            for (size_t i0 = 0; i0 < ids.size(); i0 += rows) {
+                std::vector<int> qq((size_t) rows, ids[0]);
+                for (int t = 0; t < rows && i0 + t < ids.size(); ++t) qq[(size_t) t] = ids[i0 + t];
+                std::vector<float> pr((size_t) rows);
+                check(cudaMemcpy(dquery, qq.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "wide query upload");
+                basalt::kernels::sample_tokens_split(3, dl, rows, vocab, nullptr, 0, p, dout, dquery, rows, dprob, nullptr);
+                check(cudaMemcpy(pr.data(), dprob, rows * sizeof(float), cudaMemcpyDeviceToHost), "wide prob read");
+                for (int t = 0; t < rows && i0 + t < ids.size(); ++t) pw[i0 + t] = pr[(size_t) t];
+            }
+            double pin = 0, keep_want = 0;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                pin += pw[i];
+                if (i < qp.size()) keep_want += std::min(pw[i], (double) qp[i]);
+            }
+            if (pin < 0.999) { std::printf("drawn wide: ids hold only %.4f of p\n", pin); ++bad; continue; }
+            p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows;
+            const int calls = 12000;
+            std::vector<double> hist(ids.size(), 0.0);
+            double kept = 0, other = 0, n = 0;
+            std::vector<int> dr((size_t) rows), out((size_t) rows);
+            for (int c = 0; c < calls; ++c) {
+                for (int t = 0; t < rows; ++t) dr[(size_t) t] = qid[(size_t) qdraw(rng)];
+                check(cudaMemcpy(dd, dr.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "wide drafts upload");
+                p.counter = (uint64_t) c * rows;
+                basalt::kernels::sample_tokens_split(3, dl, rows, vocab, nullptr, 0, p, dout, nullptr, 0, nullptr, nullptr);
+                check(cudaMemcpy(out.data(), dout, rows * sizeof(int), cudaMemcpyDeviceToHost), "wide out read");
+                for (int t = 0; t < rows; ++t) {
+                    n += 1;
+                    kept += out[(size_t) t] == dr[(size_t) t];
+                    const auto it = std::find(ids.begin(), ids.end(), out[(size_t) t]);
+                    if (it == ids.end()) other += 1;
+                    else hist[(size_t) (it - ids.begin())] += 1;
+                }
+            }
+            double tv = other / n;
+            for (size_t i = 0; i < ids.size(); ++i) tv += std::fabs(hist[i] / n - pw[i]);
+            tv *= 0.5;
+            const double keep = kept / n;
+            cudaStream_t gs = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            check(cudaStreamCreate(&gs), "wide bench stream");
+            check(cudaEventCreate(&e0), "e0");
+            check(cudaEventCreate(&e1), "e1");
+            const int b_rows = 8, iters = 400;
+            basalt::kernels::sampler_wide_reserve(vocab, gs);
+            basalt::kernels::SamplerParams pb = p;
+            pb.n_drawn = b_rows - 1;
+            for (int w = 0; w < 20; ++w) basalt::kernels::sample_tokens(dl, b_rows, vocab, nullptr, 0, pb, dout, gs);
+            check(cudaStreamSynchronize(gs), "warm couple");
+            check(cudaEventRecord(e0, gs), "rec0");
+            for (int it = 0; it < iters; ++it) {
+                pb.counter = (uint64_t) it * b_rows;
+                basalt::kernels::sample_tokens(dl, b_rows, vocab, nullptr, 0, pb, dout, gs);
+            }
+            check(cudaEventRecord(e1, gs), "rec1");
+            check(cudaEventSynchronize(e1), "sync1");
+            float ms_couple = 0.0f, ms_plain = 0.0f;
+            check(cudaEventElapsedTime(&ms_couple, e0, e1), "el couple");
+            pb.n_drawn = 0;
+            for (int w = 0; w < 20; ++w) basalt::kernels::sample_tokens(dl, b_rows, vocab, nullptr, 0, pb, dout, gs);
+            check(cudaStreamSynchronize(gs), "warm plain");
+            check(cudaEventRecord(e0, gs), "rec2");
+            for (int it = 0; it < iters; ++it) {
+                pb.counter = (uint64_t) it * b_rows;
+                basalt::kernels::sample_tokens(dl, b_rows, vocab, nullptr, 0, pb, dout, gs);
+            }
+            check(cudaEventRecord(e1, gs), "rec3");
+            check(cudaEventSynchronize(e1), "sync3");
+            check(cudaEventElapsedTime(&ms_plain, e0, e1), "el plain");
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            cudaStreamDestroy(gs);
+            const double us_couple = (double) ms_couple * 1000.0 / iters;
+            const double us_plain = (double) ms_plain * 1000.0 / iters;
+            const double gbps = ((double) b_rows * vocab * sizeof(float)) / (us_couple * 1e3);
+            const bool ok = tv < 0.008 && std::fabs(keep - keep_want) < 0.006 && other == 0;
+            std::printf("drawn: top_k %d split 3  TV %.4f  kept %.4f (sum min(p,q) %.4f)  %.1f us/call (%.1f GB/s, plain %.1f us)%s\n",
+                        top_k, tv, keep, keep_want, us_couple, gbps, us_plain, ok ? "" : "  FAIL");
+            bad += ok ? 0 : 1;
+        }
+    }
     cudaFree(dl); cudaFree(dq); cudaFree(dqp); cudaFree(dd); cudaFree(dout); cudaFree(dquery); cudaFree(dprob); cudaFree(dtop);
     return bad;
 }
