@@ -216,10 +216,12 @@ void per_expert() {
             const int dn = (gn + 2 <= c::kStqPairMaxN) ? gn + 2 : gn;
             const int gt = c::kStqPairTypeBase + (gn - 24) / 2;
             const int dt = c::kStqPairTypeBase + (dn - 24) / 2;
-            const auto L = basalt::kernels::exl3_expert_layout(gt, dt, 2048, 512);
-            const auto D = basalt::kernels::exl3_expert_desc_pair1(gt, dt, 2048, 512);
-            desc_ok = desc_ok && D.gu_n == gn && D.d_n == dn && D.up_off == L.up_off && D.down_off == L.down_off &&
-                      D.vec_off == L.bytes - c::exl3_vec_bytes(2048, 512) && D.gu_mult != 0 && D.d_mult != 0;
+            const auto lay = basalt::kernels::exl3_expert_layout(gt, dt, 2048, 512);
+            const auto desc = basalt::kernels::exl3_expert_desc_pair1(gt, dt, 2048, 512);
+            desc_ok = desc_ok && desc.gu_n == gn && desc.d_n == dn && desc.up_off == lay.up_off &&
+                      desc.down_off == lay.down_off &&
+                      desc.vec_off == lay.bytes - c::exl3_vec_bytes(2048, 512) && desc.gu_mult != 0 &&
+                      desc.d_mult != 0;
         }
         check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 21 PAIR1 rates (2048x512)");
     }
