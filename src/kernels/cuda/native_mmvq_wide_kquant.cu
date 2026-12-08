@@ -3,7 +3,7 @@
 // Q6_K: each 256-element block splits into 4 byte-disjoint quarters hs = 0..3 (iqs = 8 * hs + q, q = 0..7),
 // each touching 2 Q8_1 blocks (bq8_offset and bq8_offset + 2). Centered 6-bit weights [-32..31] fit signed int8,
 // and k-masking mma.m16n8k32.s8 to a single q yields exact DP4A(vi, u, 0) for 16 rows x 8 columns at once.
-// NGROUPS warp-groups of 4 warps (wp & 3 == hs) each cover NTILES_WG x 8 columns, accumulate reference warps
+// Four warps (hs = 0..3) cover 16 output rows x 16 columns (NTILES = 2), accumulate reference warps
 // yy = 0..3 in ascending kbx and fold yy in ascending order into s_part[8 * hs + q][slot], then replay
 // native_q6_k_mmvq_kernel's exact XOR butterfly (16, 8, 4, 2, 1).
 //
@@ -36,7 +36,7 @@ using detail::wide_load_int_b2;
 using detail::wide_part_smem_bytes;
 using detail::wide_reduce_epilogue;
 
-// ---- Q6_K (16 cols/CTA, 4 warps, 32 KiB SMEM, 0 spills) ----------------------------------------
+// ---- Q6_K (16 rows x 16 cols/CTA, 4 warps, 32 KiB SMEM) ----------------------------------------
 
 __global__ void __launch_bounds__(128, 2)
 native_q6k_mma_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ81Block* __restrict__ x,
@@ -442,8 +442,7 @@ bool launch_kquant_wide(int ggml_type, const void* weights, const void* x_q8_1, 
     if (cap == 0) return false;
     const auto s = static_cast<cudaStream_t>(stream);
     if (ggml_type == 14) {
-        // Upstream native_mmvq_tiles_kernel<Q6KTraits, 2> uses 2-row CTAs and wins when 16-row W16
-        // cannot fill every SM (e.g. narrow n_out=1536 at T=16 -> 96 CTAs < 188 SMs).
+        // Fall back to the 2-row tiled kernel when 16-row W16 tiles would not occupy every SM.
         const auto* w = static_cast<const WideQ6KBlock*>(weights);
         const auto* x = static_cast<const WideQ81Block*>(x_q8_1);
         const unsigned gx = unsigned((n_out + 15) / 16);
