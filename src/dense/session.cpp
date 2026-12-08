@@ -1319,6 +1319,7 @@ public:
 
     Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         if (row < 0 || row >= kWindow) return fail("resample_row: row out of range");
+        const int orig_row = row;
         row = output_row_[row];
         std::string e;
         if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return fail(e);
@@ -1326,7 +1327,7 @@ public:
         kernels::SamplerParams sp = sampling_;
         sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
         sp.allow_mask = allow_mask ? d_mask_ : nullptr;
-        sp.counter += (uint64_t) row;
+        sp.counter += (uint64_t) orig_row;
         sp.n_drawn = 0;   // the row is drawn again under the mask, whatever its draft was
         kernels::sample_tokens(st_.logits + (size_t) row * g_.n_vocab, 1, g_.n_vocab,
                                history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr, history_len_, sp,

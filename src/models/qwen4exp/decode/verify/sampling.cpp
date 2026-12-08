@@ -146,6 +146,8 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
     sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
+    sp.n_drawn = 0;
+    sp.drafts = nullptr;
     if (bias != nullptr) sp.logit_bias = row_bias_device_;
     basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
                   m_out_, cs_);
