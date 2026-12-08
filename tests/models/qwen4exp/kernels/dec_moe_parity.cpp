@@ -3,7 +3,7 @@
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
-//                                                 experts, 256 experts top-8, windows of 1..16 rows; the fused VRAM check
+//                                                 experts, 256 experts top-8, windows of 1..32 rows; the fused VRAM check
 //                                                 at windows of up to kVerifyDmMaxT rows, the most a peer window routes)
 //     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant pairs of the Unsloth files, CUDA0's tail only)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
@@ -53,7 +53,7 @@ namespace K = basalt::kernels;
 namespace {
 
 int g_fail = 0;
-int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;   // --a3b: 2048, 512, 256, 8, 16
+int64_t H = 2560, FF = 640, NE = 512, KK = 10, MT = 8;   // --a3b: 2048, 512, 256, 8, 32
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -773,7 +773,7 @@ int main(int argc, char** argv) {
         }
         ck(cudaSetDevice(0), "dev0");
 
-        // ---- route + tail on CUDA0, T = 1, 3, 8 (--a3b: up to the 16 rows of top-8 the tables hold)
+        // ---- route + tail on CUDA0, T = 1, 3, 8 (--a3b: up to the 32 rows of top-8 the tables hold)
         int32_t* d_res0 = dmal<int32_t>(NE);
         int32_t* d_res1 = dmal<int32_t>(NE);
         std::vector<int32_t> res0(NE), res1(NE);
@@ -806,7 +806,7 @@ int main(int argc, char** argv) {
         float* h_peer = hmap<float>((size_t) K::kDmCap * H);
         float* h_ymiss = hmap<float>((size_t) K::kDmCap * H);
         const size_t xq_stride = (size_t) MT * H / 32 * 36;
-        const std::vector<int> Ts = a3b ? std::vector<int>{1, 3, 8, 9, 12, 16} : std::vector<int>{1, 3, 8};
+        const std::vector<int> Ts = a3b ? std::vector<int>{1, 3, 8, 9, 12, 16, 24, 32} : std::vector<int>{1, 3, 8};
         for (int T : Ts) {
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
@@ -816,7 +816,7 @@ int main(int argc, char** argv) {
                     const int e = (int) (rng() % 64);   // a small pool: tokens share experts
                     if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
                 }
-                // --a3b: every token routes to expert 7 too, so a window of 16 rows makes a group of 16 entries
+                // --a3b: every token routes to expert 7 too, so a window of 32 rows makes a group of 32 entries
                 if (a3b && std::find(pick.begin(), pick.end(), 7) == pick.end()) pick[(size_t) (t % KK)] = 7;
                 for (int j = 0; j < KK; ++j) ids[t * KK + j] = pick[j];
             }
@@ -932,6 +932,43 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < a.size(); ++i) nd2 += std::memcmp(&a[i], &b[i], 4) != 0;
             std::snprintf(what, sizeof what, "tail T=%d", T);
             report(what, l, nd2, a.size());
+            if (a3b && T >= 16) {   // token output must not depend on window width or position in the window
+                size_t ndw = 0;
+                for (int tok : {0, T - 1}) {
+                    K::DmPlan* d_p1 = dmal<K::DmPlan>(1);
+                    int32_t* d_id1 = dmal<int32_t>(KK);
+                    float* d_w1 = dmal<float>(KK);
+                    float* d_bo1 = dmal<float>(H);
+                    float* d_pt1 = dmal<float>((size_t) KK * H);
+                    void* d_xq1 = dmal<uint8_t>((size_t) H / 32 * 36);
+                    float* h_c1 = hmap<float>((size_t) KK * H);
+                    float* h_pr1 = hmap<float>((size_t) KK * H);
+                    ck(cudaMemcpy(d_id1, ids.data() + (size_t) tok * KK, (size_t) KK * 4, cudaMemcpyHostToDevice), "id1");
+                    ck(cudaMemcpy(d_w1, w.data() + (size_t) tok * KK, (size_t) KK * 4, cudaMemcpyHostToDevice), "w1");
+                    std::memcpy(h_c1, cpu.data() + (size_t) tok * KK * H, (size_t) KK * H * 4);
+                    std::memcpy(h_pr1, peer.data() + (size_t) tok * KK * H, (size_t) KK * H * 4);
+                    K::DmRouteArgs r1 = ra;
+                    r1.ids = d_id1; r1.x = dv[0].x + (size_t) tok * H; r1.n_tok = 1; r1.plan = d_p1; r1.xq = d_xq1;
+                    r1.ring_m = h_rings + 6; r1.x_m = h_x + (size_t) 6 * MT * H; r1.xq_m = h_xq + 6 * xq_stride;
+                    r1.ring = 7;
+                    K::dec_moe_route(r1, s0);
+                    ck(cudaMemsetAsync(d_pt1, 0xff, (size_t) KK * H * 4, s0), "memset1");
+                    K::native_expert_grouped(L, d_p1->ptr, d_p1->start, d_p1->counts, d_p1->dst, d_p1->tok, (int) KK,
+                                             (int) KK, d_xq1, dv[0].scr, d_pt1, s0);
+                    h_words[32] = 7;
+                    h_words[48] = 7;
+                    K::dec_moe_combine(d_pt1, h_pr1, h_c1, d_p1, d_w1, d_sh + (size_t) tok * H, d_bo1, H, KK, 1,
+                                       h_words + 32, h_words + 48, 7, s0);
+                    ck(cudaStreamSynchronize(s0), "tail width invariance");
+                    const auto s1 = down(d_bo1, (size_t) H);
+                    for (size_t c = 0; c < (size_t) H; ++c)
+                        ndw += std::memcmp(&a[(size_t) tok * H + c], &s1[c], 4) != 0;
+                    cudaFree(d_p1); cudaFree(d_id1); cudaFree(d_w1); cudaFree(d_bo1); cudaFree(d_pt1); cudaFree(d_xq1);
+                    cudaFreeHost(h_c1); cudaFreeHost(h_pr1);
+                }
+                std::snprintf(what, sizeof what, "tail width-invariance T=%d vs T=1", T);
+                report(what, l, ndw, (size_t) 2 * H);
+            }
             cudaFree(d_p2);
             if (bench) {   // the combine alone, tiers landed 
                 const double uc = time_us(s0, 200, [&] {
@@ -1429,7 +1466,7 @@ int main(int argc, char** argv) {
             }
 
             // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows); its shared rows hold
-            // kDmMaxEnt entries a group, the most a peer window routes (--a3b windows of 16 rows are CUDA0-only)
+            // kDmMaxEnt entries a group, the most a peer window routes (--a3b windows past kVerifyDmMaxT rows are CUDA0-only)
             if (peer_ok && T <= K::kVerifyDmMaxT) {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");

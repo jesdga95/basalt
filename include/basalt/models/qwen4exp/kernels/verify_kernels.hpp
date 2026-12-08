@@ -39,7 +39,7 @@ inline constexpr int kVerifyDmMaxT = 12;
 inline constexpr int kVerifyHostMaxT = 64;
 /// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
 /// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).
-inline constexpr int kVerifyDmMaxRows = 16;
+inline constexpr int kVerifyDmMaxRows = 32;
 /// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
 /// rows of a window route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;
