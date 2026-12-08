@@ -129,7 +129,7 @@ int resident_load(Context& context) {
             int64_t chunk_cap = engine_local::biggest_chunk(cap, funded);
             const int64_t up = (cap + 255) / 256 * 256;   // the grid step above the ceiling, when the slots fund it
             if (up > cap && funded(up)) chunk_cap = up;
-            auto_ceiling = std::max<int64_t>(8192, chunk_cap);
+            auto_ceiling = std::min<int64_t>(auto_ceiling, std::max<int64_t>(8192, chunk_cap));
         }
         if (resident_ok) {
             // the copy is registered with the driver once the pass has filled it, and what it pinned then sizes the loans
