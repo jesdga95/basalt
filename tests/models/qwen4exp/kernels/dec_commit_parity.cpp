@@ -17,7 +17,8 @@
 // one launch owing every layer, one launch per layer with and without further items, a stop word turned mid-launch, two
 // epochs in a row, nothing owed before the first epoch or after an epoch is done, the commit changing form between
 // epochs (every layer in the commit kernel, or the first there and the rest lazy; settled in between), and the
-// read-ahead (waiting for the pool or the peers, never waiting, every entry on CUDA0).  With --bench: its throughput
+// read-ahead (waiting for the pool or the peers, never waiting, every entry on CUDA0, the combine not started: the
+// launches end without the word turning, the wait for it bounded).  With --bench: its throughput
 // against the commit kernel, the cost of a launch with nothing owed and the read-ahead's rate.
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -1018,8 +1019,9 @@ bool lazy_tests(cudaStream_t s) {
         CK(cudaMemcpy(ids, hid.data(), 80 * 4, cudaMemcpyHostToDevice));
         cudaStream_t o;
         CK(cudaStreamCreateWithFlags(&o, cudaStreamNonBlocking));
-        for (int form = 0; form < 4; ++form) {   // 0: waiting for the pool, then turned; 1: never waiting; 2: every entry
-                                                 // on CUDA0; 3: waiting for the peers' rows, then turned
+        for (int form = 0; form < 5; ++form) {   // 0: waiting for the pool, then turned; 1: never waiting; 2: every entry
+                                                 // on CUDA0; 3: waiting for the peers' rows, then turned; 4: the combine
+                                                 // not started (the previous ring), never turned
             std::vector<unsigned long long> hp(512, form == 2 ? 1ull : 0ull);
             CK(cudaMemcpy(ptab, hp.data(), 512 * 8, cudaMemcpyHostToDevice));
             GdnLazyPf pf;
@@ -1027,11 +1029,25 @@ bool lazy_tests(cudaStream_t s) {
             pf.ids = ids; pf.n_ids = 80; pf.n_expert = 512; pf.ptab = ptab;
             const uint32_t ring = 5;
             reset();
-            const uint32_t w0 = form == 1 ? ring : form == 3 ? (ring | 0x40000000u) : (ring | 0x80000000u);
+            const uint32_t w0 = form == 1 ? ring : form == 3 ? (ring | 0x40000000u) : form == 4 ? ring - 1 : (ring | 0x80000000u);
             CK(cudaMemcpy(z.stop, &w0, 4, cudaMemcpyHostToDevice));
             lazy_begin(z, s);
             for (int i = 0; i < NL; ++i) gdn_commit_lazy(lazy_args(z), z.ctl, i + 1, z.stop, ring, s, 170, &pf);
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            if (form == 4) {   // the launches end on their own: the wait for the combine to start is bounded
+                bool ended = false;
+                for (int t = 0; t < 2000 && !ended; ++t) {
+                    const cudaError_t q = cudaStreamQuery(s);
+                    if (q != cudaErrorNotReady) {
+                        CK(q);
+                        ended = true;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                if (!ended) { std::printf("  lazy read-ahead: a launch waited for the combine to start without a bound\n"); ok = false; }
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
             CK(cudaMemcpyAsync(z.stop, &ring, 4, cudaMemcpyHostToDevice, o));
             CK(cudaDeviceSynchronize());
             ++cases;

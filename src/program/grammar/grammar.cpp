@@ -376,7 +376,7 @@ private:
             uint64_t total = 1;
             if (!no_max && max_t > 0) total = max_t;
             else if (min_t > 0) total = min_t;
-            if (total > kMaxRepetition / (std::max<uint64_t>)(1, n_prev))
+            if (total > 1 && total > kMaxRepetition / (std::max<uint64_t>)(1, n_prev))
                 throw std::runtime_error("repetition is too large");
             if (min_t == 0) {
                 rule.resize(last_start);
@@ -396,7 +396,7 @@ private:
                 last_rec = rec_id;
             }
             if (n_opt > 0) rule.push_back({ElemType::RuleRef, last_rec});
-            n_prev *= total;
+            n_prev = (total > 0 && n_prev > kMaxRepetition / total) ? kMaxRepetition : (n_prev * total);
         };
 
         while (*pos) {

@@ -234,6 +234,7 @@ Flow Request::parse() {
     } else if (!req_grammar_text.empty()) {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
+    script_guard.begin(runtime_.o.script_filter, runtime_.script_vocab.get(), ids.data(), ids.size());
 
     grammar_resamples = 0;
     grammar_dead = false;

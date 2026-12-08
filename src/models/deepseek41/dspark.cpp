@@ -35,8 +35,8 @@ namespace {
 
 constexpr int kT = kDsparkBlock;
 constexpr int kN = 5120;
-constexpr int kStages = 3;
-constexpr int kExperts = 128;
+constexpr int kStages = kDsparkStages;
+constexpr int kExperts = kDsparkExperts;
 constexpr int kUsed = 3;
 constexpr int kFF = 2304;
 constexpr int kMarkovR = 256;

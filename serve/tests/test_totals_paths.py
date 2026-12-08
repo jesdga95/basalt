@@ -15,6 +15,14 @@ class TotalsPaths(unittest.TestCase):
         with self.assertRaises(ValueError):
             totals_path_for_model("/m/c.totals.json", " / ")
 
+    def test_totals_add_saved_ignores_oversized_saved_integers(self):
+        live = {"since": 1000, "requests": 5, "written": 30}
+        saved = {"since": -(10**400), "requests": 10**400, "written": 2}
+        self.assertEqual(
+            totals_add_saved(live, saved),
+            {"since": 1000, "requests": 5, "written": 32},
+        )
+
     def test_totals_add_saved_ignores_bool_and_non_finite_values(self):
         base = {"since": 1000, "requests": 5, "prompt": 100, "reused": 20, "written": 30,
                 "prompt_ms": 10.0, "decode_ms": 20.0}

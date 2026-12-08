@@ -51,8 +51,9 @@ bool in_tool_form(const ToolForm& tf, const std::string& key) {
 void set_reply_form(const ReplyForm& form) { g_reply_form = form; }
 const ReplyForm& reply_form() { return g_reply_form; }
 
-bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
-                     const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err) {
+bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
+                       const std::vector<int32_t>& end_ids, std::vector<std::string>& bytes,
+                       PackVocab& out, std::string& err) {
     std::vector<int8_t> types(n_vocab, -1);
     {
         Scan sc{types_json};
@@ -71,7 +72,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     for (int32_t e : end_ids) {
         if (e >= 0 && (size_t) e < n_vocab) is_end_id[(size_t) e] = 1;
     }
-    std::vector<std::string> bytes(n_vocab);
+    bytes.assign(n_vocab, std::string());
     out.think_open = out.think_close = out.block_header = out.answer_open = -1;
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
@@ -113,6 +114,15 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         } while (sc.eat(','));
     }
     if (!sc.eat('}')) { err = "vocab.json: unterminated"; return false; }
+    return true;
+}
+
+bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
+                     const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err) {
+    std::vector<std::string> bytes;
+    if (!decode_pack_bytes(vocab_json, types_json, n_vocab, end_ids, bytes, out, err)) return false;
+    const ReplyForm& form = reply_form();
+    const bool blocks = !form.header.empty();
     std::vector<int32_t> ends = end_ids;
     if (blocks && (out.block_header < 0 || out.think_close < 0))   // not this vocabulary's form: no thinking known
         out.think_open = out.think_close = out.block_header = out.answer_open = -1;
