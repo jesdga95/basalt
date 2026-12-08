@@ -121,6 +121,13 @@ From an EXL3 checkpoint (--sections-from with --exl3)
   --dense-q8-0       Q8_0 projections and shared experts whatever the source bitrate
   --ngram-from-base  BASE's n-gram table even when DIR holds ngram_embedding.safetensors
 
+Qwen4 routed experts as MXFP8 (a qwen4exp pack spliced)
+    python3 tools/convert/convert.py --splice BASE.basalt --experts-mxfp8 LAYERS --checkpoint DIR --out MODEL.basalt [--workers N] [--force]
+  BASE is a qwen4exp pack built from DIR, a BF16 checkpoint. The routed experts of LAYERS (0-39 for every layer of
+  Qwen4-35B-A3B) are rounded once from DIR's BF16 weights to MXFP8 (type 46: per 32 values the UE8M0 scale that brings
+  the largest magnitude within 448, E4M3 codes to nearest), gate, up and down alike; the other layers keep BASE's
+  experts and every other section is copied byte for byte. A Q8_0 n-gram table is a separate --splice --ple-q q8_0 pass.
+
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
   Every Q8_0 dense projection whose rows are whole 256-value blocks (GDN qkv/z/out, attention q/k/v/o, the shared
@@ -483,6 +490,89 @@ def splice_ple(a) -> None:
             tens[n]["offset"] = o
         t.update(type=ple.type_name, type_id=ple.type_id, bytes=ple.nbytes)
         rec[0].update(ple.conversion)
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
+def base_expert_layout(text: str) -> list[tuple[int, int, int, int, int]]:
+    """A v5 / v6 `experts.layout` as (layer, gu_type, d_type, offset, blob_bytes) lines."""
+    head = text.splitlines()[0] if text else ""
+    m = re.match(r"# experts v(\d+):", head)
+    if not m or int(m.group(1)) not in (5, 6):
+        die(f"the base pack's expert layout is not v5 or v6: {head!r}")
+    out = []
+    for line in text.splitlines()[1:]:
+        if line.strip():
+            out.append(tuple(int(v) for v in line.split()[:5]))
+    return out
+
+
+def splice_experts_mxfp8(a) -> None:
+    """--splice BASE --experts-mxfp8 LAYERS --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR, a BF16
+    checkpoint) with the routed experts of LAYERS rounded once from DIR's weights to MXFP8. The other layers' experts
+    keep BASE's bytes; experts, experts.layout and meta.checkpoint.experts follow; every other section is copied byte
+    for byte."""
+    import multiprocessing
+    import checkpoint as C
+    import checkpoint_gemma4 as G4
+    src, out = Path(a.splice), Path(a.out)
+    if not src.is_file():
+        die(f"missing input: {src}")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    base = ModelFile(str(src))
+    meta = json.loads(base.read("meta"))
+    if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
+        die(f"{src} is no qwen4exp pack")
+    layers = G4.parse_layers(a.experts_mxfp8)
+    if not layers:
+        die("--experts-mxfp8 names no layer")
+    try:
+        ck = C.Checkpoint(a.checkpoint)
+        ex = C.ExpertsMxfp8(ck, layers, base_expert_layout(base.read("experts.layout").decode("utf-8")),
+                            (str(src), base.section("experts")[0]))
+    except S.ConvertError as e:
+        die(str(e))
+    old = (meta.get("checkpoint") or {}).get("experts")
+    rec = {"format": "mxfp8" if len(ex.layers) == ex.n_layers else "nvfp4 + mxfp8", "source": "weight (BF16)",
+           "repack": ex.repack_text()}
+    if len(ex.layers) < ex.n_layers and old is not None:
+        rec["other_layers"] = old
+    meta.setdefault("checkpoint", {})["experts"] = rec
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with multiprocessing.Pool(a.workers) as pool:
+            print("writing sections:", flush=True)
+            for sec in base.names():
+                if sec == "meta":
+                    continue
+                if sec == "experts":
+                    t0 = time.time()
+                    w.add_parts("experts", list(ex.parts(pool)), 16)
+                    if w.entries[-1][2] != ex.total:
+                        die(f"the experts section is {w.entries[-1][2]} bytes, its layout {ex.total}")
+                    job._report("experts", w.entries[-1][2], time.time() - t0)
+                elif sec == "experts.layout":
+                    job.bytes(sec, ex.layout_text())
+                else:
+                    off, size = base.section(sec)
+                    job.file(sec, src, off, size)
+                    if w.entries[-1][3] != base.sections[sec][2]:
+                        die(f"section {sec}: the copy's SHA-256 differs from {src}'s")
         job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -1764,7 +1854,9 @@ def main():
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
-                    help="gemma4: the layers (e.g. 0,5,10-12) whose routed experts are MXFP8; the others are NVFP4")
+                    help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
+                         "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
+                         "(the others keep PACK's experts)")
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
@@ -1871,7 +1963,7 @@ def main():
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
-        ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
+        ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint, or with --splice and a qwen4exp --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
@@ -1884,6 +1976,12 @@ def main():
                 or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
             ap.error("--one-copy takes --splice and --out")
         splice_one_copy(a)
+        return
+    if a.splice and a.experts_mxfp8:
+        if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.one_copy or a.ple_q or not a.out or a.into \
+                or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf:
+            ap.error("--splice with --experts-mxfp8 takes --checkpoint and --out")
+        splice_experts_mxfp8(a)
         return
     if a.splice and a.ple_q:
         if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.one_copy or not a.checkpoint or not a.out or a.into \
