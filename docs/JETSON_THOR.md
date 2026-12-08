@@ -65,11 +65,11 @@ its **own cold engine process**, `--kv int8`, one slot. Engine `0.7.1` at build 
 
 | Model | Quant | prefill 16K | prefill 64K | decode (mix) | `conv` | `struct` | `prose` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-Flash-Next | **IQ3_XXS** (primary) | **1,577.5** | **1,657.2** | **54.5** | 40.7 | 62.6 | 36.6 |
 | Qwen3.8-Flash-Next | IQ1_S | 1,466.4 | 1,563.2 | 59.7 | 43.5 | 69.6 | 39.5 |
-| Qwen3.8-Flash-Next | IQ3_XXS | 1,577.5 | 1,657.2 | 54.5 | 40.7 | 62.6 | 36.6 |
-| Qwen4-35B-A3B | NVFP4 | 643.9 | 695.5 | **165.4** | 101.7 | 219.4 | 87.9 |
+| Qwen4-35B-A3B | NVFP4 (sm_110 opt) | **2,527.0** | **2,609.0** | **165.4** | 101.7 | 219.4 | 87.9 |
 | Qwen3.6-35B-A3B | NVFP4 | 198.4 | 211.1 | 111.1 | 72.4 | 133.6 | 71.9 |
-| Inkling-2-Mini | NVFP4 | 98.9 | 98.4 | 84.2 | 42.2 | 113.5 | 46.5 |
+| Inkling-2-Mini | NVFP4 (sm_110 opt) | **1,055.0** | **976.0** | 84.2 | 42.2 | 113.5 | 46.5 |
 | Hy4-flash | NVFP4 | 482.0² | 479.0² | —² | 25.7 | 43.5 | 23.8 |
 
 ² `--community` refuses a run that reads experts from SSD, and the 148 GiB Hy4 pack cannot hold all of its
@@ -91,6 +91,59 @@ Each records `cpu = 14x Arm 0x41:0xd83, 14 cores` (the topology fix), `ram_gib =
 
 ![Every model measured on this Thor](images/thor-basalt-speeds.png)
 
+## `sm_110` NVFP4 prefill optimization (3.9x–10.7x)
+
+Hardware probe on this Thor (`sm_110a`, CUDA 13.0.48):
+- `cublasGemmEx` BF16 (4096³): **161.6 TFLOPS**
+- `cublasLt` native `tcgen05` block-scaled NVFP4 (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`, 2048×4096×4096): **635.1 TFLOPS** (0.000e+00 max error vs CPU double reference; matches `nvfp4p::scale_index` 128×4 swizzle natively)
+
+Two `sm_110`-only fast paths were added (zero changes to `sm_120`/`sm_121`):
+1. **`src/prefill/fp4_dense.cu`**: dispatches `cublasLt` native `VEC16_UE4M3` NVFP4 when `cc == 110` (`fp4_dense_tma_test` passes bitwise across chunk lengths; toggle with `BASALT_THOR_NO_CUBLASLT_FP4=1`).
+2. **`src/models/qwen4exp/prefill/` & `src/models/inkling2/prompt.cpp`**: routes NVFP4 MoE prefill to `sm_110`'s native hardware INT8 `MMQ` path instead of software-emulated `moe_fp4` (`512`-token chunk greedy parity verified 16/16 identical tokens; 5/5 ctests pass; toggle with `BASALT_THOR_MOE_MODE=fp4`).
+
+| Model | Before 16K | After 16K | Speedup | Before 64K | After 64K | Speedup | 512-tok greedy parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen4-35B-A3B NVFP4 | 643.9 | **2,527.0** | **3.92x** | 695.5 | **2,609.0** | **3.75x** | 16/16 identical |
+| Inkling-2-Mini NVFP4 | 98.9 | **1,055.0** | **10.67x** | 98.4 | **976.0** | **9.92x** | 16/16 identical |
+
+## Real long-context scaling (16K -> 256K tokens)
+
+Measured with `basalt-bench -p 16384,32768,65536,131072,262144` (up to **266,381 real input tokens**), one slot, zero errors:
+
+| Model / KV | 16K | 32K | 64K | 128K | 256K (266,381 tok) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Qwen3.8-Flash-Next IQ3_XXS** (`--kv int8`, primary) | 1,479 | 1,526 | 1,557 | **1,603** | **1,582** (168 s) |
+| Qwen3.8-Flash-Next IQ3_XXS (`--kv q4_0`) | — | — | — | 1,432 | 1,380 (193 s) |
+| **Qwen4-35B-A3B NVFP4** (`--kv int8`, sm_110 opt) | 2,577 | 2,612 | **2,657** | 2,601 | **2,482** (107 s) |
+
+Both models hold essentially flat throughput all the way to 256K on Thor's unified memory.
+
+![sm_110 NVFP4 prefill optimization and 16K-256K scaling](images/thor-prefill-opt-and-longctx.png)
+
+## Qwen3.8-Flash-Next IQ3_XXS (primary) — acceleration switch ablation
+
+Fixed `--seed 1`, `basalt-bench -t conv,struct,prose`, single-switch deltas against the default `--kv int8` (`--spec 8`) baseline:
+
+| Configuration | Weighted decode | Delta vs baseline | `conv` | `struct` | `prose` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--kv fp16` (`--spec 8`) | **48.2** | **+5.9%** | **36.6** | **54.9** | 31.4 |
+| `--spec 12` (`--kv int8`) | **47.7** | **+4.8%** | 34.0 | 54.4 | 31.1 |
+| `--suffix-draft 8` (`--kv int8`) | **47.4** | **+4.2%** | 36.2 | 54.2 | 30.5 |
+| `--route-prior 0.05` (`--kv int8`) | 46.8 | +2.9% | 34.9 | 53.5 | 30.5 |
+| `--relaxed-drafting 0.2` (`--kv int8`) | 46.2 | +1.5% | 33.4 | 53.4 | 30.7 |
+| `--kv q4_0` (`--spec 8`) | 46.1 | +1.3% | 33.9 | 51.9 | **33.4** |
+| `--kv k8v4` (`--spec 8`) | 45.6 | +0.2% | 33.5 | 52.4 | 29.9 |
+| **Baseline** (`--kv int8`, `--spec 8`) | 45.5 | 0.0% | 33.2 | 52.1 | 30.7 |
+| `--spec 4` (`--kv int8`) | 43.9 | -3.5% | 35.7 | 48.1 | 32.5 |
+| `--spec 0` (no draft) | 21.1 | -53.6% | 20.9 | 21.1 | 21.4 |
+
+Takeaways for the primary IQ3_XXS deployment on Thor:
+- Speculative decoding is the main lever (**2.16x** overall, **2.47x** on `struct`).
+- Short/medium context (<=64K): `--kv fp16 --spec 12 --suffix-draft 8`.
+- Long context (128K–256K): `--kv int8 --spec 12 --suffix-draft 8` (or `--kv q4_0` when extra memory headroom is needed).
+
+![IQ3_XXS acceleration switch ablation on Thor](images/thor-iq3xxs-ablation.png)
+
 ## Thor against DGX Spark (GB10) — same engine, same quant
 
 The Spark column is upstream's own `community-1` row for a GB10, quoted unchanged from `docs/community/runs/` —
@@ -99,8 +152,8 @@ The Spark column is upstream's own `community-1` row for a GB10, quoted unchange
 | Model / quant | Thor prefill 16K | Spark prefill 16K | ratio | Thor prefill 64K | Spark prefill 64K | ratio | Thor decode | Spark decode | ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen3.8-Flash-Next IQ1_S | 1,466.4 | 2,075.6 | 0.71 | 1,563.2 | 2,121.0 | 0.74 | 59.7 | 121.5 | 0.49 |
-| Qwen4-35B-A3B NVFP4 | 643.9 | 4,355.2 | 0.15 | 695.5 | 4,444.4 | 0.16 | 165.4 | 181.5 | **0.91** |
-| Inkling-2-Mini NVFP4 | 98.9 | 4,042.8 | 0.02¹ | 98.4 | 3,605.3 | 0.03¹ | 84.2 | 99.2 | **0.85** |
+| Qwen4-35B-A3B NVFP4 (sm_110 opt) | **2,527.0** | 4,355.2 | **0.58** | **2,609.0** | 4,444.4 | **0.59** | 165.4 | 181.5 | **0.91** |
+| Inkling-2-Mini NVFP4 (sm_110 opt) | **1,055.0** | 4,042.8 | **0.26** | **976.0** | 3,605.3 | **0.27** | 84.2 | 99.2 | **0.85** |
 | Hy4-flash NVFP4 | 482.0² | 835.8 | 0.58 | 479.0² | 842.2 | 0.57 | — | 47.2 | — |
 
 ¹ exactly the known Thor gap, and it sits entirely in prefill: `sm_110a` has no warp-level block-scaled FP4 MMA, so

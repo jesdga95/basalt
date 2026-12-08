@@ -8,18 +8,20 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the DGX Spa
 
 This fork builds and runs on a Jetson AGX Thor: `-DCMAKE_CUDA_ARCHITECTURES=110` (Linux aarch64, CUDA 13.0, L4T R38, driver `580.00`, 122.8 GiB unified CPU+GPU memory). Six model families build; the CUDA parity suites for Qwen4 / Qwen3.6 / Hy4 / Inkling / Gemma and the platform suites pass **13/13 on the machine**. Measured here with upstream's own `community-1` protocol (each phase a cold engine process, `--kv int8`, one slot, power mode `MAXN`):
 
-| Model | Quant | prefill 16K | prefill 64K | decode |
-| --- | --- | ---: | ---: | ---: |
-| Qwen3.8-Flash-Next | IQ3_XXS | 1,577.5 | 1,657.2 | 54.5 |
-| Qwen3.8-Flash-Next | IQ1_S | 1,466.4 | 1,563.2 | 59.7 |
-| Qwen4-35B-A3B | NVFP4 | 643.9 | 695.5 | **165.4** |
-| Qwen3.6-35B-A3B | NVFP4 | 198.4¹ | 211.1¹ | 111.1 |
-| Inkling-2-Mini | NVFP4 | 98.9¹ | 98.4¹ | 84.2 |
-| Hy4-flash | NVFP4 | 482.0² | 479.0² | 25–43 |
+| Model | Quant | prefill 16K | prefill 64K | prefill 256K | decode |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Qwen3.8-Flash-Next** | **IQ3_XXS** (primary) | **1,577.5** | **1,657.2** | **1,582** | **54.5** |
+| Qwen3.8-Flash-Next | IQ1_S | 1,466.4 | 1,563.2 | — | 59.7 |
+| Qwen4-35B-A3B | NVFP4 (sm_110 opt) | **2,527.0** | **2,609.0** | **2,482** | **165.4** |
+| Qwen3.6-35B-A3B | NVFP4 | 198.4¹ | 211.1¹ | — | 111.1 |
+| Inkling-2-Mini | NVFP4 (sm_110 opt) | **1,055.0** | **976.0** | — | 84.2 |
+| Hy4-flash | NVFP4 | 482.0² | 479.0² | — | 25–43 |
 
-¹ `sm_110a` has no warp-level block-scaled FP4/FP8 MMA, so NVFP4/MXFP8 **prefill** runs through a substitution here — decode does not, and stays close to a DGX Spark on the same pack (Qwen4 decode 0.91 of the Spark's, Inkling 0.85). ² the 148 GiB pack streams its experts from NVMe; `--community` refuses that, so those cells are plain `basalt-bench -p` runs. The whole story — build, parity tests, memory use, the Spark comparison, the Strata comparison and the charts: [docs/JETSON_THOR.md](docs/JETSON_THOR.md).
+¹ `sm_110` NVFP4 fast paths (`cublasLt` native `tcgen05` NVFP4 @ 635 TFLOPS for dense + native INT8 MMQ for MoE) lift Qwen4 prefill **3.9x** (to 0.58 of DGX Spark) and Inkling **10.7x**; Qwen3.6 stays on the verified fallback pending its dense-stack MMQ parity fix. ² 148 GiB Hy4 pack streams experts from NVMe (`basalt-bench -p`). Full build, 16K–256K scaling, IQ3_XXS switch ablation, Spark & Strata comparisons: [docs/JETSON_THOR.md](docs/JETSON_THOR.md).
 
 ![Basalt on Jetson AGX Thor](docs/images/thor-basalt-speeds.png)
+![sm_110 NVFP4 prefill optimization and 16K-256K scaling](docs/images/thor-prefill-opt-and-longctx.png)
+![IQ3_XXS acceleration switch ablation](docs/images/thor-iq3xxs-ablation.png)
 ![Thor against DGX Spark, same engine and quant](docs/images/thor-vs-spark-basalt.png)
 ![basalt against Strata on the same Thor](docs/images/thor-basalt-vs-strata.png)
 
