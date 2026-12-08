@@ -36,10 +36,10 @@ public:
 
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    // the routing order of the experts and the drafter's ranking of each stage's experts
+    // the routing order of the experts, and the drafter's ranking of each stage's experts (one for every pack)
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "deepseek41-40x384") return {};
-        return {key + ".prof", key + "-dspark.prof"};
+        if (key == "deepseek41-40x384") return {key + ".prof", dspark_ranking_file()};
+        return {dspark_ranking_file()};
     }
 
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<DsModel>(); }
