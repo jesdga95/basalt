@@ -13,6 +13,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
@@ -113,6 +114,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 }  // namespace
 
 DsModel::~DsModel() {
+    if (head_vproxy_) {
+        core::OnDevice here(head_vproxy_dev_);
+        cudaFree(head_vproxy_);
+    }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -156,6 +161,21 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
+    }
+    // Allocate the Q6_K output head's 2-bit verify proxy now so free-memory budgeting accounts for it;
+    // attach() packs it once output.weight has landed on the head card.
+    const Geometry& g = pack_.geo;
+    if (const DevTensor* ow = tensor("output.weight");
+        ow && ow->type == 14 && kernels::q6k_vhead_supported(g.n_embd, g.n_vocab, 1)) {
+        const size_t pb = kernels::q6k_vproxy_bytes(g.n_embd, g.n_vocab);
+        head_vproxy_dev_ = ow->device;
+        core::OnDevice here(head_vproxy_dev_);
+        if (pb > 0 && cudaMalloc(&head_vproxy_, pb) == cudaSuccess) {
+            total += pb;
+        } else {
+            head_vproxy_ = nullptr;
+            cudaGetLastError();
+        }
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
@@ -430,6 +450,12 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (const auto& [name, t] : pack_.tensors)
         if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_dev_bytes(name, t);
+    const TensorRef* ow = pack_.find("output.weight");
+    const uint64_t vproxy_bytes =
+        ow && ow->type == 14 && kernels::q6k_vhead_supported(g.n_embd, g.n_vocab, 1)
+            ? (uint64_t) kernels::q6k_vproxy_bytes(g.n_embd, g.n_vocab)
+            : 0;
+    head_side += vproxy_bytes;
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
@@ -438,8 +464,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
             // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
-            const TensorRef* ow = pack_.find("output.weight");
-            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
+            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0) + vproxy_bytes;
             if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
                 req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
                 card0_side += split_dsp_card0_;
@@ -715,6 +740,20 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     std::string err;
+    if (head_vproxy_) {
+        const DevTensor* ow = tensor("output.weight");
+        if (ow && ow->type == 14) {
+            core::OnDevice here(head_vproxy_dev_);
+            kernels::q6k_vproxy_pack(ow->ptr, pack_.geo.n_embd, pack_.geo.n_vocab, head_vproxy_, nullptr);
+            const cudaError_t e = cudaStreamSynchronize(nullptr);
+            if (e != cudaSuccess) {
+                cudaFree(head_vproxy_);
+                head_vproxy_ = nullptr;
+                basalt::log::warn("basalt deepseek41", "head vproxy pack failed: %s (falling back to exact head)",
+                                  cudaGetErrorString(e));
+            }
+        }
+    }
     // the table first: holding it takes memory on every card, which a tier's attach then reads as taken
     if (engram_ && engram_->ram_bytes() > 0) {
         const auto t0 = std::chrono::steady_clock::now();
