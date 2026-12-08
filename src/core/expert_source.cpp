@@ -1718,7 +1718,7 @@ bool shared_arena_range_hash(const ExpertFiles& files, const basalt::kernels::cp
 
 uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
-    const uint64_t bytes = layer_blob_bytes_[(size_t) layer];
+    const uint64_t bytes = blob_bytes_at(layer, expert);
     bool drop_pages = false;
     {
         std::lock_guard<std::mutex> g(ssd_cache_mu_);
@@ -1783,7 +1783,7 @@ uint64_t FileExpertSource::drop_ssd_expert_locked(int64_t layer, int64_t expert,
         ssd_cache_in_[i] = 0;
     }
     if (forget || base_ == nullptr) return bytes;
-    const uint64_t blob_bytes = layer_blob_bytes_[(size_t) layer];
+    const uint64_t blob_bytes = blob_bytes_at(layer, expert);
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return bytes;   // no pages mapped for this blob; its node is already gone
     const uint64_t off = (uint64_t) (b - base_);
@@ -1816,7 +1816,7 @@ void FileExpertSource::evict_ssd_cache_headroom_locked() {
 void FileExpertSource::note_file_expert(int64_t layer, int64_t expert) {
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    const uint64_t b = layer_blob_bytes_[(size_t) layer];
+    const uint64_t b = blob_bytes_at(layer, expert);
     std::lock_guard<std::mutex> g(ssd_cache_mu_);
     if (!ssd_cache_on_.load(std::memory_order_relaxed)) return;
     const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
