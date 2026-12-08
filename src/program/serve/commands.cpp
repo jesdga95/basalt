@@ -262,10 +262,12 @@ Flow Runtime::dispatch() {
         struct Steps {
             Runtime& rt;
             bool decoding() { return rt.batch_on(); }
-            // each conversation once: its capture reads the GPU, and its file is whole before the GPU state leaves
+            // each conversation once: its capture reads the GPU, and its file is whole before the GPU state leaves.
+            // Each is alone in the writer's queue (an earlier write is waited for), so none is lost to the ones ahead of it
             void write_conversations() {
                 const BusyScope busy_scope("spill to disk");
                 rt.ckd_finish();
+                rt.disk.flush();
                 for (size_t i = 0; rt.disk.enabled() && i <= rt.bs.size() && rt.spill_to_disk(false, 1) > 0; ++i)
                     rt.disk.flush();
             }

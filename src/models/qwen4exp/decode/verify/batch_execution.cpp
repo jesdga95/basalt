@@ -62,15 +62,14 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
     const auto room_for = [&] {
-        refresh_ar();
+        if (!refresh_ar(err)) return false;
         if (!graph_room || (exec_bm_[bkey(R)] != nullptr && commit_bm_[R] != nullptr)) return true;
         if (graph_room(kBatchGraphBytes, err)) return true;
         err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
         return evict_batch_graph(R);
     };
     if (!room_for() || !room_for()) return false;
-    refresh_ar();
-    if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    if (!refresh_ar(err) || !capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
     bm_used_[R] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -147,7 +146,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
-    const bool dm = dm_ != nullptr && batch_dm_ && R <= dm_rows_;
+    const bool dm = tail_on() && batch_dm_ && R <= dm_rows_;
     if (dm && !dm_begin(err, nullptr)) return false;
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact

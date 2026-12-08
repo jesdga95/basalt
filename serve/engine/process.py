@@ -53,6 +53,53 @@ import time
 from pathlib import Path
 
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY, engine_key as grammar_key, gprompt_key
+
+
+_WAKE = object()
+
+
+class WakeEvent(threading.Event):
+    """A threading.Event that notifies registered callbacks when set so waiters wake without polling."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cb_lock = threading.Lock()
+        self._callbacks: list = []
+
+    def add_callback(self, fn) -> None:
+        with self._cb_lock:
+            already = self.is_set()
+            if not already:
+                self._callbacks.append(fn)
+        if already:
+            fn()
+
+    def remove_callback(self, fn) -> None:
+        with self._cb_lock:
+            try:
+                self._callbacks.remove(fn)
+            except ValueError:
+                pass
+
+    def set(self) -> None:
+        with self._cb_lock:
+            super().set()
+            cbs = list(self._callbacks)
+            self._callbacks.clear()
+        for fn in cbs:
+            try:
+                fn()
+            except Exception:
+                pass
+
+
+def _attach_wake(ev, q: queue.Queue):
+    """If `ev` supports callbacks, push _WAKE to `q` when `ev` is set; returns a detach callable."""
+    if ev is None or not hasattr(ev, "add_callback"):
+        return lambda: None
+    cb = lambda: q.put(_WAKE)
+    ev.add_callback(cb)
+    return lambda: ev.remove_callback(cb)
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, engine_key as bias_key
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logprobs_key, parse_line as logprob_line, \
     token as logprob_token
@@ -1081,89 +1128,100 @@ class ProcessEngine:
         heard = beat = time.monotonic()
         read_to = 0
         lp = None                                        # the P line of the next T line (logprobs)
-        while True:
-            if not stopped and stop_soon is not None and stop_soon.is_set() and self._ctl_mode == "solo":
-                self._send("STOP")
-                stopped = True
-            try:
-                # polls the cancel event every 0.5 s; the HTTP heartbeat stays at 10 s
-                last = max(heard, getattr(self, "batch_progress", 0.0))
-                wait = 0.5 if not allow else max(0.0, min(0.5, last + allow - time.monotonic()))
-                line = lines.get(timeout=wait)
-            except queue.Empty:
-                if allow and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + allow:
-                    self._ctl_erred = True
-                    raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
+        detach_cancel = _attach_wake(cancel, lines)
+        detach_stop = _attach_wake(stop_soon, lines)
+        try:
+            while True:
+                if not stopped and stop_soon is not None and stop_soon.is_set() and self._ctl_mode == "solo":
+                    self._send("STOP")
+                    stopped = True
                 if cancel.is_set() and not stopped:
                     self._send("STOP")
                     stopped = True
-                if idle is not None:
-                    idle()
-                if time.monotonic() - beat >= 10.0:
-                    beat = time.monotonic()
+                try:
+                    # polls the cancel event every 0.5 s when cancel is a plain Event; WakeEvent wakes at once
+                    last = max(heard, getattr(self, "batch_progress", 0.0))
+                    wait = 0.5 if not allow else max(0.0, min(0.5, last + allow - time.monotonic()))
+                    line = lines.get(timeout=wait)
+                except queue.Empty:
+                    if allow and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + allow:
+                        self._ctl_erred = True
+                        raise self._batch_timeout(proc, "the engine stopped answering a batch admission or solo run")
+                    if cancel.is_set() and not stopped:
+                        self._send("STOP")
+                        stopped = True
+                    if idle is not None:
+                        idle()
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                if line is _WAKE:
+                    continue
+                heard = beat = time.monotonic()
+                if line is None:
+                    raise self._died()
+                if line.startswith("P "):
+                    lp = logprob_line(line.split()[1:])
+                    continue
+                if line.startswith("T "):
+                    allow = silence
+                    on_token(logprob_token(int(line[2:]), lp))
+                    lp = None
+                    if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
+                        self._send("STOP")
+                        stopped = True
+                    yield False                              # a token (not a heartbeat)
+                elif line.startswith("PP "):
+                    f = line.split()
+                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                        self._note_read(f)
+                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
+                        read_to = int(f[1])
+                        if silence and rate > 0 and chunk > 0:
+                            allow = max(silence, PP_SLACK * chunk / rate)
+                    if not stopped and cancel.is_set():
+                        # stop during the prompt read, not after the first token
+                        self._send("STOP")
+                        stopped = True
                     yield None
-                continue
-            heard = beat = time.monotonic()
-            if line is None:
-                raise self._died()
-            if line.startswith("P "):
-                lp = logprob_line(line.split()[1:])
-                continue
-            if line.startswith("T "):
-                allow = silence
-                on_token(logprob_token(int(line[2:]), lp))
-                lp = None
-                if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
-                    self._send("STOP")
-                    stopped = True
-                yield False                              # a token (not a heartbeat)
-            elif line.startswith("PP "):
-                f = line.split()
-                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self._note_read(f)
-                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
-                    rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
-                    read_to = int(f[1])
-                    if silence and rate > 0 and chunk > 0:
-                        allow = max(silence, PP_SLACK * chunk / rate)
-                if not stopped and cancel.is_set():
-                    # stop during the prompt read, not after the first token
-                    self._send("STOP")
-                    stopped = True
-                yield None
-            elif line.startswith("PL "):
-                self._note_live(line)
-                if not stopped and cancel.is_set():
-                    self._send("STOP")
-                    stopped = True
-                yield None
-            elif line.startswith("RESUME "):
-                self._note_resume(line)
-                f = line.split()
-                if len(f) > 1 and f[1].isdigit():
-                    read_to = int(f[1])
-            elif line.startswith("DONE"):
-                self._parse_done(line)
-                self._last_done = line
-            elif line.startswith("BWAIT "):             # no KV room for the admission now: nothing ran
-                self._ctl_result = ("wait",)
-                return
-            elif line.startswith("BADM "):
-                f = line.split()
-                # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
-                # first window makes it); 0: done
-                self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"), len(f) >= 3 and f[2] == "2")
-                return
-            elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
-                f = line.split()
-                if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
-                    self._yielded = (int(f[1]), int(f[2]))
-            elif line.startswith("ERR"):
-                self._ctl_erred = True                   # the engine refused it and is idle: no DONE follows
-                raise request_err(line[4:].strip())
-            if line.startswith("DONE") and self._ctl_mode == "solo":
-                self._ctl_result = ("done", None)
-                return
+                elif line.startswith("PL "):
+                    self._note_live(line)
+                    if not stopped and cancel.is_set():
+                        self._send("STOP")
+                        stopped = True
+                    yield None
+                elif line.startswith("RESUME "):
+                    self._note_resume(line)
+                    f = line.split()
+                    if len(f) > 1 and f[1].isdigit():
+                        read_to = int(f[1])
+                elif line.startswith("DONE"):
+                    self._parse_done(line)
+                    self._last_done = line
+                elif line.startswith("BWAIT "):             # no KV room for the admission now: nothing ran
+                    self._ctl_result = ("wait",)
+                    return
+                elif line.startswith("BADM "):
+                    f = line.split()
+                    # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's
+                    # first window makes it); 0: done
+                    self._ctl_result = ("badm", len(f) >= 3 and f[2] in ("1", "2"), len(f) >= 3 and f[2] == "2")
+                    return
+                elif line.startswith("YIELDED "):            # <slot> <tokens read> after BYIELD
+                    f = line.split()
+                    if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
+                        self._yielded = (int(f[1]), int(f[2]))
+                elif line.startswith("ERR"):
+                    self._ctl_erred = True                   # the engine refused it and is idle: no DONE follows
+                    raise request_err(line[4:].strip())
+                if line.startswith("DONE") and self._ctl_mode == "solo":
+                    self._ctl_result = ("done", None)
+                    return
+        finally:
+            detach_cancel()
+            detach_stop()
 
     def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
@@ -1179,6 +1237,8 @@ class ProcessEngine:
             except queue.Empty:
                 if silence and time.monotonic() >= heard + silence:
                     raise self._batch_timeout(proc, f"the engine stopped answering while waiting for {until}")
+                continue
+            if line is _WAKE:
                 continue
             if line is None:
                 return None
@@ -2056,6 +2116,8 @@ class ProcessEngine:
         beat = heard
         soft_sent = False
         lp = None                                         # the P line of the next T line (logprobs)
+        detach_cancel = _attach_wake(cancel, self.lines)
+        detach_stop = _attach_wake(stop_soon, self.lines)
         try:
             while True:
                 if not soft_sent and stop_soon is not None and stop_soon.is_set():
@@ -2067,6 +2129,8 @@ class ProcessEngine:
                     except OSError:
                         pass
                     soft_sent = True
+                if cancel.is_set():
+                    return
                 wait = 10.0
                 if allow > 0:
                     wait = min(wait, allow - (time.monotonic() - heard))
@@ -2075,7 +2139,7 @@ class ProcessEngine:
                         raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
                                            "the request")
                 try:
-                    line = self.lines.get(timeout=min(wait, 0.5))     # polls the cancel event
+                    line = self.lines.get(timeout=min(wait, 0.5))     # polls plain Event; WakeEvent wakes at once
                 except queue.Empty:
                     if cancel.is_set():
                         return
@@ -2084,6 +2148,8 @@ class ProcessEngine:
                     if time.monotonic() - beat >= 10.0:
                         beat = time.monotonic()
                         yield None                        # 10 s heartbeat
+                    continue
+                if line is _WAKE:
                     continue
                 if line is None:
                     done = True
@@ -2137,6 +2203,8 @@ class ProcessEngine:
                     err = line[4:].strip()
                     raise request_err(err, text.explain(err) if text is not None else None)
         finally:
+            detach_cancel()
+            detach_stop()
             if not done:                                  # consumer left early: STOP and drain to DONE
                 if self.can_stop:
                     try:
@@ -2156,6 +2224,8 @@ class ProcessEngine:
                     except queue.Empty:
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
                                            f"within {allow:.0f} s") from None
+                    if line is _WAKE:
+                        continue
                     if line is None or line.startswith("ERR"):
                         break
                     if line.startswith("DONE"):

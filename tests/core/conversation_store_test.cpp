@@ -2,8 +2,9 @@
 // and checkpoints, read back cut at the match (from the write queue and from the files, in a fresh store as after a
 // restart; inside a K/V block, on a block's edge and in the tail), refused when a payload byte of a shared block changed
 // or the identity differs, written again a turn on with only its new state, stored as of its last checkpoint when its
-// live end is a reply past it, the directory kept to its budget, and only a chat's root and last three turn-end states
-// written (a cut at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
+// live end is a reply past it, the directory kept to its budget (an image larger than the budget not written), an image
+// larger than the writer's queue cap not written, and only a chat's root and last three turn-end states written (a cut
+// at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/platform/file.hpp"
@@ -794,7 +795,7 @@ int main() {
         ConversationStore st;
         st.set_row_cells(0);   // must clamp to >= 1 instead of dividing by zero
         CHECK(st.open(dir6, id, 1ull << 30, err));
-        CHECK(!st.fits(std::numeric_limits<uint64_t>::max()));
+        CHECK(!st.fits(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max()));
 
         auto seq = [](int32_t base, size_t n) {
             std::vector<int32_t> v(n);
@@ -806,13 +807,31 @@ int main() {
         // Keep only non-pooled K/V so row_cells == 0 (clamped to 1) round-trips cleanly without divide-by-zero.
         sa.kv = {kv_layer((int64_t) a.size(), false)};
 
-        // Image larger than queue_cap must be rejected cleanly without uint64 underflow.
+        // The queue's cap bounds the images on their way to the disk together, so also each alone (no uint64 wrap at
+        // either end).
+        CHECK(conversation_queue_takes(0, 4ull << 30, 4ull << 30));
+        CHECK(!conversation_queue_takes(0, (4ull << 30) + 1, 4ull << 30));
+        CHECK(conversation_queue_takes(1ull << 30, 3ull << 30, 4ull << 30));
+        CHECK(!conversation_queue_takes(1ull << 30, (3ull << 30) + 1, 4ull << 30));
+        CHECK(!conversation_queue_takes(0, 1, 0));
+        CHECK(!conversation_queue_takes(0, std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max() - 1));
+        CHECK(!conversation_queue_takes(std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max(),
+                                        std::numeric_limits<uint64_t>::max()));
+
+        // An image larger than the cap is not written, whatever the budget and the volume hold.
+        CHECK(!st.fits(sa.bytes(), 16));
+        CHECK(!st.takes(sa.bytes(), 16));
         CHECK(!st.put(SavedConversation(sa), 16));
         CHECK(st.queued_bytes() == 0);
-
-        CHECK(st.put(SavedConversation(sa), 1ull << 30));
         st.flush();
-        CHECK(st.stats().files == 1);
+        CHECK(st.stats().files == 0 && st.stats().written == 0);
+
+        // One the cap holds exactly is.
+        CHECK(st.takes(sa.bytes(), sa.bytes()));
+        CHECK(st.put(SavedConversation(sa), sa.bytes()));
+        st.flush();
+        CHECK(st.queued_bytes() == 0);
+        CHECK(st.stats().files == 1 && st.stats().written == 1);
 
         // Load with row_cells == 0 works cleanly without divide-by-zero.
         std::vector<int32_t> pa = a;
@@ -822,6 +841,29 @@ int main() {
         SavedConversation got_ok;
         CHECK(st.load(ma, got_ok, err) && got_ok.live.ids == a);
         remove_dir(dir6);
+
+        // An image larger than the whole budget is not written: it would push every other conversation out, then
+        // itself. The conversation the store holds stays.
+        const std::string dir8 = dir + "-over-budget";
+        const std::vector<int32_t> big_ids = seq(90000, 20000);
+        const SavedConversation big = chat(big_ids, {{200, Src::kRoot}, {20000, Src::kTurnEnd}});
+        const uint64_t budget8 = sa.bytes() * 2;
+        CHECK(big.bytes() > budget8);
+        ConversationStore st8;
+        st8.set_row_cells(4);
+        CHECK(st8.open(dir8, id, budget8, err));
+        CHECK(st8.put(SavedConversation(sa), 1ull << 30));
+        st8.flush();
+        CHECK(!st8.fits(big.bytes(), 1ull << 30));
+        CHECK(!st8.put(SavedConversation(big), 1ull << 30));
+        CHECK(st8.queued_bytes() == 0);
+        st8.flush();
+        CHECK(st8.stats().files == 1 && st8.stats().written == 1 && st8.stats().evicted == 0);
+        std::vector<int32_t> pbig = big_ids;
+        pbig.push_back(-1);
+        CHECK(st8.best(pbig.data(), pbig.size(), {}, true).tokens == 0);
+        CHECK(st8.best(pa.data(), pa.size(), {}, true).tokens == 600);
+        remove_dir(dir8);
 
         // Corrupt a shared root state file referenced by two chats: loading the first must fail,
         // delete the corrupt state file, drop BOTH on-disk entries referencing it, and GC their orphaned parts.
