@@ -28,7 +28,7 @@ from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_str
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
-from serve.config import more_samplers_on
+from serve.config import more_samplers_on, _num
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
@@ -1701,6 +1701,13 @@ class Service:
         budget_req = sampling
         budget_ready = False
         sampling = self.with_defaults(sampling)
+        # thinking_temperature: the thinking runs at it and the answer at `temperature`; the first answer token ends
+        # the pass and the next one extends what the engine holds, at the answer temperature
+        think_temp = (sampling or {}).get("thinking_temperature") if thinking else None
+        answer_temp = (sampling or {}).get("temperature")
+        temp_swap = bool(_num(think_temp) and (answer_temp is None or float(think_temp) != float(answer_temp)))
+        if temp_swap:
+            sampling = {**sampling, "temperature": think_temp}
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -1863,6 +1870,7 @@ class Service:
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
+                    swapped = False                     # the answer temperature took over from thinking_temperature
                     for ev in opening:
                         yield "event", ev
                     while True:
@@ -2054,6 +2062,15 @@ class Service:
                                           and not parser.buf and not detok.pending()):
                                         opens = True    # at a clean point right after the thinking
                                         break
+                                if temp_swap and not swapped and answered and not parser.buf and not detok.pending():
+                                    # the answer began: stop this pass and let the next one, at the answer
+                                    # temperature, extend what the engine holds
+                                    swapped = True
+                                    if soft is not None:
+                                        soft.set()
+                                    else:
+                                        resumed = True
+                                        break
                             else:
                                 drained = True
                         except EngineDied as e:
@@ -2222,6 +2239,11 @@ class Service:
                         # the engine takes no turn checkpoint inside the reply this prompt now carries
                         reply_at = base_len if reply_at is None else reply_at
                         sampling = {**(sampling or {}), REPLY_KEY: reply_at}
+                        if temp_swap:
+                            # the passes after the thinking run at the request's answer temperature; the answer has
+                            # begun, so the pass-switch trigger stays off for the rest of the reply
+                            sampling = {**sampling, "temperature": answer_temp}
+                            swapped = True
                         if has_grammar:
                             if resumed or quoted:
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len

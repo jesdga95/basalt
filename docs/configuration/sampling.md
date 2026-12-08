@@ -7,6 +7,7 @@ reports what is in effect. An out-of-range value is a 400 that names the field.
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
+| `thinking_temperature` | number >= 0 | The thinking's temperature: the reply thinks at it and answers at `temperature`. The first answer token ends the pass and the next one extends what the engine holds, so a few answer tokens can still be written at `thinking_temperature` while the engine finishes its window. `0` is greedy. Nothing changes when thinking is off or it equals `temperature`; a thinking block the model reopens after answering runs at `temperature`. |
 | `top_p` | (0, 1] | Keep the smallest set reaching this probability. `1` is off. |
 | `top_k` | integer >= 0 | Keep the K likeliest tokens. `0` or `-1` is off. |
 | `min_p` | [0, 1] | Drop tokens below `min_p` times the top token's probability. |
