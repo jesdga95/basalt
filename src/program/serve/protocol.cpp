@@ -106,6 +106,7 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
     report_park_pool();
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
+                                                                    conversations->slot_size(), conversations->slot_bytes(),
                                                                     restored, restored_ms));
 }
 
