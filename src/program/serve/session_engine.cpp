@@ -505,8 +505,8 @@ public:
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         // RAM short for the RAM tier: the disk tier takes it, its image held only until the writer has it (pool_park)
         const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
-        if (!to_disk && disk_wants && !capture_admit(estimate, floor) && disk.fits(estimate) &&
-            disk.queued_bytes() + estimate <= kDiskQueueCap && capture_admit(estimate, guard))
+        if (!to_disk && disk_wants && !capture_admit(estimate, floor) && disk.fits(estimate, disk_queue_cap()) &&
+            disk.takes(estimate, disk_queue_cap()) && capture_admit(estimate, guard))
             to_disk = true;
         if (!admit_parking(estimate, to_disk ? guard : floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
@@ -748,15 +748,15 @@ public:
         // so it needs only the RAM guard's floor, not the RAM tier's.
         bool to_disk = false;
         const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
-        if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_tokens() && disk.fits(est) &&
-            disk.queued_bytes() + est <= kDiskQueueCap &&
+        if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_tokens() && disk.fits(est, disk_queue_cap()) &&
+            disk.takes(est, disk_queue_cap()) &&
             capture_admit(est, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()))) {
             basalt::core::SavedConversation image;
             std::string e;
             if (capture(image, ids, imgs, {}, cvec, e)) {
                 image.checkpoints = cks;
                 bytes = image.bytes();
-                to_disk = disk.put(std::move(image), kDiskQueueCap);
+                to_disk = disk.put(std::move(image), disk_queue_cap());
             } else {
                 basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
             }
