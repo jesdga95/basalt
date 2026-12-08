@@ -1390,9 +1390,6 @@ static_assert(HD == 256 && NWARP == 4 && TILEW == 16, "one 128-dim half per warp
 // two blocks per SM: (102400 B of smem per SM - two 1024 B block reservations) / 2
 static_assert(sizeof(SmemT<4>) <= 49 * 1024 && sizeof(SmemT<5>) <= 49 * 1024,
               "the warp-tile kernel's stages fit two blocks per SM");
-static_assert(SmemT<4>::NG == 8 && SmemT<5>::NG == 16, "a scale group per 16 dims (nvfp4) or 32 (q4_0)");
-static_assert(HD == 256 && NWARP == 4 && TILEW == 16, "one 64-dim slab per warp (four warps tile the dims) and the "
-              "p.v mma's k = 16 covers a tile exactly");
 
 // One 32-value block (row block 4 h + 2 q + J of the row, at half-window byte 36 q + 18 J) of the warp's V half
 // decoded into the stage: a uint4 pair of exact x2 int8 codes and the two 16-value groups' scales - what
