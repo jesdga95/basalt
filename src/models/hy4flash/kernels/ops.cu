@@ -130,8 +130,13 @@ __global__ void swiglu_split_kernel(const float* __restrict__ gu, float* __restr
     const int64_t r = i / n_ff, k = i - r * n_ff;
     float g = gu[r * 2 * n_ff + k], u = gu[r * 2 * n_ff + n_ff + k], sd = 1.f;
     if constexpr (TAILS) {
-        int q = 0;   // the row's expert: the last q with bounds[q] <= r
-        while (q + 1 < t.n && t.bounds[q + 1] <= r) ++q;
+        int lo = 0, hi = t.n - 1;   // the row's expert: the last q with bounds[q] <= r (O(log n))
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (t.bounds[mid] <= r) lo = mid;
+            else hi = mid - 1;
+        }
+        const int q = lo;
         const float* s = (const float*) (t.blobs + (size_t) q * t.stride + t.tail_off);
         g *= s[0];
         u *= s[1];

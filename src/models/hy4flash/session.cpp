@@ -2337,7 +2337,7 @@ private:
         each_seg(pos0, R, [&](const Seg& sg) { idx_rope_heads(iq_ + (size_t) sg.row0 * a.heads * D, a, (int) sg.pos0, sg.rows, stream_); });
         f32_gemm_rows(xn_, F(l, "indexer.proj.weight"), a.heads, E, 1.0f / std::sqrt((float) (D * a.heads)), R, iw_, stream_);
         // each segment's rows that select over its own pooled keys, kIdxRows at a time
-        const int stride = (int) (m_.context() / P + 1);
+        const int max_stride = (int) (m_.context() / P + 1);
         each_seg(pos0, R, [&](const Seg& sg) {
             for (int t0 = sg.row0; t0 < sg.row0 + sg.rows; t0 += kIdxRows) {
                 const int n = std::min(kIdxRows, sg.row0 + sg.rows - t0);
@@ -2351,9 +2351,10 @@ private:
                     max_pool = std::max(max_pool, pools);
                 }
                 if (max_pool <= keep) continue;
+                const int row_stride = std::min(max_stride, (max_pool + 3) & ~3);   // rows packed to this step's pools
                 put_i32(iidx_meta_, meta, (size_t) n * 3);
-                idx_scores_rows(iq_ + (size_t) t0 * a.heads * D, iw_ + (size_t) t0 * a.heads, sg.s->ipool_[(size_t) l], iidx_meta_, max_pool, n, a, iscore_, stride, stream_);
-                idx_select_rows(iscore_, stride, iidx_meta_, n, keep, P, icells_ + (size_t) t0 * cells_stride_, cells_stride_, stream_);
+                idx_scores_rows(iq_ + (size_t) t0 * a.heads * D, iw_ + (size_t) t0 * a.heads, sg.s->ipool_[(size_t) l], iidx_meta_, max_pool, n, a, iscore_, row_stride, stream_);
+                idx_select_rows(iscore_, row_stride, iidx_meta_, n, keep, P, icells_ + (size_t) t0 * cells_stride_, cells_stride_, stream_);
             }
         });
     }
