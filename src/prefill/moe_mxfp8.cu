@@ -56,6 +56,27 @@ __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((r
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    auto ue8m0 = [](unsigned w) -> float {
+        const unsigned e = (w >> (KS * 8)) & 0xFFu;
+        return e == 0u ? __uint_as_float(0x00400000u) : (e == 0xFFu ? 0.0f : __uint_as_float(e << 23));
+    };
+    const float sa0 = ue8m0(__shfl_sync(0xffffffffu, sfa, (g << 2) | 0));
+    const float sa1 = ue8m0(__shfl_sync(0xffffffffu, sfa, (g << 2) | 1));
+    const float sb0 = ue8m0(__shfl_sync(0xffffffffu, sfb, (2 * t) << 2));
+    const float sb1 = ue8m0(__shfl_sync(0xffffffffu, sfb, (2 * t + 1) << 2));
+    c[0] += d0 * (sa0 * sb0);
+    c[1] += d1 * (sa0 * sb1);
+    c[2] += d2 * (sa1 * sb0);
+    c[3] += d3 * (sa1 * sb1);
+#else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -63,6 +84,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
