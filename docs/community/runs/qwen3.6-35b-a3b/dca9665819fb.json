@@ -1,0 +1,35 @@
+{
+  "submitter": "DobricLilujun",
+  "date": "2026-12-08",
+  "commit": "4e981b9aaf",
+  "engine_version": "0.7.1",
+  "preset": "community-1",
+  "model": "Qwen3.6-35B-A3B",
+  "gpus": [
+    {
+      "name": "Thor",
+      "vram_gib": 123,
+      "power_w": 130,
+      "h2d_gbps": 119.0
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "14x Arm 0x41:0xd83, 1 core",
+  "ram_gbps": 23.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 198.4,
+  "prefill_64k_tps": 211.1,
+  "decode_tps": 111.1,
+  "decode_conv_tps": 72.4,
+  "decode_struct_tps": 133.6,
+  "decode_prose_tps": 71.9,
+  "accept_conv_pct": 60.4,
+  "accept_struct_pct": 97.6,
+  "accept_prose_pct": 62.9,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.5,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
