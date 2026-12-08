@@ -156,6 +156,7 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
 // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
 void QfnEngine::room_take() {
     if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
+    if (!stages.empty() && !pending.empty()) return;   // a swap in flight owns its slot: regrow after it lands (regrow_due_ stays set)
     if (!regrow_due_) return;
     // a prompt's loan is out between its parts: its experts are not home yet, so regrow waits (regrow_due_ stays set)
     for (const PfPart& p : pf_parts)

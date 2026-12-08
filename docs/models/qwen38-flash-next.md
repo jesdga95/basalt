@@ -38,7 +38,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
     than the main card also takes a share of each GDN mixer and of the head. The peer run scores BF16 KLD 0.06174 against
     0.06221 on one card, top-1 91.84% against 91.80% ([wikitext KLD](../precision/quality.md#wikitext-kld)).
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
-    weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)).
+    weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)). On a split with `--adapt-every` above 0, the server runs the adaptive round every N windows, and each card's cache swaps in the experts it uses most.
   - `tensor` is refused.
 - **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident` or `--vram-elastic`), each session
   backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does

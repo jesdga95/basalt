@@ -116,6 +116,26 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                          (long long) (ba_ahead - ba_ahead_l));
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m; ba_ahead_l = ba_ahead;
         }
+    } else if (multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) {
+        // a layer split: the plain round; each swap stays inside its layer's own stage cache
+        const Clock::time_point ta = Clock::now();
+        if (++ba_win % o.adapt_every == 0 && pending.empty()) {
+            if (!adapt()) { e = "an adaptive refill failed"; return false; }
+            if (!pending.empty()) {
+                res_upload();   // the evicted experts leave every device's table before the next window
+                ba_swaps += (int64_t) pending.size();
+            }
+            ++ba_rounds;
+        }
+        ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+        if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
+            const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
+            basalt::log::info("basalt batch adapt", "split window %lld: %lld swaps in %lld rounds, VRAM hits %.2f and CPU "
+                                 "experts %.2f per layer-window", (long long) ba_win, (long long) (ba_swaps - ba_swaps_l),
+                         (long long) (ba_rounds - ba_rounds_l), (double) (h - ba_h_l) / (2000.0 * g.n_layers),
+                         (double) (m - ba_m_l) / (2000.0 * g.n_layers));
+            ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
+        }
     }
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
     Host::mark(-1);

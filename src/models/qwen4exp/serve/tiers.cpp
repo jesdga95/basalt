@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
+#include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -153,6 +154,7 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
     } else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
     for (auto& st : stages)
         if (st->adapt_live) {
+            const basalt::core::OnDevice on(st->dev);
             if (wait) {
                 if (!sync_event(st->adapt_ev, "adaptive stage sync")) return;
             } else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
@@ -582,7 +584,7 @@ bool QfnEngine::xq_drain() {
 int QfnEngine::init_tiers() {
     all_experts_resident = !host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
-    if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
+    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {
