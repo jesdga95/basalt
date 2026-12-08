@@ -4116,7 +4116,6 @@ private:
                                                                       : d_rows_ + (size_t) r * L);
         put_words(&put, ex_plan_, (int) ((offsetof(Put, rows) + (size_t) G * K * 8) / 4), st);
         if (nhits) launch(ex_plan_, nhits, ne);
-        (void) cudaStreamQuery(st);   // submit the card's hits while the CPU computes its share
         if (pd.word) read_ahead(l, pd.word, st);
         if (n_fetched) {
             Plan& p2 = put.plan;   // put_words copied the first plan into its launch's parameters
@@ -4135,7 +4134,6 @@ private:
             tier_->mark_gap(st);   // the promotions' copies start behind the sum, using the next layer's attention/head gap
             tier_->pump(-1, 2 + G);
         }
-        (void) cudaStreamQuery(st);   // submit the fetched experts and the sum before the join
         // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
         // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
         if (use_joiner_ && pd.word && !pd.reading) {
