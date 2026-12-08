@@ -1,5 +1,6 @@
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
+#include "prompt_parts.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
@@ -182,6 +183,30 @@ void Runtime::start_guard() {
     ready_avail = basalt::platform::available_memory();
     ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
     shed_drop = 0;
+    // Shed stale RAM right after the start when the load left the box below its floor, so the
+    // RAM guard does not flag a dip that the load itself caused: parked conversations,
+    // checkpoint blocks kept for reuse and the free heap.
+    if (basalt::platform::available_memory() < guard_floor && conversations) {
+        shed_park_pool();
+        const size_t parked = conversations->size();
+        const size_t freed = conversations->clear();
+        size_t to_disk = 0;
+        for (auto& sc : conversations->take_spilled())
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                disk.put(std::move(sc), disk_queue_cap()))
+                ++to_disk;
+        if (freed > 0)
+            basalt::log::info("basalt serve", "RAM guard at start: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
+                              "to disk", parked, freed >> 20, to_disk);
+        if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
+            basalt::log::info("basalt serve", "RAM guard at start: freed %zu MiB of checkpoint blocks kept for reuse",
+                              pooled >> 20);
+        const uint64_t before = basalt::platform::available_memory();
+        basalt::platform::release_free_heap();
+        const uint64_t after = basalt::platform::available_memory();
+        basalt::log::info("basalt serve", "RAM guard at start: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
+                          (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+    }
 }
 
 void Runtime::shed_if_low() {
@@ -382,16 +407,19 @@ bool Runtime::slot_turn_checkpoint(int b) {
         return true;
     }
     c.used = ++check_clock;
-    // the slot's shortest checkpoint stays (a system prompt other requests may share), and so do its latest turn ends
-    // (conv_cache::kSlotCheckpoints in all, as an admission leaves them: select_slot_checkpoints); its oldest turn end
-    // gives way to this one
-    while (sl.checks.size() >= basalt::program::conv_cache::kSlotCheckpoints) {
-        size_t root = 0;
-        for (size_t i = 1; i < sl.checks.size(); ++i)
-            if (sl.checks[i].ids.size() < sl.checks[root].ids.size()) root = i;
-        size_t oldest = root == 0 ? 1 : 0;
-        for (size_t i = 0; i < sl.checks.size(); ++i)
-            if (i != root && sl.checks[i].ids.size() < sl.checks[oldest].ids.size()) oldest = i;
+    // Keep the root, the latest turn ends, and the optional media boundaries under the shared pool budget.
+    const int64_t media_prefix = sl.imgs.size() > 1 ? sl.imgs.back().start : -1;
+    const int64_t media_end = media_end_boundary(sl.imgs, sl.ids, o.image_pad_id, o.video_pad_id);
+    const bool has_media_prefix = std::any_of(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& k) {
+        return (int64_t) k.ids.size() == media_prefix;
+    });
+    const bool has_media_end = media_end != media_prefix && std::any_of(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& k) {
+        return (int64_t) k.ids.size() == media_end && k.imgs == sl.imgs;
+    });
+    const size_t most =
+        basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) + (has_media_end ? 1 : 0);
+    while (sl.checks.size() >= most) {
+        const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
         sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
     sl.checks.push_back(std::move(c));

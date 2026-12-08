@@ -9,6 +9,13 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   the drafts change, never what verify keeps. When a request starts from another slot's checkpoint, DFlash 2 leaves out
   the draft history that was not copied; a prompt chunk that commits only its tail moves that floor past the gap. One-slot
   serving keeps the usual draft window for checkpoint resumes and conversation restores.
+- **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
+  passes sized to the prompt workspace; a smaller chunk takes the drafter's own decode pass. Where MMQ is built and fits,
+  the batched pass's input branches and K/V projections use the drafter's Q8_0 matrices through MMQ, where the drafter's
+  own decode uses mmvq, so the cells are close to the decode's, not bitwise equal. The attention hyper-connection read uses the
+  pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
+  width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
+  every draft, so the output is unchanged.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
@@ -109,3 +116,21 @@ conversations, 12,975 scored rows): KLD 0.0235 ± 0.0022 vs 0.0235 ± 0.0029, to
 These conversations are written text read teacher-forced, not the model's own greedy turns, so their KLD runs lower than the vLLM
 sets above, whose chat and multilingual turns weigh heavily; compare rows within one table, not across tables or with another
 model's page.
+
+## EXL3 packs
+
+The [EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack) at 6.08 bpw on an RTX 5080 16 GB (power limit 396 W),
+by BASE. KLD is the [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, against Unsloth's Q8_0 GGUF, whose own n-gram table
+is the GGUF route's; the EXL3 rounding is the same in both, so the difference is the n-gram table. The ± is the 95% interval
+over the chunks.
+
+| BASE | Pack | n-gram table | KLD, drafting off / DFlash 2 | Same top-1, drafting off / DFlash 2 |
+|---|---|---|---|---|
+| Published pack | 39.0 GiB | IQ4_NL, 10.7 GiB | 0.0360 ± 0.0023 / 0.0357 ± 0.0021 | 92.30% / 92.17% |
+| Q8_0 pack from the GGUF | 48.6 GiB | Q8_0, 20.3 GiB | 0.0321 ± 0.0021 / 0.0314 ± 0.0018 | 92.50% / 92.84% |
+
+Paired over the same chunks, the IQ4_NL table adds 0.0040 ± 0.0013 KLD with drafting off. Decode without drafting is the same:
+180 and 179 tok/s from a short prompt, 162 and 162 after 126K tokens. With DFlash 2 the Q8_0 table's drafts are accepted more
+often (70% against 66%): 252 against 242 tok/s from a short prompt; after 126K tokens the two are 205-209 tok/s, within
+run-to-run noise. Decode is 800 tokens at temperature 0, two
+runs of each pack in ABBA order on one build, with the same expert placement.

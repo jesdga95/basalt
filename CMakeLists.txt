@@ -255,6 +255,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_kv_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_kv_batch_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_kv_batch_test COMMAND qwen4exp_kv_batch_test)
+  # auto-sized batch window row bounds (full-resident vs partial-resident cards, host only)
+  add_executable(qwen4exp_window_rows_test tests/models/qwen4exp/load/window_rows_test.cpp)
+  target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_window_rows_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_window_rows_test COMMAND qwen4exp_window_rows_test)
   # the geometry a pack's metadata states: the two shapes, the refusals and the knobs (host only)
   add_executable(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -297,7 +302,7 @@ add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4
   src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
   src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers mmq peer_share kernels core vision_cuda ${_gpu_runtime_target})
+target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers mmq prefill_fp4 peer_share kernels core vision_cuda ${_gpu_runtime_target})
 # the DFly2 drafter (src/models/hy4flash/dfly*)
 add_library(hy4flash_dfly_kernels STATIC src/models/hy4flash/dfly_kernels.cu)
 target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -320,7 +325,7 @@ endif()
 if(BUILD_TESTING)
   add_executable(hy4flash_kernels_parity src/models/hy4flash/kernels/kernels_parity.cpp)
   target_include_directories(hy4flash_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels mmq kernels ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels mmq prefill_fp4 kernels ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)
   add_executable(hy4flash_context_policy_test src/models/hy4flash/context_policy_test.cpp)
   target_include_directories(hy4flash_context_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -750,9 +755,9 @@ if(BUILD_TESTING)
   set_tests_properties(batch_graph_memory_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the real adapters, through the program's registration (needs the CUDA runtime, not a GPU's work)
   add_executable(adapter_builtin_test tests/model/adapter_builtin_test.cpp)
-  target_link_libraries(adapter_builtin_test PRIVATE models grammar)
+  target_link_libraries(adapter_builtin_test PRIVATE models grammar tiers platform)
   basalt_embed_manifest(adapter_builtin_test)
-  basalt_gpu_test(NAME adapter_builtin_test COMMAND adapter_builtin_test)
+  basalt_gpu_test(NAME adapter_builtin_test COMMAND adapter_builtin_test ${CMAKE_CURRENT_SOURCE_DIR}/data/profiles)
   if(BASALT_MODEL_DEEPSEEK41)
   # the RAM tier's file reads land every blob byte for byte (no GPU)
   # the DeepSeek context: the refusals, the warning and the cache sizes (no GPU)
@@ -915,6 +920,8 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
+                        src/kernels/cuda/native_mmvq_wide_q80.cu
+                        src/kernels/cuda/native_mmvq_wide_kquant.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/native_bf16.cu
@@ -961,7 +968,10 @@ if(BUILD_TESTING)
 endif()
 endif()
 # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
-set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
+set_source_files_properties(src/kernels/cuda/native_mmvq.cu
+    src/kernels/cuda/native_mmvq_wide_q80.cu
+    src/kernels/cuda/native_mmvq_wide_kquant.cu
+    src/kernels/cuda/native_bf16.cu
     src/kernels/cuda/q6k_vhead.cu
     src/kernels/cuda/q80_screen.cu
     src/models/qwen4exp/kernels/native_gr_norm.cu
@@ -1222,7 +1232,7 @@ target_include_directories(trace_recorder PUBLIC include)
 target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/schema.cpp src/program/grammar/json_schema.cpp
-            src/program/grammar/schema_convert.cpp src/program/grammar/guard.cpp)
+            src/program/grammar/schema_convert.cpp src/program/grammar/guard.cpp src/program/script_guard.cpp)
 target_include_directories(grammar PUBLIC include)
 target_link_libraries(grammar PRIVATE warnings)
 
@@ -1627,6 +1637,12 @@ add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
 target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+# native_mmvq wide exact MMA path (ncols > 8) for Q8_0, Q6_K, Q5_K, Q4_K: bitwise vs T single-column calls,
+# position/width invariance, CUDA Graph capture, and L2-cold microbench (--bench)
+add_executable(mmvq_wide_parity tests/kernels/mmvq_wide_parity.cpp)
+target_include_directories(mmvq_wide_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mmvq_wide_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mmvq_wide_parity COMMAND mmvq_wide_parity)
 # the draft head screen (q80_screen) against native_mmvq's one-column logits and their argmax, and against a CPU reference
 # (synthetic at the real width, GPU, no model; --bench adds the microbench)
 add_executable(q80_screen_parity tests/kernels/q80_screen_parity.cpp)
@@ -1682,7 +1698,7 @@ set_tests_properties(pair_snapshot_parity PROPERTIES SKIP_RETURN_CODE 77)
 # dense_tc (DEC_DTC) against native_mmvq: its columns' T contract bitwise, its error vs the dp4a kernels
 add_executable(dense_tc_parity tests/models/qwen4exp/kernels/dense_tc_parity.cpp)
 target_include_directories(dense_tc_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
 basalt_gpu_test(NAME dense_tc_parity COMMAND dense_tc_parity)
 set_tests_properties(dense_tc_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the DEC_COMMIT launches against the commit graph's per-layer calls, bitwise (synthetic, GPU; --bench)
@@ -2300,6 +2316,12 @@ basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
 set_tests_properties(grammar_tests PROPERTIES TIMEOUT 300)
 
+add_executable(script_guard_test tests/program/script_guard_test.cpp)
+target_link_libraries(script_guard_test PRIVATE grammar warnings)
+basalt_embed_manifest(script_guard_test)
+basalt_cpu_test(NAME script_guard_test COMMAND script_guard_test)
+set_tests_properties(script_guard_test PROPERTIES TIMEOUT 60)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(pinned_shared_test tests/core/pinned_shared_test.cpp)
   target_link_libraries(pinned_shared_test PRIVATE core ${_gpu_runtime_target})
@@ -2394,7 +2416,8 @@ if(BUILD_TESTING)
     tests/program/conv_cache_test.cpp
     tests/program/prefix_anchor_test.cpp
     tests/program/prompt_parts_test.cpp
-    tests/program/batch_plan_test.cpp)
+    tests/program/batch_plan_test.cpp
+    tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
   target_link_libraries(program_header_tests PRIVATE warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
@@ -2785,7 +2808,7 @@ if(BUILD_TESTING)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
-  basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
   endif()

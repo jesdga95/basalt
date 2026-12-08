@@ -39,6 +39,9 @@ Protocol (one line each):
     one TRACE at a time, one that comes while a dump has not finished is dropped.  A long decode gap
     (`--trace-gap-ms MS`) dumps the recorder on its own too, at most once a minute.
   * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`;
+    `ENCM`, advertised by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
+    A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
+    Missing handles return `ERR media cache miss` before consuming any prompt cells.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
@@ -973,11 +976,11 @@ class ProcessEngine:
 
     ENC_TIMEOUT_S = 300.0
 
-    def encode_images(self, jobs: list, timeout: float | None = None) -> list[str]:
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
         taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
-        return self._encode("ENC " + " ".join(f"{img} {out}" for img, out in jobs), len(jobs), "image", timeout)
+        return self._encode(("ENCM " if register else "ENC ") + " ".join(f"{img} {out}" for img, out in jobs), len(jobs), "image", timeout)
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
@@ -2104,6 +2107,22 @@ class ProcessEngine:
         `cancel` makes the engine STOP. `stop_soon` (an Event), once set, makes it STOP too, but the tokens of the
         windows already under way still come and the generator ends at the DONE: the engine holds exactly the prompt
         and every token yielded but the last, so a next request that extends them reads only its new tokens."""
+        fallback = getattr(embeddings, "legacy_path", None)
+        if fallback is None:
+            yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session)
+            return
+        emitted = False
+        try:
+            for token in self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
+                emitted |= token is not None
+                yield token
+        except EngineError as e:
+            if emitted or str(e) != "media cache miss":
+                raise
+            if not cancel.is_set():
+                yield from self._generate_once(ids, max_new, sampling, cancel, fallback(), session, stop_soon, pin_session)
+
+    def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         text = ids if isinstance(ids, PromptText) else None

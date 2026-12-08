@@ -39,47 +39,71 @@ bool Prefill::Run::Chunk::inputs() {
         }
     }
     // the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
-    // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
-    bool batched = first_stage && m.tok_dev != nullptr;
+    // same bits); a chunk with picture rows, or a token outside the table, takes the mixed per-run path
+    bool can_batch_text = first_stage && m.tok_dev != nullptr;
     const core::NativeEmbed* nemb = core::native_embed();
     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
-    if (batched && nemb == nullptr &&
+    if (can_batch_text && nemb == nullptr &&
         (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
          (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
-        batched = false;
+        can_batch_text = false;
+    bool batched = can_batch_text;
     for (int64_t t = 0; batched && t < T; ++t) {
         const int64_t tok = tokens[c0 + t];
         if ((owner.embd_rows && owner.embd_rows[p0 + t]) || tok < 0 || (wemb && tok >= wemb->ne1)) batched = false;
         else m.tok_host[(size_t) t] = (int32_t) tok;
     }
-    if (batched) {
-        if (cudaMemcpyAsync(m.tok_dev, m.tok_host.data(), (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
+    const auto gather_text_run = [&](int64_t t, int64_t k) -> bool {
+        if (cudaMemcpyAsync(m.tok_dev + t, m.tok_host.data() + t, (size_t) k * sizeof(int32_t), cudaMemcpyHostToDevice,
                             m.cs) != cudaSuccess) {
             err = "prefill: the token id upload failed";
             return false;
         }
         if (nemb) {
-            nemb->gather_dev(m.tok_dev, T, m.emb, m.cs);
+            nemb->gather_dev(m.tok_dev + t, k, m.emb + t * N, m.cs);
         } else {
             const auto* codes = (const uint8_t*) wemb->data;
             const auto* scales = (const float*) (codes + wemb->codes_bytes);
             const auto* offsets = wemb->has_offset ? (const float*) (codes + wemb->codes_bytes + wemb->scales_bytes)
                                                    : nullptr;
-            basalt::kernels::embedding_gather_dev(codes, scales, offsets, m.tok_dev, (int) T, wemb->ne0,
+            basalt::kernels::embedding_gather_dev(codes, scales, offsets, m.tok_dev + t, (int) k, wemb->ne0,
                                                   wemb->code_bits, wemb->code_bias, wemb->group_elems,
                                                   (uint64_t) (wemb->ne0 / (8 / wemb->code_bits)),
-                                                  (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb, m.cs);
+                                                  (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb + t * N, m.cs);
         }
+        return true;
+    };
+    if (batched) {
+        if (!gather_text_run(0, T)) return false;
     }
-    for (int64_t t = 0; first_stage && !batched && t < T; ++t) {
+    for (int64_t t = 0; first_stage && !batched && t < T;) {
         const float* row = owner.embd_rows ? owner.embd_rows[p0 + t] : nullptr;
         if (row) {
-            if (cudaMemcpyAsync(m.emb + t * N, row, (size_t) N * 4, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+            int64_t k = 1;
+            while (t + k < T && owner.embd_rows[p0 + t + k] == row + (size_t) k * (size_t) N) ++k;
+            if (cudaMemcpyAsync(m.emb + t * N, row, (size_t) k * (size_t) N * 4, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
                 err = "prefill: the image embedding upload failed";
                 return false;
             }
-        } else if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, m.cs, err)) {
-            return false;
+            t += k;
+        } else {
+            int64_t k = 0;
+            if (can_batch_text) {
+                while (t + k < T) {
+                    if (owner.embd_rows && owner.embd_rows[p0 + t + k]) break;
+                    const int64_t tok = tokens[c0 + t + k];
+                    if (tok < 0 || (wemb && tok >= wemb->ne1)) break;
+                    m.tok_host[(size_t) (t + k)] = (int32_t) tok;
+                    ++k;
+                }
+            }
+            if (k >= 2) {
+                if (!gather_text_run(t, k)) return false;
+                t += k;
+            } else {
+                if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, m.cs, err)) return false;
+                ++t;
+            }
         }
     }
     if (first_stage) gr_broadcast(m.emb, m.Rb, T, m.cs);

@@ -75,7 +75,7 @@ struct PooledAlloc {
                     Block& c = p.blocks[at];
                     T* r = static_cast<T*>(c.ptr);
                     const size_t take = (bytes + kAlign - 1) / kAlign * kAlign;
-                    if (c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
+                    if (c.bytes >= take && c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
                         c.ptr = static_cast<uint8_t*>(c.ptr) + take;
                         c.bytes -= take;
                         p.out[r] = take;
@@ -131,8 +131,9 @@ struct PooledAlloc {
     }
     template <class U>
     void construct(U* p) noexcept { ::new (static_cast<void*>(p)) U; }   // resize leaves new bytes as they are
-    template <class U, class... A>
-    void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+    // No construct(p, args...): with one, the standard library copies a vector of these element by element (a 112 MiB
+    // checkpoint in ~31 ms on the N1X) instead of as one memmove (~4.4 ms); without, allocator_traits constructs from
+    // arguments by placement new itself.
     /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
     /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
     /// driver refuses stays ordinary memory.
@@ -508,6 +509,9 @@ public:
     ConversationKvReuse take_reuse(const void* owner = nullptr) {
         drop_reuse_unless(owner);
         return std::exchange(reuse_, {});
+    }
+    const ConversationKvReuse* peek_reuse(const void* owner) const {
+        return owner == reuse_owner_ && !reuse_.kv.empty() ? &reuse_ : nullptr;
     }
     size_t retained_bytes() const { return reuse_.bytes(); }
     bool can_fit(size_t incoming, size_t held = 0) const {

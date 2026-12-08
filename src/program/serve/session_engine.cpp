@@ -3,6 +3,7 @@
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
+#include "media_cache.hpp"
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
@@ -42,7 +43,8 @@ class SessionRuntime;
 /// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid.
 struct Block {
     int64_t at = 0;
-    std::vector<float> rows;
+    std::shared_ptr<const std::vector<float>> rows;
+    uint64_t hash = 0;
     int n_rows = 0;
     basalt::model::ImageGrid grid;
 };
@@ -109,6 +111,26 @@ public:
             }
             vocab_ = std::move(pv);
         }
+        if (o.script_filter != basalt::program::CommonOptions::ScriptFilter::off) {
+            auto sv = std::make_shared<basalt::program::ScriptVocab>();
+            if (vocab_ && vocab_->vocab) {
+                sv->build(*vocab_->vocab);
+            } else {
+                std::vector<uint8_t> vj, tj;
+                std::string serr;
+                std::vector<std::string> bytes;
+                basalt::program::grammar::PackVocab markers;
+                std::vector<int32_t> ends(o.eos_ids.begin(), o.eos_ids.end());
+                if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, serr) &&
+                    basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, serr) &&
+                    basalt::program::grammar::decode_pack_bytes(std::string_view((const char*) vj.data(), vj.size()),
+                                                                std::string_view((const char*) tj.data(), tj.size()),
+                                                                (size_t) n_vocab, ends, bytes, markers, serr)) {
+                    sv->build(bytes, ends);
+                }
+            }
+            if (!sv->empty()) script_vocab = std::move(sv);
+        }
         return 0;
     }
     // the pack's quantization label (the model registry's, from its tensor formats) and the PCI bus ids of the cards this engine computes on, primary first: what a
@@ -130,11 +152,12 @@ public:
                 basalt::log::error("basalt serve", "%s", r.message.c_str());
                 return 1;
             }
+        note_free_vram();
         start_guard();
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
-                    sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1" : "");
+                    sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
         kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
@@ -237,6 +260,7 @@ public:
     void between_requests(const std::string&) override {}
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
+    MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.
     int64_t disk_min_tokens() const override { return sessions_[0]->disk_min_tokens(); }
@@ -469,14 +493,29 @@ public:
     /// The session's conversation as an image: its running state and its positional state by layer.
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-                 basalt::core::ConversationSegmentPool* pool = nullptr) {
+                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false) {
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
         state_refused = false;
         basalt::model::Result r = save_running_now(image.live.state_a, positions);
         if (!r.ok()) state_refused = true;   // a model that keeps no running state, or none at this position
-        if (r.ok()) r = pool ? session().save_park_cells(image.kv, positions, pool) : session().save_cells(image.kv, positions);
+        if (r.ok()) {
+            // Only callers admitting the retained buffers' allocation peak may reuse them.
+            auto reuse = conversations->take_reuse(&session());
+            if (!reuse_restored) reuse = {};
+            size_t reused = 0;
+            r = pool ? session().save_park_cells(image.kv, positions, pool)
+                     : reuse_restored ? session().save_reusing_cells(image.kv, positions, reuse, &reused)
+                                      : session().save_cells(image.kv, positions);
+            if (r.ok() && reused) {
+                size_t payload = 0;
+                for (const auto& layer : image.kv)
+                    payload += layer.k.size() + layer.v.size() + layer.k_scale.size() + layer.v_scale.size() + layer.pooled.size();
+                basalt::log::info("basalt serve", "park KV: retained_bytes=%zu copied_bytes=%zu unchanged_tokens=%lld",
+                                  reused, payload - reused, (long long) reuse.unchanged_tokens);
+            }
+        }
         if (!r.ok() && r.status == basalt::model::Status::NotImplemented) state_refused = true;
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
@@ -510,7 +549,12 @@ public:
         bool to_disk = !ram_on;
         if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
-        size_t estimate = session().running_bytes() + session().cells_bytes(positions) +
+        size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
+        if (cell_peak == SIZE_MAX) {
+            (void) conversations->take_reuse(&session());
+            cell_peak = session().cells_bytes(positions);
+        }
+        size_t estimate = session().running_bytes() + cell_peak +
                           live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
         for (const ConvCheckpoint& c : checks) estimate += c.bytes();
         const bool ram_room = !to_disk && conversations->make_room(estimate, held);
@@ -526,9 +570,14 @@ public:
         }
         if (!to_disk && !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
-        if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
+        // RAM short for the RAM tier: the disk tier takes it, its image held only until the writer has it (pool_park)
+        const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+        if (!to_disk && disk_wants && !capture_admit(estimate, floor) && disk.fits(estimate, disk_queue_cap()) &&
+            disk.takes(estimate, disk_queue_cap()) && capture_admit(estimate, guard))
+            to_disk = true;
+        if (!admit_parking(estimate, to_disk ? guard : floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {
+        if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
             if (!state_refused) return false;
             // not a failure of the request: the conversation is read again if it comes back
             note_state_refused("parking a conversation", err);
@@ -835,7 +884,24 @@ public:
                 to_ram = false;
             }
         }
-        const bool on_disk = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
+        // RAM short and not on disk yet: written straight to the disk tier. Its image is held only until the writer has it,
+        // so it needs only the RAM guard's floor, not the RAM tier's.
+        bool to_disk = false;
+        const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
+        if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_tokens() && disk.fits(est, disk_queue_cap()) &&
+            disk.takes(est, disk_queue_cap()) &&
+            capture_admit(est, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()))) {
+            basalt::core::SavedConversation image;
+            std::string e;
+            if (capture(image, ids, imgs, {}, cvec, e)) {
+                image.checkpoints = cks;
+                bytes = image.bytes();
+                to_disk = disk.put(std::move(image), disk_queue_cap());
+            } else {
+                basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
+            }
+        }
+        const bool on_disk = stored || to_disk;
         if (yield && keep && !to_ram && !on_disk) {
             set_active(active);
             double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
@@ -857,6 +923,7 @@ public:
         if (b == 0 && slot0_solo()) clear_solo_book();
         char where[64];
         if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
         else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
         basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                           (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -996,13 +1063,19 @@ public:
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
 
     static constexpr bool kSpeculates = true;
-    /// No adaptive step: the model's tiers move by themselves.
+    /// Before each decode window, the model's upkeep a batch round runs before its windows (an adaptive expert tier follows
+    /// what the windows route), outside the window's time. The prompt's last window is a read, as a batch admission's is,
+    /// and while slots decode their rounds run it.
     struct TierStep {
-        explicit TierStep(SessionRequest&) {}
-        void before_window(int, int, bool) {}
+        explicit TierStep(SessionRequest& q) : q_(q) {}
+        void before_window(int, int, bool) {
+            q_.round_ = {};
+            if (!q_.first_window && !q_.rt_.batch_running()) q_.round_ = q_.rt_.session().round_begin(1);
+        }
         void after_commit() {}
         void finish() {}
         bool ok() const { return true; }
+        SessionRequest& q_;
     };
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
@@ -1102,11 +1175,17 @@ public:
     void upload_history(int) {}
     void mark_before_run() {}
     bool run_window(int T, int e0, int&) {
+        if (!round_.ok()) {   // the round before the window failed: the window does not run
+            refused_ = round_.status == basalt::model::Status::Refused;
+            error_ = round_.message;
+            return false;
+        }
         basalt::model::DecodeRequest d;
         d.tokens = window.data();
         d.n_tokens = T;
         d.pos = p;
-        const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) && ppl == nullptr;
+        const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
+                               !script_guard.on && ppl == nullptr;
         d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
         if (tail_only) d.next_token = &outv[(size_t) e0];
         else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
@@ -1137,8 +1216,8 @@ public:
     }
     int tree_acc_ = -1;
     bool grammar_mutated_ = false;
-    bool resample_row(int row, int64_t, const std::vector<float>& bias, int32_t& tok, std::string& e) {
-        const basalt::model::Result r = rt_.session().resample_row(row, bias.data(), tok);
+    bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e) {
+        const basalt::model::Result r = rt_.session().resample_row(row, allow_mask, bias, tok);
         if (!r.ok()) e = r.message;
         return r.ok();
     }
@@ -1323,6 +1402,7 @@ private:
                                         : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
         if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
         if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
+        rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
         if (!r.ok()) {
             basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
             incoming.reset();
@@ -1334,6 +1414,11 @@ private:
         }
         return Flow::proceed;
     }
+    void retain_image() override {
+        if (rt_.session().reuses_restored_cells())
+            rt_.conversations->retain(std::move(incoming->kv), (int64_t) runtime_.live.size(), {}, &rt_.session());
+    }
+    void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
@@ -1376,6 +1461,7 @@ private:
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
+    basalt::model::Result round_;   // the round TierStep ran before the window
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
@@ -1589,38 +1675,54 @@ Flow SessionRequest::prepare_image() {
     if (n <= 0) bad = "empty prompt";
     std::FILE* ef = bad.empty() ? basalt::platform::open_file_utf8(emb_path, "rb") : nullptr;
     if (bad.empty() && ef == nullptr) bad = "cannot open " + emb_path;
+    bool manifest = false;
+    if (ef != nullptr) {
+        char magic[5] = {};
+        manifest = std::fread(magic, 1, 5, ef) == 5 && std::memcmp(magic, "SVM1\n", 5) == 0;
+        if (!manifest) std::rewind(ef);
+    }
     const int64_t vpad = runtime_.o.video_pad_id;
     const int64_t expected_embd = rt_.desc().n_embd;
     const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
     for (int64_t i = 0; bad.empty() && i < n;) {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
-        int32_t hdr[5];
-        if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
-            (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) {
-            bad = "bad embeddings file";
-            break;
+        Block b;
+        int32_t hdr[5] = {};
+        if (manifest) {
+            std::string handle;
+            for (int c; (c = std::fgetc(ef)) != EOF && c != '\n';) {
+                if (handle.size() >= 256) { bad = "bad media manifest"; break; }
+                handle.push_back((char) c);
+            }
+            if (!bad.empty()) break;
+            if (!rt_.media_cache.get(handle, b)) { bad = "media cache miss"; break; }
+            hdr[1] = b.n_rows;
+        } else {
+            if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
+                (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) { bad = "bad embeddings file"; break; }
         }
-        // a run is one record's rows: a picture, or one two-frame group of a video (groups sit between their times)
         int64_t run = 0;
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
         if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
-        if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
-            bad = "bad embeddings file";
-            break;
-        }
-        Block b;
         b.at = i;
-        b.n_rows = hdr[1];
-        if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
-        b.rows.resize((size_t) hdr[1] * (size_t) hdr[4]);
-        if (std::fread(b.rows.data(), sizeof(float), b.rows.size(), ef) != b.rows.size()) { bad = "short embeddings file"; break; }
-        const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
-        uint64_t h = fnv1a(grid, sizeof grid);
-        h = fnv1a(b.rows.data(), b.rows.size() * sizeof(float), h);
-        runtime_.req_imgs.push_back({i, h});
+        if (!manifest) {
+            if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
+                bad = "bad embeddings file"; break;
+            }
+            b.n_rows = hdr[1];
+            if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
+            auto rows = std::make_shared<std::vector<float>>((size_t) hdr[1] * (size_t) hdr[4]);
+            if (std::fread(rows->data(), sizeof(float), rows->size(), ef) != rows->size()) { bad = "short embeddings file"; break; }
+            const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
+            b.hash = fnv1a(grid, sizeof grid);
+            b.hash = fnv1a(rows->data(), rows->size() * sizeof(float), b.hash);
+            b.rows = std::move(rows);
+        }
+        runtime_.req_imgs.push_back({i, b.hash});
         blocks_.push_back(std::move(b));
         i += run;
     }
+    if (bad.empty() && manifest && std::fgetc(ef) != EOF) bad = "extra media manifest records";
     if (ef != nullptr) std::fclose(ef);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
     if (!bad.empty()) {
@@ -1690,13 +1792,76 @@ Flow SessionRequest::read_to(int64_t to) {
     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
     if (at < to) rt_.pool_yield_read(rt_.active_slot(), n - at);
     bool after_image = false;
+    const bool mixed_capable = rt_.session().prefill_mixed_images();
+    const int64_t mixed_target = rt_.session().prefill_mixed_chunk_rows() > 0
+                                     ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
+                                     : 16384;
+    const bool cap_span = can_yield || blocks_.size() > 64;
     while (at < to) {
-        const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
+        const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
+                                       blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
+        const bool coalesce_mixed = mixed_capable && has_block_in_span &&
+                                    (!cap_span || blocks_[next_block_].at - at < mixed_target);
+        bool image = !coalesce_mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
         basalt::model::Result r;
-        if (image) {
+        if (coalesce_mixed) {
+            std::vector<basalt::model::PrefillImageSpan> spans;
+            int64_t last_img_end = at;
+            while (next_block_ < blocks_.size()) {
+                const Block& b = blocks_[next_block_];
+                if (b.at >= to || b.at + b.n_rows > to) break;
+                const int64_t b_end = b.at + b.n_rows;
+                if (cap_span && !spans.empty() && b_end - at > mixed_target) break;
+                spans.push_back({b.at, b.rows ? b.rows->data() : nullptr, b.n_rows, b.grid});
+                last_img_end = b_end;
+                ++next_block_;
+            }
+            int64_t end = to;
+            if (cap_span) {
+                if (next_block_ < blocks_.size() && blocks_[next_block_].at < to) {
+                    const int64_t next_at = blocks_[next_block_].at;
+                    end = next_at - at <= mixed_target + 256
+                              ? next_at
+                              : std::min(next_at, std::max(last_img_end, at + mixed_target));
+                } else {
+                    end = std::min(to, std::max(last_img_end, at + mixed_target));
+                }
+            }
+            image = true;
+            after_image = true;
+            basalt::model::PrefillRequest pr;
+            pr.tokens = ids32.data() + at;
+            pr.n_tokens = (int) (end - at);
+            pr.pos = at;
+            pr.total_tokens = (int) (n - 1 - at);
+            pr.rows_after = to - end;
+            pr.more = end < n - 1;
+            pr.images = spans.data();
+            pr.n_images = (int) spans.size();
+            pr.others = rt_.batch_running();
+            const int64_t base = at;
+            pr.progress = [this, base](int k) {
+                runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
+                progress_line("PP", base + k);
+                basalt::core::progress_beat();
+            };
+            pr.live = [this, base](int k) {
+                basalt::core::progress_beat();
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
+                if (ms - live_ms_ < 500.0 && ms >= live_ms_) return;
+                live_ms_ = ms;
+                progress_line("PL", base + k);
+            };
+            pr.stop = [this] { return runtime_.halted(); };
+            {
+                const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                r = rt_.session().prefill_chunk(pr);
+            }
+            if (!runtime_.halted()) at = end;
+        } else if (image) {
             const Block& b = blocks_[next_block_++];
-            r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
+            r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -1958,6 +2123,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
     const bool video = cmd.rfind("ENCV ", 0) == 0;
+    const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
@@ -2027,8 +2193,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
             if (fo) std::fclose(fo);
             if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); break; }
+            std::string handle;
+            if (retain) {
+                Block block;
+                block.n_rows = rows_n;
+                block.grid = grid;
+                const int64_t dims[3] = {rows_n, grid.nx, grid.ny};
+                block.hash = fnv1a(dims, sizeof dims);
+                block.hash = fnv1a(rows.data(), rows.size() * sizeof(float), block.hash);
+                block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
+                handle = media_cache.put(std::move(block));
+            }
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
-                              std::to_string(ms_since(te)));
+                              std::to_string(ms_since(te)) + (handle.empty() ? "" : " media=" + handle));
         }
     }
     session().images_done();

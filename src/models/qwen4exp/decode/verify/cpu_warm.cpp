@@ -25,33 +25,37 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
     const __m128i lo4 = _mm_set1_epi8(0x0f), off = _mm_set1_epi8(8);
+    constexpr int kTile = 8;
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
-        __m256 acc[basalt::kernels::kVerifyDmMaxRows];
-        for (int t = 0; t < pt; ++t) acc[t] = _mm256_setzero_ps();
         const uint8_t* row = R + (size_t) e * (c.n_embd / 2);
-        for (int b = 0; b < NB; ++b) {
-            const __m128i q = _mm_loadu_si128((const __m128i*) (row + b * 16));
-            const __m128i ql = _mm_sub_epi8(_mm_and_si128(q, lo4), off);
-            const __m128i qh = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), lo4), off);
-            const __m256i wl = _mm256_cvtepi8_epi16(ql);
-            const __m256i wh = _mm256_cvtepi8_epi16(qh);
-            const float sw = S[(size_t) e * NB + b];
-            for (int t = 0; t < pt; ++t) {
-                const uint8_t* blk = c.xq + ((size_t) t * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
-                uint16_t dh;
-                std::memcpy(&dh, blk, 2);
-                const __m256i x = _mm256_loadu_si256((const __m256i*) (blk + 4));
-                const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wl, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x))),
-                                                   _mm256_madd_epi16(wh, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1))));
-                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)))), acc[t]);
+        for (int t0 = 0; t0 < pt; t0 += kTile) {
+            const int nt = std::min(kTile, pt - t0);
+            __m256 acc[kTile];
+            for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+            for (int b = 0; b < NB; ++b) {
+                const __m128i q = _mm_loadu_si128((const __m128i*) (row + b * 16));
+                const __m128i ql = _mm_sub_epi8(_mm_and_si128(q, lo4), off);
+                const __m128i qh = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), lo4), off);
+                const __m256i wl = _mm256_cvtepi8_epi16(ql);
+                const __m256i wh = _mm256_cvtepi8_epi16(qh);
+                const float sw = S[(size_t) e * NB + b];
+                for (int t = 0; t < nt; ++t) {
+                    const uint8_t* blk = c.xq + ((size_t) (t0 + t) * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
+                    uint16_t dh;
+                    std::memcpy(&dh, blk, 2);
+                    const __m256i x = _mm256_loadu_si256((const __m256i*) (blk + 4));
+                    const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wl, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x))),
+                                                       _mm256_madd_epi16(wh, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1))));
+                    acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)))), acc[t]);
+                }
             }
-        }
-        for (int t = 0; t < pt; ++t) {
-            __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
-            v = _mm_add_ps(v, _mm_movehl_ps(v, v));
-            v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
-            c.logits[(size_t) t * c.n_expert + e] = _mm_cvtss_f32(v);
+            for (int t = 0; t < nt; ++t) {
+                __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
+                v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+                v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
+                c.logits[(size_t) (t0 + t) * c.n_expert + e] = _mm_cvtss_f32(v);
+            }
         }
     }
 }
