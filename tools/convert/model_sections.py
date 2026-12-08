@@ -782,7 +782,7 @@ class PleFp8:
                 if scale is not None:
                     raise ConvertError(f"{path}: a second ngram_embedding.weight_scale")
                 sc = head[k]
-                if sc["dtype"] not in ("BF16", "F32") or sc["shape"] != [1]:
+                if sc["dtype"] not in ("BF16", "F32") or sc["shape"] not in ([1], []):   # [] is a 0-d scalar
                     raise ConvertError(f"{path}: the PLE scale is not one BF16 or F32 value")
                 scale_dtype = sc["dtype"]
                 with open(path, "rb") as f:

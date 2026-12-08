@@ -12,6 +12,7 @@
 
 #include "basalt/artifact/dequant.hpp"
 #include "models/deepseek41/engram_rows.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -743,8 +744,8 @@ private:
             const int Ta = T - r0, Tf = T - r1;
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
-            hc_mixes(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), Ta,
-                     hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
+            hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
+                            wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
             if (pre_prev) {
                 hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps,
                                 cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
@@ -763,15 +764,20 @@ private:
 
                 // FFN sublayer
                 float* coef_f = cd.coef_f[il & 1];   // consecutive layers alternate the card's two mixes
-                hc_mixes(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), Tf,
-                         hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
+                hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
                 hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
                                 cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
                 const float* nx = cd.normed + (size_t) r1 * n;
-                router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
+                if (Tf >= 256 && n % 32 == 0) {
+                    kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
+                    router_select(cd.rlogits, bias, Tf, ra, cd.ids, cd.rw, st);
+                } else {
+                    router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
+                }
                 if (cd.ffn) {
                     cd.ffn->prepare_routed(il, Tf, cd.ids, st);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);

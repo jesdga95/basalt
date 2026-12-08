@@ -155,6 +155,23 @@ int run_conversation_cache_test() {
         check(!bytes.read(tail.data(), bytes.size()-1, 2), "range check rejects a truncated payload");
         check(bytes.allocation_peak(SIZE_MAX) == SIZE_MAX, "allocation estimate rejects overflow");
     }
+    {   // A loaded media-sized exact tail grows without duplicating its capacity.
+        ConversationBuffer bytes;
+        const size_t first = 8 * 1024 * 1024 + 17;
+        bytes.resize(first, 7);
+        const uint8_t* original = nullptr;
+        bytes.visit(0, 1, [&](const uint8_t* p, size_t, size_t) { original = p; return true; });
+        for (const size_t n : {first + 4096, first + 8192, first + 300000}) {
+            const size_t peak = bytes.allocation_peak(n, true);
+            bytes.resize_for_overwrite(n, nullptr, true);
+            check(bytes.bytes() <= peak, "compact retained growth fits its allocation estimate");
+            check(bytes.bytes() <= n + 256 * 1024 + 1024,
+                  "compact retained growth bounds spare capacity for a media-sized tail");
+            bytes.visit(0, 1, [&](const uint8_t* p, size_t, size_t) {
+                check(p == original && *p == 7, "compact growth preserves the retained prefix in place"); return true;
+            });
+        }
+    }
     {
         ConversationBuffer bytes;
         for (size_t n=1;n<=4096;++n) {
@@ -220,7 +237,13 @@ int run_conversation_cache_test() {
         cache.retain(one_layer(), 16, {}, &s0);
         check(cache.take_reuse(&s1).kv.empty(), "buffers restored into one session are not handed to another's capture");
         cache.retain(one_layer(), 16, {}, &s0);
+        check(cache.peek_reuse(&s1) == nullptr, "another session cannot estimate with retained buffers");
+        const auto* peek = cache.peek_reuse(&s0);
+        check(peek != nullptr && peek->unchanged_tokens == 16 && peek->kv.size() == 1,
+              "the owner can inspect retained buffers without consuming them");
+        check(cache.peek_reuse(&s0) == peek, "repeated budget estimates preserve retained buffers");
         check(cache.take_reuse(&s0).unchanged_tokens == 16, "the owning session still gets its buffers");
+        check(cache.peek_reuse(&s0) == nullptr, "a consumed reuse image is no longer available for estimates");
         cache.retain(one_layer(), 16, {}, &s1);
         cache.limit_reuse(0);
         check(cache.take_reuse(&s1).kv.empty(), "a session overwritten from a slot keeps no retained buffers");
@@ -271,6 +294,34 @@ int run_conversation_cache_test() {
         check(cache.best(a, {}, true).tokens == 0, "missing image invalidates prefix");
         check(cache.best(a, {{1,123},{2,45}}, true).tokens == 0, "additional image in cached prefix invalidates");
         check(cache.best(a, {{1,123},{3,45}}, true).tokens == 3, "image after cached prefix does not invalidate");
+    }
+    {
+        // Two equally sized image spans have identical pad ids, but distinct position/content keys.
+        auto s = image({1, 2, 2, 3, 2, 2, 4, 5});
+        s.live.imgs = {{1, 123}, {4, 456}};
+        ConversationCheckpoint before, after;
+        before.ids = {1, 2, 2, 3};
+        before.imgs = {{1, 123}};
+        before.state_a.resize(64, 11);
+        after.ids = {1, 2, 2, 3, 2, 2};
+        after.imgs = s.live.imgs;
+        after.state_a.resize(64, 22);
+        s.checkpoints = {before, after};
+        ConversationCache cache(4096, 4);
+        check(cache.put(std::move(s)), "park a multi-image conversation with both media boundaries");
+        const std::vector<int32_t> prompt = {1, 2, 2, 3, 2, 2, 8, 9};
+        check(cache.best(prompt, {{1, 123}, {4, 789}}, true).tokens == 4,
+              "changing only the final image restores before it without accepting its old pad tokens");
+        check(cache.best(prompt, {{1, 123}, {4, 456}}, true).tokens == 6,
+              "editing the question with unchanged images still restores after the final image");
+        check(cache.best(prompt, {{1, 456}, {4, 123}}, true).tokens == 0,
+              "swapping equally sized images never reuses their previous positions");
+        check(cache.best(prompt, {{1, 789}, {4, 456}}, true).tokens == 0,
+              "changing an earlier image invalidates the media prefix");
+        const auto m = cache.best(prompt, {{1, 123}, {4, 789}}, true);
+        auto restored = cache.take(m.index);
+        check(restored.checkpoints[0].state_a[0] == 11 && restored.checkpoints[1].state_a[0] == 22,
+              "each media boundary retains its own running state for rollback");
     }
     {
         const size_t one = image({1,2,3}).bytes();
@@ -736,6 +787,26 @@ int run_conversation_cache_test() {
         (void) CheckpointBytes::allocator_type::release_pooled();
         check(unpins == 0, "reserved locked blocks stay locked through a release");
         check(CheckpointBytes::allocator_type::locked_bytes() == before + 2 * big, "and stay counted");
+    }
+    {
+        // unaligned reserved block smaller than the page-rounded take must be handed out whole instead of underflowing
+        const size_t res_bytes = (size_t(7) << 20) + 2000;
+        const size_t req_bytes = (size_t(7) << 20) + 1000;
+        (void) CheckpointBytes::allocator_type::release_pooled();
+        check(CheckpointBytes::allocator_type::reserve(res_bytes, 1), "one unaligned block reserved");
+        const uint8_t* p1 = nullptr;
+        {
+            CheckpointBytes first;
+            first.resize(req_bytes);
+            p1 = first.data();
+            first[0] = 1;
+            first[req_bytes - 1] = 2;
+            check(CheckpointBytes::allocator_type::release_pooled() == 0,
+                  "no bogus unreserved split piece remains while whole block is held");
+        }
+        CheckpointBytes whole;
+        whole.resize(res_bytes);
+        check(whole.data() == p1, "the whole unaligned reserved block returns intact for reuse");
     }
     {
         // The bulk (memcmp) key compare against the element-wise reference: every divergence index, a full match, and

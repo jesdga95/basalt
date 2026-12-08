@@ -53,7 +53,12 @@ def totals_load_file(path: str | Path) -> dict:
 
 
 def _finite_number(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def totals_add_saved(totals: dict, saved: dict) -> dict:
