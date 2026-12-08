@@ -64,7 +64,7 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
         uint64_t off = 0;
-        uint8_t* dst = src.spare_take(s.layer, off);
+        uint8_t* dst = src.spare_take(s.layer, off, s.out);
         if (dst == nullptr) continue;
         if (!copy_back(s.layer, s.out, slot, dst)) {
             basalt::log::error("basalt serve", "adaptive spare copy failed at layer %d slot %d (%s)",
@@ -370,7 +370,7 @@ bool Engine::xq_round() {
                           !src.has_resident(s.lout, s.out);
         uint64_t off = 0;
         if (xchg) {
-            uint8_t* dst = src.spare_take(s.lout, off);
+            uint8_t* dst = src.spare_take(s.lout, off, s.out);
             if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
             const size_t bytes = (size_t) lay.blob_size(s.lout, s.out);
             if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,

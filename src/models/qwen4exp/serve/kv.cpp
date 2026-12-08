@@ -348,6 +348,13 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     const int64_t live = xc.slots();
     // an expert a peer also holds is as good a refill as any: the main card beats a peer's hop, and the peer's copy
     // becomes the first thing its adaptive rounds replace
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const uint64_t* soff = xc.slot_offsets();
+    auto fits_slot = [&](int32_t sl, int64_t l, int64_t ex) {
+        if (soff == nullptr) return true;
+        const uint64_t end = sl + 1 < xc.full_slots() ? soff[sl + 1] : (uint64_t) xc.full_bytes();
+        return lay.blob_size(l, ex) <= end - soff[sl];
+    };
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
         return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex));
@@ -362,12 +369,12 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     for (const auto& [i, slot] : *sd.evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
         const int64_t layer = i / g.n_expert;
-        int64_t pick = usable(i) ? i : -1;
+        int64_t pick = (usable(i) && fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
         if (pick < 0) {
             float best = -1.0f;
             for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                 const int64_t j = layer * g.n_expert + ex;
-                if (!usable(j)) continue;
+                if (!usable(j) || !fits_slot(slot, layer, ex)) continue;
                 const float u = gain(j);
                 if (u > best) { best = u; pick = j; }
             }
@@ -375,7 +382,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         if (pick < 0) continue;
         const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
         if (b == nullptr || !xc.fill_slot_queued(slot, b, ferr,
-                (int64_t) basalt::kernels::cpu::expert_layout().blob_size(layer, pick % g.n_expert))) {
+                (int64_t) lay.blob_size(layer, pick % g.n_expert))) {
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }

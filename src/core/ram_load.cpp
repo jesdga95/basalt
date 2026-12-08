@@ -154,57 +154,64 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
                         bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
     RamPin p;
     if (device) *device = nullptr;
-    uint64_t allowance = 0;
-    const bool known = host_pin_budget(allowance, p.cap_why);
-    if (known) remaining = std::min(remaining, allowance);
-    if (remaining < bytes) {
-        p.capped = true;
-        p.cap = remaining;
-        p.refused = "over the pin budget";
-    }
-    const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
-    const auto register_range = [&](uint64_t off, uint64_t n, const uint8_t*& alias) {
-        void* at = (uint8_t*) base + off;
-        const char* operation = "cudaHostRegister";
-        cudaError_t e = cudaHostRegister(at, (size_t) n, flags);
-        if (e == cudaSuccess && device) {
-            operation = "cudaHostGetDevicePointer";
-            void* d = nullptr;
-            e = cudaHostGetDevicePointer(&d, at, 0);
-            if (e == cudaSuccess && d == nullptr) e = cudaErrorInvalidValue;
-            if (e == cudaSuccess) alias = (const uint8_t*) d;
-            else (void) cudaHostUnregister(at);
-        }
-        if (e == cudaSuccess) return true;
-        p.refused = cudaGetErrorString(e);
-        if (off != 0 || n != bytes)
-            basalt::log::warn("RAM registration", "%s at %llu MiB for %llu MiB: %d (%s)", operation,
-                (unsigned long long) (off >> 20), (unsigned long long) (n >> 20), (int) e, p.refused.c_str());
+    int dev_count = 0;
+    const bool have_gpu = cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0;
+    if (!have_gpu) {
         (void) cudaGetLastError();
-        return false;
-    };
-    const uint8_t* alias = nullptr;
-    if (bytes && !p.capped && register_range(0, bytes, alias)) {
-        p.registered_bytes = bytes;
-        if (device) *device = alias;
-    } else if (bytes && bounds.size() >= 2) {
-        p.sliced = true;
-        const uint64_t page = platform::system_page_size();
-        for (size_t i = 0; i + 1 < bounds.size(); ++i) {
-            const uint64_t off = bounds[i], end = bounds[i + 1];
-            if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page ||
-                (p.capped && end > p.cap)) break;
-            alias = nullptr;
-            if (!register_range(off, end - off, alias)) break;
-            p.slice_starts.push_back(off);
-            if (device) p.slice_devices.push_back(alias);
-            p.registered_bytes = end;
-            ++p.slices;
+        p.refused = "no CUDA device";
+    } else {
+        uint64_t allowance = 0;
+        const bool known = host_pin_budget(allowance, p.cap_why);
+        if (known) remaining = std::min(remaining, allowance);
+        if (remaining < bytes) {
+            p.capped = true;
+            p.cap = remaining;
+            p.refused = "over the pin budget";
         }
-        if (device && !p.slice_devices.empty()) *device = p.slice_devices.front();
-        if (p.registered_bytes == bytes) p.refused.clear();
+        const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
+        const auto register_range = [&](uint64_t off, uint64_t n, const uint8_t*& alias) {
+            void* at = (uint8_t*) base + off;
+            const char* operation = "cudaHostRegister";
+            cudaError_t e = cudaHostRegister(at, (size_t) n, flags);
+            if (e == cudaSuccess && device) {
+                operation = "cudaHostGetDevicePointer";
+                void* d = nullptr;
+                e = cudaHostGetDevicePointer(&d, at, 0);
+                if (e == cudaSuccess && d == nullptr) e = cudaErrorInvalidValue;
+                if (e == cudaSuccess) alias = (const uint8_t*) d;
+                else (void) cudaHostUnregister(at);
+            }
+            if (e == cudaSuccess) return true;
+            p.refused = cudaGetErrorString(e);
+            if (off != 0 || n != bytes)
+                basalt::log::warn("RAM registration", "%s at %llu MiB for %llu MiB: %d (%s)", operation,
+                    (unsigned long long) (off >> 20), (unsigned long long) (n >> 20), (int) e, p.refused.c_str());
+            (void) cudaGetLastError();
+            return false;
+        };
+        const uint8_t* alias = nullptr;
+        if (bytes && !p.capped && register_range(0, bytes, alias)) {
+            p.registered_bytes = bytes;
+            if (device) *device = alias;
+        } else if (bytes && bounds.size() >= 2) {
+            p.sliced = true;
+            const uint64_t page = platform::system_page_size();
+            for (size_t i = 0; i + 1 < bounds.size(); ++i) {
+                const uint64_t off = bounds[i], end = bounds[i + 1];
+                if (off != p.registered_bytes || end <= off || end > bytes || !page || off % page || end % page ||
+                    (p.capped && end > p.cap)) break;
+                alias = nullptr;
+                if (!register_range(off, end - off, alias)) break;
+                p.slice_starts.push_back(off);
+                if (device) p.slice_devices.push_back(alias);
+                p.registered_bytes = end;
+                ++p.slices;
+            }
+            if (device && !p.slice_devices.empty()) *device = p.slice_devices.front();
+            if (p.registered_bytes == bytes) p.refused.clear();
+        }
+        if (!bytes) p.refused = "over the pin budget";
     }
-    if (!bytes) p.refused = "over the pin budget";
     if (p.registered_bytes < lock_bytes) {
         if constexpr (platform::kBoundHostRegistration) {
             // Leave the unregistered tail pageable when host registration is bounded by an adapter budget,
@@ -235,6 +242,13 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
     };
     if (register_bytes == 0) {
         p.refused = "over the pin budget";
+        lock_rest(0);
+        return p;
+    }
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        (void) cudaGetLastError();
+        p.refused = "no CUDA device";
         lock_rest(0);
         return p;
     }

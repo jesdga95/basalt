@@ -196,7 +196,7 @@ bool Engine::probe_adapt(const std::string& cmd, std::string& e) {
                                   !src.has_resident(out / g.n_expert, out % g.n_expert);
                 uint64_t off = 0;
                 if (xchg) {
-                    uint8_t* dst = src.spare_take(out / g.n_expert, off);
+                    uint8_t* dst = src.spare_take(out / g.n_expert, off, out % g.n_expert);
                     if (dst == nullptr) {
                         if (mv.empty()) { e = "PROBE adapt: no free RAM place for an evicted expert"; return false; }
                         break;
