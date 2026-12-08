@@ -522,8 +522,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
             if (!rt_.mtp.use_main(ce)) return false;   // first_needed() is the main store's
             const int64_t HCN = (int64_t) rt_.g.hc * rt_.g.n_embd;
             const int64_t G = rt_.mtp.prefill_group();
-            int64_t r0 = std::max<int64_t>(0, std::min<int64_t>(rt_.mtp.first_needed() - p0, T));
-            r0 -= r0 % G;
+            const int64_t r0 = basalt::core::split_bounce_first_row(rt_.mtp.first_needed(), p0, T, G);
             if (r0 > 0 && !rt_.mtp.prefill(R_rows_in, nxt.data(), r0, p0, ce)) return false;   // never dereferenced, as on main
             const int64_t blk = kBounceRows / G * G;
             const size_t cap = (size_t) (kBounceRows * HCN) * sizeof(float);

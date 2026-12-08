@@ -59,6 +59,13 @@ struct MtpFiles {
     }
 };
 
+/// The first row of a chunk (its rows start at cell p0, T of them) that a bounce must copy: the drafter reads from its
+/// window's first row on, so the rows before it are skipped, cut to whole prefill groups of G rows.
+constexpr int64_t split_bounce_first_row(int64_t first_needed, int64_t p0, int64_t T, int64_t G) {
+    const int64_t r0 = std::max<int64_t>(0, std::min<int64_t>(first_needed - p0, T));
+    return r0 - r0 % G;
+}
+
 class MtpDrafter {
 public:
     MtpDrafter() = default;
