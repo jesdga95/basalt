@@ -266,7 +266,8 @@ Flow Request::restore() {
     }
     if (from_disk) {
         const uint64_t need = runtime_.disk.load_bytes(on_disk);
-        const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
+        // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk
+        const uint64_t floor = std::max<uint64_t>(runtime_.guard_floor, basalt::platform::ram_reserve());
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
