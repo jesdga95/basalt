@@ -369,8 +369,18 @@ Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
 size_t QfnSession::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
 
 Result QfnSession::save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    return save_park_cells(kv, positions, nullptr);
+}
+
+size_t QfnSession::park_cells_bytes(int64_t positions, size_t& full_segments) const {
+    full_segments = 0;
+    return e_.slot_cells_bytes(b_, positions, &full_segments);
+}
+
+Result QfnSession::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                  basalt::core::ConversationSegmentPool* pool) {
     std::string err;
-    if (!e_.slot_save_cells(b_, kv, positions, err)) return {Status::Error, err};
+    if (!e_.slot_save_cells(b_, kv, positions, err, pool)) return {Status::Error, err};
     return {};
 }
 
