@@ -402,6 +402,7 @@ private:
     int64_t read_kv_vram_room(int64_t reserve) const;
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
+    std::string kv_room_info;       // the elastic KV's ceiling as the start stated it (state_kv_ceiling), for the INFO facts
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
@@ -491,6 +492,7 @@ private:
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
     int64_t cache_floor_slots();
+    basalt::program::KvCeiling kv_ceiling_fit();
     int64_t kv_ceiling();
     void kv_ceiling_note();
     bool move_routed_below(int64_t first, const char* why, std::string& e,
@@ -520,6 +522,9 @@ private:
     /// first request pays no lazy module load or cuBLAS algorithm pick at its chunks' shapes.  The slot, its cells and the
     /// loan end as after any request.
     void warm_prompt_path(QfnSession& s);
+    /// The start states the elastic KV's ceiling once everything is loaded, warmed and reserved: the log line, and the word
+    /// the INFO facts carry for the server's KV line.
+    void state_kv_ceiling();
     bool cache_regrow(std::string& e);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);
     void peer_due_lent(std::vector<std::pair<int32_t, int32_t>>& lent);

@@ -2144,12 +2144,12 @@ class LoadProgress(unittest.TestCase):
 
     def test_kv_is_a_line_after_the_result_and_not_a_load(self):
         from serve.engine.progress import LoadBars, load_kv, load_progress
-        self.assertEqual(load_kv("basalt load: kv cuda0 4509715660 262144"), ("cuda0", 4509715660, 262144, "", 4509715660))
-        self.assertEqual(load_kv("basalt load: kv slot cuda1 100 5"), ("cuda1", 100, 5, "slot", 100))
-        self.assertEqual(load_kv("basalt load: kv slot cuda1 100 5 900"), ("cuda1", 100, 5, "slot", 900))
-        self.assertEqual(load_kv("basalt load: kv draft cuda0 100 5"), ("cuda0", 100, 5, "draft", 100))
+        self.assertEqual(load_kv("basalt load: kv cuda0 4509715660 262144"), ("cuda0", 4509715660, 262144, ""))
+        self.assertEqual(load_kv("basalt load: kv slot cuda1 100 5"), ("cuda1", 100, 5, "slot"))
+        self.assertEqual(load_kv("basalt load: kv draft cuda0 100 5"), ("cuda0", 100, 5, "draft"))
         self.assertIsNone(load_kv("basalt load: kv cuda0 x 1"))
         self.assertIsNone(load_kv("basalt load: kv other cuda0 1 2"))
+        self.assertIsNone(load_kv("basalt load: kv slot cuda1 100 5 900"))      # a line states one size: what is backed
         self.assertIsNone(load_progress("basalt load: kv cuda0 100 5"))
         out = io.StringIO()
         bars = LoadBars(out, gpus=[2, 3])
@@ -2173,16 +2173,53 @@ class LoadProgress(unittest.TestCase):
             "[server] kv       12.5GiB cuda2 solo=262144 slots=2x262144 draft=0.5GiB",
             "[server] kv       1.0GiB cuda3 slots=1x1000"])
 
-    def test_an_elastic_kv_line_reads_backed_over_most(self):
+    def test_an_elastic_kv_line_reads_backed_over_the_ceiling(self):
+        """A state that grows with its conversations: what it backs now over the ceiling (that and the room the engine
+        states for the device, never the sessions' whole contexts added up), and the tokens the sessions hold together."""
+        from serve.engine.process import info_kv_rooms
         from serve.engine.progress import LoadBars, load_kv
+        self.assertEqual(info_kv_rooms("INFO kv=int8 kv_room=cuda0:4080218931:262144 spec=8"), [("cuda0", 4080218931, 262144)])
+        self.assertEqual(info_kv_rooms("INFO kv_room=cuda0:1:2 kv_room=cuda1:3:4"), [("cuda0", 1, 2), ("cuda1", 3, 4)])
+        self.assertEqual(info_kv_rooms("INFO kv=int8 kv_room=cuda0:x:1 kv_room=cuda0:1 kv_room=:1:2 elastic_kv_ceiling=5"), [])
         bars = LoadBars(io.StringIO(), gpus=[2, 3])
-        bars.set_kv(*load_kv("basalt load: kv cuda0 536870912 262144 4294967296"))
-        bars.set_kv(*load_kv("basalt load: kv draft cuda0 107374182 262144 429496729"))
-        self.assertEqual(bars.kv_lines(), ["[server] kv       0.6/4.4GiB cuda2 elastic"])
+        bars.set_kv(*load_kv("basalt load: kv cuda0 536870912 262144"))
+        bars.set_kv(*load_kv("basalt load: kv draft cuda0 107374182 262144"))
+        bars.set_kv_room(*info_kv_rooms("INFO kv_room=cuda0:4080218931:262144")[0])
+        self.assertEqual(bars.kv_lines(), ["[server] kv       0.6/4.4GiB cuda2 elastic ceiling=262144"])
         slots = LoadBars(io.StringIO())
-        slots.set_kv("cuda0", 1 << 29, 262144, "slot", 4 << 30)
-        slots.set_kv("cuda0", 1 << 29, 262144, "slot", 4 << 30)
-        self.assertEqual(slots.kv_lines(), ["[server] kv       1.0/8.0GiB cuda0 elastic slots=2"])
+        for _ in range(16):                                    # 16 slots of a 1M context each: 12 GiB a slot when full
+            slots.set_kv("cuda0", 1 << 26, 1048576, "slot")
+        slots.set_kv_room("cuda0", 10 << 30, 962560)
+        self.assertEqual(slots.kv_lines(), ["[server] kv       1.0/11.0GiB cuda0 elastic slots=16 ceiling=962560"])
+
+    def test_a_kv_room_marks_only_its_own_device(self):
+        from serve.engine.progress import LoadBars
+        bars = LoadBars(io.StringIO())
+        bars.set_kv("cuda0", 1 << 29, 262144)
+        bars.set_kv("cuda1", 1 << 30, 262144)
+        bars.set_kv_room("cuda0", 5 << 29, 200000)
+        bars.set_kv_room("cuda2", 2 << 30, 150000)             # a device whose state backs nothing at start
+        self.assertEqual(bars.kv_lines(), ["[server] kv       0.5/3.0GiB cuda0 elastic ceiling=200000",
+                                           "[server] kv       1.0GiB cuda1 tokens=262144",
+                                           "[server] kv       0.0/2.0GiB cuda2 elastic ceiling=150000"])
+
+    def test_the_kv_room_said_before_ready_reaches_the_kv_line(self):
+        """The room comes with the INFO facts, which all precede READY: the narrator takes what its caller gathered once
+        `done` is set, so the line never depends on when the engine's log lines land."""
+        from serve.engine.progress import narrate_start
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "engine.log")
+            with open(log, "w") as f:
+                f.write("basalt load: kv slot cuda0 120712704 1048576\nbasalt load: kv slot cuda0 0 1048576\n")
+            done = threading.Event()
+            rooms = [("cuda0", 11282677760, 936960)]
+            done.set()
+            out = io.StringIO()
+            narrate_start(log, 0, done, out=out, kv_rooms=rooms)
+            plain = io.StringIO()
+            narrate_start(log, 0, done, out=plain)
+        self.assertEqual(out.getvalue().splitlines(), ["[server] kv       0.1/10.6GiB cuda0 elastic slots=2 ceiling=936960"])
+        self.assertEqual(plain.getvalue().splitlines(), ["[server] kv       0.1GiB cuda0 slots=2x1048576"])
 
     def test_names_follow_the_picked_cards(self):
         from serve.engine.progress import LoadBars

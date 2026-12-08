@@ -154,6 +154,8 @@ public:
     uint64_t context_bytes() const;
     /// Device bytes of card `card`'s compressed caches of a full context (its kv-source layers only).
     uint64_t context_bytes(int card) const;
+    /// Device bytes the caches of a full context take beyond what the load reported for a new sequence.
+    uint64_t context_room() const { return context_room_; }
     /// Positions a new sequence keeps backed of `backed` (prefill_plan.hpp's keep_positions with this model's caches).
     int64_t keep_positions(int64_t backed) const;
     /// ... of card `card`'s caches.
@@ -214,6 +216,7 @@ private:
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable VisionBlas vision_blas_;
     int64_t ctx_ = 0;
+    uint64_t context_room_ = 0;
     static int64_t ctxp_default();
     int embd_fd_ = -1;
     int experts_fd_ = -1;

@@ -5,6 +5,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
@@ -755,9 +757,12 @@ public:
             spill.bytes += t->spill().bytes;
             any = true;
         }
-        return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
-                         " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
-                   : kv;
+        // the caches grow with the conversation: a whole context's bytes beyond what the load reported
+        const std::string room = m_.context_room() > 0
+            ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
+        return (any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
+                          " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
+                    : kv) + room;
     }
 
     size_t cells_bytes(int64_t positions) const override {

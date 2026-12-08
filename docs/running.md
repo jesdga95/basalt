@@ -65,6 +65,21 @@ borrows the cache's last slots, and a reply decoding beside it can then differ b
 
 Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.
 While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s.
+The `kv` line gives the session state (KV cache and recurrent state) each card backs. A model whose slots hold their whole
+context from the start prints its size and tokens. A model whose KV grows with the conversations prints `elastic`:
+
+```
+[server] kv       0.1/10.6GiB cuda0 elastic slots=16 ceiling=936960
+```
+
+- `0.1/10.6GiB`: what is backed now, over the ceiling: the most the card backs for all slots together before a request is
+  refused. The engine states it once everything is loaded, from what the card can really give: the free VRAM above the
+  reserve and what it takes from the expert cache down to its floor. It is never the slots' whole contexts added up.
+- `ceiling`: the tokens all slots hold together at that ceiling, the value `/v1/status` gives as
+  `context.elastic_kv_ceiling` and keeps current as other allocations take or free VRAM. A slot's first conversation also
+  backs the slot's own state, so conversations spread over many slots hold somewhat fewer tokens than one long one.
+- DeepSeek's line states the caches of one whole conversation.
+
 Each request ends with one `done` line:
 
 ```

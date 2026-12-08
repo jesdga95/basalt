@@ -4,7 +4,6 @@
 #include "qfn_engine.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
-#include "basalt/core/elastic_kv.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -226,12 +225,6 @@ int QfnEngine::capture_windows() {
     res_at_start = host_res;
     peer_at_start = peer.valid() ? peer.residency() : std::vector<int32_t>();
     prof_rank_start = prof_rank;
-    // the elastic KV's ceiling with everything loaded; the server's copy follows it from here
-    kv_ceiling_note();
-    if (kv_ceiling_sent >= 0) {
-        const int n = std::max(o.batch, 1);
-        basalt::core::log_elastic_kv_ceiling(kv_ceiling_sent, n, (int64_t) n * o.max_context, cache_floor_slots());
-    }
     std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds
     basalt::core::LoadProgress::complete();   // the weights bar ends before the engine says ready
 

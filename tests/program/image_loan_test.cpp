@@ -1,6 +1,7 @@
 // tests/program/image_loan_test.cpp - the room an image encode may borrow, the elastic KV give-back order and the
 // elastic KV's ceiling.
 #include "basalt/program/image_loan.hpp"
+#include "basalt/core/elastic_kv.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -121,26 +122,32 @@ int main() {
         const auto unset_short = kv_budget_room(std::nullopt, now, reserve, reserve - 1);
         CHECK(unset_short.planned == -1 && unset_short.usable == -1);
     }
-    // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context
+    // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context;
+    // the bytes are what backing those cells adds
     {
         const auto linear = [](const std::vector<int64_t>& backed) {
             return [backed](size_t i, int64_t cells) { return std::max<int64_t>(cells - backed[i], 0) * 1000; };
         };
+        const auto is = [](const KvCeiling& c, int64_t cells, int64_t grow_bytes) {
+            return c.cells == cells && c.grow_bytes == grow_bytes;
+        };
         // one session at its floor: 100000 more cells' bytes, 99840 on the grid
         std::vector<int64_t> b = {32768}, m = {262144};
-        CHECK(kv_ceiling_cells(b, m, 100000LL * 1000, linear(b)) == 32768 + 99840);
-        CHECK(kv_ceiling_cells(b, m, 0, linear(b)) == 32768);
-        CHECK(kv_ceiling_cells(b, m, 1LL << 40, linear(b)) == 262144);   // the whole context fits
+        CHECK(is(kv_ceiling(b, m, 100000LL * 1000, linear(b)), 32768 + 99840, 99840LL * 1000));
+        CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768, 0));
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b)), 262144, (262144LL - 32768) * 1000));   // the whole context fits
         // a context off the grid is reached whole
         m = {40000};
-        CHECK(kv_ceiling_cells(b, m, 1LL << 40, linear(b)) == 40000);
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b)), 40000, (40000LL - 32768) * 1000));
         // two slots: the first fills to its context, the second takes the rest
         b = {4096, 4096};
         m = {32768, 32768};
-        CHECK(kv_ceiling_cells(b, m, 40000LL * 1000, linear(b)) == 32768 + 4096 + 11264);
-        // a session that is not elastic holds its whole context
+        CHECK(is(kv_ceiling(b, m, 40000LL * 1000, linear(b)), 32768 + 4096 + 11264, (28672LL + 11264) * 1000));
+        // a session that is not elastic holds its whole context and adds nothing
         b = {-1, 4096};
-        CHECK(kv_ceiling_cells(b, m, 0, linear(b)) == 32768 + 4096);
+        CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768 + 4096, 0));
+        // the ceiling as the session's INFO facts say it at READY: the device, the bytes still to back, the cells
+        CHECK(basalt::core::kv_room_word("cuda0", 99840ULL * 1000, 32768 + 99840) == "kv_room=cuda0:99840000:132608");
     }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
