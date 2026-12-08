@@ -269,9 +269,13 @@ int resident_plan(Context& context) {
         // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits
         in.extra_full = lent_bytes + spares_full;
         in.extra_peer_excl = lent_bytes + spares_excl;
+        // the RAM the copy leaves free: the reserve (beside a RAM budget a margin already inside `ram_available`,
+        // the budget's remaining) and the driver's tracking of the pages the copy pins
         in.floor_bytes = in.ram_available - basalt::core::ram_tier_room(
             in.ram_available,
-            std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())) +
+            (basalt::platform::ram_budget_on()
+                 ? 0
+                 : std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve()))) +
                 basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()),
             o.resident_pin);
         bp::AutoGiven& gv = in.given;
