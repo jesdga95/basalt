@@ -732,6 +732,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
         }
         store_vec(codes + t * K + s * H + i * 8, load_vec<uint2>(bits));
     }
+    if (injects) __syncthreads();   // inject_parts: written by each segment's first thread above, read by tid < Columns
     if (injects && tid < Columns) {
         float dot = 0;
 #pragma unroll
