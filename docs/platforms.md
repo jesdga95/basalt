@@ -114,10 +114,12 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   `vram-reserve-mib` for reproducible output.
 - Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
 - CI has no card, so it never runs a `gpu`-labelled test and sees none of the ones that fail everywhere. On the Windows-on-Arm machine
-  the archive is built for, the CPU suite passes in full, and the GPU suite's failures are these: four tests weigh output against
+  the archive is built for, the CPU suite passes in full, and the GPU suite's failures are these: three tests weigh output against
   hashes recorded on another machine from inputs drawn with `std::normal_distribution`, whose numbers belong to the standard
   library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is
-  re-recorded or retuned from one machine. The failure of the engine itself is `dense_tc_parity`'s check of the shared expert's
+  re-recorded or retuned from one machine. `gqa_attn_parity`'s frozen hashes have a set for each library's draws and take the MSVC
+  one on this machine, so its difference is not the draws: the runs that read the int8 cache answer the recorded bits and the ones
+  that read the fp16 cache do not. The failure of the engine itself is `dense_tc_parity`'s check of the shared expert's
   swiglu-down at 1024 columns, where every narrow-window comparison differs from the same rows of the 32-wide window, fused
   (T=1,2,3) and unfused (T=1,3,4,8) alike, while at 512 columns they are all bitwise equal. Up to three columns the int8-row form
   runs `native_i8row_mmvq`'s own gemv kernel and beyond that `launch_q8p_chain`, whose tile is picked by how its blocks fill the
