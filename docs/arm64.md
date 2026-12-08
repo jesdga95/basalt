@@ -9,7 +9,7 @@ capability. x86-64 with 12.0 is the default and is described in [platforms](plat
 Each release carries a `linux-arm64` and a `windows-arm64` archive, both built for 12.1
 ([release archives](platforms.md#release-archives)); to build from source:
 
-Needs CUDA 13, GCC 13+, CMake 3.24+ and Ninja, as on x86.
+Linux needs CUDA 13, GCC 13+, CMake 3.24+ and Ninja, as on x86.
 
 ```sh
 export CUDACXX=/usr/local/cuda/bin/nvcc
@@ -61,11 +61,11 @@ itself. Serve it with an Arm64 Python.
 
 The CPU and the GPU share one pool of memory. The GB10's driver reports the system's free memory (MemFree) as the GPU's free
 memory, so the page cache counts as used: right after a large download or file read it can report a small fraction of what the
-system has available. Its allocations take the page cache back on demand, so the planners read an integrated GPU's free memory
-as the host's MemAvailable (`core/gpu_mem_info.hpp`), at most the pool's total. Windows gives the host's figure from
-`GlobalMemoryStatusEx`, which holds the file cache out of what it calls available, so that figure is the room the OS counts, not
-the room the engine could win back by eviction. At start Basalt logs one line per integrated card with the driver's own figure
-beside the host's:
+system has available. Its allocations take the page cache back on demand, so where NVML gives the card no size the planners read an
+integrated GPU's free memory as the host's available RAM (`core/gpu_mem_info.hpp`), at most the pool's total: `MemAvailable` on
+Linux, and on Windows `GlobalMemoryStatusEx`, which holds the file cache out of what it calls available and so gives the room the OS
+counts rather than the room an allocation could win back by eviction. Where NVML does report a size, each figure is at most NVML's
+and the host's is only logged. At start Basalt logs one line per integrated card with the driver's own figure beside the host's:
 
 ```
 basalt: gpu 0 is integrated: cudaMemGetInfo <free> MiB free of <total> MiB; host RAM <avail> MiB available of <total> MiB; --vram-reserve-mib <n>
