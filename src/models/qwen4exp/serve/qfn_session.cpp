@@ -480,6 +480,7 @@ void QfnSession::end_prompt() {
 Result QfnSession::round_begin(int running) {
     std::string err;
     if (!e_.round_begin(running, err)) return {Status::Error, err};
+    e_.round_ran_ = true;
     return {};
 }
 

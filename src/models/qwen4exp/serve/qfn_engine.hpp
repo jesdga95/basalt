@@ -443,6 +443,7 @@ private:
     double ba_ms{};
     JobRunner ba_thr{};   // queues the adaptive copies beside the windows
     bool ba_job{};
+    bool round_ran_{};   ///< the session hook ran a round since the last solo window: a window without slots runs no other
     /// waits for the adaptive copies the worker is queuing: they read the round (xq) and write its results (xq_copy_ok)
     void ba_join() {
         if (ba_job) ba_thr.join();
