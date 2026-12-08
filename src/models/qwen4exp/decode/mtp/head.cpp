@@ -21,9 +21,9 @@ bool q80_planed(int64_t n_in) { return n_in == 2560 && basalt::kernels::q80p_sup
 bool draft_rows_mapped(int head_type, int64_t n_in) {
     return head_type == 14 || head_type == kI8Head || (head_type == GGML_Q8_0 && q80_planed(n_in));
 }
-// --exp mtp_i8screen: an int8 head's leading rows screened through a 2-bit copy too (i8_proxy.hpp)
+// an int8 head's leading rows screened through a 2-bit copy too (i8_proxy.hpp); --exp mtp_i8screen=0 scores them all
 bool i8_screen() {
-    static const bool on = exp_flag("mtp_i8screen", 0) != 0;
+    static const bool on = exp_flag("mtp_i8screen", 1) != 0;
     return on;
 }
 // (the 2-bit copy only at the widths its kernels are built for; at others the subset's rows are scored as they are)
