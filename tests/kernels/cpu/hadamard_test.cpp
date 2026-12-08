@@ -17,6 +17,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -41,7 +42,7 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
-int popcount(unsigned x) { return __builtin_popcount(x); }
+int popcount(unsigned x) { return std::popcount(x); }
 
 // The exact matrix: y[r] = sum_c (-1)^popcount(r&c) / sqrt(b) * x[c], natural (Sylvester) order.
 void explicit_matrix(const float* x, float* y, int b, const float* signs) {
