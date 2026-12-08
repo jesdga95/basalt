@@ -57,11 +57,14 @@ inline constexpr uint64_t kNoCacheComplement = ~uint64_t{0};
 
 /// Build compact offsets for experts absent from both the primary GPU cache and an optional second GPU tier.
 /// Kept CPU-only so selection and byte accounting can be tested without initializing a GPU.
+/// `expert_bytes`, when given ([layer * n_expert + expert]), packs each expert's exact size instead of the layer's slot
+/// stride; the offsets stay the experts' places in the compact copy.
 bool make_cache_complement_plan(
     int64_t n_layers, int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
     const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
-    std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err);
+    std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err,
+    const std::vector<uint64_t>* expert_bytes = nullptr);
 
 /// Resolve one blob through the compact copy when present, otherwise preserve its exact mapped-file fallback.
 const uint8_t* cache_complement_blob_or_fallback(
@@ -398,6 +401,16 @@ private:
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
     mutable std::once_flag advise_once_;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
+    /// The blob's exact bytes, and its offset in the mapped section: per expert for a v8 layer, else the slot stride.
+    uint64_t blob_bytes_at(int64_t layer, int64_t expert) const {
+        return expert_bytes_.empty() ? layer_blob_bytes_[(size_t) layer]
+                                     : expert_bytes_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
+    }
+    uint64_t blob_off_at(int64_t layer, int64_t expert) const {
+        return layer_offsets_[(size_t) layer] +
+               (expert_bytes_.empty() ? (uint64_t) expert * layer_blob_bytes_[(size_t) layer]
+                                      : expert_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert]);
+    }
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
@@ -412,6 +425,8 @@ private:
     int64_t n_expert_ = 0;
     uint64_t mapped_bytes_ = 0;
     std::vector<uint64_t> layer_offsets_, layer_blob_bytes_;
+    /// v8: [layer * n_expert + expert] exact bytes and offsets inside the layer; empty for a uniform model.
+    std::vector<uint64_t> expert_bytes_, expert_off_;
     void* complement_arena_ = nullptr;
     const uint8_t* complement_host_ = nullptr;
     RamAllocation complement_allocation_;

@@ -322,6 +322,13 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
     if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
     int unpub = 0;
+    // The next claim travels through s_c[slot], and the slot alternates.  With one slot the lead's write of the
+    // NEXT claim (below, before this iteration's barrier) could land before a slower warp had read the CURRENT one
+    // after the previous barrier - only one iteration in four (`flush`) has a barrier between that read and that
+    // write.  The late warp then took the newer claim, skipped an item, and left the loop on a different iteration
+    // from the rest of the block, so the warps met at different barriers.  With two slots the slot written in
+    // iteration k + 2 was last read in iteration k, and every thread has passed iteration k + 1's barrier since.
+    int slot = 0;
     while (i < total) {
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
@@ -342,12 +349,13 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
                 __threadfence();
                 atomicAdd(done, 4u);
             }
-            s_c[0] = nn;
+            s_c[slot] = nn;
         }
         if (flush) unpub = 0;
         __syncthreads();
         i = in;
-        in = (int) s_c[0];
+        in = (int) s_c[slot];
+        slot ^= 1;
         cur_state = next_state;
         if (next_state) cur = nxt;
     }
@@ -414,6 +422,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
 // commits every item it claims.
 constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
 constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
+constexpr unsigned long long kLazyPfWaitNs = 1000000;   // how long a block waits for the combine to start its wait
 __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
                                                                   int must_layers, const uint32_t* stop,
                                                                   uint32_t stop_value, GdnLazyPf pf) {
@@ -458,10 +467,15 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     }
     __syncthreads();
     if (s_i == 0 || !lead) return;
-    // the combine marks its wait: the ring with bit 31 (the CPU pool) or bit 30 (only the peers' rows)
+    // the combine marks its wait: the ring with bit 31 (the CPU pool) or bit 30 (only the peers' rows).  The wait for
+    // the combine to start is bounded: a block waiting here holds its SM (one block an SM: every SM) at a shared memory
+    // configuration a launch the combine waits for may not fit beside (the shared expert's, on its side stream), so
+    // past the bound the combine may be waiting on this launch and the read-ahead is given up.
     auto tier_wait = [&](uint32_t w) { return w == (stop_value | 0x80000000u) || w == (stop_value | 0x40000000u); };
-    uint32_t v;
-    while (!tier_wait(v = ld_acquire(stop)) && v != stop_value) __nanosleep(256);
+    uint32_t v = ld_acquire(stop);
+    for (const unsigned long long t0 = globaltimer(); !tier_wait(v) && v != stop_value && globaltimer() - t0 < kLazyPfWaitNs;
+         v = ld_acquire(stop))
+        __nanosleep(256);
     if (!tier_wait(v)) return;
     // step k of every block covers [k * blocks + b, +1) * step of the ranges laid end to end; after its requests a block
     // reads the step's last word (it lands once that part is in L2), then looks at the stop word again

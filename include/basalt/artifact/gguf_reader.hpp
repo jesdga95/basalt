@@ -148,6 +148,28 @@ inline const char* ggml_type_name(uint32_t t) {
         return "EXL3R_7";
     case 188:
         return "EXL3R_8";
+    // STQ-Trellis PAIR1 experts (kernels/cpu/exl3_cpu.hpp): 192 + (n - 24) / 2
+    case 192: return "STQ_P1_N24";
+    case 193: return "STQ_P1_N26";
+    case 194: return "STQ_P1_N28";
+    case 195: return "STQ_P1_N30";
+    case 196: return "STQ_P1_N32";
+    case 197: return "STQ_P1_N34";
+    case 198: return "STQ_P1_N36";
+    case 199: return "STQ_P1_N38";
+    case 200: return "STQ_P1_N40";
+    case 201: return "STQ_P1_N42";
+    case 202: return "STQ_P1_N44";
+    case 203: return "STQ_P1_N46";
+    case 204: return "STQ_P1_N48";
+    case 205: return "STQ_P1_N50";
+    case 206: return "STQ_P1_N52";
+    case 207: return "STQ_P1_N54";
+    case 208: return "STQ_P1_N56";
+    case 209: return "STQ_P1_N58";
+    case 210: return "STQ_P1_N60";
+    case 211: return "STQ_P1_N62";
+    case 212: return "STQ_P1_N64";
     default:
         return "?";
     }

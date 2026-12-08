@@ -182,13 +182,13 @@ __device__ __forceinline__ void put_idx(float o, int c, uint8_t* rows0, size_t r
 
 // ---- window ring ----------------------------------------------------------------------------------------------
 
-__global__ void kv_window_kernel(const float* __restrict__ raw, const float* __restrict__ norm_w,
-                                 const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
-                                 float* __restrict__ kv_out, uint8_t* __restrict__ ring, bool packed) {
+__device__ __forceinline__ void kv_window_row(const float* __restrict__ raw, const float* __restrict__ norm_w,
+                                              int32_t p, float eps, const float* __restrict__ freq,
+                                              float* __restrict__ kv_out, uint8_t* __restrict__ ring, bool packed) {
     __shared__ float sh[kLatent];
     __shared__ float red[32];
-    const int t = blockIdx.x, c = threadIdx.x;
-    const float v = raw[(size_t) t * kLatent + c];
+    const int c = threadIdx.x;
+    const float v = raw[c];
     const float ss = block_sum(v * v, red);
     const float r = 1.0f / sqrtf(ss / kLatent + eps);
     const float y = v * r * norm_w[c];
@@ -196,13 +196,28 @@ __global__ void kv_window_kernel(const float* __restrict__ raw, const float* __r
     __syncthreads();
     float o = y;
     if (c >= kLatent - kRopeDim) {
-        const int p = (c - (kLatent - kRopeDim)) >> 1;
-        float x0 = sh[kLatent - kRopeDim + 2 * p], x1 = sh[kLatent - kRopeDim + 2 * p + 1];
-        rotate_pair(x0, x1, (float) pos[t], freq[p]);
+        const int pair = (c - (kLatent - kRopeDim)) >> 1;
+        float x0 = sh[kLatent - kRopeDim + 2 * pair], x1 = sh[kLatent - kRopeDim + 2 * pair + 1];
+        rotate_pair(x0, x1, (float) p, freq[pair]);
         o = (c & 1) ? x1 : x0;
     }
-    if (kv_out) kv_out[(size_t) t * kLatent + c] = o;
-    put_win(o, c, ring, (size_t) (pos[t] % kWindowSlots), packed);
+    if (kv_out) kv_out[c] = o;
+    put_win(o, c, ring, (size_t) (p % kWindowSlots), packed);
+}
+
+__global__ void kv_window_kernel(const float* __restrict__ raw, const float* __restrict__ norm_w,
+                                 const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
+                                 float* __restrict__ kv_out, uint8_t* __restrict__ ring, bool packed) {
+    const int t = blockIdx.x;
+    kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], eps, freq,
+                  kv_out ? kv_out + (size_t) t * kLatent : nullptr, ring, packed);
+}
+
+__global__ void kv_window_batch_kernel(const float* __restrict__ raw, const float* __restrict__ norm_w,
+                                       const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
+                                       KvWindowBatch batch, bool packed) {
+    const int t = blockIdx.x;
+    kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], eps, freq, nullptr, batch.ring[batch.row_seg[t]], packed);
 }
 
 // ---- compressor -----------------------------------------------------------------------------------------------
@@ -1656,6 +1671,18 @@ void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int
     kv_window_kernel<<<n_tokens, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, kv_out, ring,
                                                                   fmt == CacheFormat::Fp8);
     check_launch("kv_window");
+}
+
+void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
+                     const float* rope_freq, const KvWindowBatch& batch, CacheFormat fmt, void* stream) {
+    if (n_rows < 1 || n_rows > kMaxRows) throw std::invalid_argument("kv_window_batch: bad row count");
+    for (int r = 0; r < n_rows; ++r) {
+        if (batch.row_seg[r] >= kMaxRows || batch.ring[batch.row_seg[r]] == nullptr)
+            throw std::invalid_argument("kv_window_batch: bad segment ring");
+    }
+    kv_window_batch_kernel<<<n_rows, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, batch,
+                                                                      fmt == CacheFormat::Fp8);
+    check_launch("kv_window_batch");
 }
 
 namespace {

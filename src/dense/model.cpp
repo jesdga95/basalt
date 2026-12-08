@@ -636,6 +636,7 @@ bool Model::ready_products(std::string& err) {
         }
         prefill::mmq::load(l->type, l->rows);
     }
+    if (g.attn_layers() > 0) kernels::gqa_warmup();
     return true;
 }
 
@@ -649,7 +650,7 @@ bool Model::ensure_chunk(std::string& err) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;

@@ -544,10 +544,22 @@ bool hc_fp8_read(const ModelFile& mf, std::string& err) {
         err = "meta.hc_fp8 does not describe the hc_fp8 section";
         return false;
     }
+    const auto is_u64 = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
+    const auto mul_u64 = [](uint64_t a, uint64_t b, uint64_t& prod) {
+        if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+        prod = a * b;
+        return true;
+    };
     for (const auto& [name, e] : tensors->members) {
         const Json *rows = e.get("rows"), *cols = e.get("cols"), *codes = e.get("codes"), *scales = e.get("scales");
-        if (rows == nullptr || cols == nullptr || codes == nullptr || scales == nullptr ||
-            codes->u64() + rows->u64() * cols->u64() > r.bytes || scales->u64() + rows->u64() * 2 > r.bytes) {
+        uint64_t q_bytes = 0, s_bytes = 0;
+        const bool ok = is_u64(rows) && is_u64(cols) && is_u64(codes) && is_u64(scales) &&
+                        rows->u64() <= std::numeric_limits<uint32_t>::max() &&
+                        cols->u64() <= std::numeric_limits<uint32_t>::max() &&
+                        mul_u64(rows->u64(), cols->u64(), q_bytes) && mul_u64(rows->u64(), 2, s_bytes) &&
+                        codes->u64() <= r.bytes && q_bytes <= r.bytes - codes->u64() &&
+                        scales->u64() <= r.bytes && s_bytes <= r.bytes - scales->u64();
+        if (!ok) {
             err = "meta.hc_fp8: " + name + " lies outside the section";
             t.clear();
             return false;

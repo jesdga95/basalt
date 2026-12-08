@@ -211,6 +211,10 @@ uint64_t available_memory();
 /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
 /// fails.
 uint64_t pinnable_memory();
+/// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
+/// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
+/// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
+std::string commit_headroom_note();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.

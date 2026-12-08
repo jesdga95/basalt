@@ -51,6 +51,15 @@ void prompt_windows() {
     slots[0].active = false;
     check(!prompt_window_queue(commands, slots), "no active slot: no window ready");
 
+    using basalt::program::serve::prompt_read_queue;
+    slots = {{true, false}, {false, false}};
+    commands = {"BSTOP 0", "BGEN 1 4 3,4", "BSTOP 0"};
+    check(prompt_read_queue(commands, slots) && slots[0].stop &&
+              commands == std::deque<std::string>{"BGEN 1 4 3,4", "BSTOP 0"},
+          "during a read a queued admission does not hold the running slot's window, and the stop behind it waits");
+    slots[0].active = false;
+    check(!prompt_read_queue(commands, slots) && commands.size() == 2, "during a read with no slot running: no window");
+
     using basalt::program::serve::prompt_decode_windows;
     using namespace std::chrono_literals;
     int windows = 0;
@@ -97,6 +106,11 @@ void prompt_windows() {
         const PromptGridSlice b = plan_prompt_grid(8192, 25000, true, true, 4096, 8192, kInf);
         check(b.grid == 4096 && b.end == 12288 && b.between && !b.beside && b.next_n == 0,
               "active batch uses tighter window_rows with between=true and no wasted lookahead");
+        const PromptGridSlice w = plan_prompt_grid(8192, 25000, true, true, 4096, 8192, kInf, true);
+        check(w.grid == 0 && w.end == 25000 && !w.between && !w.beside && w.next_n == 0,
+              "a read shorter than the model's between minimum reads whole beside running slots");
+        const PromptGridSlice a = plan_prompt_grid(7148, 25000, true, false, 4096, 8192, kInf, true);
+        check(a.grid == 8192 && a.end == 8192, "the between minimum leaves a read with no slot running on its alone grid");
     }
     {
         // Models that read beside windows keep beside=true and window_rows without lookahead.
@@ -115,6 +129,24 @@ void prompt_yield() {
     check(prompt_yield_queue(commands, 1) && commands == std::deque<std::string>{"PMATCH 9", "BSTOP 2"},
           "a read finds its own yield behind pending commands without consuming them");
     check(!prompt_yield_queue(commands, 1), "one yield request parks a read once");
+
+    using basalt::program::serve::admission_can_yield;
+    using basalt::program::serve::admission_gridded;
+    check(admission_gridded(false, 0, 4, true, 1), "a lone batch admission in slot 0 reads on the canonical grid");
+    check(admission_gridded(false, 2, 4, true, 1), "a lone batch admission in a secondary slot reads on the canonical grid");
+    check(!admission_gridded(false, 0, 1, true, 1), "a one-slot server has no other slot to yield to and does not grid");
+    check(!admission_gridded(false, 0, 0, false, 1), "a non-batched run with no slots does not grid");
+    check(!admission_gridded(false, 0, 4, true, 0), "a lone admission with prompt cache off cannot yield and does not grid");
+    check(admission_gridded(true, 0, 4, true, 0), "an admission beside running slots still grids with prompt cache off");
+    check(!admission_gridded(false, -1, 4, true, 1), "a solo GEN/SGEN read is not gridded when no batch is active");
+    check(!admission_gridded(true, 0, 4, false, 1), "an already active slot does not grid");
+    check(admission_can_yield(0, 4, false, 1), "a batch admission in slot 0 can yield to BYIELD 0");
+    check(admission_can_yield(3, 4, false, 1), "a batch admission in a secondary slot can yield");
+    check(!admission_can_yield(0, 1, false, 1), "a one-slot server cannot yield to another slot");
+    check(!admission_can_yield(-1, 4, false, 1), "a non-admission request cannot yield through yield_admission");
+    check(!admission_can_yield(4, 4, false, 1), "an out-of-range slot cannot yield");
+    check(!admission_can_yield(0, 4, true, 1), "a perplexity run never yields");
+    check(!admission_can_yield(0, 4, false, 0), "a run with prompt cache off does not yield a partial read it cannot resume");
 
     using basalt::program::serve::prompt_first_windows;
     struct Slot { bool active; int produced; int max_new; bool stop = false; };
@@ -243,6 +275,15 @@ int run_batch_plan_test() {
     check(batch_fair_shares({3, 7}, 8) == Rows{3, 5}, "the window wanting less is served in full, the other takes the rest");
     check(batch_fair_shares({8, 8}, 8) == Rows{4, 4}, "equal wants split evenly");
     check(batch_fair_shares({8, 8, 8}, 8) == Rows{3, 3, 2}, "a remainder row goes to the earlier slot");
+    using basalt::program::serve::full_window_rows;
+    check(full_window_rows(8, 1) == 8 && full_window_rows(8, 2) == 4, "a slot or two split the rows evenly");
+    check(full_window_rows(8, 3) == 3, "every slot drafts: the remainder rows go to slots (3, 3, 2 after fair shares)");
+    check(full_window_rows(8, 4) == 2 && full_window_rows(12, 6) == 2, "an even split keeps its rows");
+    check(full_window_rows(8, 5) == 1 && full_window_rows(8, 7) == 1 && full_window_rows(12, 7) == 1,
+          "one row a slot stays one row: no round where only some slots draft");
+    check(full_window_rows(12, 5) == 3 && batch_fair_shares({3, 3, 3, 3, 3}, 12) == Rows{3, 3, 2, 2, 2},
+          "12 rows over 5 slots: 3, 3, 2, 2, 2");
+    check(full_window_rows(0, 3) == 1 && full_window_rows(8, 0) == 8, "no rows or no slots: one row at least");
     check(batch_fair_shares({1, 8, 2, 8}, 8) == Rows{1, 3, 2, 2}, "small windows in full, the rest split what is left");
     bool filled = true, fair = true;
     for (int n = 1; n <= 16; ++n) {

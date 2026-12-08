@@ -211,7 +211,36 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
+    if (sl.script_guard.on && script_vocab) {
+        const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, sl.max_new - sl.produced),
+                                                     std::max<int64_t>(1, ctx - sl.p - 1));
+        std::string why;
+        if (!sl.script_guard.check_window(
+                script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
+                [&](int miss, const std::vector<float>& bias, int32_t& t) {
+                    const basalt::model::Result r = s.resample_row(miss, nullptr, bias.data(), t);
+                    if (!r.ok()) why = r.message;
+                    return r.ok();
+                }))
+            return failed(why.empty() ? "the script filter draw failed" : why);
+    }
     if (sl.guard != nullptr && sl.guard->on()) {
+        std::shared_ptr<const std::vector<float>> g_sb;
+        std::vector<float> g_comb;
+        const std::vector<float>* g_bias_ptr = &sl.bias;
+        const bool script_bias_on = sl.script_guard.on && script_vocab;
+        if (script_bias_on) {
+            if (sl.bias.empty()) {
+                g_sb = script_vocab->bias(sl.script_guard.banned_mask, sl.script_guard.hard_ban);
+                g_bias_ptr = g_sb.get();
+            } else {
+                script_vocab->combined_bias(sl.bias, sl.script_guard.banned_mask, sl.script_guard.hard_ban, g_comb);
+                g_bias_ptr = &g_comb;
+            }
+        }
+        const float* redraw_bias = (script_bias_on && g_bias_ptr->size() == (size_t) n_vocab)
+                                       ? g_bias_ptr->data()
+                                       : nullptr;
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
         const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
         int scan_from = 0;
@@ -233,9 +262,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             int32_t y = -1;
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
-                {},
-                [&](const std::vector<float>& bias, int32_t& t) {
-                    const basalt::model::Result r = s.resample_row(miss, bias.data(), t);
+                *g_bias_ptr,
+                [&](const uint32_t* allow_mask, size_t, int32_t& t) {
+                    const basalt::model::Result r = s.resample_row(miss, allow_mask, redraw_bias, t);
                     if (!r.ok()) why = r.message;
                     return r.ok();
                 },
@@ -695,6 +724,13 @@ bool Runtime::drain_split_pipeline() {
 // slot then finishes as above.  On a 2-card split model that supports stage0/stage1 pipelining, >= 2 active decoding slots
 // split into two balanced microbatches so card 0 (stage 0 + drafting) overlaps card 1 (stage 1) continuously across rounds.
 bool Runtime::batch_round() {
+    if (o.conversation_cache_prefault_mib > 0) {
+        int largest = -1;
+        for (int b = 0; b < (int) bs.size(); ++b)
+            if (bs[(size_t) b].active && !bs[(size_t) b].swapped &&
+                (largest < 0 || bs[(size_t) b].p > bs[(size_t) largest].p)) largest = b;
+        if (largest >= 0) set_park_prefault_target(bs[(size_t) largest].p, false, largest);
+    }
     // the command thread's work between two rounds (decode_gaps.hpp): the span from the last round's end to here;
     // counted here rather than in dispatch(), so the prompt reads' next_batch_window rounds are counted too
     if (round_end_.time_since_epoch().count() != 0)
@@ -736,11 +772,17 @@ bool Runtime::batch_round() {
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
-            per_slot_cap = std::max(1, cap / std::max(1, total_act));
+            per_slot_cap = full_window_rows(cap, total_act);
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
+            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            for (int i = 0; i < n_local; ++i)
+                if (share[(size_t) i] < rows[(size_t) i]) {
+                    slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
+                    rows[(size_t) i] = wins[(size_t) i].T;
+                }
         } else if (slot_session(slots_in[0]).own_window(s0.dprob, s0.n_dr) > 0) {
             int64_t max_pos = 0;
             for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);

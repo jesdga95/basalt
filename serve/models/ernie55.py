@@ -353,6 +353,7 @@ class Ernie55Parser:
 
 
 class Ernie55(Dialect):
+    uses_template_source = False
     name = "ernie55"
     stop_texts = (END, MASK)
     reasoning_close = THINK_END

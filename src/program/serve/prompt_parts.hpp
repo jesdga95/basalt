@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -60,16 +61,52 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
+/// The exact edge of the final projected media block, using the same pad run as prefill.
+template <class ImageKey, class Token>
+int64_t media_end_boundary(const std::vector<ImageKey>& imgs, const std::vector<Token>& ids,
+                           int64_t image_pad, int64_t video_pad) {
+    if (imgs.empty()) return -1;
+    int64_t end = imgs.back().start;
+    if (end < 0 || end >= (int64_t) ids.size()) return -1;
+    const int64_t start = end;
+    while (end < (int64_t) ids.size() &&
+           (ids[(size_t) end] == image_pad || (video_pad >= 0 && ids[(size_t) end] == video_pad))) ++end;
+    return end > start ? end : -1;
+}
+
+/// Keep the unchanged pictures before the final media block. Image identity includes its position; a cut at
+/// its start excludes that block from the checkpoint's image keys and never splits its rows.
+template <class ImageKey>
+int64_t media_prefix_boundary(const std::vector<ImageKey>& imgs, int64_t floor, int64_t below) {
+    if (imgs.size() < 2) return -1;
+    const int64_t at = imgs.back().start;
+    return at > floor && at < below ? at : -1;
+}
+
+/// The oldest non-root checkpoint, leaving retained media boundaries in place while turn ends rotate.
+template <class Checkpoint>
+size_t slot_checkpoint_victim(const std::vector<Checkpoint>& checks, int64_t media_a = -1, int64_t media_b = -1) {
+    size_t root = 0;
+    for (size_t i = 1; i < checks.size(); ++i)
+        if (checks[i].ids.size() < checks[root].ids.size()) root = i;
+    size_t oldest = checks.size();
+    for (size_t i = 0; i < checks.size(); ++i)
+        if (i != root && (int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b &&
+            (oldest == checks.size() || checks[i].ids.size() < checks[oldest].ids.size())) oldest = i;
+    return oldest;
+}
+
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
 /// which other requests may share) and its longest ones, conv_cache::kSlotCheckpoints in all (its next turn, and the
 /// turn before it, where the next turn resumes when a side request ran in between).  Includes a checkpoint whose length
 /// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
 /// before any decode step runs.  `out` takes them shortest first, as a chain holds them (conv_cache.hpp); the others
-/// stay in `checks`, in their order.  Moved, not copied: a checkpoint is the model's whole running state, and the
+/// stay in `checks`, in their order. Optional media boundaries share the existing pool budget.
+/// Moved, not copied: a checkpoint is the model's whole running state, and the
 /// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
-                             std::vector<Checkpoint>& out) {
+                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1) {
     std::vector<size_t> on;   // the checkpoints on live's path
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
@@ -82,10 +119,70 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints;
     std::vector<size_t> keep{on.front()};   // the root, then the longest ones
     for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
+    // Optional media anchors share the existing checkpoint pool; pressure may evict them as usual.
+    for (const size_t i : on)
+        if (((int64_t) checks[i].ids.size() == media_a || (int64_t) checks[i].ids.size() == media_b) &&
+            std::find(keep.begin(), keep.end(), i) == keep.end())
+            keep.push_back(i);
+    std::sort(keep.begin(), keep.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
     for (const size_t i : keep) out.push_back(std::move(checks[i]));
     std::sort(keep.begin(), keep.end());
     for (auto i = keep.rbegin(); i != keep.rend(); ++i)   // the later ones first: the earlier stay put
         checks.erase(checks.begin() + (std::ptrdiff_t) *i);
+}
+
+/// Another slot's start of a prompt: `slot` -1 for none; `at` the slot's checkpoint, null for its whole conversation;
+/// `chain` the checkpoints it comes from (the slot's root is looked up there).
+template <class Checkpoint>
+struct SlotStart {
+    int slot = -1;
+    int64_t tokens = 0;
+    const Checkpoint* at = nullptr;
+    const std::vector<Checkpoint>* chain = nullptr;
+};
+
+/// The longest start of the prompt past `floor` tokens that a slot other than `own` holds with the request's control
+/// vector `cvec`: a checkpoint of a slot that decodes or keeps its conversation (the cells below a checkpoint never
+/// change), or with `live_ends` an idle slot's whole conversation. `eligible(slot, ids, imgs)` checks the prompt match
+/// and whether the source can be copied. The first eligible slot wins a tie.
+template <class Slot, class Eligible>
+auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floor, bool live_ends, Eligible eligible) {
+    using Checkpoint = typename std::decay_t<decltype(std::declval<const Slot&>().checks)>::value_type;
+    SlotStart<Checkpoint> best;
+    for (int b = 0; b < (int) slots.size(); ++b) {
+        const Slot& sl = slots[(size_t) b];
+        if (b == own || (!sl.active && !sl.cached) || sl.cvec != cvec) continue;
+        if (live_ends && !sl.active && (int64_t) sl.ids.size() > std::max(floor, best.tokens) && eligible(b, sl.ids, sl.imgs))
+            best = {b, (int64_t) sl.ids.size(), nullptr, &sl.checks};
+        for (const Checkpoint& c : sl.checks)
+            if ((int64_t) c.ids.size() > std::max(floor, best.tokens) && eligible(b, c.ids, c.imgs))
+                best = {b, (int64_t) c.ids.size(), &c, &sl.checks};
+    }
+    return best;
+}
+
+/// The longest checkpoint of a chain past `floor` tokens that begins the prompt (`starts(ids, imgs)`), the first of
+/// equals; null when none.
+template <class Checkpoint, class Starts>
+const Checkpoint* chain_start(const std::vector<Checkpoint>& checks, int64_t floor, Starts starts) {
+    const Checkpoint* best = nullptr;
+    for (const Checkpoint& c : checks)
+        if ((int64_t) c.ids.size() > floor && starts(c.ids, c.imgs)) {
+            best = &c;
+            floor = (int64_t) c.ids.size();
+        }
+    return best;
+}
+
+/// `best`, or the longest checkpoint of `checks` past it and `floor` as slot `slot`'s, with `checks` as its chain (the
+/// solo chain is slot 0's conversation, kept apart from slot 0's own chain).
+template <class Checkpoint, class Eligible>
+SlotStart<Checkpoint> chain_or_slot(SlotStart<Checkpoint> best, int slot, const std::vector<Checkpoint>& checks,
+                                    int64_t floor, Eligible eligible) {
+    const auto starts = [&](const auto& ids, const auto& imgs) { return eligible(slot, ids, imgs); };
+    if (const Checkpoint* c = chain_start(checks, std::max(floor, best.tokens), starts))
+        best = {slot, (int64_t) c->ids.size(), c, &checks};
+    return best;
 }
 
 /// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there, and
