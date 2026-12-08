@@ -1053,8 +1053,14 @@ __device__ __forceinline__ Cand warp_merge_tree(Cand (&c)[n]) {
 }
 
 // The two warps of `sampled_tail_pair`, and the 64 threads of its named barrier.
+//
+// `barrier.sync`, NOT `bar.sync`: PTX defines `bar.sync` as `barrier.sync.aligned`, which requires every thread of a
+// warp to execute the same barrier instruction together.  The lanes reach this barrier straight from per-lane work
+// (the `top_ids` loop, lane 0's `ordered_scan`), and nothing reconverges them first; compute-sanitizer's synccheck
+// reports lanes of warp 0 arriving apart.  The non-aligned form is defined for divergent lanes and orders memory
+// the same way.
 constexpr int kTailBarrier = 1;
-__device__ __forceinline__ void tail_pair_sync() { asm volatile("bar.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
+__device__ __forceinline__ void tail_pair_sync() { asm volatile("barrier.sync %0, 64;" ::"n"(kTailBarrier) : "memory"); }
 
 struct TailShared {
     double e1[kSortSpan];                    // top_p's terms, then its quotients
