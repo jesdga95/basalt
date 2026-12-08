@@ -38,11 +38,11 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
     than the main card also takes a share of each GDN mixer and of the head. The peer run scores BF16 KLD 0.06174 against
     0.06221 on one card, top-1 91.84% against 91.80% ([wikitext KLD](../precision/quality.md#wikitext-kld)).
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
-    weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)). On a split with `--adapt-every` above 0, the server runs the adaptive round every N windows, and each card's cache swaps in the experts it uses most.
+    weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)). On a split with `--adapt-every` above 0, the server runs the adaptive round every N windows, and each card's cache swaps in the experts it uses most. The split elastic KV and its swaps are measured on Qwen4-35B-A3B only. Flash-Next runs the same code and is not measured.
   - `tensor` is refused.
 - **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident` or `--vram-elastic`), each session
   backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
-  not. On a layer split each card does this for its own layers' cells. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
+  not. On a layer split each card does this for its own layers' cells. The split elastic KV is measured on Qwen4-35B-A3B only. Flash-Next runs the same code and is not measured. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
   `elastic KV: about N cells fit in the S sessions ...` gives the ceiling: the cells all sessions can hold before the expert
   cache reaches the slots a prompt chunk needs, past which a request is refused. The cells come from the VRAM free above the
   reserve (with slots, above the window graphs' room too), then from the expert cache's tail. The server's `kv` line states
