@@ -91,6 +91,36 @@ static void test_left_recursion_and_utf8() {
     // Inverted repetition bounds must be rejected without underflow/OOM
     CHECK(!Grammar::parse("root ::= \"a\"{5,2}", err) && err.find("minimum") != std::string::npos);
     CHECK(!Grammar::parse("root ::= [0-9]{16,15}", err));
+    // Optional and unbounded quantifiers (?, *, +) on large parenthesized groups must succeed
+    for (const char* expr : {
+             "root ::= (\"a\"{0,2000})?",
+             "root ::= (\"a\"{0,2000})*",
+             "root ::= (\"a\"{0,2000})+",
+         }) {
+        err.clear();
+        auto g = Grammar::parse(expr, err);
+        CHECK(g && err.empty());
+        if (g) {
+            CHECK(full(g, "a"));
+            CHECK(full(g, "aa"));
+            CHECK(!full(g, "b"));
+        }
+    }
+    {
+        auto gq = Grammar::parse("root ::= (\"a\"{0,2000})?", err);
+        CHECK(gq && full(gq, ""));
+        auto gs_rep = Grammar::parse("root ::= (\"a\"{0,2000})*", err);
+        CHECK(gs_rep && full(gs_rep, ""));
+    }
+    // Chained bounded repetitions that exceed kMaxRepetition must still be rejected
+    for (const char* bad_rep : {
+             "root ::= (\"a\"{0,2000}){2}",
+             "root ::= (\"a\"{0,2000})?{2}",
+             "root ::= (\"a\"{0,50}){50}",
+         }) {
+        err.clear();
+        CHECK(!Grammar::parse(bad_rep, err) && err.find("repetition is too large") != std::string::npos);
+    }
 
     // Overlong, surrogate, and >U+10FFFF UTF-8 must be rejected in Grammar::parse literals & classes
     for (const char* bad : {"\xC0\xAF", "\xC1\xBF", "\xE0\x80\xAF", "\xE0\x9F\xBF", "\xED\xA0\x80", "\xED\xBF\xBF",

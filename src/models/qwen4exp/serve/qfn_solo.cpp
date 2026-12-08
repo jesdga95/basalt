@@ -27,7 +27,7 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
     // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
     // room (cache_size), so that set only has to leave the driver's floor free; a further set is captured only on a card
-    // with room to spare beyond the reserve (what loads after the start takes from it)
+    // with room to spare beyond the reserve and beyond what the plan left for the first requests' own allocations
     if (!ver.has_solo_set(view)) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
@@ -36,7 +36,8 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20 : ((int64_t) o.vram_reserve_mib << 20) + kSoloSpareBytes;
+            const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
+                                           : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;

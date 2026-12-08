@@ -1,0 +1,37 @@
+{
+  "submitter": "alexwlsnr",
+  "date": "2026-12-08",
+  "commit": "600293b0e2",
+  "engine_version": "0.7.1",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 390,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 55.7
+    }
+  ],
+  "ram_gib": 94,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 64.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 16478.3,
+  "prefill_64k_tps": 20023.1,
+  "decode_tps": 647.6,
+  "decode_conv_tps": 387.7,
+  "decode_struct_tps": 879.1,
+  "decode_prose_tps": 323.9,
+  "accept_conv_pct": 63.4,
+  "accept_struct_pct": 94.5,
+  "accept_prose_pct": 60.4,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "RTX 5080 at 390 W with +450 MHz core and +2000 MHz (+4000 NVML) memory offsets; 2x48 GB DDR5-6000 CL36."
+}

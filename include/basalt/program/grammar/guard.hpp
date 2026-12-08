@@ -33,6 +33,10 @@ struct PackVocab {
 /// 0 to n_vocab - 1; an id without an entry has no text. `end_ids` are the tokens that finish generation. The thinking
 /// tokens are reply_form()'s: the default form's are added tokens, a reply of blocks' may be control tokens, and its
 /// block end joins the end tokens (the answer block ends only where the grammar can).
+bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
+                       const std::vector<int32_t>& end_ids, std::vector<std::string>& bytes_out,
+                       PackVocab& markers_out, std::string& err);
+
 bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
                      const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err);
 
