@@ -136,6 +136,9 @@ struct Options : CommonOptions {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// A LoRA adapter (basalt/models/qwen4exp/kernels/lora.hpp): llama.cpp's `--lora FILE[:SCALE]`.  v1 applies
+    /// one adapter per run, to attn_q/attn_k/attn_v/attn_output/ssm_out; any other target is a load error.
+    std::vector<std::pair<std::string, float>> lora_files;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
 };

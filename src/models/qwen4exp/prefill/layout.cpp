@@ -22,6 +22,7 @@
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -366,7 +367,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense || basalt::kernels::lora_has_module(basalt::kernels::kLoraSsmOut)),
+                                          moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
@@ -397,7 +399,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
-        if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
+        if (m.g->native_dense || basalt::kernels::lora_has_module(basalt::kernels::kLoraSsmOut))
+            m.yn = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
@@ -527,7 +530,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense || basalt::kernels::lora_has_module(basalt::kernels::kLoraSsmOut)),
+                                       qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }

@@ -85,6 +85,22 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     }
     else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(args.next("--mtp-max-t")));
     else if (a == "--control-vector") o.cvec_files.push_back({args.next("--control-vector"), 1.0f});
+    else if (a == "--lora") {
+        // FILE[:SCALE]: a tail that parses as a number is the scale, anything else is all path (Windows drive colon)
+        const std::string item = args.next("--lora");
+        std::string file = item;
+        float sc = 1.0f;
+        const size_t colon = item.rfind(':');
+        if (colon != std::string::npos && colon + 1 < item.size()) {
+            char* end = nullptr;
+            const float v = std::strtof(item.c_str() + colon + 1, &end);
+            if (end != item.c_str() + colon + 1 && *end == '\0') {
+                sc = v;
+                file = item.substr(0, colon);
+            }
+        }
+        o.lora_files.push_back({file, sc});
+    }
     else if (a == "--control-vector-scaled") {
         // FILE:SCALE, comma-separated; the LAST colon splits
         std::stringstream list(args.next("--control-vector-scaled"));

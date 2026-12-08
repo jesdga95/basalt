@@ -16,6 +16,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +45,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
+    auto apply_qkv_lora = [&](void* q_out, void* k_out, void* v_out, basalt::kernels::LoraDType dst_type) {
+        using namespace basalt::kernels;
+        if (!lora_loaded()) return true;
+        return lora_apply_typed(v.layer(), kLoraAttnK, m.mixed_h, kLoraF16, g.n_embd, k_out, dst_type,
+                                g.n_head_kv * g.head_dim, T, m.cs, err) &&
+               lora_apply_typed(v.layer(), kLoraAttnV, m.mixed_h, kLoraF16, g.n_embd, v_out, dst_type,
+                                g.n_head_kv * g.head_dim, T, m.cs, err) &&
+               lora_apply_typed(v.layer(), kLoraAttnQ, m.mixed_h, kLoraF16, g.n_embd, q_out, dst_type,
+                                g.n_head * 2 * g.head_dim, T, m.cs, err);
+    };
     if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled and stay FP32 (their rows are small)
@@ -51,7 +62,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                   {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
             !(idx_i8 ? dense_proj(m.gemm, false, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                     : indexer_bf16()))
+                     : indexer_bf16()) ||
+            !apply_qkv_lora(m.Qfb, m.Kb, m.Vb, basalt::kernels::kLoraBf16))
             return false;
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
@@ -66,6 +78,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                    !indexer_bf16()) {
             return false;
         }
+        if (!apply_qkv_lora(m.Qf, m.Kc, m.Vc, basalt::kernels::kLoraF32)) return false;
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -293,6 +306,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
+        return false;
+    if (basalt::kernels::lora_loaded() &&
+        !basalt::kernels::lora_apply_typed(v.layer(), basalt::kernels::kLoraAttnOutput, m.attn_h,
+                                           basalt::kernels::kLoraF16, g.n_head * g.head_dim, m.bo,
+                                           basalt::kernels::kLoraBf16, g.n_embd, T, m.cs, err))
         return false;
     ++qsa_index;
     return true;

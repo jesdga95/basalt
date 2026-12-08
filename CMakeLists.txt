@@ -211,6 +211,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/control_vectors.cpp
+  src/models/qwen4exp/cli/lora.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/qfn_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
@@ -260,6 +261,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_window_rows_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_window_rows_test COMMAND qwen4exp_window_rows_test)
+  # the --lora loader's name parser, per-module shapes and refusals, on synthetic adapters (host only; lora_upload stubbed)
+  add_executable(qwen4exp_lora_test tests/models/qwen4exp/cli/lora_test.cpp src/models/qwen4exp/cli/lora.cpp)
+  target_include_directories(qwen4exp_lora_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_test PRIVATE artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_test COMMAND qwen4exp_lora_test)
   # the geometry a pack's metadata states: the two shapes, the refusals and the knobs (host only)
   add_executable(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1650,6 +1656,13 @@ target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
 set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the LoRA apply kernel against a double-precision CPU reference: FP32/FP16 activations, rank 2 and 8, positive /
+# negative / zero scales, padded strides, the device switch and a captured graph replayed on and off (GPU, synthetic)
+add_executable(lora_apply_parity tests/models/qwen4exp/kernels/lora_apply_parity.cpp)
+target_include_directories(lora_apply_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(lora_apply_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME lora_apply_parity COMMAND lora_apply_parity)
+set_tests_properties(lora_apply_parity PROPERTIES SKIP_RETURN_CODE 77)
 # a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
 # no model; --bench)
 add_executable(gdn_head_split_parity tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp)

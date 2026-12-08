@@ -168,6 +168,8 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --lora FILE[:SCALE]  a llama.cpp LoRA adapter GGUF (attn_q/k/v, attn_output, attn_qkv_gate,\n"
+                 "                       ssm_out, ssm_beta_alpha, ffn_{gate,up,down}_shexp, output.weight; one file)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\n"
                  "                       equal chunks of at most 16384 tokens (32768 for packs whose expert blobs\n"
                  "                       exceed 1.5 MiB, such as NVFP4), within\n"
