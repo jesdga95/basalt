@@ -69,6 +69,13 @@ void child_terminate(Child& c);
 /// Lets go of what the Child holds. Safe to call twice.
 void child_close(Child& c);
 
+/// Terminates this process immediately with exit status `code`, bypassing C++ static destructors, `atexit` handlers,
+/// and (on Windows) `LdrShutdownProcess` / `DllMain(DLL_PROCESS_DETACH)`. MSVC UCRT `std::_Exit` calls `ExitProcess`,
+/// which runs `DllMain` on loaded CUDA/WDDM DLLs after abruptly killing sibling threads and can deadlock the process
+/// into an unkillable kernel zombie; `TerminateProcess(GetCurrentProcess(), code)` avoids loader/driver teardown while
+/// still delivering `code` cleanly to the parent.
+[[noreturn]] void hard_exit(int code) noexcept;
+
 /// Names the child a stop signal should end (the run's engine), or says there is none.
 void set_stop_child(const Child& c);
 void clear_stop_child();
