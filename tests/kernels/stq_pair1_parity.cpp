@@ -495,14 +495,9 @@ int parity(int n) {
         std::printf("n %-2d %-6s vs double reference: max abs %.3e rel %.3e worst row %.3e %s\n", n, name.c_str(), e.max_abs,
                     e.rel, e.row, ok ? "ok" : "FAIL");
         failures += !ok;
-        // ISA vs scalar: SIMD kernels round activations to q15 (mulhrs(qi, 16384)) with exact w*4096 in int16/int32
-        // (~1e-4 rel vs FP32 scalar using full 16-bit qi). AVX2 <-> AVX2-VNNI <-> AVX-512 are bit-exact with each other.
-        std::vector<double> sc_d(sc.begin(), sc.end());
-        const Err es = err_of(got, sc_d);
-        if (es.rel > 5e-4 || es.row > 5e-3) {
-            std::printf("  n %d %s vs scalar: rel %.3e row %.3e FAIL\n", n, name.c_str(), es.rel, es.row);
-            ++failures;
-        }
+        // Scalar, AVX2, AVX2-VNNI, and AVX-512 all use the same q15 stq_prep and 4-quarter integer accumulation,
+        // so every ISA must be bit-exact with scalar.
+        same(name + " vs scalar", got, sc.data());
         std::vector<float> got_ranges;
         cpu_expert(f, isa, blob.data(), x.data(), NT, 4, got_ranges);
         same(name + " in row ranges vs whole", got_ranges, got.data());
@@ -570,15 +565,14 @@ int clamp_checks() {
         std::printf("  clamp_checks: clamped output matched unclamped (clamp did not trigger)\n");
         ++failures;
     }
-    std::vector<double> sc_d(sc.begin(), sc.end());
     for (const cpu::Exl3Isa isa : kIsas) {
         if (!cpu::exl3_isa_ok(isa)) continue;
         cpu_expert(f_clamp, isa, blob.data(), x.data(), 2, 1, got);
         const Err e = err_of(got, want);
-        const Err es = err_of(got, sc_d);
-        const bool ok = e.rel < kRelTol && e.row < kRowTol && es.rel < kRelTol && es.row < kRowTol;
-        std::printf("clamped PAIR1 n40/n26 %-6s (lim=%.1f): rel %.3e worst %.3e vs-scalar %.3e %s\n",
-                    cpu::exl3_isa_name(isa), kLim, e.rel, e.row, es.rel, ok ? "ok" : "FAIL");
+        const bool exact = std::memcmp(got.data(), sc.data(), got.size() * sizeof(float)) == 0;
+        const bool ok = e.rel < kRelTol && e.row < kRowTol && exact;
+        std::printf("clamped PAIR1 n40/n26 %-6s (lim=%.1f): rel %.3e worst %.3e vs-scalar %s %s\n",
+                    cpu::exl3_isa_name(isa), kLim, e.rel, e.row, exact ? "BIT-EXACT" : "DIFFER", ok ? "ok" : "FAIL");
         failures += !ok;
     }
     return failures;
@@ -597,7 +591,7 @@ int vnni_bit_exact_check() {
     cpu::Exl3Act acts[6];
     const cpu::Exl3Act* ap[6];
     for (int t = 0; t < 6; ++t) {
-        cpu::exl3_prep(cpu::Exl3Isa::avx2, x.data() + (size_t) t * H, suh.data(), H, acts[t]);
+        cpu::stq_prep(cpu::Exl3Isa::avx2, x.data() + (size_t) t * H, suh.data(), H, acts[t]);
         ap[t] = &acts[t];
     }
     int failures = 0;
@@ -641,6 +635,12 @@ int codebook_bound_check() {
             ++failures;
             continue;
         }
+        auto int_half = [](uint16_t raw, uint16_t mask_abs) -> int64_t {
+            const int64_t x = (int64_t) (raw & mask_abs);
+            const int64_t u = x + (x > 2048 ? x - 2048 : 0);
+            const int64_t mag = u + (u > 4096 ? u - 4096 : 0);
+            return (raw & 0x8000u) ? -mag : mag;
+        };
         int64_t rate_max = 0;
         for (uint32_t cw = 0; cw < 65536u; ++cw) {
             uint16_t w0 = 0, w1 = 0;
@@ -654,7 +654,13 @@ int codebook_bound_check() {
                 ++failures;
                 break;
             }
-            rate_max = std::max(rate_max, std::max(q0, q1));
+            const uint32_t prod = cw * p.mult;
+            const uint32_t rot = (prod << p.rot) | (prod >> (32u - p.rot));
+            const int64_t iq0 = std::llabs(int_half((uint16_t) prod, (uint16_t) (p.mask0 & 0x0fffu)) +
+                                           int_half((uint16_t) (prod >> 16), (uint16_t) ((p.mask0 >> 16) & 0x0fffu)));
+            const int64_t iq1 = std::llabs(int_half((uint16_t) rot, (uint16_t) (p.mask1 & 0x0fffu)) +
+                                           int_half((uint16_t) (rot >> 16), (uint16_t) ((p.mask1 >> 16) & 0x0fffu)));
+            rate_max = std::max(rate_max, std::max(std::max(q0, q1), std::max(iq0, iq1)));
         }
         worst_q = std::max(worst_q, rate_max);
         if (rate_max > kMaxWeightQ) {
