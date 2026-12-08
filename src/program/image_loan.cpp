@@ -74,14 +74,18 @@ int64_t kv_tail_bytes(int64_t kv_unbacked, int64_t reserve, int64_t headroom, in
 }
 
 KvCeiling kv_ceiling(const std::vector<int64_t>& backed, const std::vector<int64_t>& max_cells, int64_t spare,
-                     const std::function<int64_t(size_t, int64_t)>& grow) {
+                     const std::function<int64_t(size_t, int64_t)>& grow, int64_t cap) {
     KvCeiling out;
     for (size_t i = 0; i < backed.size() && i < max_cells.size(); ++i) {
         if (backed[i] < 0) { out.cells += max_cells[i]; continue; }
+        // the cells the cap leaves after the sessions before this one
+        // on the 256-cell grid unless that is the session's whole context; a session never counts below what it backs
+        int64_t limit = cap < 0 ? max_cells[i] : std::min<int64_t>(max_cells[i], std::max<int64_t>(0, cap - out.cells));
+        if (limit != max_cells[i]) limit = limit / 256 * 256;
         int64_t best = std::min(backed[i], max_cells[i]);
-        for (int64_t lo = best / 256 + 1, hi = (max_cells[i] + 255) / 256; lo <= hi;) {
+        for (int64_t lo = best / 256 + 1, hi = (limit + 255) / 256; lo <= hi;) {
             const int64_t mid = lo + (hi - lo) / 2;
-            const int64_t c = std::min<int64_t>(mid * 256, max_cells[i]);
+            const int64_t c = std::min<int64_t>(mid * 256, limit);
             if (grow(i, c) <= spare) { best = c; lo = mid + 1; }
             else hi = mid - 1;
         }

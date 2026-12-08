@@ -580,7 +580,7 @@ private:
     bool cache_regrow_side(const KvSide& sd, std::string& e);
     bool graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what = "batch window graphs",
                          const basalt::core::SessionState* self = nullptr);
-    basalt::program::KvCeiling kv_ceiling_side(const KvSide& sd);
+    basalt::program::KvCeiling kv_ceiling_side(const KvSide& sd, int64_t cap = -1);
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
     int64_t slot_cells(const basalt::core::SessionState& u, int64_t positions) const;

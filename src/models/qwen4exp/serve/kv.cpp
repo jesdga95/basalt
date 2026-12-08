@@ -115,7 +115,7 @@ QfnEngine::KvSide QfnEngine::kv_side(int k) {
 // cache's tail down to the floor pay for (kv_fit's test; past it a request is refused) - and the VRAM backing them
 // adds.  -1 cells without an elastic KV.  On a layer split each side has its own figure and the ceiling is the least:
 // a conversation holds the same cells on every card.
-basalt::program::KvCeiling QfnEngine::kv_ceiling_side(const KvSide& sd) {
+basalt::program::KvCeiling QfnEngine::kv_ceiling_side(const KvSide& sd, int64_t cap) {
     if (kv_floor <= 0) return {-1, 0};
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
@@ -141,7 +141,7 @@ basalt::program::KvCeiling QfnEngine::kv_ceiling_side(const KvSide& sd) {
     }
     return basalt::program::kv_ceiling(backed, max_cells, spare, [&](size_t i, int64_t cells) {
         return (int64_t) basalt::core::session_kv_grow_bytes(*sess[i], cells);
-    });
+    }, cap);
 }
 
 // cells: the least over the sides; grow_bytes: side 0's (the whole figure without a split)
