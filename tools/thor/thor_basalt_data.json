@@ -1,0 +1,56 @@
+{
+  "_note": "Every number here is a measured cell on this machine. Thor rows: docs/community/runs/*/<hash>.json written by basalt-bench --community (preset community-1: three decode fixtures, 16,384- and 65,536-token prefills, each phase in its own cold engine process, --kv int8, one slot), on a Jetson AGX Thor (sm_110, 122.8 GiB unified, driver 580.00, CUDA 13.0.48, power mode MAXN 130 W, engine 0.7.1 at build 4e981b9aaf / 3aa6651022). Spark rows are upstream's own community-1 rows for a GB10 (DGX Spark) from docs/community/runs/, quoted unchanged, not run side by side. Strata rows are that engine's 0.1.75.2-sor campaign on the SAME Thor (standard-v1 16K cell: 4 slots, T=0, medians of 3), or the noted probe.",
+  "thor": [
+    {"label": "Qwen3.8-FN\nIQ1_S", "pp16k": 1466.4, "pp64k": 1563.2, "decode": 59.7},
+    {"label": "Qwen3.8-FN\nIQ3_XXS", "pp16k": 1577.5, "pp64k": 1657.2, "decode": 54.5},
+    {"label": "Qwen4-35B-A3B\nNVFP4", "pp16k": 643.9, "pp64k": 695.5, "decode": 165.4},
+    {"label": "Qwen3.6-35B-A3B\nNVFP4", "pp16k": 198.4, "pp64k": 211.1, "decode": 111.1},
+    {"label": "Inkling-2-Mini\nNVFP4", "pp16k": 98.9, "pp64k": 98.4, "decode": 84.2},
+    {"label": "Hy4-flash\nNVFP4 (experts on SSD)", "pp16k": 482.0, "pp64k": 479.0, "decode": null}
+  ],
+  "_thor_protocol_notes": {
+    "Hy4-flash NVFP4": "not a community row: the preset refuses a run that reads experts from SSD, and this 148 GiB pack cannot hold all of them in 122 GiB (42.7 GiB resident, 52.4 GiB streamed from NVMe). Measured with `basalt-bench -p 16384,65536`; the three decode fixtures in that run gave 25.7 / 43.5 / 23.8 tok/s."
+  },
+  "vs_spark": [
+    {"model": "Qwen3.8-Flash-Next", "quant": "IQ1_S",
+     "thor": {"pp16k": 1466.4, "pp64k": 1563.2, "decode": 59.7},
+     "spark": {"pp16k": 2075.6, "pp64k": 2121.0, "decode": 121.5}},
+    {"model": "Qwen4-35B-A3B", "quant": "NVFP4",
+     "thor": {"pp16k": 643.9, "pp64k": 695.5, "decode": 165.4},
+     "spark": {"pp16k": 4355.2, "pp64k": 4444.4, "decode": 181.5}},
+    {"model": "Inkling-2-Mini", "quant": "NVFP4",
+     "thor": {"pp16k": 98.9, "pp64k": 98.4, "decode": 84.2},
+     "spark": {"pp16k": 4042.8, "pp64k": 3605.3, "decode": 99.2}},
+    {"model": "Hy4-flash", "quant": "NVFP4",
+     "thor": {"pp16k": 482.0, "pp64k": 479.0, "decode": null},
+     "spark": {"pp16k": 835.8, "pp64k": 842.2, "decode": 47.2}}
+  ],
+  "_spark_sources": {
+    "Qwen3.8-Flash-Next IQ1_S": "docs/community/runs/qwen3.8-flash-next/0f3e1f69af2c.json (GB10, andreazauli, 2026-12-04)",
+    "Qwen4-35B-A3B NVFP4": "docs/community/runs/qwen4-35b-a3b/d94d6fec9151.json (GB10, tetsuo420, 2026-12-05)",
+    "Inkling-2-Mini NVFP4": "docs/community/runs/inkling-2-mini/81dbc6913198.json (GB10, andreazauli, 2026-12-04)",
+    "Hy4-flash NVFP4": "docs/community/runs/hy4-flash/564349d72598.json (GB10, HyacinthLo, 2026-12-02); the thisvip2 row f11564d2d4a2 agrees within 1%"
+  },
+  "vs_strata": [
+    {"model": "Qwen3.8-Flash-Next", "note": "basalt IQ3_XXS vs Strata IQ3_S",
+     "basalt": {"prompt": 1577.5, "decode": 54.5},
+     "strata": {"prompt": 1138.0, "decode": 37.5}},
+    {"model": "Qwen4-35B-A3B", "note": "basalt NVFP4 vs Strata .strata Compact",
+     "basalt": {"prompt": 643.9, "decode": 165.4},
+     "strata": {"prompt": 872.0, "decode": 44.2}},
+    {"model": "Qwen3.6-35B-A3B", "note": "basalt NVFP4 vs Strata UD-Q4_K_XL",
+     "basalt": {"prompt": 198.4, "decode": 111.1},
+     "strata": {"prompt": 1434.0, "decode": 24.7}},
+    {"model": "Hy4-flash", "note": "basalt NVFP4 vs Strata SQ-64",
+     "basalt": {"prompt": 482.0, "decode": 31.0},
+     "strata": {"prompt": 325.0, "decode": 19.5}},
+    {"model": "Inkling-2-Mini", "note": "basalt NVFP4 vs Strata SQ-20",
+     "basalt": {"prompt": 98.9, "decode": 84.2},
+     "strata": {"prompt": null, "decode": 23.0}}
+  ],
+  "_strata_protocol_notes": {
+    "prompt": "Strata cells are `standard-v1` 16K prompt cells (4 slots, T=0, medians of 3), except Hy4, whose pack refuses that suite's sampling profile and was measured by tools/thor/hy4_long_prompt_probe.py at ~13.6K tokens with `no_think`. basalt cells are the 16K prefill above (one cold process, one slot).",
+    "decode": "Strata: standard-v1 16K decode medians, except Hy4 (same probe, 19.5) and Inkling, whose long cells return `truncated` so its serial serving-smoke number is used. Qwen4 uses the recommended Thor setting `--spec 0` (44.2); the shipped `--spec 2` measured 42.1. basalt: the community decode average, except Hy4, where the average of its three decode fixtures is used (25.7/43.5/23.8 -> 31.0).",
+    "Inkling Strata prompt": "Strata 0.1.75.2 reports `truncated` for every Inkling cell beyond 4K (its Inkling build caps the global KV at 16,384 tokens), so there is no 16K prompt cell to compare."
+  }
+}
