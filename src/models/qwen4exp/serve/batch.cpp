@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/batch.cpp - the batch slots' rounds on Flash-Next: the shared rounds (batch_round.cpp) over
 // the slots' sessions (slot_session.cpp), with the elastic KV and the adaptive tier between rounds.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
@@ -20,6 +21,7 @@ uint64_t QfnEngine::row_hash(int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool QfnEngine::round_begin(int running, std::string& e) {
+    if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
     if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
         release_kept_own();
     }
@@ -53,7 +55,10 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     room_take();
-    apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
+    using Host = basalt::core::DecodeHostTiming;
+    Host::mark(-1);
+    apply_pending(o.reproducible);   // --reproducible: swaps take their next phase at each round
+    Host::mark(Host::kApplyPending);
     if (batch_adapt) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
@@ -61,18 +66,32 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         // each step lands at its window count, whether or not the copies are done (the window waits for them): which
         // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
         // finish would change a row's bits from run to run
-        if (ba_job) ba_join();
+        if (ba_job) {
+            Host::mark(-1);
+            ba_join();
+            Host::mark(Host::kAdaptJoin);
+        }
         {
             if (xq_stage != 0) {
                 const int was = xq_stage;
                 ok = xq_advance(true);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
                 // for them while the worker runs them
-                if (ok && was == 1 && xq_stage == 2)
+                if (ok && was == 1 && xq_stage == 2) {
                     if (std::function<void()> copies = ver.take_post_launch()) {
-                        ba_thr.run(std::move(copies));
+                        if (basalt::core::diagnostics().decode_timing) {
+                            ba_thr.run([this, copies = std::move(copies)] {
+                                const auto start = Clock::now();
+                                copies();
+                                adapt_worker_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                              Clock::now() - start).count(), std::memory_order_relaxed);
+                            });
+                        } else {
+                            ba_thr.run(std::move(copies));
+                        }
                         ba_job = true;
                     }
+                }
                 acted = true;
             } else if (ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
@@ -97,6 +116,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         }
     }
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
+    Host::mark(-1);
     return true;
 }
 
@@ -156,11 +176,13 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
+    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
+    if (loan_return_.state.active()) ++loan_return_.windows;
     win_rows = R;
     win_segs = n;
     measure_link();
@@ -188,7 +210,6 @@ void QfnEngine::measure_link() {
     link_gbps_ = link_n_ == 0 ? rate : link_gbps_ + 0.05 * (rate - link_gbps_);
     ++link_n_;
     drive.d.bus_gbps = link_gbps_;
-    if (link_n_ % 64 == 0) ver.set_staged_link(link_gbps_);
 }
 
 // The last window's commit, when it ran beside the drafts, lands (once).

@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
@@ -25,9 +26,9 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-namespace {
-/// What one row count's window and commit graphs take on the device (the largest seen: 20 MiB and a few more)
-constexpr uint64_t kBatchGraphBytes = 28ull << 20;
+uint64_t Verifier::batch_graph_charge() const {
+    const auto count = std::count_if(exec_bm_.begin(), exec_bm_.end(), [](const auto& entry) { return entry.second != nullptr; });
+    return (uint64_t) count * kBatchGraphBytes;
 }
 
 bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
@@ -61,15 +62,14 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
     const auto room_for = [&] {
-        refresh_ar();
+        if (!refresh_ar(err)) return false;
         if (!graph_room || (exec_bm_[bkey(R)] != nullptr && commit_bm_[R] != nullptr)) return true;
         if (graph_room(kBatchGraphBytes, err)) return true;
         err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
         return evict_batch_graph(R);
     };
     if (!room_for() || !room_for()) return false;
-    refresh_ar();
-    if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    if (!refresh_ar(err) || !capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
     bm_used_[R] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -137,31 +137,6 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     return true;
 }
 
-// The staged share's RAM addresses (a mapped, 16-byte aligned copy or 0), read again when the source's places moved
-// since: between windows, on the window's stream ahead of it.  The last window synchronized its stream, so the host
-// copy is free to rewrite.
-bool Verifier::dm_stage_places(std::string& err) {
-    DecMoe* d = dm_;
-    if (d == nullptr || d->stage_src == nullptr) return true;
-    const uint64_t gen = warm_src_->places_generation();
-    if (gen == d->stage_gen) return true;
-    const ModelGeometry& g = *g_;
-    const int64_t LE = g.n_layers * g.n_expert;
-    bool changed = false;
-    for (int64_t i = 0; i < LE; ++i) {
-        const unsigned long long p = (unsigned long long) warm_src_->device_alias(i / g.n_expert, i % g.n_expert);
-        const unsigned long long v = (p & 15ull) == 0 ? p : 0ull;
-        changed = changed || d->stage_host[i] != v;
-        d->stage_host[i] = v;
-    }
-    d->stage_gen = gen;
-    if (changed && cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-        err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    return true;
-}
-
 bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
                              PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     using namespace basalt::kernels;
@@ -171,13 +146,8 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
-    const bool dm = dm_ != nullptr && batch_dm_ && R <= dm_rows_;
+    const bool dm = tail_on() && batch_dm_ && R <= dm_rows_;
     if (dm && !dm_begin(err, nullptr)) return false;
-    if (dm && !dm_stage_places(err)) {
-        release_gpu_waits(5000);
-        (void) peer_released();
-        return false;
-    }
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
@@ -266,6 +236,10 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+    if (!basalt::core::cuda_drain_error("the batch window's end")) {
+        err = "verify batch: an error latched at the window's end";
+        return false;
+    }
     if (!ar_plan_intact(err)) return false;
     if (prof_on_) collect_profile();
     ++windows;

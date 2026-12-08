@@ -44,6 +44,8 @@ public:
     const void* vproxy() const { return vproxy_; }
     /// A Q8_0 head held as bit planes (q80_vhead.hpp): weights() is in that layout for every reader.
     bool planes() const { return planes_; }
+    /// finish() rewrites this head into bit planes: what sizing before finish counts with.
+    bool planes_planned() const;
     /// The pack's row-scaled int8 head for the W8A8 verify head (prefill/i8_gemm.hpp's plane): codes [n_out][n_in]
     /// then FP32 row scales; null without the pack's head_i8 section.
     const void* i8() const { return i8_; }

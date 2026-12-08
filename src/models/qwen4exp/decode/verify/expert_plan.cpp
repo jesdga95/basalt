@@ -181,7 +181,7 @@ bool Verifier::dm_sync(std::string& err) {
 unsigned int* Verifier::landed_words() const { return dm_ != nullptr && dm_->landed_pin != nullptr ? dm_->landed : nullptr; }
 
 bool Verifier::landed_ok() const {
-    if (landed_words() == nullptr || !landed_glue_) return false;
+    if (landed_words() == nullptr || !landed_glue_ || !tail_on()) return false;
     for (int t = 1; t <= solo_max_t(); ++t)
         if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr || (ar_off_ ? stale_nr_[t] : stale_[t])) return false;
     if (device_ < 0 || device_ >= 64) return false;
@@ -214,7 +214,7 @@ bool Verifier::landed_need(uint32_t round, std::string& err) {
 }
 
 bool Verifier::dm_fence(cudaStream_t s) {
-    if (dm_ == nullptr) return true;
+    if (!tail_on()) return true;
     const OnDevice on_device(device_);
     if (fence_ev_ == nullptr && cudaEventCreateWithFlags(&fence_ev_, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();

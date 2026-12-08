@@ -4,7 +4,6 @@
 #include "qfn_engine.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
-#include "basalt/core/elastic_kv.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -169,6 +168,14 @@ int QfnEngine::init_verify() {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
+    if (df_on && ver.max_t() > dflash2.tap_rows(0)) {
+        basalt::log::error("basalt serve", "dflash2: windows of %d rows, the drafter's taps hold %d", ver.max_t(),
+                           dflash2.tap_rows(0));
+        return 1;
+    }
+    if (window_arena_planned != 0 && ver.arena_held() != window_arena_planned)
+        basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
+                          (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
         ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
         sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
@@ -179,6 +186,9 @@ int QfnEngine::init_verify() {
     }
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
     turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    if (turns && o.batch >= 2)
+        basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
+                          o.kv.c_str(), o.batch);
     if (o.batch > 0 && !turns) {
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             std::vector<basalt::core::SessionState*> ptrs;
@@ -221,12 +231,6 @@ int QfnEngine::capture_windows() {
     res_at_start = host_res;
     peer_at_start = peer.valid() ? peer.residency() : std::vector<int32_t>();
     prof_rank_start = prof_rank;
-    // the elastic KV's ceiling with everything loaded; the server's copy follows it from here
-    kv_ceiling_note();
-    if (kv_ceiling_sent >= 0) {
-        const int n = std::max(o.batch, 1);
-        basalt::core::log_elastic_kv_ceiling(kv_ceiling_sent, n, (int64_t) n * o.max_context, cache_floor_slots());
-    }
     std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds
     basalt::core::LoadProgress::complete();   // the weights bar ends before the engine says ready
 

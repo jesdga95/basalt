@@ -211,6 +211,41 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(b.snapshot()["requests"], [])
         self.assertNotIn(done["id"], [r["id"] for r in a.snapshot()["requests"]])
 
+    def test_an_unauthenticated_get_is_answered_once(self):
+        """One HTTP/1.0 request gets one reply; a second 401 on the same connection confuses clients."""
+        import socket
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        svc.api_key = "k3y"
+        svc.monitor.begin("/v1/chat/completions", {"messages": []})
+        svc.monitor.finish()
+        httpd = serve(svc, port=0)
+        try:
+            sock = socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=10)
+            try:
+                sock.sendall(b"GET /api/monitor HTTP/1.0\r\n\r\n")
+                resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+            finally:
+                sock.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(resp.count(b"HTTP/1."), 1, resp)   # the bug sent a second 401 after the first
+        self.assertIn(b"401", resp)
+
     def test_clear_endpoint_needs_the_key(self):
         from pathlib import Path
 

@@ -320,7 +320,6 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
 
 // The tokens go out: the write itself is timed for the gap warning's emit.
 void Runtime::slot_window_emit(int b, SlotWin& w) {
-    (void) b;
     if (w.reading || w.emitted) return;
     w.emitted = true;
     double emit_ms_w = 0;
@@ -329,6 +328,7 @@ void Runtime::slot_window_emit(int b, SlotWin& w) {
         if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
     }
     gap_emit_ms += emit_ms_w;
+    if (auto& timing = bs[(size_t) b].decode_timing) timing->emit_ms += emit_ms_w;
 }
 
 // The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
@@ -346,6 +346,12 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         return true;
     }
     slot_window_emit(b, w);
+    if (auto& timing = sl.decode_timing) {
+        timing->rows += w.T;
+        timing->verify_ms += w.win_ms;
+        timing->launch_ms += w.parts.launch_ms;
+        timing->host_ms += w.parts.host_ms;
+    }
     {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines
         const Clock::time_point now = Clock::now();
         WindowRecord rec;
@@ -449,6 +455,20 @@ void Runtime::end_slot(int b, const char* fin) {
     std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
                 (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded);
+    if (sl.decode_timing && sl.windows > 0) {
+        const auto& timing = *sl.decode_timing;
+        const auto adapt = slot_session(b).decode_adapt_stats();
+        const double w = (double) sl.windows;
+        basalt::log::info("basalt decode timing", "%lld windows, slot %d, avg T %.2f, %.2f tokens/window, "
+                          "%.2f ms/window: shared verify %.2f", (long long) sl.windows, b, timing.rows / w,
+                          (sl.produced - timing.first_tokens) / w, ms / w, timing.verify_ms / w);
+        basalt::log::info("basalt decode host", "ms/window: shared graph launch %.3f, shared verify host %.3f, "
+                          "emit %.3f; shared adapt thread %.3f; shared swaps copied %.1f MiB in, %.1f MiB out",
+                          timing.launch_ms / w, timing.host_ms / w, timing.emit_ms / w,
+                          (double) (adapt.worker_ns - timing.adapt0.worker_ns) / (w * 1e6),
+                          (double) (adapt.in_bytes - timing.adapt0.in_bytes) / 1048576.0,
+                          (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
+    }
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
         const double all_ms = sl.sum_ms + ms;
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
@@ -467,6 +487,7 @@ void Runtime::end_slot(int b, const char* fin) {
     if (!sl.cached) drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();
+    sl.decode_timing.reset();
 }
 
 void Runtime::drop_slot(int b) {
@@ -715,11 +736,17 @@ bool Runtime::batch_round() {
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
-            per_slot_cap = std::max(1, cap / std::max(1, total_act));
+            per_slot_cap = full_window_rows(cap, total_act);
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
+            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            for (int i = 0; i < n_local; ++i)
+                if (share[(size_t) i] < rows[(size_t) i]) {
+                    slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
+                    rows[(size_t) i] = wins[(size_t) i].T;
+                }
         } else if (slot_session(slots_in[0]).own_window(s0.dprob, s0.n_dr) > 0) {
             int64_t max_pos = 0;
             for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);

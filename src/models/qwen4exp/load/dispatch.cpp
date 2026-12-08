@@ -119,7 +119,7 @@ int dispatch(Context& context) {
         std::string levers = ", or a smaller quant";
         if (!o.resident_cpu_experts) levers += ", --resident-experts";
         if (o.peer_device < 1) levers += ", gpu 0,1 with gpu-mode peer";
-        if (o.batch > 1) levers += ", fewer --parallel slots";
+        if (o.batch > 1) levers += ", a lower --max-running";
         basalt::program::warn_spill(tier_spill, levers);
     };
     if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part
@@ -146,6 +146,8 @@ int dispatch(Context& context) {
     }
     if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
+        // read before the declaration below: inside its initializer `context` names the serve context itself
+        const uint64_t window_arena_planned = context.window_arena_planned;
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
@@ -186,6 +188,7 @@ int dispatch(Context& context) {
             .mtp_on = mtp_on,
             .dflash2 = dflash2,
             .df_on = df_on,
+            .window_arena_planned = window_arena_planned,
             .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,

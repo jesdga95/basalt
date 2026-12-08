@@ -119,7 +119,7 @@ public:
     PreTokenizer pretokenizer() const override { return {"hy_v4", pretok_hy4}; }
     int max_slots() const override { return kBatchRows; }   // one row each of a batch window
     // the latent caches and the slots' state back from each card's KV pool (--kv-pool off is refused at the flags)
-    int pool_slots(const program::CommonOptions&) const override { return kBatchRows; }
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone: its chunks lend the expert tier and the CPU pool that the windows use
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89

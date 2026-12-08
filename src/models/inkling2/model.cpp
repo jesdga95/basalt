@@ -1,5 +1,6 @@
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -16,6 +17,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -60,10 +62,10 @@ constexpr uint64_t kQ8Row = (uint64_t) kWidth / 32 * 34;   // bytes of a Q8_0 ro
 // batch-width slab come from plan_charge.hpp
 constexpr uint64_t kSessionMargin = 12 * kMiB;   // a session's small buffers and the allocator's rounding
 constexpr uint64_t kCardSpare = 1024 * kMiB;
-// a batch window's graph on the main card (its kernel nodes): a batch of slots keeps up to BatchShared::kGraphs of them,
-// instantiated as compositions come, so the plan holds them beside the KV pool
+// a batch window's graph on the main card (its kernel nodes): a batch of slots keeps up to BatchShared::graph_cap(slots) of
+// them, instantiated as compositions come, so the plan holds them beside the KV pool
 constexpr uint64_t kBatchGraphBytes = kBatchGraphMiB * kMiB;
-uint64_t batch_graphs_bytes(int n_sess) { return n_sess > 1 ? kBatchGraphBytes * model::BatchShared::kGraphs : 0; }
+uint64_t batch_graphs_bytes(int n_sess) { return n_sess > 1 ? kBatchGraphBytes * model::BatchShared::graph_cap(n_sess) : 0; }
 // with --vram-reserve-mib: what loads after the copies are placed (kernels at their first launch, the windows' graphs),
 // kept free beside the reserve until that much has loaded
 constexpr uint64_t kLateRoom = 256 * kMiB;
@@ -243,12 +245,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     flags_ = req;
     // one slot's window graphs: a slot beside it counts its own as it takes a conversation (Session::ensure_positions)
     elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
-    if (req.vram_reserve_mib > 0) {
-        const int floor = (int) (driver_floor() / kMiB);
-        if (req.vram_reserve_mib < floor)
-            return {model::Status::Error, "inkling2: --vram-reserve-mib " + std::to_string(req.vram_reserve_mib) + " is below " +
-                                              std::to_string(floor) + " MiB"};
-        spare_ = (uint64_t) req.vram_reserve_mib * kMiB;
+    {
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                                           (int) (kCardSpare / kMiB), (int) (driver_floor() / kMiB));
+        program::log_vram_reserve("basalt inkling2", reserve);
+        spare_ = reserve.how == program::VramReserve::How::Default ? 0 : (uint64_t) reserve.mib * kMiB;   // (0: each step's own default)
     }
     cudaGetDevice(&device_);
     ldev_ = device_;
@@ -725,7 +726,8 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
         }
         if (cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess)
-            return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card");
+            return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card" +
+                        platform::commit_headroom_note());
         std::memset(spill_host_, 0, host);
         for (uint64_t at = 0; at < spill_.staging; at += gran) {
             const unsigned long long h = core::vmm::create(gran);
@@ -1211,7 +1213,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     // that cannot be met is never silently served
     if (spare_) {
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
             return {model::Status::Error,
                     "inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) + " MiB cannot be met after loading: only " +
                         std::to_string(free_b / kMiB) + " MiB free; lower --max-context or --spec, or use a bigger card"};
@@ -1272,7 +1274,7 @@ bool InklingModel::trim_copies() {
     return true;
 }
 
-uint64_t InklingModel::late_room() const { return spare_ ? kLateRoom : 0; }
+uint64_t InklingModel::late_room() const { return spare_ || platform::gpu_memory_pages() ? kLateRoom : 0; }
 
 model::Result InklingModel::settle_start() {
     if (!loaded_ || start_settled_ || wedged()) return {};

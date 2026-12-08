@@ -23,6 +23,8 @@ Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoin
 and scales, and Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), block FP8 experts)
 is dequantized and rounded to NVFP4 once.
 
+EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published: [model file](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack), [precision](../precision/exl3.md).
+
 ## Architecture
 
 40 layers (30 gated delta-net, 10 QSA sparse attention with an indexer), hidden size 2,048, 16 attention heads (2 KV heads of
@@ -60,7 +62,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--kv` | `fp16` (default) or `int8` (recommended). `nvfp4`, `q4_0`, `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default on one card) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
-| `--max-running` | The most requests that run at once, 1 to 64, default 64 (continuous batching: every slot's cells and state come from the KV pool). |
+| `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
 
@@ -76,8 +78,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv int8` (recommended) or fp16.
-- **Slots:** up to 64 requests run at once with no setting (`--max-running` default 64), each slot's cells and recurrent state
-  from the KV pool ([running](../running.md#concurrent-requests); `--max-running` caps them). Requests beyond the slots queue
+- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
+  from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room.
 - **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
   (up to 8) take the same flags as there; neither is measured on this model. With several cards the MTP drafts: the DFlash 2
@@ -106,7 +108,9 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
-that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row. It is
+that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row, and its selector holds the
+listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
+values, so the same drafts). It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
 
 ## Speed

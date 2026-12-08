@@ -22,7 +22,7 @@ struct CommunityTest {
 };
 
 struct CommunityRow {
-    std::string submitter, date, commit, preset, model, os, quant, kv, notes;   // notes is omitted when empty
+    std::string submitter, date, commit, engine_version, preset, model, os, quant, kv, notes;   // notes is omitted when empty
     // model: the adapter's model_name; kv: the KV cache format the engine reported ("int8", "fp16")
     std::vector<CommunityGpu> gpus;
     std::string cpu;           ///< "AMD Ryzen 9 9950X, 16 cores"; omitted when empty

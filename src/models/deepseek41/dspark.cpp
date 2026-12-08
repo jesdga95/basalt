@@ -14,6 +14,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
@@ -87,8 +88,8 @@ struct Stage {
 struct DsparkDrafter::Impl {
     const DsModel& main;
     int device = 0;
-    cudaStream_t st = nullptr;
-    cudaEvent_t ev0 = nullptr, ev_body = nullptr, ev1 = nullptr;
+    cudaStream_t st = nullptr, br_st = nullptr;
+    cudaEvent_t ev0 = nullptr, ev_body = nullptr, ev1 = nullptr, ev_br[2] = {};
     // a verify window's latents, made beside the window at low priority from its features on the card: staged rows,
     // their window and positions, their stream and its end, and the drafter stream's last work the staging waits for
     cudaStream_t stage_st = nullptr;
@@ -113,11 +114,12 @@ struct DsparkDrafter::Impl {
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_o = nullptr, *ffn_sum = nullptr,
           *sh_out = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr, *rlogits = nullptr,
           *rw = nullptr, *kvraw = nullptr, *blockkv = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr,
-          *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr, *moe_h = nullptr,
+          *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *w1p = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *am_ws = nullptr,
-         *sample_ws = nullptr;
+         *sample_ws = nullptr, *vhead_scratch = nullptr, *own_vproxy = nullptr;
+    bool own_vproxy_packed = false;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     float *d_q_p = nullptr;
@@ -161,6 +163,7 @@ struct DsparkDrafter::Impl {
     ~Impl() {
         core::OnDevice g(device);
         if (stage_st) cudaStreamSynchronize(stage_st);
+        if (br_st) cudaStreamSynchronize(br_st);
         if (st) cudaStreamSynchronize(st);
         for (void* p : allocs) cudaFree(p);
         if (h_feat) cudaFreeHost(h_feat);
@@ -178,11 +181,14 @@ struct DsparkDrafter::Impl {
         if (ev0) cudaEventDestroy(ev0);
         if (ev_body) cudaEventDestroy(ev_body);
         if (ev1) cudaEventDestroy(ev1);
+        for (cudaEvent_t e : ev_br)
+            if (e) cudaEventDestroy(e);
         if (g_body) cudaGraphExecDestroy(g_body);
         for (cudaGraphExec_t e : g_head)
             if (e) cudaGraphExecDestroy(e);
         for (cudaGraphExec_t e : g_head_draw)
             if (e) cudaGraphExecDestroy(e);
+        if (br_st) cudaStreamDestroy(br_st);
         if (st) cudaStreamDestroy(st);
     }
 
@@ -390,6 +396,13 @@ struct DsparkDrafter::Impl {
 
         // scratch
         const size_t V = (size_t) main.geo().n_vocab;
+        if (device != head_dev && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
+            const size_t pb = kernels::q6k_vproxy_bytes(kN, (int64_t) V);
+            if (pb > 0 && !alloc(&own_vproxy, pb)) {
+                own_vproxy = nullptr;
+                cudaGetLastError();
+            }
+        }
         float tab[kRopePairs];
         rope_freq_table(RopeParams{}, tab);
         if (!upload(tab, sizeof(tab), (void**) &freq)) return false;
@@ -410,8 +423,8 @@ struct DsparkDrafter::Impl {
                   buf(q, (size_t) kT * kAttnHeads * kAttnHeadDim) && buf(attn, (size_t) kT * kAttnHeads * kAttnHeadDim) &&
                   buf(oa, attn_out_scratch_floats(kT)) && buf(mws, sparse_mqa_workspace_floats(kT, kT) + 64) &&
                   buf(sh_g, (size_t) kT * kFF) && buf(sh_u, (size_t) kT * kFF) && buf(sh_h, (size_t) kT * kFF) &&
-                  buf(moe_h, (size_t) kT * kUsed * kFF) && buf(moe_d, (size_t) kT * kUsed * kN) && buf(logits, kT * V) &&
-                  buf(col, V) && buf(w1p, kMarkovR) && buf(dconf, kT) && buf(hcout, Tn) && buf(feat, kInjectRows * ff) &&
+                  buf(moe_d, (size_t) kT * kUsed * kN) && buf(logits, kT * V) &&
+                  buf(col, V) && buf(w1p, (size_t) kT * kMarkovR) && buf(dconf, kT) && buf(hcout, Tn) && buf(feat, kInjectRows * ff) &&
                   buf(mainx, kInjectRows * (size_t) kN) && buf(mainxn, kInjectRows * (size_t) kN);
         const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
                                                    kernels::native_q8_1_bytes(kN, 8), attn_out_scratch_bytes(kT), 1 << 16});
@@ -419,6 +432,7 @@ struct DsparkDrafter::Impl {
              alloc(&sh_q1, kernels::native_q8_1_bytes(kN, kT)) && alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, kT)) &&
              alloc(&moe_hq, kernels::native_q8_1_bytes(kT * kUsed * kFF, 1)) &&
              alloc(&am_ws, argmax_workspace_bytes()) && alloc(&sample_ws, dspark_sample_workspace_bytes()) &&
+             alloc(&vhead_scratch, kernels::q6k_vhead_scratch_bytes()) &&
              buf(d_draw_meta, 1) && buf(d_q_ids, (size_t) kT * kDsparkQMax) && buf(d_q_p, (size_t) kT * kDsparkQMax) &&
              buf(ids, kT * kUsed) && buf(dmeta, kMetaInts) &&
              buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
@@ -458,8 +472,12 @@ struct DsparkDrafter::Impl {
         }
         int least = 0, greatest = 0;
         cudaDeviceGetStreamPriorityRange(&least, &greatest);
-        if (cudaStreamCreate(&st) != cudaSuccess || cudaEventCreate(&ev0) != cudaSuccess ||
-            cudaEventCreate(&ev_body) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess ||
+        if (cudaStreamCreate(&st) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&br_st, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev_body) != cudaSuccess ||
+            cudaEventCreate(&ev1) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_br[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_br[1], cudaEventDisableTiming) != cudaSuccess ||
             cudaStreamCreateWithPriority(&stage_st, cudaStreamNonBlocking, least) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_staged, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_free, cudaEventDisableTiming) != cudaSuccess) {
@@ -503,6 +521,11 @@ struct DsparkDrafter::Impl {
         project(feat, dpos1, n, rings, kWindowSlots, st);
     }
 
+    static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
+        cudaEventRecord(ev, from);
+        cudaStreamWaitEvent(to, ev, 0);
+    }
+
     // The block's stages: its inputs (the metadata and the anchor's row, read from the mapped staging by a kernel: copy
     // nodes start a graph late; the mask rows), then every stage over all rows.
     void run_body() {
@@ -519,17 +542,20 @@ struct DsparkDrafter::Impl {
         ra.weight_scale = 1.5f;
         for (int l = 0; l < kStages; ++l) {
             const Stage& s = stage[l];
-            hc_mixes(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, kT, hca, hc_ws, coef_a, st);
+            after(st, br_st, ev_br[0]);
+            hc_mixes(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, kT, hca, hc_ws, coef_a, br_st);
             if (l == 0) {
                 rms_norm_rows(cur, s.attn_norm, kT, kN, kEps, normed, st);   // cur holds stream 0 of each input row
             } else {
                 hc_pre_rms_norm(x, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, kT, kN, kEps, cur, normed, st);
             }
             kernels::native_quantize_q8_1(normed, xq, kN, kT, st);
-            kernels::native_mmvq(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, kT, st);
-            dspark_kv_rope(kvraw, s.kv_norm, dpos, kT, kEps, freq, blockkv, nullptr, 0, st);
+            after(st, br_st, ev_br[0]);
+            kernels::native_mmvq(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, kT, br_st);
+            dspark_kv_rope(kvraw, s.kv_norm, dpos, kT, kEps, freq, blockkv, nullptr, 0, br_st);
             QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
             q_path(xq, qw, kT, dpos, rope, xq2, qr, q, st);
+            after(br_st, st, ev_br[1]);
             MqaArgs a;
             a.n_tokens = kT;
             a.q = q;
@@ -552,21 +578,23 @@ struct DsparkDrafter::Impl {
             attn_out(attn, ow, kT, xq, oa, attn_o, st);
             hc_post(attn_o, x, coef_a, kHcCoef, kT, kN, x2, st);
 
-            hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], st);
+            after(st, br_st, ev_br[0]);
+            hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], br_st);
             hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, cur, normed, st);
             ra.n_expert = s.n_exp;
             router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
             kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
+            after(st, br_st, ev_br[0]);
             // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
             const int32_t* live = l == kStages - 1 ? dlive : nullptr;
-            dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_h, st);
-            kernels::native_quantize_q8_1(moe_h, moe_hq, kT * kUsed * kFF, 1, st);
+            dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st);
             dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st);
-            kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, st);
-            kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, st);
-            kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, kT * kFF, kT * kFF, st);
-            kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, kT, st);
-            kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, st);
+            kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
+            kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
+            kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, kT * kFF, kT * kFF, br_st);
+            kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, kT, br_st);
+            kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
+            after(br_st, st, ev_br[1]);
             dspark_moe_combine(moe_d, rw, sh_out, kT, kUsed, kN, ffn_sum, st);
             hc_post(ffn_sum, x2, coef_f[l & 1], kHcCoef, kT, kN, x, st);
         }
@@ -580,19 +608,31 @@ struct DsparkDrafter::Impl {
     void run_head(int n, bool draw_stochastic) {
         const size_t V = (size_t) main.geo().n_vocab;
         kernels::native_quantize_q8_1(normed, xq, kN, n, st);
-        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+        // Only read main.head_vproxy() when this drafter lives on the head card; otherwise use own_vproxy or fall back
+        // to exact native_mmvq. Draft-only logits are verified against exact target logits (and lossless rejection
+        // sampling holds for any valid proposal distribution), so approximate tail logits beneath the Markov bias
+        // cannot affect target correctness.
+        const void* vp = device == main.card_device(main.head_card()) ? main.head_vproxy() : own_vproxy;
+        if (vp && vhead_scratch && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n)) {
+            kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_scratch, st);
+        } else {
+            kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+        }
         const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
         for (int i = 0; i < n; ++i) {
-            dspark_markov_gather(w1, tok0 + i, w1p, st);
-            dspark_markov_bias(w2, w1p, logits + (size_t) i * V, (int) V, col, st);
+            float* wi = w1p + (size_t) i * kMarkovR;
+            dspark_markov_gather(w1, tok0 + i, wi, st);
+            after(st, br_st, ev_br[0]);
+            dspark_conf(conf_w, hcout + (size_t) i * kN, wi, kN, dconf + i, br_st);
+            dspark_markov_bias(w2, wi, logits + (size_t) i * V, (int) V, col, st);
             if (draw_stochastic) {
                 dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
                                   d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
             } else {
                 argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
             }
-            dspark_conf(conf_w, hcout + (size_t) i * kN, w1p, kN, dconf + i, st);
         }
+        if (n > 0) after(br_st, st, ev_br[1]);
         cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
         if (draw_stochastic) {
@@ -811,6 +851,10 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
                 err = "dspark draft: cannot upload draw meta";
                 return false;
             }
+        }
+        if (d.own_vproxy && !d.own_vproxy_packed) {
+            kernels::q6k_vproxy_pack(d.head.p, kN, (int64_t) d.main.geo().n_vocab, d.own_vproxy, d.st);
+            d.own_vproxy_packed = true;
         }
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;

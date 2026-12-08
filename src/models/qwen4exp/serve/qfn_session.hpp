@@ -23,7 +23,7 @@ public:
     int prefill_alone_rows() const override { return 0; }   // no slot decoding: the whole part at once, as before
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // never on a worker thread
     static int between_rows();
-    basalt::model::Result prepare() override { return {}; }
+    basalt::model::Result prepare() override;
     int batch_rows() const override;
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;
@@ -45,6 +45,8 @@ public:
     basalt::model::Result copy_logits(int row, float* out) override;
     basalt::model::Result resample_row(int row, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
+    basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
+    void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
 
@@ -57,12 +59,19 @@ public:
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
+    std::string take_vram_line() override;
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
+    size_t park_cells_bytes(int64_t positions, size_t& full_segments) const override;
+    basalt::model::Result save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                         basalt::core::ConversationSegmentPool* pool) override;
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override;
+    bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;
+    basalt::model::Result copy_cells_from(basalt::model::ModelSession& from, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 

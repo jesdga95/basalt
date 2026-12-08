@@ -27,6 +27,8 @@ namespace serve {
 
 /// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
 inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
+/// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).
+inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
 
 // All engine objects belong to startup and outlive run(). Callbacks borrow the same objects.
 struct Context {
@@ -69,6 +71,7 @@ struct Context {
     const bool& mtp_on;
     basalt::core::Dflash2Drafter& dflash2;   ///< the block drafter, in place of the MTP (df_on)
     const bool& df_on;
+    const uint64_t window_arena_planned;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     const basalt::core::QsaState* const& mtp_kv;
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
