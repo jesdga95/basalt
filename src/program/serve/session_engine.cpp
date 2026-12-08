@@ -856,7 +856,24 @@ public:
                 to_ram = false;
             }
         }
-        const bool on_disk = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
+        // RAM short and not on disk yet: written straight to the disk tier. Its image is held only until the writer has it,
+        // so it needs only the RAM guard's floor, not the RAM tier's.
+        bool to_disk = false;
+        const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
+        if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_tokens() && disk.fits(est) &&
+            disk.queued_bytes() + est <= kDiskQueueCap &&
+            capture_admit(est, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()))) {
+            basalt::core::SavedConversation image;
+            std::string e;
+            if (capture(image, ids, imgs, {}, cvec, e)) {
+                image.checkpoints = cks;
+                bytes = image.bytes();
+                to_disk = disk.put(std::move(image), kDiskQueueCap);
+            } else {
+                basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
+            }
+        }
+        const bool on_disk = stored || to_disk;
         if (yield && keep && !to_ram && !on_disk) {
             set_active(active);
             double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
@@ -878,6 +895,7 @@ public:
         if (b == 0 && slot0_solo()) clear_solo_book();
         char where[64];
         if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
         else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
         basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                           (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
