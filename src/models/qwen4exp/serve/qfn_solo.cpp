@@ -253,6 +253,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
         flushed = ver.commit_flush(ce);
         if (hook != nullptr) (*hook)();
+        rank_ahead();   // the host waits on the drafts from here
     });
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);
