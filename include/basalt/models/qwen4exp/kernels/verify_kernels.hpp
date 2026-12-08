@@ -78,6 +78,7 @@ void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, i
 /// `pf` (or null): what the launch also reads into L2 for the next layer while the layer it runs beside waits for a
 /// tier: once *stop holds stop_value with bit 31 (the combine waits for the CPU pool) or bit 30 (for the peers' rows)
 /// and while it still does, if the layer has entries off CUDA0 at all (ids against ptab, that layer's CUDA0 blob table).
+/// The launch waits a bounded time for the combine to start that wait; past it, it reads nothing ahead.
 // record_window fills up to six projections, the FFN read's three 8-bit copies and two router rows; it warns once
 // when a layer has more ranges than this
 constexpr int kLazyPfRanges = 12;
