@@ -1184,6 +1184,25 @@ bool KvSsdTier::submit_pending_read() {
     std::atomic_thread_fence(std::memory_order_acquire);
     const uint32_t n_req = h_ring_->req_count;
 
+    // GPU warps append SSD misses via atomicAdd in arbitrary order, scrambling contiguous QSA block runs.
+    // Sort (block_id, vram_slot) pairs by block_id so adjacent blocks coalesce into multi-block NVMe reads
+    // (up to 64 KiB) while preserving the 1:1 mapping for ssd_copy_staging_kernel and poll_promote().
+    if (n_req > 1) {
+        thread_local std::vector<std::pair<int32_t, int32_t>> sort_buf;
+        sort_buf.resize(n_req);
+        for (uint32_t i = 0; i < n_req; ++i) {
+            sort_buf[i] = {h_req_blocks_[i], h_req_vram_slots_[i]};
+        }
+        std::sort(sort_buf.begin(), sort_buf.end(),
+                  [](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
+                      return a.first < b.first;
+                  });
+        for (uint32_t i = 0; i < n_req; ++i) {
+            h_req_blocks_[i] = sort_buf[i].first;
+            h_req_vram_slots_[i] = sort_buf[i].second;
+        }
+    }
+
     // Coalesce contiguous block runs (e.g. blocks b, b+1, b+2...) into larger NVMe reads (up to 64 KiB)
     // because staging_codes[i..i+run-1] are already contiguous in memory.
     worker_reqs_.clear();
