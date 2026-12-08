@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../load/split_budget.hpp"
 #include "qfn_engine.hpp"
 
 #include <optional>
@@ -79,7 +80,8 @@ int64_t QfnEngine::read_kv_vram_room(int side, int64_t reserve) const {
 // the 128 slots a loan leaves), so the next prompt can always be read
 int64_t QfnEngine::cache_floor_slots() {
     if (pf_parts.empty() || pf_parts[0].first < 0) return 0;
-    const int64_t k = part_slots(pf_parts[0], 256);
+    const int64_t min_c = o.prefill_auto ? 256 : generate::explicit_loan_floor(chunk_full > 0 ? chunk_full : o.prefill_chunk);
+    const int64_t k = part_slots(pf_parts[0], min_c);
     int64_t f = k + 128;
     if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
     return std::min<int64_t>(f, xcache.full_slots());
@@ -94,7 +96,8 @@ int64_t QfnEngine::cache_floor_slots_side(const KvSide& sd) {
     if (!part) return cache_floor_slots();
     if (part->first < 0) return 0;
     const basalt::core::OnDevice on(part->dev);
-    const int64_t k = part_slots(*part, 256);
+    const int64_t min_c = o.prefill_auto ? 256 : generate::explicit_loan_floor(chunk_full > 0 ? chunk_full : o.prefill_chunk);
+    const int64_t k = part_slots(*part, min_c);
     int64_t f = k + 128;
     if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
     return std::min<int64_t>(f, sd.cache->full_slots());

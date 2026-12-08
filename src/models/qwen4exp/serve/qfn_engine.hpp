@@ -249,7 +249,7 @@ private:
     // whole part.
     static constexpr int64_t kBesideChunkFloor = 4096;
     bool any_loan{};
-    static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
+    static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512, 256};
     int64_t split_chunk_max{};
     bool split_ready{};
     std::vector<uint32_t> split_hist{};   // the routed entries the stages counted in the last split read
