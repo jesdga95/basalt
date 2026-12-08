@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_table.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -220,6 +221,7 @@ private:
     static int64_t ctxp_default();
     int embd_fd_ = -1;
     int experts_fd_ = -1;
+    core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
 };
 

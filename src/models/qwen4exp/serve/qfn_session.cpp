@@ -409,6 +409,9 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
+    // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
+    // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
+    if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;

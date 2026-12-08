@@ -542,7 +542,7 @@ def make_handler(target: Service | Router):
                 return
             if path == "/api/monitor":
                 if not self._authorized():
-                    return self._json(401, {"error": {"message": "unauthorized"}})
+                    return
                 q = parse_qs(urlsplit(self.path).query)
                 rid = (q.get("id") or [None])[0]
                 data = gather(router.services, rid)

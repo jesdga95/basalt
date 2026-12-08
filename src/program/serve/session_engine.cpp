@@ -167,7 +167,7 @@ public:
     bool next_batch_window() override;
     bool swap_out(int b);
     bool swap_in(int b);
-    basalt::model::Result preempt_for(int b, int64_t positions);
+    basalt::model::Result preempt_for(int b, int64_t positions, basalt::model::Result refused);
     void sched_note();
     int sched_running_ = -1, sched_swapped_ = -1;
     int64_t preempted_total_ = 0;
@@ -1392,7 +1392,9 @@ bool SessionRuntime::swap_out(int b) {
 }
 // A request longer than every running slot's conversation that the pool cannot back takes its room from the newest running
 // slots (preempted: they resume, oldest first, once the pool backs them); a shorter one waits for a slot's end.
-basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions) {
+// `refused` is the pool's refusal of the request: returned as it is when no slot is preempted, so the request ends
+// with the pool's own reason.
+basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basalt::model::Result refused) {
     std::vector<int> order;
     int64_t longest = 0;
     for (int i = 0; i < (int) bs.size(); ++i)
@@ -1400,7 +1402,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions) {
             order.push_back(i);
             longest = std::max(longest, bs[(size_t) i].p);
         }
-    basalt::model::Result r{basalt::model::Status::Refused, "the KV pool has no room and no running slot to preempt"};
+    basalt::model::Result r = std::move(refused);
     if (order.empty() || positions <= longest) return r;
     std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return bs[(size_t) x].t0 > bs[(size_t) y].t0; });
     for (const int y : order) {
@@ -1538,7 +1540,7 @@ Flow SessionRequest::admit_room() {
     basalt::model::Result r;
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
     else r = rt_.pool_back(b, want, b != 0);
-    if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want);
+    if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
     if (r.ok()) return Flow::proceed;
     if (r.status != basalt::model::Status::Refused) {
         std::printf("ERR %s\n", r.message.c_str());
@@ -1550,7 +1552,9 @@ Flow SessionRequest::admit_room() {
         std::printf("BWAIT %d\n", b);
         runtime_.admit_slot = -1;
     } else {
-        std::printf("ERR the KV pool has no room for this prompt (%s)\n", r.message.c_str());
+        // the request's own size against this start's memory: a coded ERR, which the server answers as a prompt over
+        // the context (a 400), with the pool's reason
+        basalt::protocol::emit_text(basalt::protocol::context_kv_room_line((long long) n, r.message));
     }
     return Flow::next;
 }
@@ -1677,10 +1681,12 @@ Flow SessionRequest::read_to(int64_t to) {
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
             // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
             // may still have it give way (BYIELD)
-            const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
+            const int cur = rt_.active_slot();
+            const bool slot_idle = cur >= 0 && (size_t) cur < rt_.bs.size() && !rt_.bs[(size_t) cur].active;
             const PromptGridSlice gs = plan_prompt_grid(
-                at, text_end, (rt_.batch_on() || runtime_.admit_slot > 0) && idle(), rt_.batch_running(),
-                rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
+                at, text_end,
+                admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle, runtime_.o.prompt_cache),
+                rt_.batch_running(), rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
                 rt_.session().prefill_beside_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
@@ -1837,7 +1843,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
 // same request goes on from there when it is admitted again (request_restore.cpp), reading the same chunks it would have.
 bool SessionRequest::yield_admission() {
     const int b = runtime_.admit_slot;
-    if (b <= 0 || ppl != nullptr) return false;   // slot 0 is the solo session's
+    if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
     {
         std::lock_guard<std::mutex> lk(runtime_.in_mu);
         const std::string want = "BYIELD " + std::to_string(b);
@@ -1845,6 +1851,7 @@ bool SessionRequest::yield_admission() {
         if (it == runtime_.in_lines.end()) return false;
         runtime_.in_lines.erase(it);
     }
+    runtime_.ckd_finish();
     BSlot& sb = runtime_.bs[(size_t) b];
     auto sfx = std::move(sb.sfx);
     sb = BSlot{};
@@ -1855,8 +1862,16 @@ bool SessionRequest::yield_admission() {
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;
+    sb.partial_prompt = ids32;
+    sb.partial_imgs = runtime_.req_imgs;
     sb.checks = runtime_.checks;
     sb.idle_busy = runtime_.busy_now();
+    if (b == 0 && runtime_.slot0_solo()) {
+        runtime_.live = sb.ids;
+        runtime_.live_imgs = sb.imgs;
+        runtime_.live_ok = true;
+    }
+    runtime_.pp_reached = std::max(runtime_.pp_reached, at);
     yielded_at = at;
     yielded_slot = b;
     cancelled = true;

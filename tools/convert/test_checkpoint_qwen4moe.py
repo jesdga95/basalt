@@ -19,7 +19,7 @@ import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
-from test_checkpoint import bf16, write_safetensors  # noqa: E402
+from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
 PREFIX = "model.language_model."
@@ -444,6 +444,7 @@ class CudaExpertsTest(unittest.TestCase):
         self.assertGreater(self.same("gptq"), 0.99)
 
 
+@needs_regex
 class StandalonePackTest(unittest.TestCase):
     """`convert.py --checkpoint DIR --out PACK` for a Qwen4-MoE checkpoint: no BASE pack, no drafter or vision sections,
     every width from the config."""
@@ -526,6 +527,7 @@ class DenseInt8Test(unittest.TestCase):
                               "--workers", "2"], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
 
+    @needs_regex
     def test_beside_built_with_the_pack_and_added_to_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -545,6 +547,7 @@ class DenseInt8Test(unittest.TestCase):
             self.convert(tmp, "--roll-back", "--into", two, "--undo-dir", undo)
             self.assertEqual(two.read_bytes(), before)
 
+    @needs_regex
     def test_fp16_scales(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -556,6 +559,7 @@ class DenseInt8Test(unittest.TestCase):
             self.assertEqual(json.loads(ModelFile(str(one)).read("meta"))["dense_i8"]["scale"], "fp16")
             self.check(one, d)
 
+    @needs_regex
     def test_only_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -579,6 +583,7 @@ class DenseInt8Test(unittest.TestCase):
             self.assertLess(only.section("gguf")[1], both.section("gguf")[1])
             self.assertEqual(only.read("hc8"), both.read("hc8"))
 
+    @needs_regex
     def test_splice_into_a_built_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -612,6 +617,7 @@ class DenseInt8Test(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("int8 dense copy already", run.stderr)
 
+    @needs_regex
     def test_splice_a_new_ple_table(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"
@@ -661,6 +667,7 @@ class DenseInt8Test(unittest.TestCase):
         self.assertEqual((sz.tolist(), int(np.abs(z).max())), ([0.0], 0))
 
 
+@needs_regex
 class SpliceDraftLayerTest(unittest.TestCase):
     """--splice PACK --mtp --checkpoint DIR: a --one-copy pack takes the draft layer of a checkpoint whose mtp.* tensors
     changed and is then, byte for byte, the pack the whole recipe builds from that checkpoint."""
@@ -783,6 +790,7 @@ class Qwen4TokenizerTest(unittest.TestCase):
         self.assertEqual(self.kv(False, False)["tokenizer.ggml.pre"], "qwen35")
 
 
+@needs_regex
 class NoPleTest(unittest.TestCase):
     """A Qwen4-MoE config without per-layer embeddings (ple_layer_ids empty, transformers' default): a pack without the n-gram
     table and without any ple key."""
@@ -803,6 +811,7 @@ class NoPleTest(unittest.TestCase):
             self.assertEqual(meta["conversions"]["tensors"], [])
 
 
+@needs_regex
 class SeveralPleLayersPackTest(unittest.TestCase):
     def test_pack_has_a_table_per_layer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -823,6 +832,7 @@ class DensePackTest(unittest.TestCase):
     """transformers' dense `qwen4` (tiny config pinned to its checkpoint): a qwen4exp pack (as llama.cpp converts it) with a gated MLP in each layer
     and no experts, drafter, vision or n-gram sections."""
 
+    @needs_regex
     def test_pack_from_the_checkpoint_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"

@@ -21,6 +21,9 @@ from serve.util.text import ByteTokenizer
 OVERFLOW = "context_overflow prompt=5000 max_new=20 context=4096: prompt (5000 tokens) + max_new (20) exceeds the context (4096)"
 NO_ROOM = "context_no_room prompt=4090 context=4096: prompt (4090 tokens) leaves no room to answer in the context (4096)"
 SLOT = "context_overflow prompt=5000 max_new=20 context=4096 slot=1: prompt (5000 tokens) + max_new (20) exceeds slot 1's context (4096)"
+KV_WHY = ("elastic KV: 700416 cells of KV (+8017 MiB) would take the expert cache below the 452 slots the next prompt "
+          "chunk needs (9734 now, 112 MiB free above the reserve)")
+KV_ROOM = f"context_kv_room prompt=700000: prompt (700000 tokens) exceeds the context the KV pool has room for ({KV_WHY})"
 
 
 class CodedErr(unittest.TestCase):
@@ -46,6 +49,22 @@ class CodedErr(unittest.TestCase):
         p = PromptText(ByteTokenizer(), "hi")
         self.assertIn("leaves no room to answer in the context (4096)", p.explain(NO_ROOM))
         self.assertEqual(p.n, 4090)
+
+    def test_a_prompt_the_kv_pool_cannot_back_is_a_400_with_the_pools_reason(self):
+        self.assertEqual(split_err(KV_ROOM)[:2], ("context_kv_room", {"prompt": 700000}))
+        e = request_err(KV_ROOM)                      # a slot's admission: no text prompt explains it
+        self.assertIs(type(e), ValueError)
+        self.assertTrue(str(e).startswith("request exceeds the context window: prompt (700000 tokens) exceeds the context "
+                                          "the KV pool has room for (elastic KV: 700416 cells"), str(e))
+        self.assertIn(KV_WHY, str(e))
+        p = PromptText(ByteTokenizer(), "hi")         # a text prompt: the same words, and the engine's count
+        self.assertEqual(p.explain(KV_ROOM), str(e))
+        self.assertEqual(p.n, 700000)
+        self.assertEqual(str(request_err(KV_ROOM, p.explain(KV_ROOM))), str(e))
+
+    def test_a_refusal_without_the_code_is_the_engines_failure(self):
+        """The pool's sentence alone (no code) is not a request error: only the coded line is the protocol."""
+        self.assertIsInstance(request_err("the KV pool has no room and no running slot to preempt"), EngineError)
 
     def test_the_fields_not_the_words_decide(self):
         """The same sentence without the code is shown as the engine worded it."""

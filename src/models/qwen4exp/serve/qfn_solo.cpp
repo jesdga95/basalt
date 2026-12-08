@@ -134,10 +134,11 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
-    // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head
+    // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head;
+    // not with rotated K/V, whose window then never gets past its first layer
     solo_early_ = false;
     solo_early_err_.clear();
-    if (df_on && ver.df_taps_event() != nullptr) {
+    if (df_on && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {

@@ -185,10 +185,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
-        // Opened now so tier_spec() reserves its RAM; staged and held in attach(), once the expert tier's reads are in.
+        // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
+        // are a part of the start's one pass
         if (ple_ram) {
-            if (!engram_->open_ram(path_, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false,
-                                   {core::hold_ram, core::release_ram}))
+            if (!engram_ram_.open(path_, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
+                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
         } else if (!engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
             return false;
@@ -321,7 +322,6 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         const uint32_t all = (1u << cards()) - 1u;
         if ((split_ram_only_mask_ & all) == all) warm_token_table();
     };
-    s.host_cache_keep = engram_ ? core::held_ram_bytes(engram_->ram_bytes()) : 0;
     return s;
 }
 
@@ -803,15 +803,6 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
                                   cudaGetErrorString(e));
             }
         }
-    }
-    // the table first: holding it takes memory on every card, which a tier's attach then reads as taken
-    if (engram_ && engram_->ram_bytes() > 0) {
-        const auto t0 = std::chrono::steady_clock::now();
-        engram_->lock_ram();
-        basalt::log::info("basalt deepseek41", "Engram table %.2f GiB %s (--ple-io ram) in %.1f s",
-                          (double) engram_->ram_bytes() / (1024.0 * 1024.0 * 1024.0),
-                          engram_->locked() ? "locked in RAM" : "loaded (not locked)",
-                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
