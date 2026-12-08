@@ -3331,6 +3331,42 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
 
+    def test_a_passage_repeated_in_the_thinking_ends_it(self):
+        """A passage written over and over inside the thinking: the thinking is ended at the check that finds it."""
+        from serve.passage_loop import PassageLoop
+        from serve.service import REASONING_CLOSE
+        self.svc.thinking_loop_passage = 512
+        self.engine.THOUGHT = "Let me see. " + "The ledger total is checked once more against the counts. " * 30
+        ids = self.tok.encode(self.engine.THOUGHT)
+        guard = PassageLoop(512)
+        cut = next(i + 1 for i, t in enumerate(ids) if guard.push(t) is not None)
+        code, b = self.openai(max_tokens=3000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT[:cut] + REASONING_CLOSE.split("</think>")[0])
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        first, second = self.engine.prompts
+        self.assertEqual(second, first + ids[:cut] + self.tok.encode(REASONING_CLOSE, parse_special=True))
+
+    def test_a_draft_written_out_again_stays(self):
+        """A passage written twice (a draft, then the final version) is not a loop."""
+        self.svc.thinking_loop_passage = 512
+        draft = "".join(f"line {i}: total = total + row[{i}] * rate;\n" for i in range(12))
+        self.engine.THOUGHT = "Let me draft it.\n" + draft + "Now the final version, checked.\n" + draft + "Done."
+        code, b = self.openai(max_tokens=3000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_the_passage_guard_can_be_turned_off(self):
+        self.svc.thinking_loop_passage = 0
+        self.engine.THOUGHT = "Let me see. " + "The ledger total is checked once more against the counts. " * 30
+        code, b = self.openai(max_tokens=3000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        self.assertEqual(len(self.engine.prompts), 1)
+
     def test_a_looped_thinking_that_fills_the_cap_is_length(self):
         """No room left after the end of the thinking: finish_reason stays "length"."""
         self.svc.answer_room = 0
@@ -3562,6 +3598,7 @@ class ThinkingBudget(unittest.TestCase):
         from serve.service import REASONING_WRAP_UP
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        self.svc.thinking_loop_passage = 0                  # 160 copies of one sentence: the passage guard would end it
         code, b = self.openai(max_tokens=8192)
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"],
