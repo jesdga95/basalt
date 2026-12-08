@@ -177,13 +177,11 @@ public:
         std::lock_guard<std::mutex> lk(in_mu);
         return prompt_window_queue(in_lines, bs);
     }
-    /// The windows beside a prompt read go on whatever waits behind the read (the next request's command is taken once
-    /// the read is done either way); the stops at the front of the queue apply first.
-    bool beside_window_ready() {
+    /// A window during a prompt read, beside a chunk or between two (prompt_read_queue).
+    bool read_window_ready() {
         if (halted() || !batch_on()) return false;
         std::lock_guard<std::mutex> lk(in_mu);
-        prompt_window_queue(in_lines, bs);
-        return true;
+        return prompt_read_queue(in_lines, bs);
     }
     bool next_batch_window() override;
     bool swap_out(int b);
@@ -1902,7 +1900,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
-                    if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
+                    if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
@@ -1972,7 +1970,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
-        if (!failed && rt_.batch_running() && rt_.beside_window_ready()) {
+        if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
