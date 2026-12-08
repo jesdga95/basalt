@@ -33,6 +33,7 @@ int model(Context& context) {
                     return 1;
                 }
                 select_shape(g);
+                g.idx_top_k = basalt::core::qsa_idx_top_k_budget(g.idx_top_k);   // --indexer-fp8: the doubled budget
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
                 K = g.n_expert_used;
