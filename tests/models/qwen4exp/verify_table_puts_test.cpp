@@ -1,11 +1,13 @@
 #include "models/qwen4exp/decode/verify/table_puts.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <vector>
 
 namespace {
+using basalt::core::verify_detail::kMirrorUnknown;
 using basalt::core::verify_detail::TablePuts;
 using basalt::core::verify_detail::publish_table_puts;
 using basalt::kernels::DmTablePut;
@@ -14,14 +16,15 @@ constexpr size_t kEntries = 40 * 256;   // Qwen4-35B-A3B: layers x experts
 
 unsigned long long addr(int32_t slot) { return slot >= 0 ? 0x10000ull + (unsigned long long) slot * 64 : 0ull; }
 
-// A device's residency table (aligned int32 pairs) and blob-address table in host memory; a launch applies a put the
-// way the kernel does, and fails on the call the test names.
+// A device's residency table (64-bit words, each an aligned pair of int32 entries) and blob-address table in host
+// memory; a launch applies a put the way the kernel does, and fails on the calls the test names.
 struct Device {
-    std::vector<int32_t> res;
+    std::vector<unsigned long long> res;
     std::vector<unsigned long long> ptab;
     int calls = 0, fail_at = -1;
 
-    explicit Device(const std::vector<int32_t>& want) : res(want), ptab(want.size()) {
+    explicit Device(const std::vector<int32_t>& want) : res((want.size() + 1) / 2), ptab(want.size()) {
+        std::memcpy(res.data(), want.data(), want.size() * 4);
         for (size_t i = 0; i < want.size(); ++i) ptab[i] = addr(want[i]);
     }
     bool launch(const DmTablePut& p) {
@@ -29,11 +32,22 @@ struct Device {
         for (int i = 0; i < p.n; ++i) p.tab[p.idx[i]] = p.val[i];
         return true;
     }
+    std::vector<int32_t> entries(size_t n) const {
+        std::vector<int32_t> e(n);
+        std::memcpy(e.data(), res.data(), n * 4);
+        return e;
+    }
     bool holds(const std::vector<int32_t>& want) const {
-        if (std::memcmp(res.data(), want.data(), want.size() * 4) != 0) return false;
+        if (entries(want.size()) != want) return false;
         for (size_t i = 0; i < want.size(); ++i)
             if (ptab[i] != addr(want[i])) return false;
         return true;
+    }
+    // what the caller's span copies do once the puts are skipped: both tables whole from the host table
+    void copy_all(const std::vector<int32_t>& want, std::vector<int32_t>& mirror) {
+        std::memcpy(res.data(), want.data(), want.size() * 4);
+        for (size_t i = 0; i < want.size(); ++i) ptab[i] = addr(want[i]);
+        mirror = want;
     }
 };
 
@@ -44,7 +58,7 @@ struct Case {
     std::vector<uint32_t> ch;
 
     Case(const std::vector<int32_t>& start, bool with_ptab = true) : mirror(start), want(start), dev(start) {
-        rp.tab = reinterpret_cast<unsigned long long*>(dev.res.data());
+        rp.tab = dev.res.data();
         tp.tab = with_ptab ? dev.ptab.data() : nullptr;
     }
     TablePuts publish() {
@@ -83,22 +97,31 @@ int main() {
             !expect(c.mirror == c.want, "the mirror did not take the published changes"))
             return 1;
     }
-    for (int fail_at : {0, 1}) {   // a failed launch leaves the mirror, and the retry with the same host table completes
-        Case c(start);
-        change(c.want, 41, rng);
-        c.dev.fail_at = fail_at;
-        if (!expect(c.publish() == TablePuts::Failed, "a failed launch was not reported") ||
-            !expect(c.mirror == start, "a failed launch advanced the mirror") ||
-            !expect(!c.dev.holds(c.want), "the failed publication already holds"))
-            return 1;
-        const std::vector<uint32_t> first = c.ch;
-        c.dev.fail_at = -1;
-        if (!expect(c.publish() == TablePuts::Published, "the retry was not published") ||
-            !expect(c.ch == first, "the retry carried other entries") ||
-            !expect(c.dev.holds(c.want), "the retry left a device table stale") ||
-            !expect(c.mirror == c.want, "the retry did not advance the mirror"))
-            return 1;
-    }
+    // A failed first or second launch: the mirror is all unknown, so the next sync skips the puts and the span copies
+    // write both tables whole, whatever the host table holds by then: the same changes, or an entry the host reverted
+    // to its old value after the residency put landed (a slot evicted then back: the device would keep the eviction).
+    for (int fail_at : {0, 1})
+        for (bool revert : {false, true}) {
+            Case c(start);
+            change(c.want, 41, rng);
+            size_t k = 0;
+            while (c.want[k] == start[k]) ++k;   // the first changed entry
+            c.dev.fail_at = fail_at;
+            if (!expect(c.publish() == TablePuts::Failed, "a failed launch was not reported") ||
+                !expect(std::all_of(c.mirror.begin(), c.mirror.end(), [](int32_t v) { return v == kMirrorUnknown; }),
+                        "a failed launch left a mirror entry known"))
+                return 1;
+            if (revert) c.want[k] = start[k];
+            c.dev.fail_at = -1;
+            const int calls = c.dev.calls;
+            if (!expect(c.publish() == TablePuts::Skipped && c.dev.calls == calls,
+                        "the sync after a failed launch took the puts"))
+                return 1;
+            c.dev.copy_all(c.want, c.mirror);
+            if (!expect(c.dev.holds(c.want), "the full copy after a failed launch left a table stale") ||
+                !expect(c.publish() == TablePuts::Skipped && c.dev.calls == calls, "the synced tables launched again"))
+                return 1;
+        }
     {   // one half of a residency pair: the other half is written back unchanged
         Case c(start);
         c.want[7] = 4242;
@@ -110,7 +133,7 @@ int main() {
         Case c(start, false);
         change(c.want, 9, rng);
         if (!expect(c.publish() == TablePuts::Published && c.dev.calls == 1, "the residency-only put") ||
-            !expect(std::memcmp(c.dev.res.data(), c.want.data(), kEntries * 4) == 0, "the residency-only put's table"))
+            !expect(c.dev.entries(kEntries) == c.want, "the residency-only put's table"))
             return 1;
     }
     {   // no change, one put's worth and one entry more
