@@ -87,14 +87,22 @@ void fill_blob(uint8_t* b, std::mt19937& rng) {
 }
 
 // a row of `cols` activations (planes) times a weight row (132-byte blocks), in double
-double dot(const uint8_t* ac, const uint8_t* as, const uint8_t* w, int cols) {
-    double sum = 0.0;
+// `abs_sum` (optional): the sum of the terms' magnitudes, which bounds the FP32 accumulation's error
+double dot(const uint8_t* ac, const uint8_t* as, const uint8_t* w, int cols, double* abs_sum = nullptr) {
+    double sum = 0.0, mag = 0.0;
     for (int b = 0; b < cols / 128; ++b)
         for (int sb = 0; sb < 4; ++sb) {
-            double part = 0.0;
-            for (int k = 0; k < 32; ++k) part += e4m3(ac[b * 128 + sb * 32 + k]) * e4m3(w[b * 132 + 4 + sb * 32 + k]);
-            sum += part * ue8m0(as[b * 4 + sb]) * ue8m0(w[b * 132 + sb]);
+            double part = 0.0, part_mag = 0.0;
+            for (int k = 0; k < 32; ++k) {
+                const double t = e4m3(ac[b * 128 + sb * 32 + k]) * e4m3(w[b * 132 + 4 + sb * 32 + k]);
+                part += t;
+                part_mag += std::fabs(t);
+            }
+            const double sc = ue8m0(as[b * 4 + sb]) * ue8m0(w[b * 132 + sb]);
+            sum += part * sc;
+            mag += part_mag * sc;
         }
+    if (abs_sum) *abs_sum = mag;
     return sum;
 }
 
@@ -279,17 +287,24 @@ int main(int argc, char** argv) {
                 bad_h || touched ? "FAIL" : "ok");
     fails += bad_h != 0 || touched != 0;
 
-    // down: against double on the kernel's H planes; rows outside untouched
-    double derr = 0;
+    // down: against double on the kernel's H planes; rows outside untouched. The e4m3 products and the power-of-two
+    // scales are exact in FP32, so the kernel's error is its FP32 sums': at most 32 adds inside a block and F / 32
+    // across blocks, each off by at most one unit in the last place (2^-23 relative, allowing truncating adds), of a
+    // running sum no larger than the terms' magnitudes summed. The check is that worst case per output.
+    double derr = 0;   // the largest error as a fraction of its bound
     int dm_touched = 0;
     uint32_t sentinel;
     std::memset(&sentinel, 0x7F, 4);
+    const double ulp_adds = (32.0 + F / 32.0) * std::ldexp(1.0, -23);
     for (int j = 0; j < n; ++j) {
         const uint8_t* w = hw.data() + (size_t) j * (kBlob + gap) + (j % 2) * 16 + kGu;
         for (int r = bounds[j]; r < bounds[j + 1]; r += 2)
             for (int c = 0; c < H; c += 5) {
-                const double ref = dot(&ha[(size_t) r * F], &ha[soff(rows_total, F) + (size_t) r * (F / 32)], w + (size_t) c * (F / 128) * 132, F);
-                derr = std::max(derr, std::fabs(ref - dm[(size_t) r * H + c]) / std::max(1.0, std::fabs(ref)));
+                double mag = 0.0;
+                const double ref = dot(&ha[(size_t) r * F], &ha[soff(rows_total, F) + (size_t) r * (F / 32)],
+                                       w + (size_t) c * (F / 128) * 132, F, &mag);
+                const double bound = ulp_adds * mag + 1e-30;
+                derr = std::max(derr, std::fabs(ref - dm[(size_t) r * H + c]) / bound);
             }
     }
     for (int r = 0; r < rows_total; ++r) {
@@ -298,8 +313,9 @@ int main(int argc, char** argv) {
         std::memcpy(&u, &dm[(size_t) r * H], 4);
         dm_touched += u != sentinel;
     }
-    const bool d_ok = derr <= 2e-5 && dm_touched == 0;
-    std::printf("  down (FP32 Dm) vs double: max rel %.3e, rows outside the flush written %d  %s\n", derr, dm_touched,
+    const bool d_ok = derr <= 1.0 && dm_touched == 0;
+    std::printf("  down (FP32 Dm) vs double: max error %.3f of the FP32 sum bound, rows outside the flush written %d  %s\n",
+                derr, dm_touched,
                 d_ok ? "ok" : "FAIL");
     fails += !d_ok;
 
