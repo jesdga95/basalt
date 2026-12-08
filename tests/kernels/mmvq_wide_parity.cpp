@@ -154,7 +154,7 @@ bool test_graph_capture(cudaStream_t s) {
     std::printf("\n=== CUDA Graph capture (ThreadLocal) ===\n");
     bool all_ok = true;
     for (const FormatSpec& fmt : FORMATS) {
-        const int n_in = 1024, n_out = 528, T = 35;
+        const int n_in = 1024, n_out = 3072, T = 35;
         const std::size_t wbytes = K::native_mmvq_weight_bytes(fmt.type, n_in, n_out);
         const std::size_t qall = K::native_q8_1_bytes(n_in, T);
         const std::size_t qcol = K::native_q8_1_bytes(n_in, 1);
@@ -228,7 +228,7 @@ bool test_width_invariance_and_control(cudaStream_t s) {
     namespace K = basalt::kernels;
     std::printf("\n=== Position/width invariance & multi_exact=false control ===\n");
     bool all_ok = true;
-    const int n_in = 2048, n_out = 528, maxT = 64;
+    const int n_in = 2048, n_out = 3072, maxT = 64;
     const std::size_t qall = K::native_q8_1_bytes(n_in, maxT);
 
     for (const FormatSpec& fmt : FORMATS) {
