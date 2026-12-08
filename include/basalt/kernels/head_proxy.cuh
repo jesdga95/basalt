@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cfloat>
 #include <cstdint>
 
 namespace basalt::kernels::px {
@@ -193,6 +194,22 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
         if (lane == 0) cand[tile * kPer + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
         if (lane == bi) v = __int_as_float(0xff800000);
     }
+}
+
+// Warp 0 after tile_scores, the per-row form of score_tile: every row's score into scores[tile * 32 + lane] (a NaN
+// becomes -inf, a row left out; +inf the largest float) and the tile's softmax partial over those values.
+__device__ __forceinline__ void emit_rows(int tile, float v, float* __restrict__ scores, float2* __restrict__ part) {
+    const int lane = threadIdx.x & 31;
+    const float ninf = __int_as_float(0xff800000);
+    v = v != v ? ninf : fminf(v, FLT_MAX);
+    float m = v;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float e = v > ninf ? __expf(v - m) : 0.0f;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+    scores[(size_t) tile * 32 + lane] = v;
+    if (lane == 0) part[tile] = make_float2(m, e);
 }
 
 // The final kernel's shared state (one block of 512 threads).
@@ -425,6 +442,194 @@ __device__ __forceinline__ void pick_block(Final& f, int n, int n_tiles, const i
         }
         *out_prob = bi < 0x7fffffff && sum > 0.0f ? 1.0f / sum : 1.0f;
     }
+}
+
+// The per-row form (emit_rows: `scores` holds every row's approximate score, `part` the tiles' partials): the window
+// is taken over all rows, not over a tile's best kPer.  FinalRows is the final kernel's shared state for it.
+struct FinalRows : Final {
+    float wsum[16];
+    float thr;   // the window's lower edge: the best approximate score minus delta
+    int pick;
+};
+
+// The whole block: fn(row, score, in) for every row of each tile whose partial maximum is at least thr, a warp per tile,
+// all 32 lanes together; `in`: the row's score is finite-or-largest and at least thr.
+template <class Fn>
+__device__ __forceinline__ void for_rows(int n_tiles, const float* __restrict__ scores, const float2* __restrict__ part,
+                                         float thr, Fn fn) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float ninf = __int_as_float(0xff800000);
+    for (int base = warp * 32; base < n_tiles; base += 512) {
+        const int t = base + lane;
+        unsigned bits = __ballot_sync(0xffffffffu, t < n_tiles && __ldcg(&part[t].x) >= thr);
+        while (bits) {
+            const int row = (base + __ffs(bits) - 1) * 32 + lane;
+            bits &= bits - 1;
+            const float v = __ldcg(&scores[row]);
+            fn(row, v, v > ninf && v >= thr);
+        }
+    }
+}
+
+// The kMaxCand-th largest key (cand_key) among the rows at or above f.thr (more than kMaxCand of them): a radix select
+// over the key's bytes, most significant first; a warp adds its equal bins in one atomic.
+__device__ __forceinline__ unsigned long long kth_rows(FinalRows& f, int n_tiles, const float* __restrict__ scores,
+                                                       const float2* __restrict__ part) {
+    const int tid = threadIdx.x, lane = tid & 31;
+    const float thr = f.thr;
+    if (tid == 0) { f.want = 0ull; f.need = kMaxCand; }
+    unsigned long long mask = 0ull;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        if (tid < 256) f.hist[tid] = 0;
+        __syncthreads();
+        const unsigned long long want = f.want;
+        for_rows(n_tiles, scores, part, thr, [&](int row, float v, bool in) {
+            const unsigned long long k = cand_key(make_float2(v, __int_as_float(row)));
+            const int bin = in && (k & mask) == want ? (int) ((k >> shift) & 255u) : -1;
+            const unsigned peers = __match_any_sync(0xffffffffu, bin);
+            if (bin >= 0 && lane == __ffs(peers) - 1) atomicAdd(&f.hist[bin], __popc(peers));
+        });
+        __syncthreads();
+        radix_digit(f, shift, want);
+        mask |= 255ull << shift;
+        __syncthreads();
+    }
+    return f.want;
+}
+
+// After pdl_wait, with f.cnt zeroed by thread 0: the best approximate score m, then every row within delta of it (f.thr
+// = m - delta) into f.list in ascending row order; when more than kMaxCand qualify, the kMaxCand best by approximate
+// score (the lower row on a tie).  The list depends on the scores alone.  Returns the number listed; 0 when every row
+// is left out.
+__device__ __forceinline__ int collect_rows(FinalRows& f, int n_tiles, const float* __restrict__ scores,
+                                            const float2* __restrict__ part, float delta) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float ninf = __int_as_float(0xff800000);
+    float m = ninf;
+    for (int t = tid; t < n_tiles; t += 512) m = fmaxf(m, __ldcg(&part[t].x));
+#pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) f.wmax[warp] = m;
+    __syncthreads();
+    m = f.wmax[0];
+    for (int i = 1; i < 16; ++i) m = fmaxf(m, f.wmax[i]);
+    if (m == ninf) return 0;
+    const float thr = m - delta;
+    if (tid == 0) f.thr = thr;
+    auto add = [&](bool take, int row) {   // a warp's taken rows, in lane order after one atomic
+        const unsigned b = __ballot_sync(0xffffffffu, take);
+        int p = 0;
+        if (lane == 0 && b) p = atomicAdd(&f.cnt, __popc(b));
+        p = __shfl_sync(0xffffffffu, p, 0) + __popc(b & ((1u << lane) - 1u));
+        if (take && p < kMaxCand) f.list[p] = row;
+    };
+    for_rows(n_tiles, scores, part, thr, [&](int row, float, bool in) { add(in, row); });
+    __syncthreads();
+    const int total = f.cnt;
+    if (total > kMaxCand) {
+        const unsigned long long kth = kth_rows(f, n_tiles, scores, part);
+        if (tid == 0) f.cnt = 0;
+        __syncthreads();
+        for_rows(n_tiles, scores, part, thr, [&](int row, float v, bool in) {
+            add(in && cand_key(make_float2(v, __int_as_float(row))) >= kth, row);
+        });
+        __syncthreads();
+    }
+    const int n = total < kMaxCand ? total : kMaxCand;
+    int row = 0, rank = 0;
+    if (tid < n) {
+        row = f.list[tid];
+        for (int j = 0; j < n; ++j) rank += f.list[j] < row;
+    }
+    __syncthreads();
+    if (tid < n) f.list[rank] = row;
+    __syncthreads();
+    return n;
+}
+
+// Whether `row` is among the n listed rows (f.list ascending).
+__device__ __forceinline__ bool listed(const FinalRows& f, int n, int row) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (f.list[mid] < row) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < n && f.list[lo] == row;
+}
+
+// (max, sum of exp(score - max)) pairs merged without overflow; a pair with max -inf adds nothing.
+__device__ __forceinline__ void lse_add(float& m, float& s, float om, float os) {
+    if (om == __int_as_float(0xff800000)) return;
+    if (om > m) {
+        s = s * __expf(m - om) + os;
+        m = om;
+    } else {
+        s += os * __expf(om - m);
+    }
+}
+
+// The whole block, after collect_rows listed n > 0 rows and f.ex holds their exact scores: an exact score that is NaN
+// leaves its row out, +inf counts as the largest float.  The pick is the largest exact score (the lower row on a tie);
+// its probability is the softmax over every row not left out, the listed rows at their exact scores and the others at
+// their approximate ones, each term taken against one shared maximum.  When no listed row has a usable exact score the
+// pick is the lowest listed row and its probability 0.  Writes out_id = map[pick] and out_prob; returns the pick's exact
+// score (-inf for none).
+__device__ __forceinline__ float pick_rows(FinalRows& f, int n, int n_tiles, const float* __restrict__ scores,
+                                           const float2* __restrict__ part, const int32_t* __restrict__ map,
+                                           int* __restrict__ out_id, float* __restrict__ out_prob) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float ninf = __int_as_float(0xff800000);
+    if (tid < n) {
+        const float e = f.ex[tid];
+        f.ex[tid] = e != e ? ninf : fminf(e, FLT_MAX);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float bv = ninf;
+        int bi = 0x7fffffff;
+        for (int c = lane; c < n; c += 32)
+            if (f.ex[c] > bv || (f.ex[c] == bv && f.list[c] < bi)) { bv = f.ex[c]; bi = f.list[c]; }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { f.wsum[0] = bv; f.pick = bv > ninf ? bi : f.list[0]; }
+    }
+    __syncthreads();
+    const float bv = f.wsum[0], thr = f.thr;
+    const int bi = f.pick;
+    float m = ninf, s = 0.0f;
+    if (tid < n) lse_add(m, s, f.ex[tid], 1.0f);
+    for (int base = warp * 32; base < n_tiles; base += 512) {   // tiles below thr hold no listed row: their partials
+        const int t = base + lane;
+        if (t < n_tiles) {
+            const float2 p = __ldcg(&part[t]);
+            if (!(p.x >= thr)) lse_add(m, s, p.x, p.y);
+        }
+    }
+    for_rows(n_tiles, scores, part, thr, [&](int row, float v, bool) {
+        if (v > ninf && !listed(f, n, row)) lse_add(m, s, v, 1.0f);
+    });
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        const float om = __shfl_xor_sync(0xffffffffu, m, o), os = __shfl_xor_sync(0xffffffffu, s, o);
+        lse_add(m, s, om, os);
+    }
+    __syncthreads();   // f.wsum[0] is read
+    if (lane == 0) { f.wmax[warp] = m; f.wsum[warp] = s; }
+    __syncthreads();
+    if (tid == 0) {
+        m = ninf;
+        s = 0.0f;
+        for (int w = 0; w < 16; ++w) lse_add(m, s, f.wmax[w], f.wsum[w]);
+        const int32_t id = map[bi];
+        *out_id = id < 0 ? 0 : id;
+        *out_prob = bv > ninf ? __expf(bv - m) / s : 0.0f;   // the term at m is 1, so s >= 1
+    }
+    return bv;
 }
 
 }  // namespace
