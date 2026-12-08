@@ -60,7 +60,8 @@ __global__ void __launch_bounds__(512) i8_proxy_final_kernel(const int8_t* __res
                                                             const int32_t* __restrict__ map,
                                                             const float2* __restrict__ cand,
                                                             const float2* __restrict__ part, int* __restrict__ out_id,
-                                                            float* __restrict__ out_prob, float* __restrict__ out_logit) {
+                                                            float* __restrict__ out_prob, float* __restrict__ out_logit,
+                                                            float delta) {
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     pdl_wait();
@@ -69,7 +70,7 @@ __global__ void __launch_bounds__(512) i8_proxy_final_kernel(const int8_t* __res
 #pragma unroll
     for (int j = 0; j < kVec; ++j) a[j] = *reinterpret_cast<const int4*>(act + lane * 16 + 512 * j);
     const float sa = *a_scale;
-    const int n = px::collect<true, true>(f, n_tiles, map, cand, out_id, out_prob);
+    const int n = px::collect<true, true>(f, n_tiles, map, cand, out_id, out_prob, delta);
     if (n == 0) {
         if (out_logit && tid == 0) *out_logit = __int_as_float(0xff800000);
         return;
@@ -139,7 +140,7 @@ void i8_proxy_pack(const void* plane, int n_in, int64_t n_out, const int32_t* ro
 
 bool i8_proxy_top1(const void* proxy, const void* plane, int n_in, int64_t n_out, const void* x_q8_1, const void* act,
                    int n_rows, int64_t n_cap, const int32_t* map, int32_t* out_id, float* out_prob, void* scratch,
-                   void* stream, float* out_logit) {
+                   void* stream, float* out_logit, float delta) {
     if (!i8_proxy_supported(n_in) || n_rows <= 0 || n_rows > n_cap || !proxy || !plane || !x_q8_1 || !act || !map ||
         !out_id || !out_prob || !scratch)
         return false;
@@ -154,7 +155,7 @@ bool i8_proxy_top1(const void* proxy, const void* plane, int n_in, int64_t n_out
     launch_pdl(i8_proxy_final_kernel, dim3(1), dim3(512), 0, s, (const int8_t*) plane,
                (const float*) i8::plane_scales(const_cast<void*>(plane), n_out, n_in), (const int8_t*) act,
                (const float*) i8::plane_scales(const_cast<void*>(act), 1, n_in), tiles, map, (const float2*) cand,
-               (const float2*) part, (int*) out_id, out_prob, out_logit);
+               (const float2*) part, (int*) out_id, out_prob, out_logit, delta);
     check("i8_proxy_top1");
     return true;
 }

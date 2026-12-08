@@ -201,9 +201,10 @@ __device__ __forceinline__ unsigned long long cand_key(float2 c) {
     return ((unsigned long long) o << 32) | (unsigned) (0xffffffffu - (unsigned) __float_as_int(c.y));
 }
 
-// The kMaxCand-th largest key among the nc candidates within kDelta of m (more than kMaxCand of them): a radix
+// The kMaxCand-th largest key among the nc candidates within delta of m (more than kMaxCand of them): a radix
 // select over the key's bytes, most significant first.
-__device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const float2* __restrict__ cand, float m) {
+__device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const float2* __restrict__ cand, float m,
+                                                      float delta = kDelta) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float ninf = __int_as_float(0xff800000);
     if (tid == 0) { f.want = 0ull; f.need = kMaxCand; }
@@ -214,7 +215,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
         const unsigned long long want = f.want;
         for (int i = tid; i < nc; i += 512) {
             const float2 c = __ldcg(&cand[i]);
-            if (!(c.x > ninf && c.x >= m - kDelta)) continue;
+            if (!(c.x > ninf && c.x >= m - delta)) continue;
             const unsigned long long k = cand_key(c);
             if ((k & mask) == want) atomicAdd(&f.hist[(int) ((k >> shift) & 255u)], 1);
         }
@@ -243,14 +244,14 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
     return f.want;
 }
 
-// After pdl_wait, with f.cnt zeroed by thread 0: the best approximate score, then the rows within kDelta of it into
+// After pdl_wait, with f.cnt zeroed by thread 0: the best approximate score, then the rows within delta of it into
 // f.list in ascending row order; when more than kMaxCand qualify, the kMaxCand best by approximate score (the lower row
 // on a tie).  The list depends on the scores alone, never on the order threads arrive in.  Returns the number listed;
 // 0 when every row is masked (the pick, and with PROB its probability, are then written here).
 template <bool MAPPED, bool PROB>
 __device__ __forceinline__ int collect(Final& f, int n_tiles, const int32_t* __restrict__ map,
                                        const float2* __restrict__ cand, int* __restrict__ out_id,
-                                       float* __restrict__ out_prob) {
+                                       float* __restrict__ out_prob, float delta = kDelta) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int nc = n_tiles * kPer;
     float m = __int_as_float(0xff800000);
@@ -272,7 +273,7 @@ __device__ __forceinline__ int collect(Final& f, int n_tiles, const int32_t* __r
     }
     for (int i = tid; i < nc; i += 512) {
         const float2 c = __ldcg(&cand[i]);
-        if (c.x > ninf && c.x >= m - kDelta) {
+        if (c.x > ninf && c.x >= m - delta) {
             const int p = atomicAdd(&f.cnt, 1);
             if (p < kMaxCand) { f.list[p] = __float_as_int(c.y); f.lp[p] = c.x; }
         }
@@ -280,12 +281,12 @@ __device__ __forceinline__ int collect(Final& f, int n_tiles, const int32_t* __r
     __syncthreads();
     const int total = f.cnt;
     if (total > kMaxCand) {
-        const unsigned long long kth = kth_key(f, nc, cand, m);
+        const unsigned long long kth = kth_key(f, nc, cand, m, delta);
         if (tid == 0) f.cnt = 0;
         __syncthreads();
         for (int i = tid; i < nc; i += 512) {
             const float2 c = __ldcg(&cand[i]);
-            if (c.x > ninf && c.x >= m - kDelta && cand_key(c) >= kth) {
+            if (c.x > ninf && c.x >= m - delta && cand_key(c) >= kth) {
                 const int p = atomicAdd(&f.cnt, 1);
                 if (p < kMaxCand) { f.list[p] = __float_as_int(c.y); f.lp[p] = c.x; }
             }

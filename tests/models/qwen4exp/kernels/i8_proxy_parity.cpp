@@ -176,10 +176,15 @@ int main(int argc, char** argv) {
         cudaFree(d_id);
     }
     // 3. the two-stage argmax on planted logits: noise plus two rows' directions (the pick and a runner-up 0..4.5 units
-    // behind it), scaled so the planted logits stand well above a spread of about 3
+    // behind it), scaled so the planted logits stand well above a spread of about 3.  By construction a rescored row's
+    // logit is its W8A8 logit, so the pick is the W8A8 argmax whenever that row is rescored; a pick that differs must
+    // carry its own exact logit, below the argmax's (the argmax row was outside the rescored set).  Anything else is a
+    // bug.  Rescoring windows: kI8ProxyDelta (asserted, and a larger copy giving the same bits), and others reported.
+    const float deltas[] = {k::kI8ProxyDelta, 5.0f, 12.0f, 1e30f};   // 1e30: every candidate (the 64 best)
+    constexpr int nd_ = 4;
     int *d_id = nullptr, *r_id = nullptr;
     float *d_p = nullptr, *r_p = nullptr, *d_lg = nullptr;
-    ck(cudaMalloc(&d_id, 16), "id"); ck(cudaMalloc(&d_p, 16), "p"); ck(cudaMalloc(&d_lg, 16), "lg");
+    ck(cudaMalloc(&d_id, 64), "id"); ck(cudaMalloc(&d_p, 64), "p"); ck(cudaMalloc(&d_lg, 64), "lg");
     ck(cudaMalloc(&r_id, 16), "rid"); ck(cudaMalloc(&r_p, 16), "rp");
     const int64_t cap2 = nsub + 1000;   // a larger copy: rows past nsub hold no token
     void *pw = nullptr, *scratch2 = nullptr;
@@ -194,6 +199,9 @@ int main(int argc, char** argv) {
         ck(cudaMemcpy(d_map2, m2.data(), m2.size() * 4, cudaMemcpyHostToDevice), "map2 up");
         k::i8_proxy_pack(w, n_in, rows, d_map2, 0, cap2, pw, cap2, s);
     }
+    std::vector<int32_t> row_of((size_t) rows, -1);   // token -> subset row
+    for (int i = 0; i < nsub; ++i)
+        if (map[(size_t) i] >= 0) row_of[(size_t) map[(size_t) i]] = i;
     {
         for (auto& v : hxf) v = nd(rng);
         quantize();
@@ -206,9 +214,9 @@ int main(int argc, char** argv) {
         const double sd = std::sqrt(m2 / nsub - (m1 / nsub) * (m1 / nsub));
         const float xs = (float) (3.0 / sd);
         std::vector<float> a((size_t) nsub);
-        int miss = 0, miss_smp = 0, miss_cpu = 0, ties = 0, bad_logit = 0, bad_cap = 0, hole = 0;
-        double max_rel = 0, sum_rel = 0, sum_bias = 0;
-        int n_rel = 0;
+        int miss[nd_] = {}, bug[nd_] = {}, n_rel[nd_] = {};
+        double max_rel[nd_] = {}, sum_rel[nd_] = {}, sum_bias[nd_] = {};
+        int miss_smp = 0, miss_cpu = 0, ties = 0, bad_cap = 0, shown = 0;
         for (int tr = 0; tr < trials; ++tr) {
             for (auto& v : hxf) v = 0.8f * xs * nd(rng);
             const int gap = (int) (rng() % 5);
@@ -223,8 +231,11 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < n_in; ++j) hxf[(size_t) j] += (float) (alpha * c[j] * sw);
             }
             const void* act = quantize();
-            k::i8_proxy_top1(pb, w, n_in, rows, xq, act, nsub, nsub, d_map, d_id, d_p, scratch, s, d_lg);
-            k::i8_proxy_top1(pw, w, n_in, rows, xq, act, nsub, cap2, d_map2, d_id + 1, d_p + 1, scratch2, s, d_lg + 1);
+            for (int d = 0; d < nd_; ++d)
+                k::i8_proxy_top1(pb, w, n_in, rows, xq, act, nsub, nsub, d_map, d_id + d, d_p + d, scratch, s, d_lg + d,
+                                 deltas[d]);
+            k::i8_proxy_top1(pw, w, n_in, rows, xq, act, nsub, cap2, d_map2, d_id + nd_, d_p + nd_, scratch2, s,
+                             d_lg + nd_);
             // the head it replaces: every row, holes masked, the draft head's sampler
             k::w8a8_head_rows(w, n_in, rows, d_map, nsub, xq, 1, y, s);
             k::q5k_head_mask_unmapped(y, d_map, nsub, s);
@@ -250,38 +261,52 @@ int main(int argc, char** argv) {
                 else second = std::max(second, ref);
             }
             ties += cv - second < 1e-3;
-            int id[2], rid;
-            float p[2], lg[2], rp;
-            ck(cudaMemcpy(id, d_id, 8, cudaMemcpyDeviceToHost), "id");
-            ck(cudaMemcpy(p, d_p, 8, cudaMemcpyDeviceToHost), "p");
-            ck(cudaMemcpy(lg, d_lg, 8, cudaMemcpyDeviceToHost), "lg");
+            int id[nd_ + 1], rid;
+            float p[nd_ + 1], lg[nd_ + 1], rp;
+            ck(cudaMemcpy(id, d_id, sizeof id, cudaMemcpyDeviceToHost), "id");
+            ck(cudaMemcpy(p, d_p, sizeof p, cudaMemcpyDeviceToHost), "p");
+            ck(cudaMemcpy(lg, d_lg, sizeof lg, cudaMemcpyDeviceToHost), "lg");
             ck(cudaMemcpy(&rid, r_id, 4, cudaMemcpyDeviceToHost), "rid");
             ck(cudaMemcpy(&rp, r_p, 4, cudaMemcpyDeviceToHost), "rp");
-            miss += id[0] != map[(size_t) best];
             miss_smp += rid != map[(size_t) best];
             miss_cpu += cbest >= 0 && id[0] != map[(size_t) cbest];
-            hole += id[0] < 0;
-            if (id[0] == map[(size_t) best]) {
-                bad_logit += std::memcmp(&lg[0], &a[(size_t) best], 4) != 0;
-                const double rel = (double) p[0] * sum - 1.0;
-                max_rel = std::max(max_rel, std::fabs(rel));
-                sum_rel += std::fabs(rel);
-                sum_bias += rel;
-                ++n_rel;
+            for (int d = 0; d < nd_; ++d) {
+                const int ip = id[d] >= 0 && id[d] < rows ? row_of[(size_t) id[d]] : -1;
+                if (ip < 0 || std::memcmp(&lg[d], &a[(size_t) ip], 4) != 0 || a[(size_t) ip] > a[(size_t) best]) {
+                    ++bug[d];   // a hole, a pick without its exact logit, or one above the argmax
+                    continue;
+                }
+                if (ip != best) {
+                    ++miss[d];
+                    if (d == 0 && shown++ < 8)
+                        std::printf("  miss (window %.0f): the argmax row's logit %.3f, the pick's %.3f (%.3f behind), "
+                                    "outside the rescored set\n", deltas[d], a[(size_t) best], a[(size_t) ip],
+                                    a[(size_t) best] - a[(size_t) ip]);
+                    continue;
+                }
+                const double rel = (double) p[d] * sum - 1.0;
+                max_rel[d] = std::max(max_rel[d], std::fabs(rel));
+                sum_rel[d] += std::fabs(rel);
+                sum_bias[d] += rel;
+                ++n_rel[d];
             }
-            bad_cap += id[0] != id[1] || std::memcmp(&p[0], &p[1], 4) != 0 || std::memcmp(&lg[0], &lg[1], 4) != 0;
+            bad_cap += id[0] != id[nd_] || std::memcmp(&p[0], &p[nd_], 4) != 0 || std::memcmp(&lg[0], &lg[nd_], 4) != 0;
         }
-        std::printf("two-stage argmax, %d trials over %d rows: picks differing from the W8A8 head's argmax %d (its sampler's "
-                    "%d), from the CPU double reference's %d (near-ties %d); a hole picked %d; the pick's logit against "
-                    "w8a8_head_rows %s (%d differ); a larger copy %s (%d differ); probability rel error to the exact "
-                    "softmax: mean %.4f, bias %+.4f, max %.4f\n",
-                    trials, nsub, miss, miss_smp, miss_cpu, ties, hole, bad_logit ? "FAIL" : "bitwise", bad_logit,
-                    bad_cap ? "DIFFERS" : "bitwise", bad_cap, sum_rel / std::max(1, n_rel), sum_bias / std::max(1, n_rel),
-                    max_rel);
-        if (miss > trials / 100 || miss_smp > 0 || hole > 0 || bad_logit > 0 || bad_cap > 0 || max_rel > 0.5) fail = 1;
+        std::printf("two-stage argmax, %d trials over %d rows: the W8A8 head's sampler against its argmax %d differ; near-ties "
+                    "%d; a larger copy %s (%d differ)\n", trials, nsub, miss_smp, ties, bad_cap ? "DIFFERS" : "bitwise", bad_cap);
+        for (int d = 0; d < nd_; ++d)
+            std::printf("  window %-6.3g: picks differing from the W8A8 argmax %d (%.2f%%, each with its own exact logit "
+                        "below the argmax's: the argmax row was not rescored); bugs %d; probability rel error to the exact "
+                        "softmax: mean %.4f, bias %+.4f, max %.4f%s\n", deltas[d] > 1e29f ? 999.0f : deltas[d], miss[d],
+                        100.0 * miss[d] / trials, bug[d], sum_rel[d] / std::max(1, n_rel[d]),
+                        sum_bias[d] / std::max(1, n_rel[d]), max_rel[d], d == 0 ? " (the default)" : "");
+        std::printf("  from the CPU double reference's argmax (window %.0f): %d\n", deltas[0], miss_cpu);
+        int bugs = 0;
+        for (int d = 0; d < nd_; ++d) bugs += bug[d];
+        if (bugs > 0 || miss_smp > 0 || bad_cap > 0 || miss[0] > trials / 100 || max_rel[0] > 0.5) fail = 1;
     }
-    // 4. microbench at this shape, cold (L2 flushed) and warm: the two-stage argmax against the W8A8 subset head + mask +
-    // top-prob, each with its activation's quantize
+    // 4. microbench at this shape, cold (L2 flushed) and warm: the two-stage argmax (the default window, and every
+    // candidate rescored: 64 rows) against the W8A8 subset head + mask + top-prob, each with its activation's quantize
     {
         void* flush = nullptr;
         ck(cudaMalloc(&flush, 512u << 20), "flush");
@@ -290,15 +315,15 @@ int main(int argc, char** argv) {
         cudaEventCreate(&e1);
         const int reps = 60;
         for (int cold = 1; cold >= 0; --cold) {
-            float tot[2] = {0, 0};
+            float tot[3] = {0, 0, 0};
             for (int it = 0; it < reps + 4; ++it)
-                for (int v = 0; v < 2; ++v) {
+                for (int v = 0; v < 3; ++v) {
                     if (cold) ck(cudaMemsetAsync(flush, it, 512u << 20, s), "flush");
                     cudaEventRecord(e0, s);
                     k::w8a8_quantize(x, xq, n_in, 1, s);
-                    if (v == 0) {
-                        k::i8_proxy_top1(pb, w, n_in, rows, xq, k::w8a8_plane(xq, n_in, 1), nbase + nctx, nsub, d_map, d_id,
-                                         d_p, scratch, s);
+                    if (v < 2) {
+                        k::i8_proxy_top1(pb, w, n_in, rows, xq, k::w8a8_plane(xq, n_in, 1), nsub, nsub, d_map, d_id, d_p,
+                                         scratch, s, nullptr, v == 0 ? k::kI8ProxyDelta : 1e30f);
                     } else {
                         k::w8a8_head_rows(w, n_in, rows, d_map, nsub, xq, 1, y, s);
                         k::q5k_head_mask_unmapped(y + nbase, d_map + nbase, nctx, s);
@@ -310,12 +335,12 @@ int main(int argc, char** argv) {
                     cudaEventElapsedTime(&ms, e0, e1);
                     if (it >= 4) tot[v] += ms;
                 }
-            const double u0 = 1e3 * tot[0] / reps, u1 = 1e3 * tot[1] / reps;
+            const double u0 = 1e3 * tot[0] / reps, u1 = 1e3 * tot[1] / reps, u2 = 1e3 * tot[2] / reps;
             const double mb_px = (double) pbytes / 1e6, mb_ex = (double) nsub * n_in / 1e6;
-            std::printf("%s, %d rows: two-stage %.1f us (copy %.1f MB, %.0f GB/s) | W8A8 rows + mask + top-prob %.1f us "
-                        "(%.1f MB, %.0f GB/s) | %.2fx, %+.1f us\n",
-                        cold ? "cold" : "warm", nsub, u0, mb_px, 1e3 * mb_px / u0, u1, mb_ex, 1e3 * mb_ex / u1, u1 / u0,
-                        u0 - u1);
+            std::printf("%s, %d rows: two-stage %.1f us (window %.0f; copy %.1f MB, %.0f GB/s), %.1f us with 64 rows rescored "
+                        "| W8A8 rows + mask + top-prob %.1f us (%.1f MB, %.0f GB/s) | %.2fx, %+.1f us\n",
+                        cold ? "cold" : "warm", nsub, u0, k::kI8ProxyDelta, mb_px, 1e3 * mb_px / u0, u1, u2, mb_ex,
+                        1e3 * mb_ex / u2, u2 / u0, u0 - u2);
         }
         cudaFree(flush);
     }
