@@ -160,9 +160,15 @@ public:
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
+    /// The device arena init carves for windows of up to max_t rows with this head: what a start that sizes its expert
+    /// cache before the verifier sets aside for it.  0 without output.weight.
+    static uint64_t arena_bytes(const WeightTable& wt, const ModelGeometry& g, const SessionState& ss, const NativeHead* head,
+                                int max_t);
     /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
     /// kVerifyMaxT only bounds the graphs, not this verifier.
     int max_t() const { return max_t_; }
+    /// The bytes of the device arena init carved.
+    uint64_t arena_held() const { return arena_held_; }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
     int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySegMaxT ? max_t_ : basalt::kernels::kVerifySegMaxT; }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
@@ -467,6 +473,10 @@ private:
     ExpertSource* warm_src_ = nullptr;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     int dm_rows_ = 0;        // the rows of a window it holds
+    // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan
+    void size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t);
+    // lays the arena out from `base` (null: counts only); its bytes
+    uint64_t carve(uint8_t* base, const ModelGeometry& g, const SessionState& ss, int max_t);
     /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
     /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
     bool tail_on() const { return dm_ != nullptr && !ar_on(); }
@@ -775,6 +785,7 @@ private:
 
     // device
     void* arena_ = nullptr;
+    uint64_t arena_held_ = 0;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;

@@ -221,8 +221,13 @@ int QfnEngine::serve() {
         basalt::log::error("basalt serve", "the qwen4exp adapter is not registered");
         return 1;
     }
+    if (o.diag_batch_check) {   // the diag drives batch windows over a post-window commit: it never wedges, and it
+        warm_dflash2_commit();  // keeps its own memory layout - only the commit kernels' warm runs ahead of it
+        return batch_check(started);
+    }
     warm_solo_graphs();
     warm_batch_graphs();
+    warm_dflash2_commit();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
         init_repro_kv_budget();

@@ -102,8 +102,7 @@ int main(int argc, char** argv) {
     rope.theta = 1e7f;
     std::vector<int32_t> pos((size_t) T * 3, 0);
     ck(cudaMemcpy(d_pos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice), "pos");
-    // the kernel reads both norm vectors, so they go up like every other input it takes: a host pointer is an
-    // illegal access inside it, and the sync below would blame "prepare" for it
+    // the norm weights on the card: a host pointer is readable from a kernel only where the driver pages host memory in
     float* d_qn = dalloc<float>(qn.size());
     float* d_kn = dalloc<float>(kn.size());
     ck(cudaMemcpy(d_qn, qn.data(), qn.size() * 4, cudaMemcpyHostToDevice), "qn");

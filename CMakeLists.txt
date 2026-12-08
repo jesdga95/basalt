@@ -216,6 +216,31 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
+find_program(_qwen4exp_cuobjdump NAMES cuobjdump
+  HINTS "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH NO_CACHE)
+if(_qwen4exp_cuobjdump)
+  # qwen4exp and the shared CUDA archives it links into basalt. The linked-binary test checks coverage.
+  set(_qwen4exp_kernel_archives
+    core kernels kernels_tile window_gemm fp8_tma mmq
+    prefill_i8 prefill_fp4 vision_cuda
+    model_qwen4exp_kernels model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
+  set(_qwen4exp_stack_inputs)
+  foreach(_archive IN LISTS _qwen4exp_kernel_archives)
+    list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
+  endforeach()
+  set(_qwen4exp_stack_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/qwen4exp/$<CONFIG>")
+  set(_qwen4exp_stack_header "${_qwen4exp_stack_dir}/qwen4exp_kernel_stack.hpp")
+  set(_qwen4exp_stack_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake")
+  add_custom_command(OUTPUT "${_qwen4exp_stack_header}"
+    COMMAND "${CMAKE_COMMAND}" "-DCUOBJDUMP=${_qwen4exp_cuobjdump}"
+      "-DINPUTS=${_qwen4exp_stack_inputs}" "-DOUTPUT=${_qwen4exp_stack_header}" -P "${_qwen4exp_stack_script}"
+    DEPENDS ${_qwen4exp_kernel_archives} "${_qwen4exp_stack_script}" "${_qwen4exp_cuobjdump}"
+    COMMENT "Measuring qwen4exp kernel stack sizes"
+    VERBATIM)
+  target_sources(model_qwen4exp PRIVATE "${_qwen4exp_stack_header}")
+  target_include_directories(model_qwen4exp PRIVATE "${_qwen4exp_stack_dir}")
+  target_compile_definitions(model_qwen4exp PRIVATE BASALT_QWEN4EXP_HAS_KERNEL_STACK)
+endif()
 if(BUILD_TESTING)
   add_executable(qwen4exp_tier_rank_test tests/models/qwen4exp/serve/tier_rank_test.cpp)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -245,6 +270,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  # the host bytes a server locks after the expert cache is sized: the experts' RAM copy and the checkpoint pool (host only)
+  add_executable(qwen4exp_pin_plan_test tests/models/qwen4exp/pin_plan_test.cpp)
+  target_include_directories(qwen4exp_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_pin_plan_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_pin_plan_test COMMAND qwen4exp_pin_plan_test)
   # what the draft layer's load() allocates from VRAM: the dense section plus the routed experts' blobs (host only)
   add_executable(mtp_plan_bytes_test tests/models/qwen4exp/mtp_plan_bytes_test.cpp)
   target_include_directories(mtp_plan_bytes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1016,12 +1046,12 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
   set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
   endif()
-  # header-only core sizing/retention tests (CPU, no GPU, no file)
+  # core sizing/retention tests (CPU, no GPU, no file)
   add_executable(core_header_tests
     tests/core/core_header_suite_main.cpp
     tests/core/conversation_cache_test.cpp
     tests/core/resident_pack_room_test.cpp)
-  target_include_directories(core_header_tests PRIVATE include)
+  target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
   # conversation_memory.cpp asks the platform layer for the free RAM, so the probe comes along; it needs the system
   # allocator and the OS memory query, and nothing from the GPU runtime.
@@ -1159,6 +1189,11 @@ if(BUILD_TESTING AND NOT WIN32)
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
   basalt_cpu_test(NAME list_flags_test COMMAND basalt --list-flags)
   set_tests_properties(list_flags_test PROPERTIES PASS_REGULAR_EXPRESSION "(^|\n)--list-flags\r?\n")
+  if(BASALT_MODELS STREQUAL "qwen4exp" AND _qwen4exp_cuobjdump)
+    basalt_cpu_test(NAME qwen4exp_kernel_stack COMMAND ${CMAKE_COMMAND}
+      "-DCUOBJDUMP=${_qwen4exp_cuobjdump}" "-DBINARY=$<TARGET_FILE:basalt>"
+      "-DHEADER=${_qwen4exp_stack_header}" -P "${_qwen4exp_stack_script}")
+  endif()
 endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
@@ -1713,6 +1748,14 @@ add_executable(hc_fp8_mix_parity tests/models/qwen4exp/kernels/hc_fp8_mix_parity
 target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
+# the 2048-wide hc read (hc_fp8_mix.cu, its engine library) against a CPU reference, width invariance bitwise (GPU,
+# synthetic, no model; --bench adds timings)
+add_executable(hc_fp8_mix_ref_parity tests/models/qwen4exp/kernels/hc_fp8_mix_ref_parity.cu)
+set_target_properties(hc_fp8_mix_ref_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(hc_fp8_mix_ref_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(hc_fp8_mix_ref_parity PRIVATE model_qwen4exp_hc_fp8_mix $<LINK_ONLY:kernels> ${_gpu_runtime_target})
+basalt_gpu_test(NAME hc_fp8_mix_ref_parity COMMAND hc_fp8_mix_ref_parity)
+set_tests_properties(hc_fp8_mix_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -2610,6 +2653,10 @@ if(BUILD_TESTING)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
   target_include_directories(prefill_pinned_copy_test PRIVATE src)
   basalt_cpu_test(NAME prefill_pinned_copy_test COMMAND prefill_pinned_copy_test)
+  add_executable(prefill_ple_warm_test tests/models/qwen4exp/prefill/prefill_ple_warm_test.cpp)
+  target_include_directories(prefill_ple_warm_test PRIVATE src)
+  target_link_libraries(prefill_ple_warm_test PRIVATE warnings Threads::Threads)
+  basalt_cpu_test(NAME prefill_ple_warm_test COMMAND prefill_ple_warm_test)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
@@ -2676,6 +2723,11 @@ if(BUILD_TESTING)
   target_link_libraries(fp4_dense_tma_test PRIVATE prefill_fp4 kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME fp4_dense_tma_test COMMAND fp4_dense_tma_test)
   set_tests_properties(fp4_dense_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the NVFP4 expert batch on the TMA kernels at 2048 / 512 against CPU references, rows bitwise under another routing
+  add_executable(moe_fp4_tma_test tests/kernels/moe_fp4_tma_test.cpp)
+  target_link_libraries(moe_fp4_tma_test PRIVATE prefill_fp4 ggml_quants ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_fp4_tma_test COMMAND moe_fp4_tma_test)
+  set_tests_properties(moe_fp4_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the SwiGLU epilogue's branch-free SiLU quotient against the plain expression on every float (built as the product is)
   add_executable(silu_parity tests/kernels/silu_parity.cu)
   set_target_properties(silu_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

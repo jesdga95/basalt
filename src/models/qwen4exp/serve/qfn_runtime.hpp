@@ -71,6 +71,7 @@ struct Context {
     const bool& mtp_on;
     basalt::core::Dflash2Drafter& dflash2;   ///< the block drafter, in place of the MTP (df_on)
     const bool& df_on;
+    const uint64_t window_arena_planned;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     const basalt::core::QsaState* const& mtp_kv;
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;

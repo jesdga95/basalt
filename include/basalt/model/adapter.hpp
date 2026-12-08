@@ -33,6 +33,7 @@ class GgufFile;
 }
 namespace basalt::core {
 struct ConversationKv;
+class ConversationSegmentPool;
 struct Json;
 class LoadPlan;
 class ModelFile;
@@ -351,6 +352,14 @@ public:
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// An untiered park can fund its fresh capture with this many interchangeable full segments.
+    virtual size_t park_cells_bytes(int64_t positions, size_t& full_segments) const {
+        full_segments = 0;
+        return cells_bytes(positions);
+    }
+    virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
+        return save_cells(kv, positions);
+    }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The positional state below `positions` copied device to device from `from`, another session of this model whose
     /// cells below `positions` hold the conversation to continue; copies_cells() says whether the model does.
@@ -536,6 +545,12 @@ public:
         (void) o;
         return true;
     }
+    /// Whether every cuBLAS handle the model makes runs on a workspace of its own: cublasSetWorkspace after the handle's
+    /// last cublasSetStream, which resets a handle to the default pool. The start then shrinks the default pool each
+    /// handle allocates at creation, which such a model never uses.
+    virtual bool blas_own_workspaces() const { return false; }
+    /// Requested CUDA stack bytes per thread; zero leaves the driver default alone.
+    virtual size_t kernel_stack_limit_bytes() const { return 0; }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;

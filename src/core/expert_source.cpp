@@ -605,6 +605,8 @@ bool FileExpertSource::plan_cache_complement(
                                             additional_gpu_pairs, offsets, bytes, err, plan_expert_strides)) return false;
     const bool what_fits = budget_bytes == kResidentWhatFits;   // the soft mode's second try
     uint64_t budget_physical = 0;   // the RAM reading a budget was sized from (0: no budget)
+    uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
+    bool forced_budget = false;
     if (budget_bytes > 0) {
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
         // they fit, the rest left on the mapped files; clamped to what the RAM has room for.
@@ -614,21 +616,36 @@ bool FileExpertSource::plan_cache_complement(
             return false;
         }
         budget_physical = physical;
-        const uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
+        const uint64_t room_avail = ram_tier_room(physical, headroom_bytes, pin);
+        uint64_t room = room_avail;
+        if (!what_fits && !pin) {
+            // A forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free
+            // now: the page cache the load drops is not free RAM, and the budget is what the copy will hold.
+            basalt::platform::HostMemory hm;
+            const bool have_hm = basalt::platform::host_available_memory(hm);
+            const uint64_t total = basalt::platform::total_physical_memory();
+            const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
+            const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
+            room = std::max(room_avail, ram_tier_room(phys_total, headroom_bytes, pin));
+        }
+        budget_room = room;
         if (budget_bytes > room) {
-            if (what_fits)
+            if (what_fits || pin) {
                 basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
                                      "minus %.0f GiB reserve and the page tracking)",
                              (double) room / 1073741824.0, (double) physical / 1073741824.0,
                              pin ? "pinnable" : "available",
                              (double) headroom_bytes / 1073741824.0);
-            else
-                basalt::log::warn("basalt", "FileExpertSource: --resident-budget-gib %.2f is more than the RAM has room for "
-                                     "(%.2f GiB %s minus %.0f GiB reserve and the page tracking): %.2f GiB",
-                             (double) budget_bytes / 1073741824.0, (double) physical / 1073741824.0,
-                             pin ? "pinnable" : "available",
-                             (double) headroom_bytes / 1073741824.0, (double) room / 1073741824.0);
-            budget_bytes = room;
+                budget_bytes = room;
+            } else {
+                basalt::log::warn("basalt", "FileExpertSource: forcing --resident-budget-gib %.2f over estimated room %.2f GiB "
+                                     "(%.2f GiB available minus %.0f GiB reserve and the page tracking)",
+                             (double) budget_bytes / 1073741824.0, (double) room_avail / 1073741824.0,
+                             (double) physical / 1073741824.0, (double) headroom_bytes / 1073741824.0);
+                forced_budget = true;
+            }
+        } else if (!pin && budget_bytes > room_avail && !what_fits) {
+            forced_budget = true;
         }
     }
     // The free places after the experts (see set_spares).  A swap takes a place of its layer's blob size and gives one
@@ -663,11 +680,12 @@ bool FileExpertSource::plan_cache_complement(
         uint64_t at = 0;
         int64_t held = 0;
         // The places have to fit in the RAM the budget may reach: pack the experts to the budget, but never past what
-        // leaves the places room beside it.  A budget with room to spare beside it keeps its experts whole.
+        // leaves the places room beside it.  A budget with room to spare beside it keeps its experts whole.  A forced
+        // budget may reach into the total RAM, not only the free reading.
         uint64_t max_spare_blob = 0;
         for (const auto& [b, n] : spare_sizes) max_spare_blob = std::max(max_spare_blob, stride(b));
-        const uint64_t pack_bytes = ram_tier_pack_bytes(
-            budget_bytes, ram_tier_room(budget_physical, headroom_bytes, pin), spare_bytes, max_spare_blob);
+        const uint64_t pack_room = forced_budget ? budget_room : ram_tier_room(budget_physical, headroom_bytes, pin);
+        const uint64_t pack_bytes = ram_tier_pack_bytes(budget_bytes, pack_room, spare_bytes, max_spare_blob);
         if (rank != nullptr)
             for (const auto& pr : *rank) {
                 if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
@@ -706,6 +724,21 @@ bool FileExpertSource::plan_cache_complement(
             return false;
         }
         budget = std::min(ram_tier_room(physical, headroom_bytes, pin), lend_cap);
+        if (forced_budget) {
+            // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now
+            basalt::platform::HostMemory hm;
+            const bool have_hm = basalt::platform::host_available_memory(hm);
+            const uint64_t total = basalt::platform::total_physical_memory();
+            const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
+            const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
+            budget = std::max(budget, std::min(ram_tier_room(phys_total, headroom_bytes, pin), lend_cap));
+            if (bytes > budget) {
+                basalt::log::warn("basalt", "FileExpertSource: proceeding with forced resident complement %.2f GiB over "
+                                     "estimated total-room %.2f GiB",
+                             (double) bytes / 1073741824.0, (double) budget / 1073741824.0);
+                budget = bytes;
+            }
+        }
         const uint64_t required_spares = budget_bytes == 0 ? spare_bytes : 0;
         if (bytes > budget || required_spares > budget - bytes) {
             char message[320];

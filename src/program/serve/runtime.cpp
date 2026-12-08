@@ -3,10 +3,19 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
+#include "basalt/platform/cpu.hpp"
+
+#include <system_error>
 
 namespace basalt::program::serve {
 
 Runtime::~Runtime() {
+    finish_park_prefault(false);
+    if (park_prefault_worker_.joinable()) {
+        park_prefault_stop_.store(true);
+        wake_park_prefault();
+        park_prefault_worker_.join();
+    }
     stop_split_pipeline();
     reader_stop_.store(true);
     if (reader_.joinable()) reader_.join();
@@ -17,6 +26,151 @@ Runtime::~Runtime() {
         ckd_finish();
     }
     if (basalt::core::trace::Recorder::get().running()) basalt::core::trace::Recorder::get().stop();
+}
+
+void Runtime::wake_park_prefault() {
+    ++park_prefault_wake_;
+    park_prefault_wake_.notify_one();
+}
+
+void Runtime::run_park_prefault() {
+    if (!basalt::platform::lower_thread_priority()) {
+        park_prefault_disabled_.store(true);
+        return;
+    }
+    const uint64_t floor = untiered_park_floor();
+    bool logged = false;
+    for (;;) {
+        const uint64_t wake = park_prefault_wake_.load();
+        if (park_prefault_stop_.load()) return;
+        if (auto job = park_prefault_job_.load()) {
+            for (;;) {
+                park_prefault_inflight_.store(true);
+                const bool filled = job->fill_one([&](size_t bytes) { return capture_admit(bytes, floor); });
+                park_prefault_inflight_.store(false);
+                if (!filled) break;
+                if (!logged && job->full()) {
+                    basalt::log::info("basalt serve", "park KV: %zu MiB faulted ahead", job->filled_bytes() >> 20);
+                    logged = true;
+                }
+                // Let foreground work run between batches of faults.
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        park_prefault_wake_.wait(wake);
+    }
+}
+
+bool Runtime::park_pool_active() const {
+    return conversations && (conversations->segment_pool().bytes() != 0 ||
+                             (park_prefault_ && !park_prefault_disabled_.load()));
+}
+
+void Runtime::finish_park_prefault(bool keep) {
+    park_prefault_pos_ = -1;
+    if (!park_prefault_) return;
+    const size_t closed_bytes = park_prefault_->close(keep ? &conversations->segment_pool() : nullptr);
+    park_prefault_.reset();
+    if (keep) report_park_pool();
+    else if (closed_bytes != 0) basalt::platform::release_free_heap();
+}
+
+bool Runtime::shed_park_pool() {
+    park_prefault_idle_ = false;
+    if (!park_prefault_ && !park_pool_active()) return false;
+    finish_park_prefault(false);
+    conversations->segment_pool().clear();
+    report_park_pool();
+    return true;
+}
+
+void Runtime::report_park_pool() {
+    if (!conversations) return;
+    const size_t bytes = conversations->segment_pool().bytes();
+    const size_t segments = bytes / basalt::core::ConversationBuffer::segment_bytes;
+    const size_t previous = park_pool_reported_segments_;
+    const size_t change = std::max(segments, previous) - std::min(segments, previous);
+    if (change == 0 || (change < 4 && segments != 0 && previous != 0)) return;
+    park_pool_reported_segments_ = segments;
+    basalt::log::info("basalt serve", "park KV: pool %zu segments, %zu MiB", segments, bytes >> 20);
+}
+
+size_t Runtime::park_prefault_inflight_bytes() const {
+    return park_prefault_inflight_.load() ? basalt::core::ConversationBuffer::segment_bytes : 0;
+}
+
+bool Runtime::check_park_pool_ram() {
+    basalt::core::Admission room;
+    if (capture_admit(0, untiered_park_floor(), &room)) return true;
+    if (room.check == basalt::core::AdmitCheck::BelowGuard) shed_if_low();
+    else shed_park_pool();
+    return false;
+}
+
+size_t Runtime::park_prefault_segments(int64_t positions) {
+    size_t target = 0;
+    if (positions > 0 && positions >= o.conversation_cache_min_tokens)
+        (void) slot_session(0).park_cells_bytes(positions, target);
+    return target;
+}
+
+void Runtime::set_park_prefault_target(int64_t positions, bool exact) {
+    if (bs.size() != 1 || !conversations || conversations->enabled() || disk.enabled() ||
+        o.prompt_cache <= 0 || park_prefault_disabled_.load()) return;
+    if (!exact && park_prefault_pos_ >= 0 && positions >= park_prefault_pos_ &&
+        positions - park_prefault_pos_ < 256) return;
+    const size_t target = park_prefault_segments(positions);
+    if (target == 0 && !park_pool_active()) {
+        park_prefault_pos_ = positions;
+        return;
+    }
+    if (!check_park_pool_ram()) return;
+    if (park_prefault_ && target < park_prefault_->target()) finish_park_prefault(true);
+    park_prefault_pos_ = positions;
+    auto& pool = conversations->segment_pool();
+    pool.trim(target);
+    report_park_pool();
+    const size_t base = pool.bytes() / basalt::core::ConversationBuffer::segment_bytes;
+    if (base == target) return;
+    if (park_prefault_ && park_prefault_->target() == target) return;
+    try {
+        if (!park_prefault_) park_prefault_ = std::make_shared<basalt::core::ConversationPrefault>(base);
+        if (!park_prefault_worker_.joinable())
+            park_prefault_worker_ = std::thread([this] { run_park_prefault(); });
+    } catch (const std::bad_alloc&) {
+        finish_park_prefault(false);
+        return;
+    } catch (const std::system_error&) {
+        finish_park_prefault(false);
+        park_prefault_disabled_.store(true);
+        return;
+    }
+    park_prefault_->grow_to(target);
+    park_prefault_job_.store(park_prefault_);
+    wake_park_prefault();
+}
+
+void Runtime::prefault_during_decode(int64_t positions) {
+    park_prefault_idle_ = true;
+    set_park_prefault_target(positions, false);
+}
+
+void Runtime::prefault_during_idle() {
+    if (!park_prefault_idle_ || bs.size() != 1) return;
+    if (bs.front().cached) set_park_prefault_target((int64_t) bs.front().ids.size(), true);
+    else if (live_ok) set_park_prefault_target((int64_t) live.size(), true);
+    else shed_park_pool();
+}
+
+int Runtime::next_idle_line(int ms) {
+    while (park_pool_active() && ms != 0) {
+        const int wait = ms < 0 ? 100 : std::min(100, ms);
+        if (const int got = next_line_within(line, wait); got != 0) return got;
+        (void) check_park_pool_ram();
+        if (ms > 0) ms -= wait;
+    }
+    if (ms < 0) return next_line(line) ? 1 : -1;
+    return ms > 0 ? next_line_within(line, ms) : 0;
 }
 
 void Runtime::start_guard() {
@@ -31,8 +185,17 @@ void Runtime::start_guard() {
 }
 
 void Runtime::shed_if_low() {
-    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) return;
+    if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok) {
+        park_shed_drop_.reset();
+        return;
+    }
     const uint64_t drop = basalt::platform::ram_guard_drops();
+    if (shed_park_pool()) park_shed_drop_ = drop;
+    if (park_shed_drop_ == drop) {
+        basalt::core::Admission room;
+        (void) capture_admit(0, untiered_park_floor(), &room);
+        if (room.available >= std::max(room.guard_floor, room.floor)) return;
+    }
     if (drop == shed_drop) return;
     shed_drop = drop;
     if (conversations) {

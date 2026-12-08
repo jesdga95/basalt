@@ -736,11 +736,17 @@ bool Runtime::batch_round() {
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
-            per_slot_cap = std::max(1, cap / std::max(1, total_act));
+            per_slot_cap = full_window_rows(cap, total_act);
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
+            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            for (int i = 0; i < n_local; ++i)
+                if (share[(size_t) i] < rows[(size_t) i]) {
+                    slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
+                    rows[(size_t) i] = wins[(size_t) i].T;
+                }
         } else if (slot_session(slots_in[0]).own_window(s0.dprob, s0.n_dr) > 0) {
             int64_t max_pos = 0;
             for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);
