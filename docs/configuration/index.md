@@ -48,7 +48,13 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
 | `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold |
 | `pool-affinity` | `auto` |
-| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores, and the first decode windows measure that count against the one with half the E-cores and keep the faster (one info line names it; not Inkling 2 Mini) |
+| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores, and the first decode windows measure that count against the one with half the E-cores and keep the faster (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
+
+On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
+windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. It keeps the faster; a result
+within 2% keeps the smaller count. A given `pool-workers` skips the measurement and runs that count. Some CPU, model and
+quantization combinations decode faster at a count between the two, so on a hybrid CPU it can pay to try a few values
+of `--pool-workers` with `basalt-bench`.
 
 ## Server
 
