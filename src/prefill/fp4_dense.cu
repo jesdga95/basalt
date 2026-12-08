@@ -20,12 +20,14 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <cublasLt.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <type_traits>
 
 #include "basalt/log.hpp"
@@ -673,6 +675,220 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
+// ------------------------------------------------------------------------------------------------- sm_110 cublasLt NVFP4 fast path
+// sm_110a lacks warp-level mma.sync.aligned.kind::mxf4nvf4.block_scale, so the TMA warp-MMA kernel above falls back to
+// software E2M1->FP16 conversion + m16n8k16.f16.  cuBLASLt on sm_110a dispatches native tcgen05 block-scaled NVFP4
+// (~635 TFLOPS on Jetson AGX Thor), and weight planes already use cuBLASLt's 128x4 VEC16_UE4M3 scale swizzle layout.
+
+__global__ void swizzle_act_scales_sm110(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                         int64_t tokens, int64_t tok_pad, int64_t K) {
+    const int64_t ng = K / 16;
+    const int64_t total = tok_pad * ng;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t t = idx / ng;
+    const int64_t g = idx - t * ng;
+    const int64_t dst_idx = ((t / 128) * (K / 64) + (g / 4)) * 512 + (t & 31) * 16 + ((t & 127) >> 5) * 4 + (g & 3);
+    if (t >= tokens) {
+        dst[dst_idx] = 0;
+        return;
+    }
+    const int64_t ktiles = K / 256;
+    const int64_t src_idx = ((t / kBT) * ktiles + (g / 16)) * kScaleTileBytes + (t % kBT) * 16 + (g & 15);
+    dst[dst_idx] = src[src_idx];
+}
+
+template <bool ADD, bool BF>
+__global__ void epilogue_product_sm110(const float* __restrict__ tmp, const float* __restrict__ gs,
+                                       const float* __restrict__ ws, void* __restrict__ dst_raw,
+                                       int64_t rows, int64_t tokens, int64_t ld) {
+    const int64_t total = tokens * rows;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t t = idx / rows;
+    const int64_t r = idx - t * rows;
+    const float val = tmp[idx] * (gs[t] * (*ws));
+    if constexpr (BF) {
+        __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(dst_raw);
+        const float out = ADD ? (__bfloat162float(dst[t * ld + r]) + val) : val;
+        dst[t * ld + r] = __float2bfloat16(out);
+    } else {
+        float* dst = reinterpret_cast<float*>(dst_raw);
+        dst[t * ld + r] = ADD ? (dst[t * ld + r] + val) : val;
+    }
+}
+
+__global__ void epilogue_swiglu_sm110(const float* __restrict__ tmp_g, const float* __restrict__ tmp_u,
+                                      const float* __restrict__ gs, const float* __restrict__ ws_g,
+                                      const float* __restrict__ ws_u, __nv_bfloat16* __restrict__ hdst,
+                                      float* __restrict__ amax, int64_t rows, int64_t tokens, int64_t ld) {
+    const int64_t t = blockIdx.y;
+    if (t >= tokens) return;
+    const float sg = gs[t] * (*ws_g);
+    const float su = gs[t] * (*ws_u);
+    float local_max = 0.0f;
+    for (int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; r < rows; r += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t idx = t * rows + r;
+        const float gg = tmp_g[idx] * sg;
+        const float uu = tmp_u[idx] * su;
+        const __nv_bfloat16 bv = __float2bfloat16(__fmul_rn(kernels::silu_quotient(gg), uu));
+        hdst[t * ld + r] = bv;
+        if (amax) local_max = fmaxf(local_max, fabsf(__bfloat162float(bv)));
+    }
+    if (amax) {
+        for (int off = 16; off > 0; off >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+        if ((threadIdx.x & 31) == 0 && local_max > 0.0f) {
+            atomicMax(reinterpret_cast<unsigned*>(amax + t), __float_as_uint(local_max));
+        }
+    }
+}
+
+struct Sm110LtState {
+    std::mutex mu;
+    cublasLtHandle_t handle = nullptr;
+    void* ws = nullptr;
+    size_t ws_bytes = 0;
+    uint8_t* act_scales = nullptr;
+    size_t act_scales_cap = 0;
+    float* tmp0 = nullptr;
+    float* tmp1 = nullptr;
+    size_t tmp_cap = 0;
+};
+
+Sm110LtState& sm110_lt_state(int dev) {
+    static Sm110LtState states[64];
+    return states[dev];
+}
+
+bool use_sm110_cublaslt(int dev) {
+    static int cached[64];
+    static std::once_flag init_once;
+    std::call_once(init_once, [] {
+        for (int i = 0; i < 64; ++i) cached[i] = -1;
+    });
+    if (cached[dev] >= 0) return cached[dev] != 0;
+    const char* disable = std::getenv("BASALT_THOR_NO_CUBLASLT_FP4");
+    if (disable && disable[0] == '1') {
+        cached[dev] = 0;
+        return false;
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        cached[dev] = 0;
+        return false;
+    }
+    cached[dev] = (major == 11) ? 1 : 0;
+    return cached[dev] != 0;
+}
+
+bool cublaslt_nvfp4_gemm(Sm110LtState& st, const void* w_codes, const void* w_scales,
+                         const void* a_codes, const void* a_scales, float* out_f32,
+                         int64_t rows, int64_t tokens, int64_t K, cudaStream_t s) {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layC = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    auto cleanup = [&] {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (layC) cublasLtMatrixLayoutDestroy(layC);
+        if (layB) cublasLtMatrixLayoutDestroy(layB);
+        if (layA) cublasLtMatrixLayoutDestroy(layA);
+        if (op) cublasLtMatmulDescDestroy(op);
+    };
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulMatrixScale_t mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    bool ok = cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scales, sizeof(w_scales)) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scales, sizeof(a_scales)) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, (uint64_t) K, (uint64_t) rows, K) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, (uint64_t) K, (uint64_t) tokens, K) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatrixLayoutCreate(&layC, CUDA_R_32F, (uint64_t) rows, (uint64_t) tokens, rows) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &st.ws_bytes, sizeof(st.ws_bytes)) == CUBLAS_STATUS_SUCCESS;
+    cublasLtMatmulHeuristicResult_t res{};
+    int found = 0;
+    if (ok) ok = cublasLtMatmulAlgoGetHeuristic(st.handle, op, layA, layB, layC, layC, pref, 1, &res, &found) == CUBLAS_STATUS_SUCCESS && found > 0;
+    if (ok) {
+        const float alpha = 1.0f, beta = 0.0f;
+        ok = cublasLtMatmul(st.handle, op, &alpha, w_codes, layA, a_codes, layB, &beta, out_f32, layC, out_f32, layC,
+                            &res.algo, st.ws, st.ws_bytes, s) == CUBLAS_STATUS_SUCCESS;
+    }
+    cleanup();
+    return ok;
+}
+
+template <bool SWIGLU, bool ADD, bool BF>
+bool launch_sm110_cublaslt(int dev, const Params& p, const void* w0, const void* w1, int64_t rows, int64_t K,
+                           const void* act, int64_t tokens, cudaStream_t s) {
+    Sm110LtState& st = sm110_lt_state(dev);
+    std::lock_guard<std::mutex> lock(st.mu);
+    if (!st.handle) {
+        if (cublasLtCreate(&st.handle) != CUBLAS_STATUS_SUCCESS) return false;
+        st.ws_bytes = 32 * 1024 * 1024;
+        if (cudaMalloc(&st.ws, st.ws_bytes) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+    }
+    const int64_t tok_pad = ((tokens + 127) / 128) * 128;
+    const size_t need_scales = (size_t) tok_pad * (size_t) (K / 16);
+    if (need_scales > st.act_scales_cap) {
+        if (st.act_scales) cudaFree(st.act_scales);
+        st.act_scales = nullptr;
+        st.act_scales_cap = 0;
+        if (cudaMalloc(&st.act_scales, need_scales) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        st.act_scales_cap = need_scales;
+    }
+    const size_t need_tmp = (size_t) tokens * (size_t) rows * sizeof(float);
+    if (need_tmp > st.tmp_cap) {
+        if (st.tmp0) cudaFree(st.tmp0);
+        if (st.tmp1) cudaFree(st.tmp1);
+        st.tmp0 = st.tmp1 = nullptr;
+        st.tmp_cap = 0;
+        if (cudaMalloc(&st.tmp0, need_tmp) != cudaSuccess || cudaMalloc(&st.tmp1, need_tmp) != cudaSuccess) {
+            cudaGetLastError();
+            if (st.tmp0) { cudaFree(st.tmp0); st.tmp0 = nullptr; }
+            if (st.tmp1) { cudaFree(st.tmp1); st.tmp1 = nullptr; }
+            return false;
+        }
+        st.tmp_cap = need_tmp;
+    }
+
+    const uint8_t* a_codes = reinterpret_cast<const uint8_t*>(act);
+    const uint8_t* a_scales_src = a_codes + (size_t) tokens * (size_t) (K / 2);
+    {
+        const int64_t total = tok_pad * (K / 16);
+        const unsigned grid = (unsigned) ((total + 255) / 256);
+        swizzle_act_scales_sm110<<<grid, 256, 0, s>>>(a_scales_src, st.act_scales, tokens, tok_pad, K);
+    }
+
+    const uint8_t* w0_bytes = reinterpret_cast<const uint8_t*>(w0);
+    if (!cublaslt_nvfp4_gemm(st, w0_bytes, w0_bytes + (size_t) rows * (size_t) (K / 2),
+                             a_codes, st.act_scales, st.tmp0, rows, tokens, K, s))
+        return false;
+
+    if constexpr (SWIGLU) {
+        const uint8_t* w1_bytes = reinterpret_cast<const uint8_t*>(w1);
+        if (!cublaslt_nvfp4_gemm(st, w1_bytes, w1_bytes + (size_t) rows * (size_t) (K / 2),
+                                 a_codes, st.act_scales, st.tmp1, rows, tokens, K, s))
+            return false;
+        const dim3 grid((unsigned) std::min<int64_t>((rows + 255) / 256, 64), (unsigned) tokens);
+        epilogue_swiglu_sm110<<<grid, 256, 0, s>>>(st.tmp0, st.tmp1, p.gs, p.ws[0], p.ws[1], p.hdst, p.amax, rows, tokens, p.ld);
+    } else {
+        const int64_t total = tokens * rows;
+        const unsigned grid = (unsigned) ((total + 255) / 256);
+        epilogue_product_sm110<ADD, BF><<<grid, 256, 0, s>>>(st.tmp0, p.gs, p.ws[0], p.dst, rows, tokens, p.ld);
+    }
+    ck(cudaGetLastError(), "sm110 cublaslt epilogue");
+    return true;
+}
+
 template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
@@ -680,6 +896,7 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    if (use_sm110_cublaslt(dev) && launch_sm110_cublaslt<SWIGLU, ADD, BF>(dev, p, w0, w1, rows, K, act, tokens, s)) return;
     if (!configured[dev].load(std::memory_order_acquire)) {
         ck(cudaFuncSetAttribute(kernel<SWIGLU, ADD, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
         configured[dev].store(true, std::memory_order_release);

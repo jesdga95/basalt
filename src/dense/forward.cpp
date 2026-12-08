@@ -347,10 +347,51 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
-            namespace fp4 = prefill::fp4;
+        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products (or MMQ on sm_110)
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+            static const bool thor_mmq_nvfp4 = [] {
+                const char* env = std::getenv("BASALT_THOR_DENSE_MMQ");
+                return env && env[0] == '1';
+            }();
+            if (thor_mmq_nvfp4 && m.mmq_chunk && ms.xq && prefill::mmq::fits(40, (int64_t) (2 * F)) && prefill::mmq::fits(40, (int64_t) H)) {
+                namespace mmq = prefill::mmq;
+                mmq::quantize(x, ms.tok, ms.xq, 40, H, H, pairs, s);
+                mmq::Product p;
+                p.w = L.experts;
+                p.type = 40;
+                p.w_rows = 2 * F;
+                p.w_cols = H;
+                p.expert_bytes = ex.blob;
+                p.n = E;
+                p.xq = ms.xq;
+                p.bounds = ms.bounds;
+                p.ids = ms.ident;
+                p.total_rows = pairs;
+                p.max_rows = n;
+                p.opt_rows = (pairs + E - 1) / E;
+                p.dst = ms.gu;
+                p.ld_dst = 2 * F;
+                m.mmq_chunk->run(p, s);
+                mmq::SwigluForm form;
+                form.row_expert = ms.exp;
+                form.tail_stride = ex.blob;
+                mmq::swiglu(ms.gu, ms.h, pairs, F, false, s,
+                            reinterpret_cast<const float*>(L.experts + kernels::moe::tail_offset(H, F)), nullptr, 0, form);
+                mmq::quantize(ms.h, nullptr, ms.xq, 40, F, F, pairs, s);
+                mmq::Product d = p;
+                d.w = L.experts + 2 * (size_t) F * ((size_t) H / 64 * 36);
+                d.w_rows = H;
+                d.w_cols = F;
+                d.ids = ms.dst;
+                d.dst = ms.y;
+                d.ld_dst = H;
+                m.mmq_chunk->run(d, s);
+                if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+                kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+                continue;
+            }
+            namespace fp4 = prefill::fp4;
             fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
             fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
             fp4::Product p;

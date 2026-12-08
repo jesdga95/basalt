@@ -1040,7 +1040,17 @@ private:
     bool local_experts(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
         bk::moe_sort(b().ids, rows, k, n, b().sort_scr, b().bounds, b().tok, b().dst, b().exp, strm());
-        if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
+        static const bool thor_mmq_nvfp4 = [] {
+            if (const char* m = std::getenv("BASALT_THOR_MOE_MODE")) {
+                if (std::strcmp(m, "fp4") == 0) return false;
+                if (std::strcmp(m, "mmq") == 0) return true;
+            }
+            int dev = 0, major = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return false;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+            return major == 11;
+        }();
+        if (!thor_mmq_nvfp4 && w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
             return experts_fp4(w, n, rows);
         }
         if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {

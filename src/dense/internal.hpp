@@ -122,6 +122,9 @@ struct MoeScratch {
     int32_t* idx = nullptr;      // [tile][used]
     float *wgt = nullptr, *y = nullptr;   // [tile][used], [tile * used][hidden]
     uint16_t *xh = nullptr, *h16 = nullptr;   // a decode window's tensor-core experts: [tile][hidden] f16 rows, [tile * used][ff] f16 h
+    void* xq = nullptr;          // sm_110 MMQ activations for NVFP4 routed experts
+    float* h = nullptr;          // [tile * used][ff]: MMQ SwiGLU output
+    int32_t* ident = nullptr;    // [tile * used]: 0..P-1 for MMQ gate/up
     unsigned long long* ptr = nullptr;   // moe_plan's groups: [tile * used] blobs, start [tile * used + 2], n_groups [1]
     int32_t *start = nullptr, *n_groups = nullptr;
 };

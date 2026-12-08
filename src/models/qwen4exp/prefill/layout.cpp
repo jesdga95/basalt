@@ -235,9 +235,24 @@ size_t fp4_h_bytes(size_t rows) {
     return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
            al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
 }
+bool thor_prefer_mmq_moe() {
+    static const bool prefer = [] {
+        if (const char* m = std::getenv("BASALT_THOR_MOE_MODE")) {
+            if (std::strcmp(m, "fp4") == 0) return false;
+            if (std::strcmp(m, "mmq") == 0 || std::strcmp(m, "fp16") == 0) return true;
+        }
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return major == 11;
+    }();
+    return prefer;
+}
+
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
     static const bool all = [] {
+        if (thor_prefer_mmq_moe()) return false;
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
         if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
