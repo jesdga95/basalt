@@ -27,6 +27,7 @@ basalt::kernels::dense_tc_kernel sym,p+24                                       
 basalt::kernels::dense_tc_tile_kernel sym
 basalt::kernels::dense_tc_one_kernel sym
 basalt::kernels::dense_tc_pair_kernel sym,p+16,p+44                                  # the second matrix's weights and rows
+basalt::kernels::qproj_half_kernel sym
 basalt::kernels::mmvq_multi_kernel sym
 basalt::kernels::mmvq_iq3s_mma_kernel sym
 basalt::kernels::pk_moe_kernel sym
