@@ -14,8 +14,8 @@
 // one checkpoint's state.  Both are keyed by the token prefix they belong to and by their bytes, so a conversation
 // written again a few turns on, or another one that starts the same way with the same bytes, refers to the files that
 // are there and writes only the new ones.  Block and state files nobody refers to are removed between writes.
-// A conversation stores the state of its root checkpoint (the end of the system prompt) and of its last kTurnStates
-// turn ends; the checkpoints a stride inside a long prompt and older turn ends are not written.
+// A conversation stores every checkpoint in its image. Earlier images stay available until the disk budget evicts
+// them, including checkpoints that a later image no longer holds.
 #include "basalt/core/conversation_store.hpp"
 
 #include "basalt/log.hpp"
@@ -45,7 +45,6 @@ constexpr int kReaders = 8;                // reads in flight
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free
 constexpr int64_t kBlockCells = 4096;      // K/V cells per block file
 constexpr int64_t kOrphanAge = 60;         // seconds: a younger unreferenced file may be another process's write
-constexpr int kTurnStates = 3;             // turn-end states a stored conversation keeps beside its root
 constexpr int64_t kLiveSlack = 4096;       // a live end at most this far past the last checkpoint is stored as of it
 constexpr uint32_t kLive = 0xFFFFFFFFu;
 const char* const kExt = ".bcs";
@@ -1407,20 +1406,13 @@ namespace {
 
 using Checks = std::vector<const ConversationCheckpoint*>;
 
-// The disk keeps a chat's root and the states of its last kTurnStates turn ends; the other checkpoints (a stride inside
-// a long prompt, older turn ends) live in RAM only, and a cut at one goes back to the nearest stored state before it.
-// The indices of the kept ones, in their order.
-std::vector<size_t> stored_checkpoints(const Checks& v) {
-    std::vector<size_t> turns;
-    for (size_t j = 0; j < v.size(); ++j)
-        if (v[j]->source == ConversationCheckpoint::kTurnEnd) turns.push_back(j);
-    std::sort(turns.begin(), turns.end(), [&](size_t a, size_t b) { return v[a]->ids.size() > v[b]->ids.size(); });
-    if (turns.size() > (size_t) kTurnStates) turns.resize((size_t) kTurnStates);
-    std::vector<size_t> kept;
-    for (size_t j = 0; j < v.size(); ++j)
-        if (v[j]->source == ConversationCheckpoint::kRoot || std::find(turns.begin(), turns.end(), j) != turns.end())
-            kept.push_back(j);
-    return kept;
+// The same live prefix can be saved with different checkpoint boundaries or kinds.
+std::string snapshot_name(uint64_t identity, uint64_t key, const Checks& checks) {
+    for (const auto* c : checks) {
+        const uint64_t boundary[] = {c->ids.size(), (uint64_t) c->source};
+        key = conversation_store_hash(boundary, sizeof boundary, key);
+    }
+    return conversation_name(identity, key);
 }
 
 Checks refs_of(const std::vector<ConversationCheckpoint>& v) {
@@ -1454,7 +1446,7 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
 std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const ConversationSource& c, uint64_t bytes) const {
     auto e = std::make_unique<Entry>();
     e->key = key_of(*c.ids, *c.imgs, c.cvec);
-    e->name = conversation_name(identity_, e->key);
+    e->name = snapshot_name(identity_, e->key, c.checkpoints);
     e->bytes = bytes;
     e->cvec = c.cvec;
     e->ids = *c.ids;
@@ -1466,27 +1458,6 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const Conv
     return e;
 }
 
-// The entries `e` takes the place of: its own earlier copy and the same conversation a turn back.
-std::vector<const ConversationStore::Entry*> ConversationStore::superseded_locked(const Entry& e) const {
-    // the same conversation a turn back: its deepest checkpoint is one this chain holds
-    auto held = [&](const std::vector<int32_t>& eids, int64_t len) {
-        if ((size_t) len > e.ids.size() || std::memcmp(eids.data(), e.ids.data(), (size_t) len * 4) != 0) return false;
-        if ((size_t) len == e.ids.size()) return true;
-        return std::find(e.checks.begin(), e.checks.end(), len) != e.checks.end();
-    };
-    std::vector<const Entry*> out;
-    for (const auto& p : entries_) {
-        const Entry& old = *p;
-        int64_t deepest = 0;
-        for (int64_t k : old.checks) deepest = std::max(deepest, k);
-        const bool same = old.mine && old.key == e.key;
-        const bool superseded = old.mine && old.cvec == e.cvec && deepest > 0 && held(old.ids, deepest) &&
-                                imgs_below(old.imgs, deepest) == imgs_below(e.imgs, deepest);
-        if (same || superseded) out.push_back(&old);
-    }
-    return out;
-}
-
 // Indexes `e`.  With room for one more entry reserved, nothing here allocates.
 ConversationStore::Entry& ConversationStore::place_locked(std::unique_ptr<Entry> e) {
     ++revision_;
@@ -1496,27 +1467,19 @@ ConversationStore::Entry& ConversationStore::place_locked(std::unique_ptr<Entry>
     return *entries_.back();
 }
 
-// What `e` superseded leaves the index: its own earlier copy first (`own_file`: the file of its name is `e`'s already
-// and stays), then the same conversation a turn back (its block and state files stay while `e` uses them).
-void ConversationStore::supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file) {
-    std::partition(superseded.begin(), superseded.end(), [&](const Entry* old) { return old->key == e.key; });
-    for (const Entry* old : superseded)
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (entries_[i].get() == old) {
-                const bool same = old->key == e.key;
-                if (!same) ++stats_.dropped;
-                drop_locked(i, same && own_file);
-                break;
-            }
+// A rewrite replaces only the same snapshot. Other checkpoint sets still serve older branches.
+void ConversationStore::drop_previous_locked(const Entry& fresh, bool keep_file) {
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const Entry& old = *entries_[i];
+        if (&old != &fresh && old.mine && old.name == fresh.name) {
+            drop_locked(i, keep_file);
+            return;
+        }
+    }
 }
 
 bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     if (!open_ || !image.stage_images.empty()) return false;
-    {
-        std::vector<ConversationCheckpoint> kept;
-        for (size_t j : stored_checkpoints(refs_of(image.checkpoints))) kept.push_back(std::move(image.checkpoints[j]));
-        image.checkpoints = std::move(kept);
-    }
     const Checks checks = refs_of(image.checkpoints);
     if (!storable(image.live.ids, image.live.imgs, checks)) return false;
     if (const size_t end = stored_end(image.live.ids, checks); end > 0) {
@@ -1543,9 +1506,8 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     auto job = std::make_shared<Job>();
     job->image = std::move(image);
     auto fresh = entry_of(image_source(job->image), bytes);
-    std::vector<const Entry*> superseded = superseded_locked(*fresh);
     Entry& e = place_locked(std::move(fresh));
-    supersede_locked(superseded, e, false);
+    drop_previous_locked(e, false);
     job->key = e.key;
     job->name = e.name;
     job->bytes = bytes;
@@ -1584,11 +1546,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         ~Here() { t_writing = was; }
     } here{t_writing};
     t_writing = this;
-    // what put() stores of an image: the kept checkpoints, and the live end as of the last one when it is a reply
-    // past it
     ConversationSource img = src;
-    img.checkpoints.clear();
-    for (size_t j : stored_checkpoints(src.checkpoints)) img.checkpoints.push_back(src.checkpoints[j]);
     if (!storable(*src.ids, *src.imgs, img.checkpoints)) {
         error = "conversation store: its checkpoints are not prefixes of it";
         return false;
@@ -1604,7 +1562,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     Job job;
     job.key = key_of(*img.ids, *img.imgs, img.cvec);
-    job.name = conversation_name(identity_, job.key);
+    job.name = snapshot_name(identity_, job.key, img.checkpoints);
     job.bytes = img.bytes();
     if (job.bytes > budget_) {   // the eviction after it would remove it again
         char text[160];
@@ -1693,9 +1651,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         ok = false;
         why = "the index changed during the write";
     }
-    std::vector<const Entry*> superseded;
     if (ok) {
-        superseded = superseded_locked(*fresh);
         entries_.reserve(entries_.size() + 1);
         // what the budget keeps once it has evicted every other conversation: this one's files (the queued images
         // are not counted against it)
@@ -1727,7 +1683,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         stats_.streamed_bytes += wrote;
         stats_.whole_bytes += whole;
         try {   // indexed: an allocation that fails from here leaves the rest to a later write's eviction
-            supersede_locked(superseded, e, true);
+            drop_previous_locked(e, true);
             evict_locked();
         } catch (const std::bad_alloc&) {
         }
