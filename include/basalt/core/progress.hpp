@@ -45,6 +45,9 @@ inline void release_gpu_waits(std::FILE* f) {
 /// Set when a release's GPU did not finish: the CUDA teardown of an ending engine would wait for that work forever,
 /// so an engine ending on an error leaves without it.
 inline std::atomic<bool>& gpu_left_running() { static std::atomic<bool> f{false}; return f; }
+/// Set once the serve start's READY line is out: the startup stall guard stops watching then, and the request
+/// watchdog's own arming takes over.  A start that never gets there is what the startup guard watches for.
+inline std::atomic<bool>& startup_done() { static std::atomic<bool> f{false}; return f; }
 /// What every abrupt exit runs once before it leaves - the serve code points it at the flight recorder's bounded
 /// last dump (host-only work, bounded by the callee, and never called with a lock held).
 using LastLookFn = void (*)(const char* why);

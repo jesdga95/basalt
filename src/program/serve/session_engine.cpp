@@ -161,6 +161,7 @@ public:
         kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
+        basalt::core::startup_done().store(true, std::memory_order_release);   // the startup stall guard stands down
         return 0;
     }
     void print_info() override {

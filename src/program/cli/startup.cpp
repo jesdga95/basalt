@@ -5,6 +5,7 @@
 
 #include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/memory.hpp"
@@ -14,9 +15,11 @@
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/options.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace basalt::program::cli {
 
@@ -178,6 +181,44 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     return std::nullopt;
 }
 
+namespace {
+
+// The request stall watchdog arms only at announce (after the load), and a wedged START - the log frozen
+// after the checkpoint pool line, READY never out - holds the GPU, the model and the lock until something
+// outside kills it.  This guard ends such a start the way the request watchdog ends a wedged request:
+// `--stall-seconds` seconds without a log line (and without READY) stops the engine, exit 70, so the
+// server starts it again.  A healthy start logs every fraction of a second to a few seconds (the load's
+// progress lines, the pools, the captures); the one blind spot is the stretch before the engine's first
+// log line (CUDA context init), which gets four times the limit before it is called a stall.
+void run_startup_guard(int limit) {
+    uint64_t last = 0;
+    bool seen = false;   // the engine has logged at least once: the short limit is watching now
+    int quiet = 0;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (basalt::core::startup_done().load(std::memory_order_acquire)) return;
+        const uint64_t n = basalt::log::log_lines().load(std::memory_order_relaxed);
+        if (n != last) {
+            last = n;
+            seen = seen || n > 0;
+            quiet = 0;
+            continue;
+        }
+        if (!seen) {
+            if (++quiet < 4 * limit) continue;
+            basalt::log::error("basalt serve", "startup produced no log output for %d s (--stall-seconds) - "
+                               "stopping the engine so the server starts it again", limit);
+            basalt::core::end_engine(basalt::core::kStallExit);
+        }
+        if (++quiet < limit) continue;
+        basalt::log::error("basalt serve", "startup made no log progress for %d s (--stall-seconds) - stopping "
+                           "the engine so the server starts it again", limit);
+        basalt::core::end_engine(basalt::core::kStallExit);
+    }
+}
+
+}  // namespace
+
 std::optional<int> prepare_model_process(const CommonOptions& o) {
     if (o.model.empty()) {
         basalt::log::error("basalt generate", "--model FILE.basalt is required");
@@ -188,6 +229,9 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
     if (o.serve) basalt::platform::start_memory_watchdog(1ull << 30);
     // the serve protocol's pipes carry bytes, so its newlines are the engine's own
     if (o.serve) basalt::platform::set_stdio_binary();
+    // a start that stops making progress before READY ends itself (see run_startup_guard); off with the
+    // request watchdog's own switch
+    if (o.serve && o.stall_seconds > 0) std::thread(run_startup_guard, o.stall_seconds).detach();
     return std::nullopt;
 }
 

@@ -12,6 +12,7 @@
 // stderr out of the engine sources.
 #pragma once
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <string>
@@ -25,7 +26,12 @@ enum class Level { info, warning, error };
 
 namespace detail {
 
+/// How many lines the engine has logged: the startup stall guard's progress signal (a healthy start logs
+/// every few seconds; a wedged one - the log frozen after the checkpoint pool, READY never out - goes silent).
+inline std::atomic<uint64_t>& lines() { static std::atomic<uint64_t> n{0}; return n; }
+
 inline void write_all(const std::string& s) {
+    lines().fetch_add(1, std::memory_order_relaxed);
     std::fwrite(s.data(), 1, s.size(), stderr);
     std::fflush(stderr);
 }
@@ -153,5 +159,9 @@ inline std::FILE* stream() { return stderr; }
 
 /// Writes `text` as given (no tag, no newline added).
 inline void raw_text(const std::string& text) { detail::write_all(text); }
+
+/// The engine's log-line count so far: a phase that stops logging while its work goes on is the startup
+/// stall guard's wedge signature (the request watchdog counts beats instead; the startup has none).
+inline std::atomic<uint64_t>& log_lines() { return detail::lines(); }
 
 }  // namespace basalt::log
