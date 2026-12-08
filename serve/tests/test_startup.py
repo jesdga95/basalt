@@ -179,6 +179,22 @@ class RegistryRules(unittest.TestCase):
 
 
 class BackgroundChecks(unittest.TestCase):
+    def test_missing_template_is_reported_only_when_the_fallback_is_used(self):
+        from serve.models.qwen4 import QWEN4_PROTOCOL
+        a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
+                   gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0)
+        for files, protocol, reported in (({}, None, True),
+                                          ({"chat_template.jinja": b"custom"}, None, False),
+                                          ({}, QWEN4_PROTOCOL, False)):
+            cfg = {"tokenizer": files, "arch": "qwen4exp", "chat_protocol": protocol, "model_name": "My model"}
+            with self.subTest(files=files, protocol=protocol), mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), mock.patch("builtins.print") as out:
+                svc = server.build_model(a, cfg, None, False, set())
+                self.assertEqual(out.called, reported)
+                if reported:
+                    self.assertIn("My model", str(out.call_args))
+                    self.assertIn("bundled", str(out.call_args))
+                    self.assertEqual(svc.dialect.name, "qwen")
+
     def a(self, **kw):
         base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
                     config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False)
