@@ -433,17 +433,75 @@ public:
         return {};
     }
 
-    // The sessions share one drafter, which runs one block at a time: each session's block runs and is read in turn, and
-    // its draft_end takes the drafts it holds.
+    // All sessions share the model's drafter: flush every slot's features, overlap each slot's window commit and row-0
+    // prefetch, and run the drafter in batched GPU passes. Each session's draft_end returns the drafts stored in held_.
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override {
+        if (count <= 0) return {};
         if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
+        std::vector<Session*> ss((size_t) count);
+        DsparkDrafter* d0 = nullptr;
         for (int i = 0; i < count; ++i) {
             Session* s = dynamic_cast<Session*>(peers[i]);
             if (s == nullptr) return {model::Status::Error, "deepseek41: a draft batch of sessions of another model"};
-            if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
-            std::string err;
-            if (!s->drafter_->draft_end(s->held_, err)) return {model::Status::Error, err};
-            s->holding_ = true;
+            if (!s->drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+            if (i == 0) d0 = s->drafter_.get();
+            ss[(size_t) i] = s;
+        }
+        bool shared_drafter = d0 != nullptr;
+        for (int i = 1; i < count && shared_drafter; ++i) shared_drafter = ss[(size_t) i]->drafter_.get() == d0;
+        if (!shared_drafter) {
+            for (int i = 0; i < count; ++i) {
+                if (model::Result r = ss[(size_t) i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
+                std::string err;
+                if (!ss[(size_t) i]->drafter_->draft_end(ss[(size_t) i]->held_, err)) return {model::Status::Error, err};
+                ss[(size_t) i]->holding_ = true;
+            }
+            return {};
+        }
+        std::vector<DsparkBatchItem> items((size_t) count);
+        std::vector<DsparkDrawMeta> dms((size_t) count);
+        std::vector<DsparkDraft> drafts((size_t) count);
+        std::string err;
+        for (int i = 0; i < count; ++i) {
+            Session* s = ss[(size_t) i];
+            s->holding_ = false;
+            s->last_drawn_.drawn = false;
+            const int cap = std::min(s->max_window() - 1, kDsparkBlock);
+            if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
+            const bool use_drawn =
+                s->has_sampling_ && !s->sampling_.greedy && s->sampling_.temperature > 0.0f && s->sampling_.draw_drafts;
+            if (use_drawn) {
+                DsparkDrawMeta& dm = dms[(size_t) i];
+                dm.pos = pos[i];
+                dm.seed = s->sampling_.seed;
+                dm.top_k = s->sampling_.top_k;
+                dm.min_keep = s->sampling_.min_keep;
+                dm.temperature = s->sampling_.temperature;
+                dm.top_p = s->sampling_.top_p;
+                dm.min_p = s->sampling_.min_p;
+            }
+            if (!s->flush_features(pos[i], err)) return {model::Status::Error, err};
+            DsparkBatchItem& it = items[(size_t) i];
+            it.window = s->dwin_;
+            it.anchor = anchors[i];
+            it.pos = pos[i];
+            it.n_out = std::clamp(n[i], 1, cap);
+            it.draw = use_drawn ? &dms[(size_t) i] : nullptr;
+        }
+        for (int i = 0; i < count; ++i) {
+            Session* s = ss[(size_t) i];
+            const int c_end = s->split_ && s->split_pipe_overlap_ ? 1 : s->nc_;
+            for (int c = 0; c < c_end; ++c) {
+                ToCard there(*s, c);
+                s->op_[(size_t) c]->commit_window(pos[i], s->stream_);
+                s->op_[(size_t) c]->end_window();
+            }
+            s->prepare_row0(anchors[i], pos[i]);
+        }
+        if (!d0->draft_batch(items.data(), count, drafts.data(), err)) return {model::Status::Error, err};
+        for (int i = 0; i < count; ++i) {
+            ss[(size_t) i]->held_ = drafts[(size_t) i];
+            ss[(size_t) i]->holding_ = true;
         }
         return {};
     }
@@ -1409,12 +1467,14 @@ private:
     void tap_features() {
         if (!drafter_) return;
         prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
+            const int card = m_.card_of(il);
+            if (il == feat_first_on_[(size_t) card] && card == drafter_card_) drafter_->after_staging(st);
             const int slot = drafter_->feature_slot(il);
             if (slot < 0) return;
             tap_rows_ = std::min(T, kDsparkWindow);
             const size_t n = (size_t) g_.n_embd;
             dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
-                           dfeat_on(m_.card_of(il)) + (size_t) slot * n, drafter_->feature_floats(), st);
+                           dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);
         };
         prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
             staged_ = false;
@@ -1425,8 +1485,8 @@ private:
         };
     }
 
-    // The features of the last rows before `upto` (the accepted ones) go to the drafter: every slot read from the
-    // card whose target layer tapped it, into the host rows in the drafter's whole-row layout.
+    // The features of the last rows before `upto` (the accepted ones) go to the drafter: on a single card holding the
+    // drafter, project directly from device memory without a host roundtrip; otherwise read each card's slots to host.
     bool flush_features(int64_t upto, std::string& err) {
         if (!drafter_ || !feat_n_) return true;
         const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
@@ -1437,6 +1497,9 @@ private:
             if (!err.empty()) return false;
         }
         if (!q) return true;
+        if (!split_ && drafter_->device() == cs_[0].dev) {
+            return drafter_->inject_device(dwin_, feat_pos0_, q, dfeat_, stream_, err);
+        }
         const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
         if (!split_) {
             if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=

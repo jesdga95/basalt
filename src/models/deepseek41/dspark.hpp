@@ -50,6 +50,14 @@ struct DsparkDraft {
     float q_p[kDsparkBlock][kDsparkQMax];        ///< normalized proposal probabilities per draft (0.0f padded)
 };
 
+struct DsparkBatchItem {
+    int window = -1;
+    int32_t anchor = -1;
+    int64_t pos = 0;
+    int n_out = kDsparkBlock;
+    const DsparkDrawMeta* draw = nullptr;        ///< null or temperature <= 0: greedy
+};
+
 /// The experts each of `stages` stages keeps: its first `keep` in the ranked (stage, expert) pairs, topped up in index order
 /// when the ranking names fewer, in ascending order.
 std::vector<std::vector<int>> dspark_kept_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked, int stages, int experts,
@@ -79,6 +87,9 @@ public:
 
     /// Window `w`'s latents of positions pos0.. from `n_rows` rows of target features (host, feature_floats() each).
     bool inject(int w, int64_t pos0, int n_rows, const float* features, std::string& err);
+    /// Window `w`'s latents from `n_rows` target feature rows already on `device()`, ordered after `ready_stream`.
+    bool inject_device(int w, int64_t pos0, int n_rows, const float* dev_features, void* ready_stream,
+                       std::string& err);
     /// The latents of a verify window's `n_rows` rows (at most 8, positions pos0..) made from their target features
     /// `features` (device, on the drafter's card, feature_floats() a row) once `ready` (an event of the stream that
     /// writes them) has passed, at low priority beside the window; `commit` then moves the accepted ones into window
@@ -95,6 +106,9 @@ public:
                      const DsparkDrawMeta* draw = nullptr);
     /// Waits for the block.
     bool draft_end(DsparkDraft& out, std::string& err);
+    /// Runs `count` blocks in batched GPU passes (chunked internally), producing outputs bitwise identical to calling
+    /// `draft_begin` + `draft_end` for each item in turn.
+    bool draft_batch(const DsparkBatchItem* items, int count, DsparkDraft* out, std::string& err);
     /// Forgets window `w`'s rows at or above `pos`: another conversation's rows are not to be read.
     void forget_from(int w, int64_t pos);
     /// Forgets the whole of window `w`.
