@@ -202,7 +202,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `conversation-cache-disk-min-tokens` | engine | tokens | the model's floor (8192 for most) | Store on disk only conversations of at least this many tokens; RAM parking is unchanged. |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
 
-Each idle batch slot keeps its own conversation in RAM outside the `conversation-cache-mib` budget, one image per slot (and up to `conversation-cache-slots` images when the RAM is there), so a host sizing the cache needs the budget plus those images. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.
+Each idle batch slot keeps its own conversation in RAM outside the `conversation-cache-mib` budget, one image per slot (and up to `conversation-cache-slots` images when the RAM is there), so a host sizing the cache needs the budget plus those images. In all, parked RAM stays under `conversation-cache-mib` plus the larger of `conversation-cache-mib` and one image per batch slot (`max-running` × the largest image): twice the budget when images are small, the budget plus those images when they are not. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.
 
 ## Vision
 
