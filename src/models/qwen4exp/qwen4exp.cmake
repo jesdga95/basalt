@@ -44,7 +44,6 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/q6k_head.cu
   src/models/qwen4exp/kernels/q80_proxy.cu
   src/models/qwen4exp/kernels/q80_vhead.cu
-  src/models/qwen4exp/kernels/qsa_prompt_attn.cu
   src/models/qwen4exp/kernels/qsa_prompt_union.cu
     src/models/qwen4exp/kernels/qsa_topk_part.cu
   src/models/qwen4exp/kernels/fused_gdn.cu
@@ -61,12 +60,21 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
 )
+# the v3 prompt attention builds in its own small static library for the arch-specific target, so its NVFP4 codes
+# convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
+# links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;
+# src is added to its includes for the shared fp4_cvt.cuh.
+add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn.cu)
+set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu)
 # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
 add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
 set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
-target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8)
+target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8
+                      model_qwen4exp_prompt_attn)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/expert_dispatch.cpp

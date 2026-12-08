@@ -648,16 +648,26 @@ public:
     bool attention_rows(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows, const int32_t* pos,
                         const float* x, float* out, void* stream, std::string& err) override {
         KernelOps* ops[kMaxRows];
-        if (n_segs < 1 || n_segs > kMaxRows || rows > m_.batch_rows()) {
+        if (n_segs < 1 || n_segs > kMaxRows || rows < 1 || rows > m_.batch_rows()) {
             err = "deepseek41: a batch window of " + std::to_string(rows) + " rows";
             return false;
         }
+        int covered = 0;
         for (int i = 0; i < n_segs; ++i) {
             ops[i] = static_cast<KernelOps*>(segs[i]);
+            if (n[i] < 1 || row0[i] != covered || covered + n[i] > rows) {
+                err = "deepseek41: window attention segment row range out of bounds";
+                return false;
+            }
             if (n[i] > ops[i]->staged_T_ || n[i] > kMaxT) {
                 err = "deepseek41: window attention called for a window that was not staged";
                 return false;
             }
+            covered += n[i];
+        }
+        if (covered != rows) {
+            err = "deepseek41: window attention segments do not cover every row";
+            return false;
         }
         return attn_rows(il, n_segs, ops, row0, n, rows, pos, x, out, stream, err);
     }
@@ -695,9 +705,17 @@ public:
         kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
         kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
-        for (int i = 0; i < n_segs; ++i)
-            kv_window(kvraw_ + (size_t) row0[i] * kLatent, (const float*) kvn->ptr, dpos(i), nr[i], g_.rms_eps, freq_[kind], nullptr,
-                      seg[i]->ring_[il], fmt_, br_[0]);
+        if (n_segs == 1) {
+            kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
+                      seg[0]->ring_[il], fmt_, br_[0]);
+        } else {
+            KvWindowBatch kb;
+            for (int i = 0; i < n_segs; ++i) {
+                kb.ring[i] = seg[i]->ring_[il];
+                for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+            }
+            kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
+        }
 
         // the compressor and the indexer's head weights read only x: beside the query path as well
         const int ks = ratio ? kv_source(il) : -1;
@@ -760,28 +778,54 @@ public:
         if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
             return failed("attention branch");
         const int sel = ratio ? kTopK : 0;
-        for (int i = 0; i < n_segs; ++i) {
-            const int32_t* dp = dpos(i);
+        if (n_segs == 1) {
+            const int32_t* dp = dpos(0);
             MqaArgs a;
-            a.n_tokens = nr[i];
-            a.q = q_ + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
-            a.win = seg[i]->ring_[il];
+            a.n_tokens = nr[0];
+            a.q = q_;
+            a.win = seg[0]->ring_[il];
             a.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
             a.win_cap = kWindowSlots;
             a.win_start = dp + kMaxT;
             a.win_n = dp + 2 * kMaxT;
             if (ratio) {
-                a.comp = seg[i]->comp_kv_[kv_source(il)];
+                a.comp = seg[0]->comp_kv_[kv_source(il)];
                 a.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-                a.sel = ids_ + (size_t) row0[i] * kTopK;
+                a.sel = ids_;
                 a.n_sel = sel;
                 a.comp_limit = dp + 3 * kMaxT;
             }
             a.sinks = (const float*) sk->ptr;
             a.pos = dp;
             a.rope = rope_[kind];
-            a.out = attn_ + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
+            a.out = attn_;
             sparse_mqa(a, mws_, stream);
+        } else {
+            MqaBatchArgs ba;
+            ba.n_rows = R;
+            ba.n_segs = n_segs;
+            ba.pos_stride = kMaxT;
+            ba.win_cap = kWindowSlots;
+            ba.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+            ba.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
+            ba.n_sel = sel;
+            ba.q = q_;
+            ba.sel = ratio ? ids_ : nullptr;
+            ba.sinks = (const float*) sk->ptr;
+            ba.qpos = qpos;
+            ba.rope = rope_[kind];
+            ba.out = attn_;
+            const int kv_src = ratio ? kv_source(il) : -1;
+            for (int i = 0; i < n_segs; ++i) {
+                ba.seg[i].win = seg[i]->ring_[il];
+                ba.seg[i].comp = ratio ? seg[i]->comp_kv_[kv_src] : nullptr;
+                ba.seg[i].dpos = dpos(i);
+                for (int t = 0; t < nr[i]; ++t) {
+                    ba.row_seg[row0[i] + t] = (uint8_t) i;
+                    ba.row_local[row0[i] + t] = (uint8_t) t;
+                }
+            }
+            sparse_mqa_batch(ba, kMaxT, mws_, stream);
         }
 
         AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};

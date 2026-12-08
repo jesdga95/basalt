@@ -47,7 +47,8 @@ uint64_t logits_sum(const std::vector<float>& v) {
 
 std::string BatchCheck::summary() const {
     return "batch check: " + std::to_string(compared) + " windows compared, " + std::to_string(differ) + " differ, " +
-           std::to_string(unstable) + " not repeatable alone: " + (failed() ? "FAILED" : "PASSED") + "\n";
+           std::to_string(unstable) + " not repeatable alone, " + std::to_string(control_differ) +
+           " differ in the control pass: " + (failed() ? "FAILED" : "PASSED") + "\n";
 }
 
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out) {
@@ -150,46 +151,88 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         }
         ref[(size_t) i] = std::move(pass[0]);
     }
-    // all sessions from a fresh start, the planned calls: every window bitwise its alone run
-    std::vector<std::vector<int32_t>> seq((size_t) n);
-    for (int i = 0; i < n; ++i)
-        if (Result r = read_prompt(i, seq[(size_t) i]); !r.ok()) return r;
-    for (const Call& c : plan) {
+    // A company pass: all sessions read the prompt from their starts (a fresh start), then the planned calls run in order. Each
+    // window's picks and logits hash are kept in call order, so a later pass compares bitwise with this one. vs_alone: this is
+    // the company pass compared with the solo windows (per-call lines, the solo rule).
+    struct Pass {
         std::vector<std::vector<int32_t>> picks;
-        std::vector<std::vector<float>> logits;
-        std::vector<DecodeRequest> reqs;
-        std::vector<ModelSession*> peers;
-        for (const Part& p : c.parts) {
-            const WinRec& w = ref[(size_t) p.session][(size_t) p.k];
-            picks.emplace_back(w.tokens.size(), -1);
-            logits.emplace_back(w.tokens.size() * (size_t) n_vocab, 0.f);
-            DecodeRequest r;
-            r.tokens = w.tokens.data();
-            r.n_tokens = (int) w.tokens.size();
-            r.pos = w.pos;
-            r.row_tokens = picks.back().data();
-            r.logits = logits.back().data();
-            reqs.push_back(r);
-            peers.push_back(ss[p.session]);
+        std::vector<uint64_t> sums;
+        std::vector<std::string> name;   ///< "round R session S:window K" of each window
+        int compared = 0, differ = 0;
+        std::string first;               ///< the first differing window's name, or empty
+    };
+    const auto company = [&](bool vs_alone, Pass& ps) -> Result {
+        std::vector<std::vector<int32_t>> seq((size_t) n);
+        for (int i = 0; i < n; ++i)
+            if (Result r = read_prompt(i, seq[(size_t) i]); !r.ok()) return r;
+        for (const Call& c : plan) {
+            std::vector<std::vector<int32_t>> picks;
+            std::vector<std::vector<float>> logits;
+            std::vector<DecodeRequest> reqs;
+            std::vector<ModelSession*> peers;
+            for (const Part& p : c.parts) {
+                const WinRec& w = ref[(size_t) p.session][(size_t) p.k];
+                picks.emplace_back(w.tokens.size(), -1);
+                logits.emplace_back(w.tokens.size() * (size_t) n_vocab, 0.f);
+                DecodeRequest r;
+                r.tokens = w.tokens.data();
+                r.n_tokens = (int) w.tokens.size();
+                r.pos = w.pos;
+                r.row_tokens = picks.back().data();
+                r.logits = logits.back().data();
+                reqs.push_back(r);
+                peers.push_back(ss[p.session]);
+            }
+            if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
+            const std::vector<int> ones(peers.size(), 1);
+            if (Result e = peers[0]->decode_kept(peers.data(), ones.data(), (int) peers.size()); !e.ok()) return e;
+            std::string line = "round " + std::to_string(c.round) + ", session:window x rows:";
+            int bad = 0;
+            for (size_t k = 0; k < c.parts.size(); ++k) {
+                const Part& p = c.parts[k];
+                const WinRec& w = ref[(size_t) p.session][(size_t) p.k];
+                const std::string name = "round " + std::to_string(c.round) + " session " + std::to_string(p.session) + ":window " +
+                                         std::to_string(p.k);
+                line += " " + std::to_string(p.session) + ":" + std::to_string(p.k) + "x" + std::to_string(w.tokens.size());
+                ps.picks.push_back(picks[k]);
+                ps.sums.push_back(logits_sum(logits[k]));
+                ps.name.push_back(name);
+                if (!vs_alone) continue;
+                ++out.compared;
+                ++ps.compared;
+                if (picks[k] != w.picks || logits_sum(logits[k]) != w.sum) {
+                    ++bad;
+                    ++out.differ;
+                    ++ps.differ;
+                    if (ps.first.empty()) ps.first = name;
+                    line += std::string("(DIFFERS: ") + (picks[k] != w.picks ? "picks" : "logits only") + ")";
+                }
+            }
+            if (vs_alone) out.report += line + (bad ? ": DIFFERS\n" : ": identical\n");
         }
-        if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
-        const std::vector<int> ones(peers.size(), 1);
-        if (Result e = peers[0]->decode_kept(peers.data(), ones.data(), (int) peers.size()); !e.ok()) return e;
-        std::string line = "round " + std::to_string(c.round) + ", session:window x rows:";
-        int bad = 0;
-        for (size_t k = 0; k < c.parts.size(); ++k) {
-            const Part& p = c.parts[k];
-            const WinRec& w = ref[(size_t) p.session][(size_t) p.k];
-            line += " " + std::to_string(p.session) + ":" + std::to_string(p.k) + "x" + std::to_string(w.tokens.size());
-            ++out.compared;
-            if (picks[k] != w.picks || logits_sum(logits[k]) != w.sum) {
-                ++bad;
-                ++out.differ;
-                line += std::string("(DIFFERS: ") + (picks[k] != w.picks ? "picks" : "logits only") + ")";
+        return {};
+    };
+    // the control pass: the company pass's calls again, from a fresh start; compared bitwise with the company pass window by window
+    const auto compare = [](const Pass& base, Pass& other) {
+        for (size_t k = 0; k < base.picks.size() && k < other.picks.size(); ++k) {
+            ++other.compared;
+            if (base.picks[k] != other.picks[k] || base.sums[k] != other.sums[k]) {
+                ++other.differ;
+                if (other.first.empty()) other.first = base.name[k];
             }
         }
-        out.report += line + (bad ? ": DIFFERS\n" : ": identical\n");
-    }
+    };
+    const auto pass_line = [](const char* what, const Pass& p) {
+        return std::string(what) + ": " + std::to_string(p.compared) + " windows compared, " + std::to_string(p.differ) +
+               " differ, first differing window: " + (p.first.empty() ? std::string("none") : p.first) + "\n";
+    };
+    Pass company_p, control_p;
+    if (Result r = company(true, company_p); !r.ok()) return r;
+    out.report += pass_line("company pass", company_p);
+    if (Result r = company(false, control_p); !r.ok()) return r;
+    compare(company_p, control_p);
+    out.control_differ = control_p.differ;
+    out.report += pass_line("control pass (company again)", control_p);
     return {};
 }
 

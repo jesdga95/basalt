@@ -1,11 +1,16 @@
 """ProcessEngine: one resident `basalt --serve` child process, driven over stdin and stdout.
 
 Protocol (one line each):
-  * start: stdout `INFO k=v ...` lines, then `READY <ctx> [stop]` (stop: STOP is honoured mid-request).
+  * start: stdout `INFO k=v ...` lines, then `READY <ctx> [stop]` (stop: STOP is honoured mid-request). A session state that
+    grows with its conversations says how far in its INFO facts: `kv_room=<target>:<bytes>:<tokens>`, the VRAM the state on
+    <target> (`cuda<N>`) can still take beyond what the load's `basalt load: kv` lines backed there, and the tokens its
+    sessions hold together then (the ceiling of the start's `kv` line).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
     `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
-    context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`.
+    context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
+    pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
+    message ends with the pool's reason); the server answers each as a request over the context (a 400).
   * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X]`, the conversation cache's
     figures after a park or a restore (never a reply line, like INFO).
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]`, a newline, then
@@ -108,7 +113,7 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY, PromptText, room_error
+from serve.prompt import REPLY_KEY, PromptText, kv_room_error, room_error
 from serve.util import vram
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT, unstamp
@@ -160,6 +165,17 @@ def info_facts(line: str) -> dict:
         k, _, v = kv.partition("=")
         facts[k] = int(v) if v.lstrip("-").isdigit() else v
     return facts
+
+
+def info_kv_rooms(line: str) -> list:
+    """(target, bytes, tokens) of each `kv_room=<target>:<bytes>:<tokens>` word of an `INFO` line."""
+    rooms = []
+    for word in line.split()[1:]:
+        k, _, v = word.partition("=")
+        f = v.split(":")
+        if k == "kv_room" and len(f) == 3 and f[0] and f[1].isdigit() and f[2].isdigit():
+            rooms.append((f[0], int(f[1]), int(f[2])))
+    return rooms
 
 
 AUTO_FLAGS = "auto flags: "
@@ -251,8 +267,11 @@ REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar
 
 def request_err(err: str, shown: str | None = None) -> ValueError:
     """The exception for a request's ERR text, raised with `shown` when given: ValueError when the request caused it,
-    else EngineError."""
-    message = split_err(err)[2]
+    else EngineError. A prompt the KV pool cannot back is worded as the API words a prompt over the context, on every
+    path (a slot's admission has no text prompt to explain it)."""
+    code, _, message = split_err(err)
+    if shown is None and code == "context_kv_room":
+        shown = str(kv_room_error(message))
     return (ValueError if message.startswith(REQUEST_ERRS) else EngineError)(message if shown is None else shown)
 
 
@@ -385,13 +404,15 @@ class ProcessEngine:
             self._rotate_log(log)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: stops the narrator
+        kv_rooms: list = []                             # INFO kv_room words, all in before READY: the narrator's kv line
         log_start = os.path.getsize(log) if log else 0  # where this start's log lines begin
         self.log_start = log_start
         if log:
             visible = (env or os.environ).get("CUDA_VISIBLE_DEVICES", "")
             gpus = [int(x) for x in visible.split(",") if x.strip().isdigit()]
             narrator = threading.Thread(target=narrate_start, args=(log, os.path.getsize(log), loading),
-                                        kwargs={"gpus": gpus, "on_progress": self._note_load}, daemon=True)
+                                        kwargs={"gpus": gpus, "on_progress": self._note_load, "kv_rooms": kv_rooms},
+                                        daemon=True)
             narrator.start()
         sink = None if log else ProcessEngine.stderr_sink
         stamped = log and self.log
@@ -439,6 +460,7 @@ class ProcessEngine:
                 continue
             if line.startswith("INFO "):
                 self.info.update(info_facts(line))
+                kv_rooms.extend(info_kv_rooms(line))
             if line.startswith("VIDEO "):                # whether the in-engine encoder reads video
                 self.video = line[6:].strip()
             if line.startswith("READY"):

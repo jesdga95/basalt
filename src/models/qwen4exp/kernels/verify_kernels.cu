@@ -322,6 +322,13 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
     if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
     int unpub = 0;
+    // The next claim travels through s_c[slot], and the slot alternates.  With one slot the lead's write of the
+    // NEXT claim (below, before this iteration's barrier) could land before a slower warp had read the CURRENT one
+    // after the previous barrier - only one iteration in four (`flush`) has a barrier between that read and that
+    // write.  The late warp then took the newer claim, skipped an item, and left the loop on a different iteration
+    // from the rest of the block, so the warps met at different barriers.  With two slots the slot written in
+    // iteration k + 2 was last read in iteration k, and every thread has passed iteration k + 1's barrier since.
+    int slot = 0;
     while (i < total) {
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
@@ -342,12 +349,13 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
                 __threadfence();
                 atomicAdd(done, 4u);
             }
-            s_c[0] = nn;
+            s_c[slot] = nn;
         }
         if (flush) unpub = 0;
         __syncthreads();
         i = in;
-        in = (int) s_c[0];
+        in = (int) s_c[slot];
+        slot ^= 1;
         cur_state = next_state;
         if (next_state) cur = nxt;
     }

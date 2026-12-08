@@ -28,6 +28,10 @@
 #include <cstdint>
 #include <string>
 
+namespace basalt::core {
+class LoadPlan;
+}
+
 namespace basalt::kernels {
 
 // ---- geometry, every value confirmed against Flash-Next's artifact.  Another model's widths are its own: the table's row
@@ -136,10 +140,13 @@ struct PleIoOptions {
     PleIo mode = PleIo::Direct;
     uint32_t max_inflight = 256;     ///< outstanding SSD reads (decode needs 16; a prompt chunk saturates the SSD at 256)
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1,048,576 rows x 90 B ~ 95 MB; 0 disables
-    /// Mmap mode only (`--ple-io ram`): lock the whole mapped table in RAM at open, so no SSD read ever sits on
-    /// the prompt or token path. Needs RAM for the full table. Locked through the platform helper (`mlock` on
-    /// Linux, the working-set minimum plus `VirtualLock` on Windows); `locked()` reports the outcome.
+    /// Mmap mode only (`--ple-io ram`): the whole table in RAM, held in physical memory from the open on
+    /// (core::RamTable), so no SSD read ever sits on the prompt or token path. Needs RAM for the full table;
+    /// `locked()` reports whether it is held.
     bool lock = false;
+    /// With `lock`: the start's plan, whose one pass then reads the table's bytes as a part of its total (rows read
+    /// as zeros until it has run). None: open() reads them with a pass of its own.
+    core::LoadPlan* reads = nullptr;
     /// Direct mode: keep the SSD awake while rows are asked for - one page of the table
     /// after this long without a read (0 = off), until `keepalive_window_s` after the last request for rows
     /// (see PleReader::set_keepalive).

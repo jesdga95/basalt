@@ -7,7 +7,7 @@
 # weights (the first blocks / rows of w, its index from n_in and the segment's rows)
 basalt::kernels::native_small_q80_kernel p+0,p+24
 basalt::kernels::native_small_q80_heads_kernel p+0,p+24
-basalt::kernels::native_small_q80_seg_kernel p+0,p+8,p+12,p+28,p+40,p+96          # end[0] (p+8) bleeds through the merged select chains
+basalt::kernels::native_small_q80_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96     # end[0] (p+8) and y[2] (p+88, nvcc 13.2) bleed through the merged seg_pick selects: the loads are the weight blocks' 16-bit words
 basalt::kernels::native_q80_mma_kernel p+0,p+24
 basalt::kernels::native_q80_mma_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96       # end[0]; the p+88 (y[2]) loads are 16-bit weight-scale prefetches, the output word bleeds through the merged seg_pick selects
 basalt::kernels::dense_sk_kernel p+0,p+16,p+24,p+40                                 # w0, n0, w1, n1: the int8 rows held before the window lands
@@ -37,7 +37,7 @@ basalt::kernels::(gelu|swiglu_clamp|swiglu_softcap)_q8_1_entries_kernel p+16,p+2
 basalt::kernels::dm_combine4_kernel p+0,p+24,p+32,p+40,p+56,p+64,p+104
 
 # a cooperative plain launch (its ACQBULK comes from an inlined helper)
-basalt::kernels::dm_peer_kernel ?,sym,p+40,p+56,p+76,p+88
+basalt::kernels::dm_peer_kernel ?,sym,p+40,p+56,p+72,p+76,p+88                     # n_embd (p+72) feeds a weight address in the mixer variants (#1709)
 
 # the expert chain's plan words (group pointers, starts, count; the layout's fields in the index): written by the gate/up kernel before its launch_dependents; read early on purpose to prefetch
 basalt::kernels::native_down_sub8_kernel p+0,p+16,p+56,p+80

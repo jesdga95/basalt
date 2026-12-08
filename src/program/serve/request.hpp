@@ -188,7 +188,9 @@ protected:
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
-    virtual bool cvec_wanted() const { return true; }
+    /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent).
+    virtual bool cvec_wanted() const { return req_cvec != 0; }
+    /// Switch the loaded vector to `want_cvec` before the prompt is read.
     virtual void set_cvec() {}
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }

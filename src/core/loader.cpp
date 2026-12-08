@@ -172,7 +172,7 @@ void LoadPlan::add(LoadItem it) {
         // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
         const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
-        if (same_src && same_dst && p.conv == it.conv) {
+        if (same_src && same_dst && p.conv == it.conv && p.part == it.part) {
             p.bytes += it.bytes;
             p.count += it.count;
             return;
@@ -233,6 +233,11 @@ void LoadPlan::to_host(const void* dev_base, uint64_t bytes, uint8_t* host) {
     }
 }
 
+// The part of the start's total an item's bytes count in: the one it names, else its destination.
+static std::string part_of(const LoadItem& it) {
+    return it.part != nullptr ? it.part : it.dev != nullptr ? LoadProgress::cuda(it.device) : "ram";
+}
+
 uint64_t LoadPlan::counted() const {
     uint64_t n = 0;
     for (const LoadItem& it : items_) n += it.count;
@@ -241,18 +246,21 @@ uint64_t LoadPlan::counted() const {
 
 std::vector<std::pair<std::string, uint64_t>> LoadPlan::counted_by_target(int main_card) const {
     std::map<int, uint64_t> cards;   // by rank: the main card first, then the others by ordinal
-    uint64_t ram = 0;
-    bool any_ram = false;
+    std::vector<std::pair<std::string, uint64_t>> rest;   // host memory and the named parts, as the plan queues them
     for (const LoadItem& it : items_) {
-        if (it.dev != nullptr) cards[it.device == main_card ? -1 : it.device] += it.count;
-        else if (it.host != nullptr) {
-            ram += it.count;
-            any_ram = true;
+        if (it.part == nullptr && it.dev != nullptr) {
+            cards[it.device == main_card ? -1 : it.device] += it.count;
+            continue;
         }
+        if (it.part == nullptr && it.host == nullptr) continue;
+        const std::string name = part_of(it);
+        const auto at = std::find_if(rest.begin(), rest.end(), [&](const auto& r) { return r.first == name; });
+        if (at == rest.end()) rest.emplace_back(name, it.count);
+        else at->second += it.count;
     }
     std::vector<std::pair<std::string, uint64_t>> out;
     for (const auto& [rank, bytes] : cards) out.emplace_back(LoadProgress::cuda(rank < 0 ? main_card : rank), bytes);
-    if (any_ram) out.emplace_back("ram", ram);
+    out.insert(out.end(), rest.begin(), rest.end());
     return out;
 }
 
@@ -560,15 +568,24 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     // the last device read queued: the bar reads RAM, and the log says when the cards had their share
     const auto run_t0 = std::chrono::steady_clock::now();
     std::atomic<size_t> device_left{device_tasks};
+    // the bar's label once the cards have their share: the part of the furthest host read taken
+    std::mutex card_mu;
+    std::atomic<size_t> ram_next{device_tasks};   // the next host read of round 0
+    size_t host_labelled = 0;   // under card_mu
+    auto host_label = [&](size_t ti) {
+        std::lock_guard<std::mutex> lk(card_mu);
+        if (ti < host_labelled) return;
+        host_labelled = ti;
+        LoadProgress::into(part_of(items[rounds[0][ti].item]));
+    };
     auto device_done = [&]() {
         if (device_tasks == rounds[0].size()) return;   // no RAM reads follow
-        LoadProgress::into("ram");
+        host_label(std::min(ram_next.load(), rounds[0].size() - 1));
         basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
                           (double) device_bytes / 1073741824.0,
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
     };
     // the bar's label in the device sweep: the first card in that order whose share is not yet placed
-    std::mutex card_mu;
     std::vector<std::pair<int, size_t>> card_left;   // (card, its tasks not yet placed), in the sweep's order
     for (size_t ti = 0; ti < device_tasks; ++ti) {
         const int d = items[rounds[0][ti].item].device;
@@ -589,7 +606,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     {
         const auto shares = plan.counted_by_target(main_card);
         for (size_t i = 0; i < items.size(); ++i) {
-            const std::string target = items[i].dev != nullptr ? LoadProgress::cuda(items[i].device) : "ram";
+            const std::string target = part_of(items[i]);
             for (size_t s = 0; s < shares.size(); ++s)
                 if (shares[s].first == target) share_of[i] = (int) s;
         }
@@ -597,14 +614,17 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     {
         std::vector<std::string> stages;
         for (const auto& [d, left] : card_left) stages.push_back(LoadProgress::cuda(d));
-        if (device_tasks < rounds[0].size()) stages.push_back("ram");
+        for (size_t ti = device_tasks; ti < rounds[0].size(); ++ti) {   // then host memory and the named parts, as queued
+            const std::string part = part_of(items[rounds[0][ti].item]);
+            if (std::find(stages.begin(), stages.end(), part) == stages.end()) stages.push_back(part);
+        }
         LoadProgress::stages(stages);
     }
     if (device_tasks > 0) {
         std::lock_guard<std::mutex> lk(card_mu);
         card_label();
     }
-    if (device_tasks == 0 && !rounds[0].empty()) LoadProgress::into("ram");
+    if (device_tasks == 0 && !rounds[0].empty()) host_label(0);
     // Round 0's workers: most read the cards' share first, in the sweep's order, and RAM once it is all taken.  When
     // the plan queued RAM reads among its card reads (a tier whose experts go to RAM and to a card layer by layer), a few
     // workers (kRamFirst, of a pool at least twice that) read those from the start: RAM reads land in fresh pages and
@@ -613,7 +633,6 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     // queued after every card read (a RAM copy planned after the cards) wait for the cards.
     constexpr int kRamFirst = 3;
     const size_t early_end = device_tasks + early_ram;
-    std::atomic<size_t> ram_next{device_tasks};
     auto take_ram = [&](bool early_only) -> size_t {   // the next RAM task, or none (rounds[0].size())
         size_t i = ram_next.load();
         for (;;) {
@@ -669,6 +688,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             if (ti >= tasks.size() || failed.load()) break;
             const Task& t = tasks[ti];
             const LoadItem& it = items[t.item];
+            if (&tasks == &rounds[0] && ti >= device_tasks && device_left.load() == 0) host_label(ti);
             const uint64_t out_off = conv_out_bytes(it.conv, t.off);
             const uint64_t out_len = conv_out_bytes(it.conv, t.len);
             const uint64_t pos = it.off + t.off;

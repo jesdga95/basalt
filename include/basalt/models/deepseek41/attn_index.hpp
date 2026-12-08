@@ -69,6 +69,17 @@ void rope_freq_table(const RopeParams& p, float* out);
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream);
 
+/// Per-segment ring buffers for ragged multi-segment kv_window_batch (1..kMaxRows rows).
+struct KvWindowBatch {
+    uint8_t* ring[kMaxRows] = {};                      ///< per-segment ring pointer
+    uint8_t row_seg[kMaxRows] = {};                    ///< segment index of row r
+};
+static_assert(sizeof(KvWindowBatch) <= 4096, "KvWindowBatch must fit comfortably in CUDA kernel parameter space");
+
+/// Batched kv_window across ragged segments in one launch; bitwise identical to calling kv_window() per segment.
+void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
+                     const float* rope_freq, const KvWindowBatch& batch, CacheFormat fmt, void* stream);
+
 // ---- compressor (kv-source layers) ----------------------------------------------------------------------------
 
 /// Bytes of device workspace compress() needs.

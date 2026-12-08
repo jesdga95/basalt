@@ -5,6 +5,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
@@ -408,9 +410,7 @@ public:
         const int cap = std::min(max_window() - 1, kDsparkBlock);
         if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
         DsparkDrawMeta dm{};
-        const bool narrow = has_sampling_ &&
-                            kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
-        const bool use_drawn = narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
+        const bool use_drawn = has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
         if (use_drawn) {
             dm.pos = pos;
             dm.seed = sampling_.seed;
@@ -755,9 +755,12 @@ public:
             spill.bytes += t->spill().bytes;
             any = true;
         }
-        return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
-                         " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
-                   : kv;
+        // the caches grow with the conversation: a whole context's bytes beyond what the load reported
+        const std::string room = m_.context_room() > 0
+            ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
+        return (any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
+                          " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
+                    : kv) + room;
     }
 
     size_t cells_bytes(int64_t positions) const override {
@@ -1510,7 +1513,7 @@ private:
         const bool have_drawn = last_drawn_.drawn && r.tokens != nullptr && last_drawn_.pos == r.pos &&
                                 last_drawn_.anchor == r.tokens[0];
         last_drawn_.drawn = false;   // single-use: never pair an older proposal with a later window
-        if (narrow && r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
+        if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
             sampling_.temperature > 0.0f && sampling_.draw_drafts && have_drawn) {
             const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
             while (drawn_n < lim && last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
