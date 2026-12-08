@@ -19,7 +19,7 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // 8 bf16 packed in a uint4 against 8 floats.
 __device__ __forceinline__ float dot8(const uint4 w, const float* x) {
@@ -657,9 +657,15 @@ std::atomic<int> g_variant[64];
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
-    if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
+    if (n_tok < 1 || xn_scratch == nullptr) {
         basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments");
         std::exit(1);
+    }
+    if (n_tok > kFusedGrMaxT && n_tok <= kHc8MaxT && hc8_gr_read_multi(a, n_tok, N, HC, stream)) return;   // its own tiles
+    if (n_tok > kFusedGrMaxT) {   // a wider window in tiles: every token's values are the same whatever its tile
+        for (int t0 = 0; t0 < n_tok; t0 += kFusedGrMaxT)
+            Q4_NS::fused_gr_read_multi(a + t0, std::min(kFusedGrMaxT, n_tok - t0), xn_scratch, stream, stamp_buf, stamp_i0);
+        return;
     }
     GrMulti m;
     for (int t = 0; t < n_tok; ++t) {

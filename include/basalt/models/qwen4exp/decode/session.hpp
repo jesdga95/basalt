@@ -108,7 +108,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                          const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
-/// A slot whose state was given back and backed again (zeroed): its page tables and PLE window as a new session's.
+/// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
 void slot_state_remap(SessionState& s);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);
@@ -144,7 +144,8 @@ void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream)
 /// cells [cell0, cell1) with their indexers, and the PLE history when the range holds layer 1.  A streamed layer's
 /// cells are read from or written to its host copy; the caller resets the residency map of a streamed destination.
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
-                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err);
+                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
+                        const DeviceCopy2D& copy_2d = {});
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///

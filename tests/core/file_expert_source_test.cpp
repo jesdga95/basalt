@@ -506,6 +506,41 @@ void test_host_memory() {
     // no /proc/self/cgroup at all: MemAvailable alone
     require(host_available_memory(m, mi, (t.path / "missing").string(), root) && m.available == 100 * GiB &&
                 m.cgroup_limit == ~0ull, "no cgroup file");
+    // CMA pageblocks cannot back a long-term pin: the larger of CmaTotal and CmaFree (reported even with CmaTotal 0)
+    // leaves `pinnable`, never `available`; a cgroup room below that caps both
+    require(probe("") && m.pinnable == 100 * GiB, "no CmaFree: pinnable is the available RAM");
+    put("meminfo", "MemTotal: 134217728 kB\nMemFree: 94371840 kB\nMemAvailable: 104857600 kB\nCmaTotal: 0 kB\n"
+                   "CmaFree: 13631488 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 87 * GiB, "CmaFree left out of pinnable");
+    require(m.free == 90 * GiB && m.cma_free == 13 * GiB && m.cma_total == 0, "MemFree, CmaFree and CmaTotal read");
+    put("fs/box/memory.max", "48G\n");
+    require(!probe("0::/box\n") && m.free == 90 * GiB && m.cma_free == 13 * GiB,
+            "a malformed cgroup file keeps the meminfo figures");
+    put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");   // the v2 group above, its limit back
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available,
+            "a cgroup room below the pinnable RAM caps it");
+    put("fs/box/memory.max", std::to_string(112 * GiB) + "\n");   // a room between the pinnable and available RAM
+    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB,
+            "a cgroup room above the pinnable RAM keeps CmaFree out");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaTotal: 20971520 kB\nCmaFree: 2097152 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 80 * GiB,
+            "the cache in CMA pageblocks counted as pinnable");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaFree: 125829120 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 0, "CmaFree above MemAvailable: nothing pinnable");
+    // a pinned fill whose end leaves fewer free pages outside the CMA pageblocks than in them takes base pages
+    HostMemory cma{100 * GiB, ~0ull, 87 * GiB, 100 * GiB, 13 * GiB};
+    HostMemory cached{100 * GiB, ~0ull, 87 * GiB, 23 * GiB, 13 * GiB};   // most of the RAM is page cache
+    HostMemory cma_cached{100 * GiB, ~0ull, 87 * GiB, 40 * GiB, 0, 13 * GiB};   // the CMA pageblocks hold cache
+    HostMemory room_only{100 * GiB, ~0ull, 80 * GiB, 95 * GiB, 2 * GiB, 20 * GiB};   // only the pinnable room says so
+    HostMemory small_cma{100 * GiB, ~0ull, 100 * GiB, 1 * GiB, 32ull << 20};      // a CMA area below the floor
+    require(!basalt::core::pin_reaches_cma(60 * GiB, cma) && basalt::core::pin_reaches_cma(80 * GiB, cma) &&
+                basalt::core::pin_reaches_cma(1 * GiB, cached) && basalt::core::pin_reaches_cma(30 * GiB, cma_cached) &&
+                !basalt::core::pin_reaches_cma(20 * GiB, cma_cached) &&
+                basalt::core::pin_reaches_cma(70 * GiB, room_only) &&
+                !basalt::core::pin_reaches_cma(99 * GiB, small_cma) &&
+                !basalt::core::pin_reaches_cma(99 * GiB, HostMemory{100 * GiB, ~0ull, 100 * GiB}),
+            "pin_reaches_cma");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
     // no MemAvailable: the RAM cannot be determined
     put("meminfo-old", "MemTotal: 134217728 kB\nMemFree: 1024 kB\n");
     require(!host_available_memory(m, (t.path / "meminfo-old").string(), cg, root), "no MemAvailable accepted");
@@ -517,6 +552,17 @@ void test_host_memory() {
     const uint64_t avail = available_memory();
     require(host_available_memory(m) && avail > 0 && avail <= m.available + GiB && m.available <= avail + GiB,
             "available_memory() is not the host reading");
+    // ram_budget() and pinnable_memory() take the pinnable reading
+    bool known = false;
+    const uint64_t pinnable = pinnable_memory(), budget = ram_budget(&known), reserve = ram_reserve();
+    const uint64_t want = pinnable > reserve ? pinnable - reserve : 0;
+    require(host_available_memory(m) && pinnable <= m.pinnable + GiB && m.pinnable <= pinnable + GiB && known &&
+                budget <= want + GiB && want <= budget + GiB,
+            "ram_budget() or pinnable_memory() is not the pinnable reading");
+    // ram_budget(.., false), for memory that is not pinned, takes the available reading
+    const uint64_t unpinned = ram_budget(&known, false), plain = avail > reserve ? avail - reserve : 0;
+    require(known && unpinned <= plain + GiB && plain <= unpinned + GiB,
+            "ram_budget(pinned=false) is not the available reading");
 }
 
 // A container whose own cgroup namespace shows its group as the mount's root, while /proc/self/cgroup names the

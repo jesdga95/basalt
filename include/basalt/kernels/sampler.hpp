@@ -63,8 +63,8 @@ struct SamplerParams {
     // Drawn drafts (speculative sampling), device arrays: rows t < n_drawn carry the draft drafts[t] (the token after
     // row t), drawn from the proposal q_p[t][j] over the ids q_ids[t][j], j < q_n.  Such a row keeps its draft with
     // probability min(1, p(d) / q(d)) and otherwise draws from max(p - q, 0) renormalized: its token has the row's
-    // distribution p exactly and is the draft whenever the draft is kept.  The sampled path's narrow lists only (64 or
-    // fewer); the greedy path ignores them.
+    // distribution p exactly and is the draft whenever the draft is kept.  Supported on both narrow and wide lists;
+    // the greedy path ignores them.
     // The request lets its drafter draw drafts for the rows above.  The reply then has the model's distribution, but which
     // tokens come out depends on the windows the draft policy picked, so a request that fixes its seed (a reproducible
     // reply) leaves this off and its drafts are kept only where the row's own draw is the draft.
@@ -104,6 +104,16 @@ void sample_tokens_probe(const float* logits, int n_tokens, int n_vocab, const i
 void sample_tokens_split(int split, const float* logits, int n_tokens, int n_vocab, const int* history,
                          int history_len, const SamplerParams& p, int* out, const int* query, int n_query, float* qprob,
                          void* stream);
+
+// One launch for the sampled rows of a batch window, each row its own SamplerParams (seed, draw counter, top_k, penalties
+// ..) and so bit for bit the one-row sample_tokens call of that row: `host_params` (copied to the stream; it must stay readable until the call returns) is one entry per row, row t
+// reads logits[t], history[t] (a row whose params carry penalty_last_n 0 ignores it) and writes out[t].  A greedy row (or
+// temperature <= 0) is left to the caller.  sample_rows_supported says (from the host copy of the params) whether the
+// launch can take these rows: no more than the split's rows, a list of 32 or fewer, no drawn drafts, the stream not
+// capturing; when false the caller samples row by row.
+bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream);
+void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
+                        const SamplerParams* host_params, int* out, void* stream);
 
 // The wide path's buffers on `stream` (about 16 bytes per vocabulary entry plus the sort's), made now: false when the
 // memory cannot be had.  A request that samples a list longer than 64 entries reserves them before its first window.

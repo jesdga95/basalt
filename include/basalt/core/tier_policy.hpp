@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -236,16 +237,24 @@ inline int bus_count(int pinned, int file) {
 }
 
 /// Scratch slots on a second card for the misses its own link fetches: the most a layer sends it.
-constexpr int kPeerFetchSlots = 4;
+constexpr int kPeerFetchSlots = 8;
+
+/// Splits `bus` PCIe-fetched misses between the main card's link (`link0`) and the peer card's link (`link1`),
+/// weighted by their measured PCIe link rates. On symmetric links (`link0 == link1`), equals `bus / 2` for `bus >= 2`;
+/// on asymmetric links (e.g., PCIe 5.0 x16 + PCIe 4.0 x4), keeps proportionally more misses on the faster link so the
+/// slower link never becomes the straggler for the adaptive bus controller.
+inline int adaptive_peer_bus_count(int bus, double link0 = 1.0, double link1 = 1.0) {
+    if (bus < 2) return 0;
+    if (link0 <= 0.0 || link1 <= 0.0) return bus / 2;
+    const double share = link1 / (link0 + link1);
+    const int n = (int) std::floor((double) bus * share + 1e-9);
+    return std::clamp(n, 0, bus - 1);
+}
 
 /// Of the bus's misses (bus_count), how many a second card fetches over its own link and computes, the main card's link
-/// taking the rest. A copy takes longer than a CPU expert, so one link carrying as many misses as the CPU ends well after
-/// it: half of them, rounded down, go over the second card's link instead. When the CPU has one more, it ends last
-/// anyway, and a second link would only slow it.
-inline int peer_bus_count(int pinned, int file) {
-    const int bus = bus_count(pinned, file);
-    return 2 * bus >= pinned + file ? bus / 2 : 0;
-}
+/// taking the rest. Splits evenly across both links whenever the bus takes at least two misses (including odd miss counts
+/// in speculative/batched windows where one link carrying 3+ blobs would bottleneck behind the CPU).
+inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count(bus_count(pinned, file)); }
 
 /// The bus's share of the misses an adaptive split hands to the PCIe bus instead of the CPU experts, per card and
 /// decode-window regime (bus_regime): it starts at the even split, where adaptive_bus_count is bus_count, and walks

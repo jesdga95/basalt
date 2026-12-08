@@ -78,7 +78,7 @@ struct Fp4FusedPtrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     void* grp;
-    int32_t *tile_off, *blk_off;
+    int32_t *tile_off, *blk_off, *blk_gate;
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
 
@@ -87,9 +87,8 @@ float* grp_scales(uint8_t* grp_d);
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok);
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);
-uint64_t gdn_qkv_bytes(size_t T);
 uint64_t gdn_set_bytes(size_t T);
-uint64_t hc_set_bytes(size_t T);
+uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s);
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);

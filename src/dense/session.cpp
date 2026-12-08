@@ -5,6 +5,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
@@ -381,10 +382,11 @@ public:
             for (const MtpHist& h : hist)
                 if (h.st) act.push_back(h);
             std::string err;
-            for (size_t a = 0; a < act.size();) {   // passes of at most kBatch rows
+            for (size_t a = 0; a < act.size();) {   // passes of at most Model::rows rows and kWindowSegsMax segments
                 size_t b = a;
                 int rows = 0;
-                while (b < act.size() && rows + act[b].n + 1 <= kBatch) rows += act[b++].n + 1;
+                while (b < act.size() && (int) (b - a) < kernels::kWindowSegsMax && rows + act[b].n + 1 <= m_.rows)
+                    rows += act[b++].n + 1;
                 if (b == a) ++b;
                 if (!mtp_history_batch(m_, act.data() + a, (int) (b - a), s0, err)) return fail(err);
                 a = b;
@@ -428,7 +430,10 @@ public:
                 r.lp = st.lp + (size_t) k * kernels::kLogprobStride;
                 rows.push_back(r);
             }
-            if (!mtp_batch(m_, rows.data(), (int) rows.size(), s0, err)) return fail(err);
+            for (size_t a = 0; a < rows.size(); a += (size_t) kernels::kWindowSegsMax) {
+                const int chunk = (int) std::min<size_t>((size_t) kernels::kWindowSegsMax, rows.size() - a);
+                if (!mtp_batch(m_, rows.data() + a, chunk, s0, err)) return fail(err);
+            }
         }
         for (int i = 0; i < count; ++i)
             if (want[(size_t) i] > 0) {
@@ -448,7 +453,7 @@ public:
         if (count <= 0) return {};
         if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
         if (drafter_) return draft_batch_mtp(peers, anchors, pos, n, count);
-        if (!block_ || 2 * m_.w.dflash.block > kBatch) return ModelSession::draft_batch(peers, anchors, pos, n, count);
+        if (!block_ || 2 * m_.w.dflash.block > m_.rows) return ModelSession::draft_batch(peers, anchors, pos, n, count);
         std::vector<Session*> ss((size_t) count);
         for (int i = 0; i < count; ++i) {
             ss[(size_t) i] = dynamic_cast<Session*>(peers[i]);
@@ -465,7 +470,7 @@ public:
             if (Result r = ss[(size_t) i]->settle(pos[i], true); !r.ok()) return r;   // its commit beside the rest
         if (max_window() < 2) return {};
         // a slot's next window shares the batch's rows: no more drafts than its share takes
-        const int share = std::max(1, std::min(max_window(), kBatch / count) - 1);
+        const int share = std::max(1, std::min(max_window(), m_.rows / count) - 1);
         std::vector<Session*> act_ss;
         std::vector<SessionState*> act_sts;
         std::vector<int32_t> act_anchors;
@@ -495,7 +500,7 @@ public:
         const cudaStream_t s0 = act_sts[0]->stream;
         for (int i = 0; i < n_act;) {
             int k = 0, rows = 0;
-            while (i + k < n_act && rows + act_width[(size_t) (i + k)] <= kBatch) rows += act_width[(size_t) (i + k++)];
+            while (i + k < n_act && rows + act_width[(size_t) (i + k)] <= m_.rows) rows += act_width[(size_t) (i + k++)];
             if (!block_draft_batch(m_, act_sts.data() + i, act_anchors.data() + i, act_pos.data() + i, act_width.data() + i, k, err, s0)) {
                 (void) cudaStreamSynchronize(s0);
                 (void) cudaGetLastError();
@@ -654,7 +659,7 @@ public:
         if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                       cudaMemcpyDeviceToHost, st_.stream);
         cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
-        if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+        if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         if (use_tree) {
             int path[kWindow];
             int32_t out_tok[kWindow];
@@ -693,7 +698,7 @@ public:
                 kernels::TreePath tp{};
                 tp.len = L;
                 for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
-                kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, kBatch, C, HV, tp, s);
+                kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, m_.rows, C, HV, tp, s);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
                 auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
@@ -748,12 +753,12 @@ public:
         return {};
     }
 
-    int batch_rows() const override { return kBatch; }
+    int batch_rows() const override { return m_.rows; }
     // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
     // (no drafts, and a one-row window writes its state in place, so no state commit either)
     int round_rows(int slots) const override {
         if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
-        return std::min(kBatch, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
+        return std::min(m_.rows, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
     }
 
 protected:
@@ -768,6 +773,8 @@ protected:
     cudaStream_t batch_stream() const override { return st_.stream; }
     // a layer split's forward runs its two cards' graphs itself (forward_batch)
     bool batch_captured() const override { return !m_.split; }
+    bool batch_key_per_seg() const override { return false; }
+    bool batch_key_sessions() const override { return false; }
 
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
         if (r.n_tokens < 1 || r.n_tokens > kWindow) {
@@ -787,7 +794,7 @@ protected:
             return false;
         }
         for (const SessionState* p = st_.peer.get(); p != nullptr; p = p->peer.get())
-            if (cudaStreamSynchronize(p->stream) != cudaSuccess) {
+            if (core::window_sync::host_sync(p->stream) != cudaSuccess) {
             err = cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -807,7 +814,7 @@ protected:
                 se.batch_use_tree_ ? se.st_.dtree : nullptr};
     }
 
-    // every row's token and rope position (its session's offset), the drafter's window tokens; the composition is the key
+    // every row's token and rope position (its session's offset), the drafter's window tokens
     void batch_pack(const model::BatchView& v, std::vector<BatchSeg>& segs, std::vector<int32_t>& pos3) const {
         segs.resize((size_t) v.n);
         pos3.clear();
@@ -822,20 +829,23 @@ protected:
         }
     }
 
-    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) override {
-        uint64_t tmask = 0;
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override {
+        if (v.n < 1 || v.n > kernels::kWindowSegsMax) {
+            err = "dense batch window of " + std::to_string(v.n) + " segments exceeds kWindowSegsMax (" +
+                  std::to_string(kernels::kWindowSegsMax) + ")";
+            return false;
+        }
         for (int i = 0; i < v.n; ++i) {
             Session& se = *static_cast<Session*>(v.ss[i]);
-            if (se.batch_use_tree_) tmask |= (1ULL << i);
             if (se.drafter_)
                 cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
         }
-        key.push_back(tmask);
         if (m_.split) return true;   // forward_batch stages both cards
         std::vector<BatchSeg> segs;
         std::vector<int32_t> pos3;
         batch_pack(v, segs, pos3);
         stage_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data());
+        key = batch_graph_key(m_, segs.data(), v.n);
         return true;
     }
 
@@ -850,6 +860,14 @@ protected:
 
     void batch_take(const model::BatchView& v, int i) override {
         const model::DecodeRequest& r = v.reqs[i];
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        const WindowScratch& b = m_.ws;
+        const size_t row = (size_t) sg.row0, T = (size_t) sg.rows, H = (size_t) g_.n_embd;
+        if (m_.o.drafter == Drafter::Block)
+            cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+        if (st_.hid)
+            cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+        cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
         pend_pos_ = r.pos;
         pend_T_ = r.n_tokens;
         if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -894,7 +912,7 @@ protected:
                 for (int k = 0; k < L; ++k) tp.idx[k] = path[k];
                 const size_t r0c = (size_t) st_.rec_row * C, r0v = (size_t) st_.rec_row * HV;
                 kernels::compact_tree_rec(st_.dacc, H, b.rec_h + r0c, b.rec_qkv + r0c, b.rec_gate + r0v,
-                                          b.rec_beta + r0v, m_.n_gdn, kBatch, C, HV, tp, v.stream);
+                                          b.rec_beta + r0v, m_.n_gdn, m_.rows, C, HV, tp, v.stream);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
                 auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
@@ -1523,17 +1541,16 @@ private:
         history_len_ = r.history != nullptr ? r.history_len : 0;
         const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
         const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
-        st_.dgreedy = (m_.w.dflash.sel_u_scale != nullptr) || !sampled || !sampling_.draw_drafts || !narrow;
+        st_.dgreedy = (m_.w.dflash.sel_u_scale != nullptr) || !sampled || !sampling_.draw_drafts;
         if (sampled && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, st_.stream)) {
             err = "out of device memory for the sampler";
             return false;
         }
-        // Speculative sampling: on the narrow lists the block drafter draws its drafts from its own distribution and a
-        // window of them keeps each by min(1, p / q), else draws the residual (sampler.hpp): the tokens are distributed as
-        // the model's, and a drafter that spreads its guesses like the model keeps more of them than its best guesses would.
-        // Greedy requests, the wide lists and a request with its own seed keep the drafter's best candidates and the
-        // plain draws.
-        st_.dtemp = block_ && sampled && narrow && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
+        // Speculative sampling: the block drafter draws its drafts from its own distribution and a window of them keeps
+        // each by min(1, p / q), else draws the residual (sampler.hpp): the tokens are distributed as the model's, and a
+        // drafter that spreads its guesses like the model keeps more of them than its best guesses would.  Greedy requests
+        // and a request with its own seed keep the drafter's best candidates and the plain draws.
+        st_.dtemp = block_ && sampled && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
         st_.dseed = sampling_.seed;
         if (r.drawn_drafts && st_.dtemp > 0.0f && r.n_tokens > 1) {
             sampling_.drafts = st_.dids;
@@ -1545,7 +1562,7 @@ private:
         if (history_len_ > 0) {
             const size_t need = (size_t) std::max(history_len_, kHistoryCap) * kWindow;
             if (need > d_hist_cap_) {
-                cudaStreamSynchronize(st_.stream);
+                core::window_sync::host_sync(st_.stream);
                 void* v = nullptr;
                 if (cudaMalloc(&v, need * sizeof(int32_t)) != cudaSuccess) {
                     (void) cudaGetLastError();

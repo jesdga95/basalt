@@ -2,6 +2,7 @@
 // BF16 token embeddings to host RAM, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
 #include "models/ernie55/model.hpp"
 
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -204,6 +205,8 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
     const uint64_t sessions = (uint64_t) std::max(req_->sessions, 1);   // every session runs its own caches
+    const int64_t dsa_base = std::min<int64_t>(
+        want, sessions > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase);
     const bool fp8 = cache_fp8();
     const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
     const uint64_t dsa_row = layout::dsa_row_bytes(fp8, g.mla_kv_lora, g.mla_qk_rope);
@@ -216,8 +219,8 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
         for (const auto& [name, t] : pack_.tensors)
             if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         uint64_t cache_bytes = 0;
-        if (g.is_dsa(l))   // the layer's MLA-DSA caches (session.cpp's allocations): kv and indexer-K rows per position
-            cache_bytes = (uint64_t) want * (dsa_row + idx_row);
+        if (g.is_dsa(l))   // elastic MLA-DSA caches: back dsa_base positions at start; more come from the expert tier on demand
+            cache_bytes = (uint64_t) dsa_base * (dsa_row + idx_row);
         else   // the HCA window ring, its compressed rows and the compressor's partial-group state
             cache_bytes = (uint64_t) win_cap * hca_row + ((uint64_t) want / hca_ratio + 2) * hca_row +
                           2ull * (uint64_t) hca_ratio * (uint64_t) g.hca_head_dim * 4;
@@ -444,15 +447,17 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                    // there the main model's expert tier wants every byte)
             const int64_t est_ctx = req.max_context > 0 ? req.max_context : kDefaultContext;
             const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+            const int64_t dsa_base = std::min<int64_t>(
+                est_ctx, n_sess > 1 ? core::kElasticKvBaseBatch : core::kElasticKvBase);
             const bool fp8 = cache_fp8();
             const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
             const int win_cap = std::max(g.window, kSplitHcaWinCap);
             const int hca_ratio = g.compress_ratios.empty() ? 128 : std::max(1, (int) g.compress_ratios.front());
-            uint64_t cache_bytes = 0;   // the head card's per-session caches, priced as split_spec does
+            uint64_t cache_bytes = 0;   // the head card's per-session startup caches, priced as split_spec does
             for (int l = 0; l < g.n_layers; ++l) {
                 if (cards() == 2 && !req.gpus.diag_same && card_of(l) != head_card()) continue;   // the card's own layers
-                if (g.is_dsa(l))   // the layer's MLA-DSA caches: kv and indexer-K rows per position
-                    cache_bytes += (uint64_t) est_ctx *
+                if (g.is_dsa(l))   // elastic MLA-DSA caches backed up to dsa_base at start
+                    cache_bytes += (uint64_t) dsa_base *
                                    (layout::dsa_row_bytes(fp8, g.mla_kv_lora, g.mla_qk_rope) +
                                     layout::idx_row_bytes(fp8, g.idx_dim));
                 else   // the HCA window ring, its compressed rows and the compressor's partial-group state
@@ -496,10 +501,10 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                     if (card_of(l) == c) (g.is_dsa(l) ? dsa : hca) += 1;
                 size_t free_b = 0, total_b = 0;
                 core::OnDevice here(card_device(c));
-                cudaMemGetInfo(&free_b, &total_b);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
                 const ctxp::Plan p = ctxp::plan_context(
                     want, g.context_length, free_b / n_sessions, hca, dsa, hca_ratio,
-                    g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_);
+                    g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_, (int) n_sessions);
                 if (!p.error.empty())
                     return {model::Status::Error, "ernie55: card " + std::to_string(c) + ": " + p.error};
                 least = least == 0 ? p.context : std::min(least, p.context);
@@ -507,11 +512,12 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             ctx_ = least;
         } else {
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            basalt::core::gpu_mem_info(&free_b, &total_b);
+            const int n_sessions = std::max(req.sessions, 1);
             const ctxp::Plan p = ctxp::plan_context(
                 req.max_context > 0 ? req.max_context : kDefaultContext, g.context_length,
-                free_b / (uint64_t) std::max(req.sessions, 1), g.num_hca_layers(), g.num_dsa_layers(), hca_ratio,
-                g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_);
+                free_b / (uint64_t) n_sessions, g.num_hca_layers(), g.num_dsa_layers(), hca_ratio,
+                g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_, n_sessions);
             if (!p.error.empty()) return {model::Status::Error, "ernie55: " + p.error};
             ctx_ = p.context;
         }
@@ -522,6 +528,11 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                       cache_fp8() ? "fp8" : "fp16", g.num_hca_layers(), g.num_dsa_layers());
 
     flags_ = req;
+    {
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 0, 0);
+        program::log_vram_reserve("basalt ernie55", reserve);
+        flags_.vram_reserve_mib = reserve.mib;
+    }
     path_ = path;
     gpus_ = req.gpus;
     planning_ = &reads;

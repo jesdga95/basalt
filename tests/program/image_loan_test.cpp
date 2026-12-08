@@ -1,6 +1,7 @@
 // tests/program/image_loan_test.cpp - the room an image encode may borrow, the elastic KV give-back order and the
 // elastic KV's ceiling.
 #include "basalt/program/image_loan.hpp"
+#include "basalt/core/elastic_kv.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -62,26 +63,91 @@ int main() {
         CHECK(kv_cache_spare_granules(mapped, gran, 11, slots_after) == 0);   // already below the floor: nothing
         CHECK(kv_cache_spare_granules(0, gran, 0, slots_after) == 0);
     }
-    // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context
+    // the elastic tail pays for a grow to the whole context however little VRAM is left above the reserve once
+    // everything has loaded: the grow frees from the tail what it adds, and what free VRAM is short of the reserve
+    // and the window graphs' headroom (kv_fit's room)
+    {
+        const int64_t mib = 1 << 20, gran = 2 * mib;
+        const auto grow_fits = [&](int64_t kv, int64_t reserve, int64_t headroom, int64_t free_after) {
+            const int64_t room = free_after - reserve - headroom;
+            return kv - room <= kv_tail_bytes(kv, reserve, headroom, gran);
+        };
+        // #1359: one 131072-cell int8 session on a 16 GB card, 1.43 GiB unbacked, 509 MiB free under a 700 MiB reserve
+        CHECK(grow_fits(1464 * mib, 700 * mib, 0, 509 * mib));
+        // two slots with the window graphs' headroom, 108 MiB free under a 1 GiB reserve
+        CHECK(grow_fits(11878 * mib, 1024 * mib, 112 * mib, 108 * mib));
+        // nothing free at all
+        CHECK(grow_fits(1464 * mib, 700 * mib, 112 * mib, 0));
+        // whole granules, rounded up: a KV off the granule grid is still paid in full
+        CHECK(kv_tail_bytes(3 * mib, 0, 0, gran) == 4 * mib);
+        CHECK(kv_tail_bytes(3 * mib, 700 * mib, 112 * mib, gran) % gran == 0);
+        // no unbacked cells: no tail
+        CHECK(kv_tail_bytes(0, 700 * mib, 112 * mib, gran) == 0);
+    }
+    // Stable placements share a budget even when the driver reports slightly different room.
+    {
+        constexpr int64_t mib = 1 << 20, tracked = 10 * 1024 * mib, reserve = 812 * mib, gran = 2 * mib;
+        const int64_t budget = kv_startup_budget(603 * mib, tracked);
+        CHECK(budget == tracked + 576 * mib);
+        CHECK(kv_startup_budget(603 * mib + 1024, tracked) == budget);
+        CHECK(kv_startup_budget(608 * mib, tracked) == budget + 32 * mib);
+        const auto before = kv_budget_room(budget, tracked, reserve, 603 * mib);
+        CHECK(before.planned == -236 * mib && before.usable == before.planned);
+
+        // A 38 MiB KV grow followed by a 280 MiB cache give-back leaves room for a regrow.
+        const int64_t now = tracked + 38 * mib - 280 * mib;
+        const auto calm = kv_budget_room(budget, now, reserve, reserve + 8 * mib);
+        const auto jitter = kv_budget_room(budget, now, reserve, reserve + 9 * mib + 1024);
+        CHECK(calm.planned == 6 * mib && calm.usable == calm.planned && jitter.usable == calm.usable);
+        const auto cut = [&](int64_t room) { return (38 * mib - room + gran - 1) / gran; };
+        CHECK(cut(calm.usable) == cut(jitter.usable));
+        // A live room a few dozen MiB below the plan (an untracked transient) still gets the plan's cut.
+        const auto shy = kv_budget_room(budget, now, reserve, reserve - 40 * mib);
+        const auto shy2 = kv_budget_room(budget, now, reserve, reserve - 40 * mib + 3000);
+        CHECK(shy.usable == calm.planned && shy2.usable == shy.usable);
+        // Far below the plan the live room wins.
+        const auto pressure = kv_budget_room(budget, now, reserve, reserve - 300 * mib);
+        CHECK(pressure.planned == calm.planned && pressure.usable == -300 * mib);
+        CHECK(cut(pressure.usable) > cut(calm.usable));
+        CHECK(kv_budget_room(budget, now, reserve, 0).usable == -reserve);
+
+        const int64_t threshold = reserve + calm.planned - 256 * mib;
+        const auto at_threshold = kv_budget_room(budget, now, reserve, threshold);
+        const auto past_threshold = kv_budget_room(budget, now, reserve, threshold - 1);
+        CHECK(at_threshold.planned == calm.planned && at_threshold.usable == calm.planned);
+        CHECK(past_threshold.planned == calm.planned && past_threshold.usable == threshold - 1 - reserve);
+
+        const auto unset = kv_budget_room(std::nullopt, now, reserve, reserve + 8 * mib);
+        CHECK(unset.planned == 8 * mib && unset.usable == 8 * mib);
+        const auto unset_short = kv_budget_room(std::nullopt, now, reserve, reserve - 1);
+        CHECK(unset_short.planned == -1 && unset_short.usable == -1);
+    }
+    // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context;
+    // the bytes are what backing those cells adds
     {
         const auto linear = [](const std::vector<int64_t>& backed) {
             return [backed](size_t i, int64_t cells) { return std::max<int64_t>(cells - backed[i], 0) * 1000; };
         };
+        const auto is = [](const KvCeiling& c, int64_t cells, int64_t grow_bytes) {
+            return c.cells == cells && c.grow_bytes == grow_bytes;
+        };
         // one session at its floor: 100000 more cells' bytes, 99840 on the grid
         std::vector<int64_t> b = {32768}, m = {262144};
-        CHECK(kv_ceiling_cells(b, m, 100000LL * 1000, linear(b)) == 32768 + 99840);
-        CHECK(kv_ceiling_cells(b, m, 0, linear(b)) == 32768);
-        CHECK(kv_ceiling_cells(b, m, 1LL << 40, linear(b)) == 262144);   // the whole context fits
+        CHECK(is(kv_ceiling(b, m, 100000LL * 1000, linear(b)), 32768 + 99840, 99840LL * 1000));
+        CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768, 0));
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b)), 262144, (262144LL - 32768) * 1000));   // the whole context fits
         // a context off the grid is reached whole
         m = {40000};
-        CHECK(kv_ceiling_cells(b, m, 1LL << 40, linear(b)) == 40000);
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b)), 40000, (40000LL - 32768) * 1000));
         // two slots: the first fills to its context, the second takes the rest
         b = {4096, 4096};
         m = {32768, 32768};
-        CHECK(kv_ceiling_cells(b, m, 40000LL * 1000, linear(b)) == 32768 + 4096 + 11264);
-        // a session that is not elastic holds its whole context
+        CHECK(is(kv_ceiling(b, m, 40000LL * 1000, linear(b)), 32768 + 4096 + 11264, (28672LL + 11264) * 1000));
+        // a session that is not elastic holds its whole context and adds nothing
         b = {-1, 4096};
-        CHECK(kv_ceiling_cells(b, m, 0, linear(b)) == 32768 + 4096);
+        CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768 + 4096, 0));
+        // the ceiling as the session's INFO facts say it at READY: the device, the bytes still to back, the cells
+        CHECK(basalt::core::kv_room_word("cuda0", 99840ULL * 1000, 32768 + 99840) == "kv_room=cuda0:99840000:132608");
     }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
     return g_fail == 0 ? 0 : 1;

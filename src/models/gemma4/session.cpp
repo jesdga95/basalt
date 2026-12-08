@@ -10,6 +10,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -53,7 +54,8 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 // The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
 // returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
 // The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
-// read beside the batch windows (on the reading thread).
+// read beside the batch windows (on the reading thread).  One session runs no batch window and reads nothing beside one:
+// it has neither `side` nor the batch logits.
 struct Shared {
     int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
@@ -106,7 +108,8 @@ struct Shared {
         g_alloc(f, R, F);
         act = a(wg::act_bytes(std::max({E, qmax, F})));
         attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
-        blog = main ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
+        // a batch window's logits (the side scratch reads prompts: no head)
+        blog = main && m.sessions() > 1 ? f(R * g.n_vocab) : nullptr;
         io = (int32_t*) a(2 * R * 4);
         mlp_workspace(g, F, m.mlp_nvfp4(), ws.partial_floats, ws.tickets_n);
         if (ws.tickets_n) {
@@ -136,7 +139,7 @@ struct Shared {
         if (!prompt.init(m, err)) return false;
         owner = &m;
         m.set_prompt(&prompt);
-        if (m.pooled()) {   // a slot's short prompt chunk beside the batch windows
+        if (m.pooled() && m.sessions() > 1) {   // a slot's short prompt chunk beside the batch windows
             side = std::make_unique<Shared>();
             if (!side->init(m, kRows, false, err)) return false;
         }
@@ -277,6 +280,7 @@ public:
         if (!sh_) {
             sh_ = std::make_shared<Shared>();
             if (!sh_->init(m_, m_.window_rows(), true, err)) return false;
+            sh_->batch.set_slots(m_.sessions());
             m_.shared() = sh_;
         }
         x_ = sh_.get();
@@ -301,19 +305,19 @@ public:
             win_pos_ = r.pos + t0;
             win_rows_ = n;
             if (!want) {
-                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && cudaStreamSynchronize(stream_) != cudaSuccess)
+                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != cudaSuccess)
                     return {model::Status::Error, "gemma4: the window failed"};
                 continue;
             }
             const int32_t* p = draw(r, t0, head, err, stream_);
-            if (!p || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
+            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
             if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
             if (last && r.next_token) *r.next_token = p[head - 1];
             if (last && r.logits &&
                 core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
                 return {model::Status::Error, "gemma4: copying the logits failed"};
         }
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
         return {};
     }
 
@@ -411,6 +415,7 @@ public:
                 win_rows_ = 0;     // no drafter state and no logits for these rows
                 head_rows_ = 0;
             } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
+                if (!sh_->side) return {model::Status::Error, "gemma4: a chunk beside the windows of a start without them"};
                 x_ = sh_->side.get();
                 const int64_t keys = stage(r.tokens + t0, n, at, nullptr);
                 body(n, 0, keys, logits_, tap_);
@@ -800,7 +805,7 @@ private:
     // launch bound.
     int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
         const int slot = (int) (stage_n_++ % kStage);
-        cudaEventSynchronize(stage_ev_[slot]);
+        core::window_sync::host_sync(stage_ev_[slot]);
         const int R = x_->R;
         int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
         int64_t last = 0;

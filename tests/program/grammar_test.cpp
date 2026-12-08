@@ -388,6 +388,28 @@ static void test_lazy() {
     size_t sum = 0;
     for (uint8_t m : mask) sum += m;
     CHECK(sum == voc.size());                     // inactive: nothing is masked
+    // Inactive lazy mask must reject tokens that fire a trigger and immediately violate the grammar.
+    std::vector<std::string> lv = {"<c>1", "<c>a", ">1", ">a", "<c", "hello", ""};
+    Vocab lvoc(lv, {6});
+    GrammarState lw(g, tr);
+    lw.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && mask[2] && mask[3] && mask[5]);
+    for (size_t id = 0; id < lvoc.size(); ++id) {
+        if (id == 6) continue;
+        CHECK((mask[id] != 0) == lw.allows(lvoc.bytes((int32_t) id), (int32_t) id));
+    }
+    CHECK(lw.accept("<c", 4) && !lw.active());
+    lw.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && !mask[2] && mask[3] && mask[5]);
+    for (size_t id = 0; id < lvoc.size(); ++id) {
+        if (id == 6) continue;
+        CHECK((mask[id] != 0) == lw.allows(lvoc.bytes((int32_t) id), (int32_t) id));
+    }
+    Triggers lt;
+    lt.tokens = {0, 1};
+    GrammarState lts(g, lt);
+    lts.fill_mask(lvoc, mask);
+    CHECK(!mask[0] && mask[1] && mask[2] && mask[5]);
 }
 
 // <[id]> / !<[id]> references: matched by token id, in the mask and in accept.
@@ -741,6 +763,88 @@ static void bench() {
     }
 }
 
+static void test_forced_prefix_and_longest_match() {
+    // Vocab::longest_match: greedy longest match over DFS-preorder trie, excluding end tokens
+    {
+        std::vector<std::string> toks = {"a", "ab", "abcd", "c", "\xC3\xA9", ""};
+        Vocab voc(toks, {5});
+        size_t len = 99;
+        CHECK(voc.longest_match("", len) == -1 && len == 0);
+        CHECK(voc.longest_match("z", len) == -1 && len == 0);
+        CHECK(voc.longest_match("a", len) == 0 && len == 1);
+        CHECK(voc.longest_match("abc", len) == 1 && len == 2);     // "abcd" does not match; falls back to "ab"
+        CHECK(voc.longest_match("abcdx", len) == 2 && len == 4);
+        CHECK(voc.longest_match("\xC3\xA9z", len) == 4 && len == 2);
+    }
+    // Literal prefix, branch point, accepting stop, and immutability
+    {
+        auto g = parse(R"(root ::= "{\"key\":" [0-9]+ "}")");
+        GrammarState s(g);
+        CHECK(s.forced_prefix() == "{\"key\":");
+        CHECK(s.forced_prefix(3) == "{\"k");                       // respects max_bytes
+        CHECK(s.forced_prefix() == "{\"key\":");                   // state unchanged
+        CHECK(s.accept("{\"key\":"));
+        CHECK(s.forced_prefix().empty());                          // [0-9]+ is not a single codepoint
+        CHECK(s.accept("42"));
+        CHECK(s.forced_prefix().empty());                          // can continue with [0-9] OR "}"
+        CHECK(s.accept("}"));
+        CHECK(s.accepting() && s.forced_prefix().empty());         // accepting state stops immediately
+    }
+    // Common prefix across multiple alternatives (compressed FSM factoring)
+    {
+        auto g = parse(R"(root ::= "<function=search_web>" | "<function=search_docs>")");
+        GrammarState s(g);
+        CHECK(s.forced_prefix() == "<function=search_");
+        CHECK(s.accept("<function=search_w"));
+        CHECK(s.forced_prefix() == "eb>");
+    }
+    // Multi-byte UTF-8: never splits a codepoint at max_bytes; empty while mid-codepoint
+    {
+        auto g = parse("root ::= \"caf\xC3\xA9\" [0-9]");
+        GrammarState s(g);
+        CHECK(s.forced_prefix() == "caf\xC3\xA9");
+        CHECK(s.forced_prefix(4) == "caf");                        // 3 + 2 > 4: stops before U+00E9
+        CHECK(s.forced_prefix(5) == "caf\xC3\xA9");
+        CHECK(s.accept("caf\xC3"));
+        CHECK(s.forced_prefix().empty());                          // mid-UTF-8 codepoint
+        CHECK(s.accept("\xA9"));
+        CHECK(s.forced_prefix().empty());
+    }
+    // Infinite cyclic grammar is strictly bounded by max_bytes
+    {
+        auto g = parse("root ::= \"ab\" root");
+        GrammarState s(g);
+        CHECK(s.forced_prefix(7) == "abababa");
+    }
+    // Wildcard, negated class, optional, lazy inactive, and dead states return empty
+    {
+        CHECK(GrammarState(parse("root ::= . \"a\"")).forced_prefix().empty());
+        CHECK(GrammarState(parse("root ::= [^a] \"b\"")).forced_prefix().empty());
+        CHECK(GrammarState(parse("root ::= \"a\"?")).forced_prefix().empty());
+        Triggers tr;
+        tr.words = {"<go>"};
+        GrammarState lazy(parse("root ::= \"<go>ok\""), tr);
+        CHECK(!lazy.active() && lazy.forced_prefix().empty());
+        CHECK(lazy.accept("<go>") && lazy.active() && lazy.forced_prefix() == "ok");
+    }
+    // forced_token: exact <[id]> requirement (including shared token across alternatives)
+    {
+        auto g = parse("root ::= (<[42]> \"a\" | <[42]> \"b\") (<[7]> | <[8]>) !<[9]>");
+        GrammarState s(g);
+        int32_t tid = -1;
+        CHECK(s.forced_token(tid) && tid == 42);
+        CHECK(s.forced_prefix().empty());
+        CHECK(s.accept("", 42));
+        CHECK(!s.forced_token(tid));
+        CHECK(s.accept("a"));
+        CHECK(!s.forced_token(tid));                               // choice between 7 and 8
+        CHECK(s.accept("", 7));
+        CHECK(!s.forced_token(tid));                               // TokenNot is not uniquely forced
+        auto opt = parse("root ::= <[42]>?");
+        CHECK(!GrammarState(opt).forced_token(tid));               // accepting state is not forced
+    }
+}
+
 int run_grammar_test() {
     set_test_tool_form();
     test_parse();
@@ -756,6 +860,7 @@ int run_grammar_test() {
     test_patterns();
     test_partial_utf8();
     test_utf8_walk_parity();
+    test_forced_prefix_and_longest_match();
     if (std::getenv("BASALT_GRAMMAR_BENCH")) bench();
     if (g_fail) { std::printf("grammar_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_test: ok\n");

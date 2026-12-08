@@ -7,6 +7,7 @@
 #include "decode_gaps.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_prefault.hpp"
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
@@ -115,7 +116,9 @@ public:
     virtual bool next_batch_window() = 0;
     virtual void probe_command(const std::string& line, std::string& e) = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
-    virtual void sleep_command(bool down, std::string& e) = 0;
+    /// SLEEP (`down`) or WAKE: the model gives its VRAM back, or takes it again. `reply` gets the VRAM line that
+    /// answers the command; it is not written here, so the caller can send it as the last thing a SLEEP does.
+    virtual void sleep_command(bool down, std::string& e, std::string& reply) = 0;
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}
@@ -126,6 +129,17 @@ public:
     /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
     bool capture_admit_shedding(uint64_t need, uint64_t floor);
+    uint64_t untiered_park_floor() const;
+    size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
+    size_t park_prefault_segments(int64_t positions);
+    void prefault_during_decode(int64_t positions);
+    void prefault_during_idle();
+    // Signal the worker to stop before prompt reads and parks, without waiting for it.
+    void finish_park_prefault(bool keep);
+    bool shed_park_pool();
+    void report_park_pool();
+    size_t park_prefault_inflight_bytes() const;
+    int next_idle_line(int ms);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once
     /// per episode, at warn level, while admission stays closed. `what` names the step ("parking", "disk write").
     void refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes);
@@ -153,6 +167,9 @@ public:
     virtual int64_t slot_context(int slot) const = 0;
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
+    /// Another slot's checkpoint (a decoding slot's too) can be copied into the request's slot: copy_from_slot with `at`.
+    virtual bool slots_copy_checkpoints() const { return slots_share_cells(); }
+    virtual bool slot_copy_possible(int, int64_t) { return true; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
@@ -209,6 +226,7 @@ public:
     Clock::time_point gap_start = Clock::now();
     double gap_idle_ms = 0, gap_between_ms = 0, decode_busy_s = 0;
     double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
+    double gap_offload_ms = 0;   ///< decode gaps: batch rounds' cpu_offload from the window parts, a running total, the offload inside gap_work_ms
     double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
     int64_t decode_tokens = 0;
     Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
@@ -275,13 +293,33 @@ public:
     uint64_t check_clock{};
     bool cvec_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
+    // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
+    std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
+    std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
+    std::thread park_prefault_worker_;
+    std::atomic<uint64_t> park_prefault_wake_{0};
+    std::atomic<bool> park_prefault_stop_{false}, park_prefault_inflight_{false}, park_prefault_disabled_{false};
+    int64_t park_prefault_pos_ = -1;
+    size_t park_pool_reported_segments_ = 0;
+    std::optional<uint64_t> park_shed_drop_;
+    bool park_prefault_idle_ = false;
+    bool park_pool_active() const;
+    bool check_park_pool_ram();
+    void set_park_prefault_target(int64_t positions, bool exact);
+    void wake_park_prefault();
+    void run_park_prefault();
     basalt::core::RefusalEpisodes parking_refusals;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
+    // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
+    int64_t disk_min_floor() const {
+        return o.conversation_cache_disk_min_tokens >= 0 ? o.conversation_cache_disk_min_tokens : disk_min_tokens();
+    }
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
-    static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
+    // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
+    uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
     uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
@@ -305,7 +343,7 @@ public:
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
     uint64_t gent_seq{};
-    // ---- --batch: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
+    // ---- the slots: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>
     // <n>` at once, even while a request runs; `PMATCH <handle>` then says what each idle slot holds of it.  Guarded by gent_mu.
@@ -344,7 +382,7 @@ public:
     uint64_t ready_rss{};
     uint64_t shed_drop{};
     std::string line{};
-    // ---- --batch: the slots of the batch windows
+    // ---- the slots: the slots of the batch windows
     struct BSlot {
         bool active = false, stop = false;
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
@@ -352,6 +390,12 @@ public:
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
+        struct DecodeTiming {
+            basalt::core::DecodeHostTiming::AdaptStats adapt0;
+            int64_t rows{}, first_tokens{};
+            double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+        };
+        std::optional<DecodeTiming> decode_timing;
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
@@ -401,7 +445,7 @@ public:
         bool gap_armed = false;
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;
-        double work0 = 0, emit0 = 0;   // gap_work_ms / gap_emit_ms at the slot's previous emit
+        double work0 = 0, off0 = 0, emit0 = 0;   // gap_work_ms / gap_offload_ms / gap_emit_ms at the slot's previous emit
         // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
         // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
         // backs it again.
@@ -412,11 +456,12 @@ public:
     std::vector<BSlot> bs{};
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
-    // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
+    // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
-    /// the slot keeps it and its shortest one, as an admission leaves it (select_slot_checkpoints).
+    /// the slot keeps it, its shortest one and its turn end before it, as an admission leaves them
+    /// (select_slot_checkpoints).
     bool slot_turn_checkpoint(int b);
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }
@@ -439,15 +484,25 @@ public:
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
-    SerialPolicy serial_policy{};   ///< whether a round runs every ready slot or one in turn, from the rounds' measured tokens a ms
-    int serial_b_ = -1;      ///< the slot the last round of one served
+    int64_t dc_rounds_ = 0;
+    DraftCost dcost{};       ///< full draft windows: a round's draft rows from the windows' calibrated cost
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
+    /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
+    /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
+    void slot_window_emit(int b, SlotWin& w);
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);
+    /// Idle slot `b` keeps no conversation: its bookkeeping goes and its cells go back to the KV pool.
+    void drop_slot(int b);
+    /// At a request's end (no request works in a slot): an idle slot that keeps no conversation backs no KV. Every slot that
+    /// is not running, not cached and (slot 0, the solo session) holds neither a live conversation nor checkpoints is
+    /// dropped. Only conversations leave VRAM when the pool is short (pool_back), so cells that nothing keeps would hold
+    /// the pool for good, whichever way the request ended (finished, cancelled, refused, its restore failed).
+    void release_unheld_slots();
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
@@ -467,9 +522,30 @@ public:
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};
+    /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
+    /// Must be called whenever slot 0's KV cells are trimmed to 0 / evicted so no stale checkpoints survive in `checks`.
+    void clear_solo_book() {
+        shed_park_pool();
+        if (solo_out != nullptr) {
+            solo_out->live.clear();
+            solo_out->live_imgs.clear();
+            solo_out->live_ok = false;
+            solo_out->checks.clear();
+        } else {
+            live.clear();
+            live_imgs.clear();
+            live_ok = false;
+            checks.clear();
+        }
+    }
+    std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
+    bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    /// RAM stayed below the guard's floor through a whole admission wait: low is where it sits, not another program's
+    /// peak, so the next requests start without waiting until the guard reads it back above the floor
+    bool ram_low_steady{};
     int park_keep = -1;                  ///< the slot whose conversation the request being admitted continues
     // the busy clock: seconds some request or batch slot ran (dispatch counts them)
     double busy_s{};
@@ -478,6 +554,9 @@ public:
     double busy_now() const {
         return busy_s + (busy_on ? std::chrono::duration<double>(Clock::now() - busy_from).count() : 0.0);
     }
+    /// A SLEEP was answered and no WAKE or request has come since: the server may have the driver hold the process's
+    /// GPU state in host memory (sleep_order.hpp), so the idle engine starts nothing that calls the GPU.
+    bool asleep{};
     int admit_slot{};
     int solo_slot{};
     long long admit_max_new{};

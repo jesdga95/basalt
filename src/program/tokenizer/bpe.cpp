@@ -188,6 +188,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
         size_t nl = merges_txt.find('\n', pos);
         if (nl == std::string_view::npos) nl = merges_txt.size();
         std::string_view line = merges_txt.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);     // a merges.txt saved with CRLF line ends
         pos = nl + 1;
         const size_t sp = line.find(' ');
         if (sp == std::string_view::npos || line.find(' ', sp + 1) != std::string_view::npos) {
@@ -426,7 +427,7 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
 }
 
 bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
-                       std::vector<int32_t>& out, std::string& err) {
+                       const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err) {
     out.clear();
     err.clear();
     if (!loaded()) { err = "the tokenizer is not loaded"; return false; }
@@ -434,6 +435,16 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
     const LiteralSet& set = parse_special ? all_ : always_;
     size_t pos = 0, scan = 0;
     const size_t n = text.size();
+    // text[a, b) between literals, pre-tokenized afresh at each cut inside it; runs come in text order
+    size_t next_cut = 0;
+    auto encode_run = [&](size_t a, size_t b) -> bool {
+        while (next_cut < cuts.size() && cuts[next_cut] <= a) ++next_cut;
+        for (; next_cut < cuts.size() && cuts[next_cut] < b; ++next_cut) {
+            if (!encode_plain(text.substr(a, cuts[next_cut] - a), out, err)) return false;
+            a = cuts[next_cut];
+        }
+        return encode_plain(text.substr(a, b - a), out, err);
+    };
     while (scan < n && !set.lits.empty()) {
         // the next position at which a literal starts
         size_t at = scan;
@@ -463,11 +474,11 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         for (const Span& s : plain) inside = inside || (s.begin <= at && at < s.end);
         scan = end;
         if (inside) continue;
-        if (at > pos && !encode_plain(text.substr(pos, at - pos), out, err)) return false;
+        if (at > pos && !encode_run(pos, at)) return false;
         out.push_back(hit->id);
         pos = end;
     }
-    if (pos < n && !encode_plain(text.substr(pos), out, err)) return false;
+    if (pos < n && !encode_run(pos, n)) return false;
     return true;
 }
 

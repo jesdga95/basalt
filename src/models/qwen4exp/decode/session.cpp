@@ -195,14 +195,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
 }
 
 void slot_state_remap(SessionState& s) {
-    // the state's ranges were backed again, zeroed: the page tables start as the identity, as qsa_state_init left them
-    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
-        QsaState& st = s.qsa_states[s.qsa_ord0 + j];
-        if (st.kv_mode != 0 || st.page_table == nullptr || st.n_pages <= 0) continue;
-        std::vector<int32_t> tab((size_t) st.n_pages);
-        for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) (i * st.page_mul);
-        cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
-    }
+    // the state's ranges were backed again, zeroed (its page tables are the shared identity, outside them)
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
@@ -235,9 +228,9 @@ void session_release(SessionState& s) {
 int64_t session_kv_cells(const SessionState& s) {
     int64_t c = -1;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
-        const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena;
-        if (a == nullptr) return -1;
-        c = c < 0 ? a->cells() : std::min(c, a->cells());
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_arena == nullptr && st.kv_group == nullptr) return -1;   // not elastic
+        if (st.kv_arena != nullptr) c = c < 0 ? st.kv_arena->cells() : std::min(c, st.kv_arena->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
     return c;
@@ -372,7 +365,8 @@ void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream)
 }
 
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
-                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err) {
+                        int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
+                        const DeviceCopy2D& copy_2d) {
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I;   // the GDN ordinals of the range
     const int64_t q0 = layer_lo / I, q1 = layer_hi / I;                         // and the QSA ones
@@ -388,7 +382,8 @@ bool session_copy_state(SessionState& dst, const SessionState& src, const ModelG
         return false;
     }
     for (int64_t q = q0; q < q1; ++q)
-        if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err)) return false;
+        if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err, copy_2d))
+            return false;
     if (layer_lo <= 1 && 1 < layer_hi && !copy(dst.ple_hist, src.ple_hist, ple_hist_bytes())) {
         err = "a session state copy could not be queued";
         return false;

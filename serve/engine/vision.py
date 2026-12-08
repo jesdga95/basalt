@@ -181,9 +181,12 @@ class Vision:
     """The resident `basalt-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
     cached by content hash."""
 
+    mode = "cpu"
+
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
+        self.mode = "gpu" if cfg.get("gpu") else "cpu"
         self._owns_log = owns_log
         if isinstance(log, (str, os.PathLike)):
             log = open(log, "a", encoding="utf-8")
@@ -648,6 +651,7 @@ class EngineVision(Vision):
     in_engine = True
 
     def __init__(self, cfg: dict):
+        self.mode = "dynamic"
         self.dir = _vision_dir(cfg.get("engine_bin"))   # the engine process writes the .part: gate on its image label
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
@@ -747,7 +751,7 @@ def gpu_text(value) -> str:
     return str(value).strip()
 
 
-GPU_MODES = ("peer", "split", "tensor")
+GPU_MODES = ("peer", "split", "tensor", "pool")
 
 
 def check_gpu(value, mode=None, share=None) -> None:
@@ -764,7 +768,7 @@ def check_gpu(value, mode=None, share=None) -> None:
                              "or all; see docs/configuration/gpus.md")
         cards = len(items)
     if mode_text and mode_text not in GPU_MODES:
-        raise ValueError(f'gpu-mode "{mode_text}": expected peer, split or tensor; see docs/configuration/gpus.md')
+        raise ValueError(f'gpu-mode "{mode_text}": expected peer, split, tensor or pool; see docs/configuration/gpus.md')
     shown = text or "0"
     if cards is not None and cards > 1 and not mode_text:
         raise ValueError(f"gpu {text} names {cards} cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md")
@@ -772,6 +776,8 @@ def check_gpu(value, mode=None, share=None) -> None:
         raise ValueError(f'gpu-mode {mode_text}: gpu names one card (gpu "{shown}"); a mode needs two or more')
     if cards == 1 and share_text:
         raise ValueError(f'gpu-share: gpu names one card (gpu "{shown}"); shares need two or more')
+    if mode_text == "pool" and share_text:
+        raise ValueError("gpu-share is unavailable with gpu-mode pool: each GPU runs a full replica")
     if share_text:
         items = [x.strip() for x in share_text.split(",")]
         try:

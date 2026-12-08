@@ -6,7 +6,8 @@
 //                     indexer keys in order (native_qsa_indexer_append)
 //   qsa_dec_q_post    the query heads out of q_full with norm + RoPE, the indexer query heads with norm + RoPE
 //
-// INT8 K/V without rotation, or resident FP16 K/V in a batch window (qsa_dec_kv_post_supported).
+// INT8 K/V without rotation, or resident FP16 K/V in a batch window. Resident NVFP4 K/V
+// also runs in a batch window: the 4-bit pools come from each row's slot in the segment table, not the launch args.
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -30,6 +31,7 @@ struct QsaDecKvPost {
     /// same launch. Mode 0 only (the streaming copy keeps the per-token path).
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16) instead of Q4_0
+    uint8_t *k_q80 = nullptr, *v_q51 = nullptr;     ///< K8V5 (`--kv k8v5`): rotated Q8_0 K + rotated Q5_1 V
     uint16_t *k_pool = nullptr, *v_pool = nullptr;  ///< FP16 pools when k_q is null (a resident FP16 batch window)
     const int32_t* page_table = nullptr;
     KvHostPools host;                   ///< the host copy, when the cache streams
@@ -39,6 +41,7 @@ struct QsaDecKvPost {
     int32_t* block_pos = nullptr;
     float* tail_snap = nullptr;         ///< non-null: the tail ((idx_block - 1) * idx_dim) copied here first
     int max_cells = 0;
+    int pooled_stride = 0;              ///< floats from a pooled row to the next
     float eps = 1e-6f;
     int part = 0;                       ///< 0: K/V rows and indexer; 1: K/V rows only; 2: indexer only
 };
@@ -54,6 +57,8 @@ struct QsaDecQPost {
     float eps = 1e-6f;
     /// Rotate the attention query after its RoPE, for a `--kv q4_0` cache whose keys are stored rotated
     bool rot = false;
+    /// 0: the query and indexer query heads; 1: only the query heads; 2: only the indexer query heads (the same bits)
+    int part = 0;
 };
 
 bool qsa_dec_fused_supported(const QsaShapes& s);

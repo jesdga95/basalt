@@ -4,7 +4,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 
 ## Scope
 
-- **CUDA on Blackwell (sm_120) only.** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, no CPU-only main path (a CPU fallback is fine where the GPU path is the default, like the experts held in RAM or `--vision cpu`), and no older NVIDIA architectures (Hopper sm_90 and earlier). No compatibility layers or `#if` branches for them. Pull requests adding another backend or architecture will be closed.
+- **CUDA on Blackwell (sm_120) only.** No ROCm/HIP, no AMD, no Intel/SYCL/oneAPI, no Apple/Metal, no CPU-only main path (a CPU fallback is fine where the GPU path is the default, like the experts held in RAM or `--vision cpu`). The main card is sm_120, and split and tensor need every card sm_120; an older NVIDIA card (Ada, Ampere, Hopper and earlier) is accepted only in a role that computes no model layers, which is the peer card holding experts or the `--vision` sidecar encoder. Each of those roles is a build option off by default that adds its own cubins and leaves the Blackwell path unchanged (`-DPEER_ADA=ON` is the shipped example). No compatibility layers or `#if` branches for anything else, and pull requests adding a non-CUDA backend will be closed.
 - **Linux and Windows x64 are both supported.** CI compiles and CPU-tests Windows on every pull request. Windows-only issues get a `windows` label.
 - **Engine code is platform-neutral.** No OS or compiler names and no raw OS calls outside the platform layer; a missing seam is added there with a Linux and a Windows body. See [platforms](docs/platforms.md).
 - **Engine log lines carry their level.** A line to stderr goes through `include/basalt/log.hpp` (`basalt::log::info`, `warn` or `error`), which writes `basalt <area>: [warning: |error: ]<text>`; the server and the terminal read the level from that marker and never from the words. A warning is a fallback or a lost function, an error is a failure or a refusal, everything else is info. `tools/check_stderr_logging.sh` fails when engine code names stderr anywhere else. Lines are terse facts (what was decided, its value, at most the flag to change it), and the text of lines the server parses does not change.
@@ -34,6 +34,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 4. **Benchmark hygiene:**
    - Every performance number states the GPU power limit it was measured at.
    - A/B comparisons alternate the two builds in the same session (ABBA), with the expert tiers pinned to the same placement in both. Numbers taken in different sessions drift and aren't comparable.
+   - A PR making a performance claim includes verifiable ABBA evidence: the exact candidate and baseline revisions, command and configuration, the four measurements in run order, and the GPU power limit and expert placement. Include the raw output or a durable artifact link so reviewers can check the comparison without requesting it later.
    - Numbers are cold first runs of the real engine, at a placement real users get. A gain that only exists with experts spilled to the SSD is not a headline.
    - A claim that something can't get faster comes with a per-step breakdown against the measured hardware limit.
    - Keep warm-up and fixture order as `basalt-bench` defines them.
@@ -50,9 +51,12 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - No personal names or serving configurations in commit messages, comments or docs.
 - Ported or adapted work keeps its original authors as `Co-Authored-By` lines.
 - Never amend or force-push shared branches; add new commits.
+- Before opening a PR, search open PRs and issues for the same change. If one already covers it, contribute there or coordinate before opening another.
 - No notes, scratch files or generated reports in the repo.
 - Docs: no file over 300 lines; split a longer topic into a folder of files; keep docs short, stateless and free of duplication. Web UI text uses proper casing ("Basalt") and no em dashes.
-- A PR description lists: what changed, the parity results, the microbench and `basalt-bench` before/after (with the power limit), and the quality-check result.
+- A PR description lists: what changed, the parity results, the microbench and `basalt-bench` before/after (with the power limit), and the quality-check result. Link or attach the underlying evidence; summary claims alone are not sufficient.
+- Performance evidence includes the candidate and baseline revisions, command and configuration, the ABBA measurements in run order, power limit and expert placement, plus raw output or a durable artifact link.
+- For changed numerics, include the full quality-suite results (not only `--smoke`): exact command, candidate and baseline revisions, reference name and checksum, mean KLD, top-1 agreement and PPL ratio with error bars, and raw output or a durable artifact link. The [Basalt quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main) and [KLD bases dataset](https://huggingface.co/datasets/jesdga/basalt-kld-bases) hold the published quality data and reference bases.
 
 ## Other ways to help
 

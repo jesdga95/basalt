@@ -50,6 +50,17 @@ class CallInsideTheThinking(unittest.TestCase):
                     self.assertEqual(calls(evs)[0].arguments, {"command": "ls -la"})
                     self.assertEqual(p.state, "content")
 
+    def test_the_thinking_after_the_call_is_thinking(self):
+        # the model goes on thinking after its call: up to its </think> that is reasoning, and the tag is not the answer's
+        text = "plan\n" + CALL + "\nmore\n</think>\n\nanswer"
+        for stream_tools in (False, True):
+            for width in WIDTHS:
+                with self.subTest(stream_tools=stream_tools, width=width):
+                    _, evs = parse(text, width, stream_tools)
+                    self.assertEqual(joined(evs, "reasoning"), "plan\nmore\n")
+                    self.assertEqual(joined(evs, "content"), "answer")
+                    self.assertEqual([c.name for c in calls(evs)], ["bash"])
+
     def test_two_calls_written_inside_the_thinking(self):
         text = "plan\n" + CALL + "\n" + CALL
         for width in WIDTHS:

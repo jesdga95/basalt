@@ -1,14 +1,19 @@
 #pragma once
 
+#include "basalt/platform/memory.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <new>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
+
+class ConversationSegmentPool;
 
 // Snapshot-owned host storage. Appending never relocates existing payloads;
 // only the small segment directory can move. No sharing or copy-on-write is
@@ -61,7 +66,7 @@ public:
     }
     void resize(size_t n, uint8_t value = 0) { grow_or_shrink(n, &value); }
     /// The same without writing the new bytes: for a caller that overwrites every one of them (a read from a file).
-    void resize_for_overwrite(size_t n) { grow_or_shrink(n, nullptr); }
+    void resize_for_overwrite(size_t n, ConversationSegmentPool* pool = nullptr) { grow_or_shrink(n, nullptr, pool); }
     void pop_back() { resize(size_ - 1); }
 
     // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
@@ -103,7 +108,9 @@ private:
         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
     };
     using Segment = std::vector<uint8_t, NoInit<uint8_t>>;
-    void grow_or_shrink(size_t n, const uint8_t* value) {
+    friend class ConversationSegmentPool;
+    static Segment take_segment(ConversationSegmentPool* pool, size_t capacity);
+    void grow_or_shrink(size_t n, const uint8_t* value, ConversationSegmentPool* pool = nullptr) {
         if (n > size_) {
             const bool growing = size_ != 0;
             const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
@@ -118,8 +125,9 @@ private:
             while (size_ < n) {
                 const size_t count = std::min(segment_bytes, n - size_);
                 const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
-                Segment segment;
-                segment.reserve(segment_capacity(count, previous, growing));
+                const size_t capacity = segment_capacity(count, previous, growing);
+                Segment segment = take_segment(pool, capacity);
+                segment.reserve(capacity);
                 if (value) segment.resize(count, *value);
                 else segment.resize(count);
                 segments_.push_back(std::move(segment));
@@ -164,5 +172,53 @@ private:
     std::vector<Segment> segments_;
     size_t size_ = 0;
 };
+
+// Only completed full segments are interchangeable without changing the image's allocation or copy layout.
+class ConversationSegmentPool {
+public:
+    ConversationSegmentPool() = default;
+    ConversationSegmentPool(ConversationSegmentPool&&) noexcept = default;
+    ConversationSegmentPool& operator=(ConversationSegmentPool&&) noexcept = default;
+    size_t bytes() const { return free_.size() * ConversationBuffer::segment_bytes; }
+    void clear(bool reclaim_heap = true) {
+        const bool freed = !free_.empty();
+        std::vector<ConversationBuffer::Segment>().swap(free_);
+        if (freed && reclaim_heap) basalt::platform::release_free_heap();
+    }
+    void trim(size_t segments, bool reclaim_heap = true) {
+        if (segments == 0) clear(reclaim_heap);
+        else if (free_.size() > segments) {
+            free_.resize(segments);
+            if (reclaim_heap) basalt::platform::release_free_heap();
+        }
+    }
+
+    // Consumes a buffer that is no longer eligible for restore.
+    void recycle(ConversationBuffer& buffer, size_t limit_bytes) {
+        const size_t limit = limit_bytes / ConversationBuffer::segment_bytes;
+        for (auto& segment : buffer.segments_) {
+            if (free_.size() >= limit) break;
+            if (segment.size() != ConversationBuffer::segment_bytes ||
+                segment.capacity() != ConversationBuffer::segment_bytes) continue;
+            try {
+                free_.push_back(std::move(segment));
+            } catch (const std::bad_alloc&) {
+                break;  // recycling is optional
+            }
+        }
+        buffer = ConversationBuffer{};
+    }
+
+private:
+    friend class ConversationBuffer;
+    std::vector<ConversationBuffer::Segment> free_;
+};
+
+inline ConversationBuffer::Segment ConversationBuffer::take_segment(ConversationSegmentPool* pool, size_t capacity) {
+    if (!pool || capacity != segment_bytes || pool->free_.empty()) return {};
+    Segment segment = std::move(pool->free_.back());
+    pool->free_.pop_back();
+    return segment;
+}
 
 } // namespace basalt::core

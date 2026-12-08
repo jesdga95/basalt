@@ -1,0 +1,35 @@
+{
+  "submitter": "giveen",
+  "date": "2026-12-05",
+  "commit": "cbe704b115",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 475,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 48.2
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 76.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 30654.4,
+  "prefill_64k_tps": 31662.1,
+  "decode_tps": 923.8,
+  "decode_conv_tps": 567.7,
+  "decode_struct_tps": 1222.7,
+  "decode_prose_tps": 427.7,
+  "accept_conv_pct": 67.4,
+  "accept_struct_pct": 93.8,
+  "accept_prose_pct": 58.7,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

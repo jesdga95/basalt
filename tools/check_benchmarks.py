@@ -20,14 +20,14 @@ TESTS = ("conv", "struct", "prose")   # the decode fixtures of the preset
 TEST_TPS = tuple(f"decode_{t}_tps" for t in TESTS)
 TEST_ACCEPT = tuple(f"accept_{t}_pct" for t in TESTS)
 TEST_DRAFT = tuple(f"draft_len_{t}" for t in TESTS)
-OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
+OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
 GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps"}
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SYSTEMS = ("Linux", "Windows", "WSL2")
-MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
-          "Gemma-4-26B-A4B", "Gemma-4-31B", "Gemma-4-12B")   # the engine's model names (model_name of each adapter)
+MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Qwen4-35B-A3B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
+          "Gemma-4-26B-A4B", "Gemma-4-31B", "Gemma-4-12B", "GLM-5.3-Flash")   # the model names of src/program/model_registry.cpp (tools/test_model_registry.py compares)
 KV_FORMATS = ("fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8+fp4", "fp8")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
 
 
@@ -109,6 +109,8 @@ def check_row(r, err):
         err("commit must be 7-40 hex characters")
     if "preset" in r and not is_text(r["preset"]):
         err("preset must be a non-empty string")
+    if "engine_version" in r and not (is_text(r["engine_version"]) and len(r["engine_version"]) <= 64 and not CONTROL.search(r["engine_version"])):
+        err("engine_version must be a non-empty version string of at most 64 characters, without control characters")
     if "gpus" in r:
         g = r["gpus"]
         if not isinstance(g, list) or not g:
@@ -140,7 +142,7 @@ def check_row(r, err):
         err("notes must be a string of at most 200 characters")
 
 
-ROW_ORDER = ("submitter", "date", "commit", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
+ROW_ORDER = ("submitter", "date", "commit", "engine_version", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
              "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT,
              "engine_args", "notes")
 GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps")

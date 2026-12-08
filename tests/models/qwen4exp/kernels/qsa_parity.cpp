@@ -61,6 +61,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -533,6 +534,7 @@ int main(int argc, char** argv) {
     }
 
     // ================= 2. indexer_key_append =================
+    const int64_t SEL_T = 2100;                      // section 6's cells: > 2051, so `width` really truncates
     const int64_t NT = 10;                           // 2 complete blocks + a 2-cell tail
     // The cells sit at POSITIONS 100..109, not at 0..9: `QsaCache.pos` is what the reference rotates by,
     // and a kernel that assumes position == cell index is wrong for any sequence that does not start at 0
@@ -556,8 +558,11 @@ int main(int argc, char** argv) {
     }
     std::vector<float> w_kn((size_t) IDXD);
     for (auto& x : w_kn) x = 1.0f + 0.1f * rnd(1.0);
-    std::vector<float> cos_tab((size_t) (2000 * S.n_rot / 2)), sin_tab(cos_tab.size());
-    basalt::kernels::build_rope_table((int) S.n_rot, THETA, 2000, cos_tab.data(), sin_tab.data());
+    // One row per position any section below appends: section 6 runs SEL_T cells from position 0, and its last
+    // blocks start past 2000, where a 2000-row table ended and the rotation read past it.
+    const int64_t ROPE_ROWS = std::max<int64_t>(SEL_T, POS_BASE + NT);
+    std::vector<float> cos_tab((size_t) (ROPE_ROWS * S.n_rot / 2)), sin_tab(cos_tab.size());
+    basalt::kernels::build_rope_table((int) S.n_rot, THETA, (int) ROPE_ROWS, cos_tab.data(), sin_tab.data());
     Dev<float> dw_kn, dcos, dsin;
     dw_kn.put(w_kn);
     dcos.put(cos_tab);
@@ -571,7 +576,7 @@ int main(int argc, char** argv) {
     // `cudaMemcpy` per cell here; the layer keeps this buffer and updates it per token.
     Dev<int32_t> dpos(1);
     {
-        basalt::kernels::QsaIndexerBuffers bufs{dtail.p, ddead.p, dpooled.p, dblockpos.p};
+        basalt::kernels::QsaIndexerBuffers bufs{dtail.p, ddead.p, dpooled.p, basalt::kernels::qsa_real_shapes().idx_dim, dblockpos.p};
         Dev<float> draw((size_t) IDXD);
         for (int64_t t = 0; t < NT; ++t) {      // one cell at a time: the tail is a ring and the spare row MOVES
             check(cudaMemcpy(draw.p, &raw_flat[(size_t) t * IDXD], (size_t) IDXD * 4, cudaMemcpyHostToDevice),
@@ -973,7 +978,7 @@ int main(int argc, char** argv) {
     // ================= 6. the whole layer at n_kv = 2100, so the selection is genuinely sparse =============
     int64_t width = 0;
     {
-        const int64_t T = 2100;                      // > 2051, so `width` really truncates
+        const int64_t T = SEL_T;
         width = basalt::kernels::qsa_selection_width(T, S);
         std::vector<float> pk((size_t) T * NKV * HD), pv((size_t) T * NKV * HD), praw((size_t) T * IDXD);
         std::vector<std::vector<double>> k16((size_t) T), v16((size_t) T);
@@ -1027,7 +1032,7 @@ int main(int argc, char** argv) {
         Dev<int32_t> dblockpos2(1);
         Dev<int32_t> dpos2(1);
         Dev<float> draw((size_t) IDXD);
-        basalt::kernels::QsaIndexerBuffers bufs{dptail.p, dpdead.p, dpp.p, dblockpos2.p};
+        basalt::kernels::QsaIndexerBuffers bufs{dptail.p, dpdead.p, dpp.p, basalt::kernels::qsa_real_shapes().idx_dim, dblockpos2.p};
         for (int64_t t = 0; t < T; ++t) {
             check(cudaMemcpy(draw.p, &praw[(size_t) t * IDXD], (size_t) IDXD * 4, cudaMemcpyHostToDevice), "raw");
             const int32_t tpos = (int32_t) t;
@@ -1310,7 +1315,7 @@ int main(int argc, char** argv) {
         Dev<float> pooled2((size_t) (nb2 + 2) * IDXD2), dead2(IDXD2), tail2((size_t) (R2 - 1) * IDXD2);
         Dev<int32_t> bpos2(1), pos2(1);
         Dev<float> raw2d(IDXD2);
-        basalt::kernels::QsaIndexerBuffers bufs2{tail2.p, dead2.p, pooled2.p, bpos2.p};
+        basalt::kernels::QsaIndexerBuffers bufs2{tail2.p, dead2.p, pooled2.p, basalt::kernels::qsa_real_shapes().idx_dim, bpos2.p};
 
         // capture ONE call, on its own stream
         cudaStream_t cs = nullptr;
@@ -1419,8 +1424,8 @@ int main(int argc, char** argv) {
             check(cudaMemset(bposA.p, 0, 4), "zero"); check(cudaMemset(bposB.p, 0, 4), "zero");
             Dev<float> draw((size_t) IDXD), drawAll;
             drawAll.put(raws);
-            basalt::kernels::QsaIndexerBuffers bufsA{tailA.p, deadA.p, pooledA.p, bposA.p};
-            basalt::kernels::QsaIndexerBuffers bufsB{tailB.p, deadB.p, pooledB.p, bposB.p};
+            basalt::kernels::QsaIndexerBuffers bufsA{tailA.p, deadA.p, pooledA.p, basalt::kernels::qsa_real_shapes().idx_dim, bposA.p};
+            basalt::kernels::QsaIndexerBuffers bufsB{tailB.p, deadB.p, pooledB.p, basalt::kernels::qsa_real_shapes().idx_dim, bposB.p};
             for (int64_t t = 0; t < NB; ++t) {         // the sequential side: one cell, its device position
                 check(cudaMemcpy(draw.p, &raws[(size_t) t * IDXD], (size_t) IDXD * 4, cudaMemcpyHostToDevice), "raw");
                 const int32_t tp = (int32_t) t;
@@ -1490,7 +1495,7 @@ int main(int argc, char** argv) {
             check(cudaMemset(dd.p, 0, (size_t) IDXD * 4), "zero");
             check(cudaMemset(tail.p, 0, trows * 4), "zero");
             check(cudaMemset(bpos.p, 0, 4), "zero");
-            basalt::kernels::QsaIndexerBuffers bufs{tail.p, dd.p, pooled.p, bpos.p};
+            basalt::kernels::QsaIndexerBuffers bufs{tail.p, dd.p, pooled.p, basalt::kernels::qsa_real_shapes().idx_dim, bpos.p};
             if (native) {
                 basalt::kernels::native_qsa_indexer_append(draw0.p, dpos0.p, 0, dw_kn.p, EPS, bufs, S, MC, sc, cs);
             } else {
@@ -1545,6 +1550,65 @@ int main(int argc, char** argv) {
                         "row0 cos " + std::to_string(row0c[0]) + ", " + std::to_string(moved) + " dims moved");
             }
         }
+        check(cudaStreamDestroy(cs), "csd");
+    }
+
+
+    // ================= the batch append's contract: what it takes, and what a refusal names =========
+    // The slots-off layer split reached this call with `max_cells = 0`: the stage's view carried CUDA0's state
+    // array, and CUDA1's ordinals of it are un-carved, so their capacity is zero.  The old aggregate message
+    // ("bad geometry, positions, parameters or scaling") named nothing, which is why a state bug took a read of
+    // session.cpp to find.  A refusal now names the condition and both values; the accept side has to keep
+    // accepting, since a contract test that only checks refusals cannot see a narrowed one.
+    {
+        std::printf("\n-- the batched append's contract: what it takes, what a refusal names\n");
+        const int64_t NB2 = 8, MC2 = 1024;
+        const size_t prows = (size_t) (MC2 / R + 1) * IDXD, trows = (size_t) (R - 1) * IDXD;
+        cudaStream_t cs = nullptr;
+        check(cudaStreamCreate(&cs), "cs");
+        Dev<float> pooled(prows), dead(IDXD), tail(trows), raw;
+        Dev<int32_t> bpos(1);
+        check(cudaMemset(pooled.p, 0, prows * 4), "zero");
+        check(cudaMemset(dead.p, 0, IDXD * 4), "zero");
+        check(cudaMemset(tail.p, 0, trows * 4), "zero");
+        check(cudaMemset(bpos.p, 0, 4), "zero");
+        raw.put(std::vector<float>((size_t) NB2 * IDXD, 0.25f));
+        const basalt::kernels::QsaIndexerBuffers bufs{tail.p, dead.p, pooled.p, basalt::kernels::qsa_real_shapes().idx_dim, bpos.p};
+        const basalt::kernels::RopeScaling sc;
+        auto call = [&](const basalt::kernels::QsaShapes& sh, int64_t n, int64_t p0, int32_t pos_base,
+                        int64_t max_cells, cudaStream_t st) {
+            basalt::kernels::native_qsa_indexer_append_batch(raw.p, n, p0, pos_base, dw_kn.p, EPS, bufs, sh,
+                                                             max_cells, sc, st);
+        };
+        auto takes = [&](const char* what, const std::function<void()>& f) {
+            std::string got;
+            try { f(); } catch (const std::invalid_argument& e) { got = e.what(); }
+            require(what, got.empty(), got);
+            check(cudaStreamSynchronize(cs), "sync");
+        };
+        auto names = [&](const char* what, const std::function<void()>& f, const std::string& want) {
+            std::string got;
+            try { f(); got = "<accepted, nothing to read>"; } catch (const std::invalid_argument& e) { got = e.what(); }
+            require(what, got.find(want) != std::string::npos, got);
+            check(cudaStreamSynchronize(cs), "sync");
+        };
+        takes("the plain batch is accepted", [&] { call(S, NB2, 0, 0, MC2, cs); });
+        takes("a batch that ends exactly at the capacity is accepted",
+              [&] { call(S, NB2, MC2 - NB2, 0, MC2, cs); });
+        takes("an empty batch returns before the contract (no stream needed)",
+              [&] { call(S, 0, 0, 0, 0, nullptr); });
+        names("an un-carved state's capacity is named by what it broke",
+              [&] { call(S, NB2, 0, 0, 0, cs); }, "the batch ends past the capacity");
+        names("  ... and the zero capacity is in the message", [&] { call(S, NB2, 0, 0, 0, cs); }, "limit 0");
+        {
+            basalt::kernels::QsaShapes Sw = S;
+            Sw.idx_dim = S.idx_dim + 1;
+            names("a key width of another copy is named", [&] { call(Sw, NB2, 0, 0, MC2, cs); },
+                  "indexer key width is not this copy's");
+        }
+        names("a position base off the block grid is named", [&] { call(S, NB2, 0, 1, MC2, cs); },
+              "position base is not a whole number of blocks");
+        names("a negative batch start is named", [&] { call(S, NB2, -1, 0, MC2, cs); }, "negative batch start");
         check(cudaStreamDestroy(cs), "csd");
     }
 

@@ -92,6 +92,19 @@ class BenchFlags(unittest.TestCase):
         self.assertNotIn("--spec", cmd)
         self.assertNotIn("--kv", cmd)
         self.assertNotIn("--resident-experts", cmd)
+        self.assertNotIn("--grammar", cmd)
+
+    def test_grammar_fixture_enables_grammar_and_stays_opt_in(self):
+        self.assertNotIn("--grammar", self.command("-t", "conv,struct,prose"))
+        cmd = self.command("-t", "grammar")
+        self.assertEqual(cmd[cmd.index("--grammar") + 1], "on")
+        cmd_off = self.command("-t", "grammar", "--grammar", "off")
+        self.assertEqual(cmd_off.count("--grammar"), 1)
+        self.assertEqual(cmd_off[cmd_off.index("--grammar") + 1], "off")
+        r = subprocess.run([str(BENCH), "--model", "m.basalt", "--community", "-t", "grammar"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("incomparable", r.stderr)
 
     def test_spec_zero_is_passed_when_given(self):
         cmd = self.command("--spec", "0")

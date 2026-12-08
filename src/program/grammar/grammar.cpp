@@ -978,6 +978,35 @@ Vocab::Vocab(std::vector<std::string> bytes, std::vector<int32_t> end_ids)
     nodes_[0].skip = (uint32_t) nodes_.size();
 }
 
+int32_t Vocab::longest_match(std::string_view text, size_t& len) const {
+    len = 0;
+    if (nodes_.empty() || text.empty()) return -1;
+    uint32_t cur = 0;
+    int32_t best = -1;
+    size_t best_len = 0;
+    for (size_t pos = 0; pos < text.size(); ++pos) {
+        const uint8_t target = (uint8_t) text[pos];
+        const uint32_t end = nodes_[cur].skip;
+        uint32_t child = 0;
+        for (uint32_t c = cur + 1; c < end; c = nodes_[c].skip) {
+            const uint8_t b = (uint8_t) (nodes_[c].depth_byte & 0xFFu);
+            if (b == target) {
+                child = c;
+                break;
+            }
+            if (b > target) break;
+        }
+        if (child == 0) break;
+        cur = child;
+        if (nodes_[cur].first_token >= 0) {
+            best = nodes_[cur].first_token;
+            best_len = pos + 1;
+        }
+    }
+    len = best_len;
+    return best;
+}
+
 // --------------------------------------------------------------------------------------------- state
 
 // Static upper bound on the byte length of any match of an unanchored ECMAScript regex.
@@ -1522,6 +1551,68 @@ void GrammarState::walk(const Vocab& v, int32_t root_set_id, const Utf8& u, std:
 const uint8_t* GrammarState::fill_mask_view(const Vocab& vocab, std::vector<uint8_t>& scratch, bool use_cache) const {
     if (!active_ || !g_) {
         scratch.assign(vocab.size(), 1);
+        if (!g_ || !triggers_.lazy()) return scratch.data();
+        const size_t n = vocab.size();
+        for (int32_t t : triggers_.tokens) {
+            if (t < 0 || (size_t) t >= n) continue;
+            int32_t st = root_set();
+            Utf8 u;
+            if (!advance(st, u, vocab.bytes(t), t)) scratch[(size_t) t] = 0;
+        }
+        const bool has_words = std::any_of(triggers_.words.begin(), triggers_.words.end(),
+                                           [](const std::string& w) { return !w.empty(); });
+        if (!has_words && !patterns_) return scratch.data();
+        std::string buf = tail_;
+        const size_t prev_tail = buf.size();
+        for (size_t id = 0; id < n; ++id) {
+            if (!scratch[id]) continue;
+            if (!triggers_.tokens.empty() &&
+                std::find(triggers_.tokens.begin(), triggers_.tokens.end(), (int32_t) id) != triggers_.tokens.end())
+                continue;
+            const std::string& b = vocab.bytes((int32_t) id);
+            if (b.empty()) continue;
+            buf.resize(prev_tail);
+            buf.append(b.data(), b.size());
+            size_t from = std::string::npos;
+            for (const std::string& w : triggers_.words) {
+                if (w.empty()) continue;
+                const size_t lo = prev_tail >= w.size() ? prev_tail - w.size() + 1 : 0;
+                const size_t p = buf.find(w, lo);
+                if (p != std::string::npos) from = (std::min)(from, p);
+            }
+            if (patterns_) {
+                for (size_t i = 0; i < patterns_->src.size(); ++i) {
+                    const size_t mb = patterns_->max_bytes[i];
+                    const size_t lo = mb > 0 && prev_tail >= mb - 1 ? prev_tail - (mb - 1) : 0;
+                    const size_t p = patterns_->find(i, buf, lo);
+                    if (p != std::string::npos) {
+                        from = (std::min)(from, p);
+                        break;
+                    }
+                }
+            }
+            if (from == std::string::npos) continue;
+            int32_t st = root_set();
+            Utf8 u;
+            bool ok = true;
+            if (patterns_) {
+                for (const Piece& pc : pieces_) {
+                    if (pc.end <= from) continue;
+                    const size_t beg = (std::max)(pc.begin, from);
+                    if (!advance(st, u, std::string_view(buf).substr(beg, pc.end - beg), pc.token)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    const size_t beg = (std::max)(prev_tail, from);
+                    if (!advance(st, u, std::string_view(buf).substr(beg, buf.size() - beg), (int32_t) id)) ok = false;
+                }
+            } else if (!advance(st, u, std::string_view(buf).substr(from), -1)) {
+                ok = false;
+            }
+            if (!ok) scratch[id] = 0;
+        }
         return scratch.data();
     }
     Arena& a = *arena_;
@@ -1574,6 +1665,105 @@ const uint8_t* GrammarState::fill_mask_view(const Vocab& vocab, std::vector<uint
 void GrammarState::fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool use_cache) const {
     const uint8_t* ptr = fill_mask_view(vocab, out, use_cache);
     if (ptr != out.data()) out.assign(ptr, ptr + vocab.size());
+}
+
+namespace {
+
+// True when the character class starting at `elem` matches only one Unicode code point.
+bool single_forced_cp(const Grammar& g, uint32_t elem, uint32_t& cp_out) {
+    const Element* p = &g.elements()[elem];
+    if (p->type != ElemType::Char) return false;
+    uint32_t lo = p->value, hi = lo;
+    if (p[1].type == ElemType::CharRngUpper) { hi = p[1].value; p += 2; }
+    else { p += 1; }
+    if (lo != hi) return false;
+    const uint32_t cp = lo;
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+    while (p->type == ElemType::CharAlt) {
+        uint32_t alo = p->value, ahi = alo;
+        if (p[1].type == ElemType::CharRngUpper) { ahi = p[1].value; p += 2; }
+        else { p += 1; }
+        if (alo != cp || ahi != cp) return false;
+    }
+    cp_out = cp;
+    return true;
+}
+
+size_t utf8_len(uint32_t cp) {
+    if (cp < 0x80u) return 1;
+    if (cp < 0x800u) return 2;
+    if (cp < 0x10000u) return 3;
+    return 4;
+}
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back((char) cp);
+    } else if (cp < 0x800u) {
+        out.push_back((char) (0xC0u | (cp >> 6)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+        out.push_back((char) (0xE0u | (cp >> 12)));
+        out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    } else {
+        out.push_back((char) (0xF0u | (cp >> 18)));
+        out.push_back((char) (0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    }
+}
+
+}  // namespace
+
+std::string GrammarState::forced_prefix(size_t max_bytes) const {
+    if (!active_ || !g_ || !arena_ || set_id_ == 0 || utf8_.n_remain != 0 || max_bytes == 0) return {};
+    Arena& a = *arena_;
+    const Grammar& g = *g_;
+    std::string out;
+    int32_t cur = set_id_;
+    while (out.size() < max_bytes) {
+        if (cur == 0 || a.set_accepts(cur) || a.set_has_token(cur)) break;
+        const std::vector<uint32_t>& st = a.sets[(size_t) cur];
+        if (st.empty()) break;
+        uint32_t cp0 = 0;
+        if (!single_forced_cp(g, a.nodes[st[0]].elem, cp0)) break;
+        bool same = true;
+        for (size_t i = 1; i < st.size(); ++i) {
+            uint32_t cp = 0;
+            if (!single_forced_cp(g, a.nodes[st[i]].elem, cp) || cp != cp0) {
+                same = false;
+                break;
+            }
+        }
+        if (!same) break;
+        if (out.size() + utf8_len(cp0) > max_bytes) break;
+        const int32_t next = a.set_step_cls(cur, g.char_class(cp0));
+        if (next == 0) break;
+        append_utf8(out, cp0);
+        cur = next;
+    }
+    return out;
+}
+
+bool GrammarState::forced_token(int32_t& token_id) const {
+    if (!active_ || !g_ || !arena_ || set_id_ == 0 || utf8_.n_remain != 0) return false;
+    const Arena& a = *arena_;
+    if (a.set_accepts(set_id_) || !a.set_has_token(set_id_)) return false;
+    const std::vector<uint32_t>& st = a.sets[(size_t) set_id_];
+    if (st.empty()) return false;
+    uint32_t tid = 0;
+    for (size_t i = 0; i < st.size(); ++i) {
+        const uint32_t s = st[i];
+        if (s == 0) return false;
+        const Element& e = a.el(a.nodes[s].elem);
+        if (e.type != ElemType::Token) return false;
+        if (i == 0) tid = e.value;
+        else if (e.value != tid) return false;
+    }
+    if (tid > 0x7FFFFFFFu) return false;
+    token_id = (int32_t) tid;
+    return true;
 }
 
 std::vector<std::vector<Element>> GrammarState::stack_elements() const {

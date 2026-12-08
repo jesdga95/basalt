@@ -4,12 +4,12 @@ Three settings say how a run uses its cards. The engine never picks a mode or a 
 the proportions, and a mode the model cannot run, or a card that would hold nothing, is refused with the reason before the load.
 
 They mean the same in the server (`"gpu"`, `"gpu-mode"` and `"gpu-share"` in a model entry, or `--gpu`, `--gpu-mode`, `--gpu-share`),
-in `basalt` itself, in `basalt-bench` and in `basalt-probe`.
+in `basalt` itself, in `basalt-bench` and in `basalt-probe`. The server also supports `gpu-mode pool`.
 
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor`, `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -51,6 +51,20 @@ the shares, and checks the model's modes without loading it.
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
 
+## Request pooling
+
+With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU engine per selected card. In a config file
+set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
+its own model and KV cache. The slot limit `max-running` applies per replica. Pool mode has no
+`gpu-share` setting.
+
+Clients use the same model alias for every request. The server sends each request to the replica with the fewest
+outstanding requests when it has no affinity. A session ID keeps the conversation on the last replica that served it.
+Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
+yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
+is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
+GPU and state. When the router switches to another configured model, it waits for requests on every replica to finish.
+
 ## Shares
 
 Shares are normalized to sum to 1 and stay fixed for the run. What a share divides depends on the mode:
@@ -63,7 +77,7 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 
 A part that still does not fit its card is refused with the numbers (what it needs, what is free); lower that card's `gpu-share`,
-`max-context`, `max-running` or `parallel`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
+`max-context` or `max-running`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
 not fit moves layers onto a card with room before the refusal. A peer that would hold nothing (the main card holds every expert,
 or its room is gone) is refused too, with `use gpu 0`.
 
@@ -74,10 +88,19 @@ or its room is gone) is refused too, with `use gpu 0`.
   expert sits does not change them. Flash-Next and Inkling deal the experts one by one, hottest first; DeepSeek, Hy4-flash, ERNIE-5.5 and
   GLM-5.3-Flash give each peer a contiguous block of layers, sized to its room - for one GLM peer that is the whole model, holding as
   many experts of every layer as its VRAM pays for (`expert homes of 288 per layer: main card 0, second card 49, RAM 239`).
-- **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card, chunks
-  up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link). A model
-  whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that model, and
-  it asks for no prompt-staging buffers at all.
+- **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card,
+  chunks up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link).
+  A model whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that
+  model, and it asks for no prompt-staging buffers at all. Inkling prices each layer's take with the shared `peer_take` price. At
+  load, an estimated row distribution decides which layers the peer prefill arena holds host copies of (filled at load); at prompt
+  time, the take of a chunk is computed from that chunk's real routed rows, and the second card computes that share of the layer's
+  rows; the main card runs the rest (from the spill arena where the layer is held, from its own copies otherwise). The arena is
+  taken for a layer only when the second card's host link is the slower of the two and the arena's future is clearly faster; a layer
+  that declines crosses to the second card as it does without it. The second card's prompt lane and its page-locked row buffers are
+  opened once, on the first layer of a read that needs a non-zero share, and stay open for every read after them, until the prompt
+  path is torn down; a read whose shares are all zero never opens them. If the lane cannot be opened for a layer the arena does not
+  cover, the whole prompt read fails (a `basalt::log::warn` line with the reason is the operator's clue) - a large prompt can fail
+  on a card that is out of room rather than run slower.
 - **Prompt layers (Flash-Next, Qwen3.8-27B).** A long fresh part of a prompt is read as a pipeline over the cards while no other
   conversation decodes: the main card reads the first layers of a chunk and hands it on, a peer reads the next layers while the cards
   before it read the next chunks, and the main card reads the last chunk whole. Decode never uses the stage.
@@ -123,7 +146,7 @@ model's experts or caches.
   first card's state back and runs the window again, so the text is the same either way (`pipelined windows: N launched, M held` per
   request).
 - **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
-  including with `--parallel N`. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
+  including with several slots. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
   per-layer expert VRAM residency and can beat `peer` on decode; on strongly asymmetric pairs (such as a 32 GB main card with a 16 GB
   second card) or where one card already holds most experts, `peer` (or one card) stays faster because the slower card paces the
   split ([Hy4-flash](../models/hy4-flash.md#cards)).

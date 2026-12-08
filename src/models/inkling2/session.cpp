@@ -20,6 +20,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -83,9 +84,7 @@ constexpr int kOutRows = 3072;           // the attention output's width (heads 
 constexpr int kStage = 64;               // windows whose tokens and positions are in flight from the pinned ring at once
 constexpr int kSegWords = (sizeof(bk::WindowSegs) + 15) / 4;   // device WindowSegs words staged alongside tokens & positions
 
-int call_rows_of(const InklingModel& m) {
-    return m.sessions() > 1 ? std::min(kMaxRows, m.sessions() * kWindowRows) : kWindowRows;
-}
+int call_rows_of(const InklingModel& m) { return plan_batch_rows(m.sessions()); }
 
 // The forward scratch: the rows of one call through the layers and the head. Every session of the model runs on the same
 // buffers (Shared below), one call at a time: each call syncs its stream before it returns, and a batch window syncs every
@@ -487,6 +486,7 @@ public:
             for (const Segment& sg : segs_) pulls = std::max(pulls, sg.pull.size());
             sh_ = std::make_shared<Shared>();
             if (!sh_->init(m_, stream_, (int) pulls, err)) return false;
+            sh_->batch.set_slots(m_.sessions());
             m_.shared() = sh_;
         }
         static_cast<Scratch&>(*this) = sh_->x;
@@ -976,9 +976,7 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (m_.wedged()) return wedged();
         DsDrawMeta dm{};
-        const bool narrow = has_sampling_ &&
-                            bk::sampler_list_len(sampling_.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
-        if (narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
+        if (has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
             dm.anchor = anchor;
             dm.pos = (int32_t) pos;
             dm.top_k = sampling_.top_k;
@@ -1262,7 +1260,7 @@ public:
         for (size_t i = 0; i < owners.size(); ++i) {
             Session& o = *owners[i];
             samples[i].resize((size_t) expert_pairs());
-            if (cudaStreamSynchronize(o.stream_) != cudaSuccess ||
+            if (core::window_sync::host_sync(o.stream_) != cudaSuccess ||
                 basalt::core::device_copy(samples[i].data(), o.heat_tally_, samples[i].size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 m_.wedge();   // no ranking from a partial sample
                 basalt::log::error("basalt inkling2", "expert lookup counters could not be read; restart the engine");
@@ -1533,6 +1531,12 @@ public:
         }
         return out;
     }
+    double off_card_expert_share() const override {
+        if (!m_.has_spill() || expert_pairs() <= 0) return 0.0;
+        int64_t off = m_.spill().spilled - m_.card_copies();
+        for (int l = 0; l < g_.n_layers; ++l) off -= m_.peer_n(l);
+        return std::clamp((double) off / (double) expert_pairs(), 0.0, 1.0);
+    }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         if (!refresh_tally()) return false;
         map_.take(tally_h_, total, homes, routed);
@@ -1584,7 +1588,7 @@ private:
             if (!k.ex_tally) continue;
             const core::OnDevice on_lane(k.device);
             if (cudaMemcpyAsync(tally_tmp_.data(), k.ex_tally, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, k.stream) != cudaSuccess ||
-                cudaStreamSynchronize(k.stream) != cudaSuccess) {
+                core::window_sync::host_sync(k.stream) != cudaSuccess) {
                 tally_dirty_ = true;
                 return false;
             }
@@ -1961,7 +1965,7 @@ private:
         const int stride = 2 * mr + kSegWords;
         // the tokens, positions, and segment table through a ring of pinned slots
         const int slot = (int) (stage_n_++ % kStage);
-        cudaEventSynchronize(stage_ev_[slot]);
+        core::window_sync::host_sync(stage_ev_[slot]);
         int32_t* io = io_h_ + (size_t) slot * stride;
         int64_t last = 0;
         for (int i = 0; i < rows; ++i) {
@@ -2072,7 +2076,7 @@ private:
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
             const bool query_ok = cudaStreamIsCapturing(k.stream, &cs) == cudaSuccess;
             if (fill_drain(true, query_ok, cs != cudaStreamCaptureStatusNone) == FillDrain::Wait &&
-                cudaStreamSynchronize(k.fl_st) == cudaSuccess) {
+                core::window_sync::host_sync(k.fl_st) == cudaSuccess) {
                 k.fl_pending = false;
                 continue;
             }
@@ -2264,18 +2268,18 @@ private:
             ~Unlock() { mu.unlock(); }
         } unlock{m_.placement_mu()};
         if (!sh_->cpu) return synced == cudaSuccess && fills;
-        if (synced == cudaSuccess && lane_[1].stream) synced = cudaStreamSynchronize(lane_[1].stream);
+        if (synced == cudaSuccess && lane_[1].stream) synced = core::window_sync::host_sync(lane_[1].stream);
         const bool joined = !fork_open_ && fills;
         fork_open_ = false;
         return sh_->cpu->leave(synced, joined) && synced == cudaSuccess && joined;
     }
     // An exit before that sync: the window stream is synchronized first.
     void release() {
-        if (admitted_) complete(cudaStreamSynchronize(stream_));
+        if (admitted_) complete(core::window_sync::host_sync(stream_));
     }
     // The end of a call that took admission: its closing sync, then the abort's verdict on its results.
     model::Result end_call(const char* failed) {
-        const cudaError_t synced = cudaStreamSynchronize(stream_);
+        const cudaError_t synced = core::window_sync::host_sync(stream_);
         const bool kept = complete(synced);
         if (synced != cudaSuccess) return {model::Status::Error, std::string("inkling2: ") + failed};
         if (!kept) return {model::Status::Error, "inkling2: the CPU experts were stopped"};
@@ -2321,7 +2325,7 @@ private:
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
         const int32_t* p = draw(r, t0, rows, err, stream_);
         if (p == nullptr) return false;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) {
             err = "the pick failed";
             return false;
         }
@@ -2361,7 +2365,7 @@ private:
                     return false;
                 }
                 if (d_hist_) {
-                    (void) cudaStreamSynchronize(st);
+                    (void) core::window_sync::host_sync(st);
                     cudaFree(d_hist_);
                 }
                 d_hist_ = fresh;
@@ -2376,9 +2380,7 @@ private:
         }
         sampling_ = sp;
         has_sampling_ = true;
-        // Drawn drafts verify exactly on the sampler's narrow lists; the wide path only takes them for a list of 64 or fewer
-        const bool narrow = bk::sampler_list_len(sp.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
-        const int drawn_n = (narrow && r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
+        const int drawn_n = (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
                                 ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
                                 : 0;
         if (drawn_n > 0) {

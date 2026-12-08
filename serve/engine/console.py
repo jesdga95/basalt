@@ -112,6 +112,9 @@ class ConsoleLines:
         self.per_s: dict[int, collections.deque] = {}       # slot -> (second, d tokens, d windows)
         self.map: dict | None = None
         self.gap: tuple[dict, float] | None = None       # the latest XGAP and the time it was received
+        self._expert_totals = {"vram": 0, "peer": 0, "ram": 0, "ssd": 0}
+        self._has_expert_lookups = False
+        self._accept_pos: list[list[int]] = []           # [accepted, offered] per 0-based draft position
 
     def feed(self, line: str) -> bool:
         """Take an XSLOT, XMAP or XGAP line; False for any other line."""
@@ -138,12 +141,29 @@ class ConsoleLines:
             prev = self.slots.get(b)
             # an engine run starts from zero: its first line counts from there
             runs = self.runs.setdefault(b, collections.deque(maxlen=16))
-            if prev is None or c["windows"] < prev["windows"]:
+            new_run = prev is None or c["windows"] < prev["windows"] or any(c[k] < prev[k] for k in COUNTS)
+            prev_acc = [] if new_run else (prev.get("accept") or [])
+            if new_run:
                 prev = dict.fromkeys(COUNTS, 0)
                 runs.append((now, c))
             else:
                 runs[-1] = (runs[-1][0], c)
-            d = {k: c[k] - prev[k] for k in COUNTS}
+            d = {k: max(0, c[k] - prev[k]) for k in COUNTS}
+            if d["lookups"] + d["offloaded"] > 0:
+                self._has_expert_lookups = True
+                miss = max(0, d["lookups"] - d["hits"])
+                ssd = min(d["files"], miss)
+                self._expert_totals["vram"] += d["hits"]
+                self._expert_totals["peer"] += d["offloaded"]
+                self._expert_totals["ssd"] += ssd
+                self._expert_totals["ram"] += max(0, miss - ssd)
+            acc = c.get("accept") or ()
+            if len(acc) > len(self._accept_pos):
+                self._accept_pos.extend([0, 0] for _ in range(len(acc) - len(self._accept_pos)))
+            for j, (a, o) in enumerate(acc):
+                pa, po = prev_acc[j] if j < len(prev_acc) else (0, 0)
+                self._accept_pos[j][0] += max(0, a - pa)
+                self._accept_pos[j][1] += max(0, o - po)
             self.slots[b] = c
             self.deltas.setdefault(b, collections.deque(maxlen=16)).append((now, d))
             if d["windows"] > 0:
@@ -239,6 +259,14 @@ class ConsoleLines:
                 "routed": [round(n / span, 2) if span > 0 else 0 for n in sums],
                 "recent": [round(r * k, 2) for r in recent]}
 
+    def prom_totals(self) -> dict:
+        """Cumulative expert lookup tiers and per-position draft acceptance since the engine started."""
+        with self.lock:
+            return {
+                "expert_lookups": dict(self._expert_totals) if self._has_expert_lookups else None,
+                "accept_pos": [(a, o) for a, o in self._accept_pos] if self._accept_pos else None,
+            }
+
     def gaps(self) -> dict | None:
         """The decode-gap warnings of the latest XGAP, its steady-clock times placed on the server's clock with the
         receive time r as `epoch(t_ms) = r - (now_ms - t_ms) / 1000`; card is None: this engine does not say which
@@ -327,7 +355,7 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
 def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]]) -> dict:
     """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
     slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
-    load of each L3 group of processors (a CCD), and RAM split into the engine's expert tier, the page cache and the rest."""
+    load of each L3 group of processors (a CCD), and used RAM split into the engine's expert tier and the rest."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
     gpus = []

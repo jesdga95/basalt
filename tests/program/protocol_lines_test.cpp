@@ -1,5 +1,5 @@
 // tests/program/protocol_lines_test.cpp - the protocol lines the server reads for the conversation cache and for a
-// prompt that does not fit the context (include/basalt/protocol.hpp): their exact form, one line each.
+// prompt that does not fit the context or the KV pool (include/basalt/protocol.hpp): their exact form, one line each.
 #include "basalt/protocol.hpp"
 
 #include <cstdio>
@@ -31,6 +31,13 @@ int main() {
            "ERR context_overflow prompt=3000 max_new=500 context=3200 slot=2: prompt (3000 tokens) + max_new (500) exceeds slot 2's context (3200)\n");
     EXPECT(context_no_room_line(4000, 4000),
            "ERR context_no_room prompt=4000 context=4000: prompt (4000 tokens) leaves no room to answer in the context (4000)\n");
+
+    // a prompt the KV pool cannot back: the pool's reason whole, after the sentence the server classifies
+    EXPECT(context_kv_room_line(700000, "elastic KV: 700416 cells of KV (+8017 MiB) would take the expert cache below the 452 "
+                                        "slots the next prompt chunk needs (9734 now, 112 MiB free above the reserve)"),
+           "ERR context_kv_room prompt=700000: prompt (700000 tokens) exceeds the context the KV pool has room for (elastic KV: "
+           "700416 cells of KV (+8017 MiB) would take the expert cache below the 452 slots the next prompt chunk needs (9734 "
+           "now, 112 MiB free above the reserve))\n");
 
     if (g_fail == 0) std::printf("protocol lines OK\n");
     return g_fail == 0 ? 0 : 1;

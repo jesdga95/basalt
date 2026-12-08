@@ -300,8 +300,8 @@ basalt::model::Result QfnEngine::probe_command(const std::string& line) {
         return {};
     }
     if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
-        if (ba_job) { ba_thr.join(); ba_job = false; }
-        if (!probe_adapt(line, e)) return {basalt::model::Status::Error, e};
+        ba_join();
+        if (!finish_loan_return(true, e) || !probe_adapt(line, e)) return {basalt::model::Status::Error, e};
         return {};
     }
     return {basalt::model::Status::NotImplemented, "PROBE: expected PROBE rates, PROBE set or PROBE adapt"};

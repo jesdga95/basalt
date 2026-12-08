@@ -7,6 +7,7 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "dense_i8.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -24,6 +25,7 @@ public:
         const std::vector<std::string>* native_shards = nullptr;
         const std::set<std::string>* skip = nullptr;    ///< tensors no card loads
         const basalt::core::ModelGeometry* g = nullptr;
+        const DenseI8* dense_i8 = nullptr;              ///< the int8 projections by layer
         int64_t k = 0, max_context = 0;
         std::function<uint64_t(size_t card)> room;      ///< per card: its free memory past its reserves
         std::vector<int64_t>* split_at = nullptr;       ///< out: each later stage's first layer

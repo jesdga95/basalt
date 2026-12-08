@@ -1,6 +1,6 @@
 // The elastic KV pools (kv_arena.hpp).  Mapping backs whole pages of every array, zeroed; unmapping gives the VRAM
 // back and keeps the cells below the cut exactly as they were; the addresses never move.  Needs a CUDA device with
-// virtual memory management (exits 77 without one).
+// virtual memory management (exits 77 without one: the arena then allocates whole and gives nothing back).
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 
@@ -43,12 +43,10 @@ int main() {
     const std::vector<uint64_t> page_bytes = {kPage * 4 * 128, kPage * 4 * 128, kPage * 4 * 2 * 2, kPage * 4 * 2 * 2};
     basalt::core::KvArena a;
     std::string err;
-    if (!a.open(page_bytes, kPages, kPage, err)) {
-        if (err.find("virtual memory management") != std::string::npos) {
-            std::printf("%s: skipped\n", err.c_str());
-            return 77;
-        }
-        return fail("open", err);
+    if (!a.open(page_bytes, kPages, kPage, err)) return fail("open", err);
+    if (a.flat()) {
+        std::puts("no virtual memory management: the arena allocates whole, skipped");
+        return 77;
     }
     if (a.cells() != 0 || a.mapped_bytes() != 0 || a.max_cells() != kPages * kPage) return fail("open sizes");
     std::vector<uint8_t*> base;

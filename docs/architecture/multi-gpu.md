@@ -33,8 +33,7 @@ mode, not part of the shared layer.
 Parsing is `program/gpu_select.cpp`, before any CUDA call. The server asks the engine for the same checks with `--gpu-plan` (one
 JSON line with the cards, mode and shares; it takes the model, so the model's modes are checked too), so a config error stops the
 start before any load. `choose_gpus` checks the cards and `check_gpu_modes` the model's `gpu_modes()`; the shared deal and cut
-(`model/multi_gpu.cpp`) refuse what needs the shares. Texts, as printed (`gpu` is the setting as written, the model its adapter's
-`model_name()`):
+(`model/multi_gpu.cpp`) refuse what needs the shares. Texts, as printed (`gpu` is the setting as written, the model its registry name):
 
 ```
 gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all
@@ -52,8 +51,10 @@ gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
 
 - The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
   and only for a model whose `GpuModes::peer_ada` is true (its peer kernels are among those that build compiles for sm_89).
+- The `--vision` sidecar may be an older card too, in a build whose encoder is compiled for it: like the peer, it runs no model
+  layers, so the main card and every split and tensor card stay sm_120.
 - A part that still does not fit its card is refused with its numbers (what it needs, what is free) and the settings to lower
-  (`gpu-share`, `max-context`, `max-running` or `parallel`). A split cut that already fits is the share of every byte. Without `gpu-share`, one
+  (`gpu-share`, `max-context` or `max-running`). A split cut that already fits is the share of every byte. Without `gpu-share`, one
   that does not fit moves layers onto a card with room before that. A peer that would hold nothing is refused, with `use gpu 0`.
 - A visible card `gpu` does not name is no error: when `gpu` is unset every model warns once at start, in the CLI, the server and
   the bench: `GPU 1 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode`.
@@ -189,8 +190,9 @@ Model-specific peer behaviour worth knowing when extending:
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.
-- **Inkling** peer: spilled experts live on the peer's VRAM only (no RAM copy); `core::PeerExperts` computes those pairs beside
-  the CPU pool in decode, and a prompt layer's rows with a pair on the peer go to a second lane whose partial sums come back.
+- **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
+  prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
+  rows with a pair on the peer go to a second lane whose partial sums come back.
 
 ## Conformance
 

@@ -10,6 +10,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/prefill/peer_share.hpp"
@@ -71,21 +72,31 @@ bool prompt_moe_usable(const Pack& p) {
 uint64_t prompt_moe_fixed_bytes(const Pack& p) {
     if (!prompt_moe_usable(p)) return 0;
     const uint64_t stage = (uint64_t) kPromptStageExperts * prompt_stage_stride(p) + read_past(p);
-    return (uint64_t) kPromptStages * (stage + 256 + (kPromptStageExperts + 1) * 4);
+    const uint64_t ptrs = 2ull * ((uint64_t) kPromptStageExperts * sizeof(void*) + 256);
+    return (uint64_t) kPromptStages * (stage + 256 + (kPromptStageExperts + 1) * 4 + 256 + ptrs);
 }
 
 PromptMoe::~PromptMoe() {
     close_ring();
     if (copy_) cudaStreamSynchronize(copy_);
+    if (ids_stream_) cudaStreamSynchronize(ids_stream_);
     for (Stage& b : stage_) {
         if (b.blobs) cudaFree(b.blobs);
         if (b.bounds) cudaFree(b.bounds);
         if (b.host) cudaFreeHost(b.host);
+        if (b.w_gu) cudaFree(b.w_gu);
+        if (b.w_d) cudaFree(b.w_d);
+        if (b.w_gu_h) cudaFreeHost(b.w_gu_h);
+        if (b.w_d_h) cudaFreeHost(b.w_d_h);
         if (b.copied) cudaEventDestroy(b.copied);
         if (b.done) cudaEventDestroy(b.done);
     }
     if (tok_pin_) cudaFreeHost(tok_pin_);
     if (map_pin_) cudaFreeHost(map_pin_);
+    if (host_done_) cudaEventDestroy(host_done_);
+    if (ids_ready_) cudaEventDestroy(ids_ready_);
+    if (ids_done_) cudaEventDestroy(ids_done_);
+    if (ids_stream_) cudaStreamDestroy(ids_stream_);
     if (copy_) cudaStreamDestroy(copy_);
 }
 
@@ -95,14 +106,24 @@ bool PromptMoe::init(std::string& err) {
     stride_ = prompt_stage_stride(p);
     const size_t past = read_past(p);
     const size_t pairs = (size_t) prefillp::kMaxChunk * g.n_used;
+    const size_t ptr_bytes = (size_t) kPromptStageExperts * sizeof(void*);
     bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaStreamCreateWithFlags(&ids_stream_, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaEventCreateWithFlags(&ids_ready_, cudaEventDisableTiming) == cudaSuccess &&
+              cudaEventCreateWithFlags(&ids_done_, cudaEventDisableTiming) == cudaSuccess &&
+              cudaEventCreateWithFlags(&host_done_, cudaEventDisableTiming) == cudaSuccess &&
               cudaHostAlloc((void**) &tok_pin_, pairs * 4, cudaHostAllocDefault) == cudaSuccess &&
               cudaHostAlloc((void**) &map_pin_, pairs * 4, cudaHostAllocDefault) == cudaSuccess;
+    if (ok) cudaEventRecord(host_done_, stream_);
     for (Stage& b : stage_) {
         ok = ok && cudaMalloc((void**) &b.blobs, kPromptStageExperts * stride_ + past) == cudaSuccess &&
              cudaMemset(b.blobs + kPromptStageExperts * stride_, 0, past) == cudaSuccess &&
              cudaMalloc((void**) &b.bounds, (kPromptStageExperts + 1) * 4) == cudaSuccess &&
              cudaHostAlloc((void**) &b.host, (kPromptStageExperts + 1) * 4, cudaHostAllocDefault) == cudaSuccess &&
+             cudaMalloc((void**) &b.w_gu, ptr_bytes) == cudaSuccess &&
+             cudaMalloc((void**) &b.w_d, ptr_bytes) == cudaSuccess &&
+             cudaHostAlloc((void**) &b.w_gu_h, ptr_bytes, cudaHostAllocDefault) == cudaSuccess &&
+             cudaHostAlloc((void**) &b.w_d_h, ptr_bytes, cudaHostAllocDefault) == cudaSuccess &&
              cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) == cudaSuccess;
         if (ok) cudaEventRecord(b.done, stream_);
@@ -139,9 +160,30 @@ PromptMoe::Need PromptMoe::rows_for(int tokens) const {
     n.tok = P;
     n.gu = T * 2ull * (uint64_t) g.n_ff_exp;
     n.h = T * (uint64_t) g.n_ff_exp;
+    n.xq_tok = (mmq::q8_bytes((int64_t) T, g.n_embd) + 3) / 4;
     n.xq1 = (mmq::q8_bytes((int64_t) T, g.n_embd) + 3) / 4;
     n.xq2 = (mmq::q8_bytes((int64_t) T, g.n_ff_exp) + 3) / 4;
     return n;
+}
+
+bool PromptMoe::start_ids(const int32_t* d_ids, int32_t* h_ids, int T, std::string& err) {
+    const size_t bytes = (size_t) T * (size_t) m_.geo().n_used * sizeof(int32_t);
+    if (cudaEventRecord(ids_ready_, stream_) != cudaSuccess ||
+        cudaStreamWaitEvent(ids_stream_, ids_ready_, 0) != cudaSuccess ||
+        cudaMemcpyAsync(h_ids, d_ids, bytes, cudaMemcpyDeviceToHost, ids_stream_) != cudaSuccess ||
+        cudaEventRecord(ids_done_, ids_stream_) != cudaSuccess) {
+        err = std::string("glm5next prompt: router ids copy: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool PromptMoe::wait_ids(std::string& err) {
+    if (cudaEventSynchronize(ids_done_) != cudaSuccess) {
+        err = std::string("glm5next prompt: router ids wait: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
 }
 
 void PromptMoe::group_pairs(int T, const int32_t* ids) {
@@ -215,6 +257,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
             err = "glm5next prompt: the router returned expert " + std::to_string(ids[p]);
             return false;
         }
+    cudaEventSynchronize(host_done_);
     group_pairs(T, ids);
     if (ring_on()) return routed_ring(il, T, x, ids, w, clamp, out, err);
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
@@ -265,11 +308,18 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
         }
     const int64_t main_rows = at;
     if (!start_peer(il, T, x, peer_e, at, clamp, err)) return false;
-    if (main_rows && cudaMemcpyAsync(tok_, tok_pin_, (size_t) main_rows * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-        err = "glm5next prompt: the row tokens' upload failed";
-        return false;
+    if (main_rows) {
+        if (cudaMemcpyAsync(tok_, tok_pin_, (size_t) main_rows * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "glm5next prompt: the row tokens' upload failed";
+            return false;
+        }
+        cudaEventRecord(host_done_, stream_);
+        mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g.n_embd, g.n_embd, T, stream_);
     }
 
+    const bool zero_copy = mmq::read_past_bytes(el.gu_type, g.n_embd) == 0 &&
+                           mmq::read_past_bytes(el.d_type, g.n_ff_exp) == 0;
+    const size_t down_off = m_.expert_layout(il).down_off;
     int64_t pos = 0;
     for (size_t b0 = 0; b0 < main_e.size();) {
         // a launch: up to kPromptStageExperts experts, up to cap_ rows (one expert has at most T <= cap_)
@@ -283,17 +333,37 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
             ++nb;
         }
         Stage& B = stage_[launch_++ % kPromptStages];
-        cudaEventSynchronize(B.done);            // its blobs and its pinned bounds are free
+        cudaEventSynchronize(B.done);            // its blobs, pinned bounds, and pointer arrays are free
+        bool staged = false;
         for (int q = 0; q < nb; ++q) {
             const int e = main_e[b0 + (size_t) q];
-            if (!copy_expert(il, e, B.blobs + stride_ * (size_t) q, err)) return false;
+            if (zero_copy) {
+                const core::ExpertTier::Source src = tier->locate(il, e);
+                if (src.dev) {
+                    B.w_gu_h[q] = src.dev;
+                    B.w_d_h[q] = src.dev + down_off;
+                    continue;
+                }
+            }
+            uint8_t* dst = B.blobs + stride_ * (size_t) q;
+            if (!copy_expert(il, e, dst, err)) return false;
+            staged = true;
+            if (zero_copy) {
+                B.w_gu_h[q] = dst;
+                B.w_d_h[q] = dst + down_off;
+            }
         }
-        cudaEventRecord(B.copied, copy_);
+        if (staged) cudaEventRecord(B.copied, copy_);
         B.host[0] = 0;
         for (int q = 0; q < nb; ++q) B.host[q + 1] = B.host[q] + (int32_t) n_rows(main_e[b0 + (size_t) q]);
         cudaMemcpyAsync(B.bounds, B.host, (size_t) (nb + 1) * 4, cudaMemcpyHostToDevice, stream_);
-        cudaStreamWaitEvent(stream_, B.copied, 0);
-        products(il, x, B.blobs, B.bounds, nb, pos, rows, max_rows, clamp);
+        if (zero_copy) {
+            cudaMemcpyAsync(B.w_gu, B.w_gu_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(B.w_d, B.w_d_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+        }
+        if (staged) cudaStreamWaitEvent(stream_, B.copied, 0);
+        products(il, T, zero_copy ? nullptr : B.blobs, zero_copy ? B.w_gu : nullptr, zero_copy ? B.w_d : nullptr,
+                 B.bounds, nb, pos, rows, max_rows, clamp);
         cudaEventRecord(B.done, stream_);
         b0 += (size_t) nb;
         pos += rows;
@@ -325,14 +395,15 @@ bool PromptMoe::copy_expert(int il, int e, uint8_t* dst, std::string& err) {
     return true;
 }
 
-void PromptMoe::products(int il, const float* x, const uint8_t* blobs, const int32_t* bounds, int nb, int64_t pos,
-                         int64_t rows, int64_t max_rows, float clamp) {
+void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const* w_gu, const void* const* w_d,
+                         const int32_t* bounds, int nb, int64_t pos, int64_t rows, int64_t max_rows, float clamp) {
     const Geometry& g = m_.geo();
     const int E = g.n_embd, F = g.n_ff_exp;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
-    mmq::quantize(x, tok_ + pos, xq1_, el.gu_type, E, E, rows, stream_);
+    mmq::gather_q8(xq_tok_, T, tok_ + pos, xq1_, rows, E, stream_);
     mmq::Product p;
     p.w = blobs;
+    p.w_ptrs = w_gu;
     p.type = el.gu_type;
     p.w_rows = 2 * (int64_t) F;
     p.w_cols = E;
@@ -346,13 +417,28 @@ void PromptMoe::products(int il, const float* x, const uint8_t* blobs, const int
     p.dst = gu_;
     p.ld_dst = p.w_rows;
     ctx_.run(p, stream_);
-    if (clamp > 0.f)
-        kernels::swiglu_clamped(gu_, gu_ + F, clamp, h_, rows, F, 2 * (int64_t) F, stream_);
-    else
-        kernels::swiglu_scaled(gu_, gu_ + F, nullptr, nullptr, h_, rows, F, 2 * (int64_t) F, stream_);
-    mmq::quantize(h_, nullptr, xq2_, el.d_type, F, F, rows, stream_);
+    if (clamp > 0.f && (F % 4) == 0) {
+        mmq::ClampedTails tails;
+        const bool nvfp4 = el.gu_type == GGML_TYPE_NVFP4;
+        if (nvfp4) {
+            tails.ptrs = reinterpret_cast<const uint8_t* const*>(w_gu);
+            tails.blobs = blobs;
+            tails.stride = stride_;
+            tails.tail_off = el.blob_bytes - kernels::cpu::kNvfp4Tail;
+            tails.bounds = bounds;
+            tails.n = nb;
+        }
+        mmq::swiglu_clamped_quantize(gu_, nullptr, xq2_, el.d_type, rows, F, clamp, stream_, nvfp4 ? &tails : nullptr);
+    } else {
+        if (clamp > 0.f)
+            kernels::swiglu_clamped(gu_, gu_ + F, clamp, h_, rows, F, 2 * (int64_t) F, stream_);
+        else
+            kernels::swiglu_scaled(gu_, gu_ + F, nullptr, nullptr, h_, rows, F, 2 * (int64_t) F, stream_);
+        mmq::quantize(h_, nullptr, xq2_, el.d_type, F, F, rows, stream_);
+    }
     mmq::Product d;
-    d.w = blobs + m_.expert_layout(il).down_off;
+    d.w = blobs ? blobs + m_.expert_layout(il).down_off : nullptr;
+    d.w_ptrs = w_d;
     d.type = el.d_type;
     d.w_rows = E;
     d.w_cols = F;
@@ -375,6 +461,7 @@ bool PromptMoe::finish(int il, int T, const float* w, float* out, bool peer, std
         err = "glm5next prompt: the row map's upload failed";
         return false;
     }
+    cudaEventRecord(host_done_, stream_);
     weighted_sum_map(rows_, map_, w, T, g.n_used, g.n_embd, out, stream_);
     if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
         err = std::string("glm5next prompt: ") + cudaGetErrorString(ce);
@@ -410,11 +497,17 @@ bool PromptMoe::open_ring() {
     }
     const size_t past = read_past(m_.pack());
     ring_cap_ = (int) ((bytes - past) / 2 / stride_);
-    bool ok = cudaMemset(ring_ + bytes - past, 0, past) == cudaSuccess &&
-              cudaMalloc((void**) &rb_dev_, 2 * ((size_t) g.n_expert + 1) * 4) == cudaSuccess &&
-              cudaHostAlloc((void**) &rb_pin_, 2 * ((size_t) g.n_expert + 1) * 4, cudaHostAllocDefault) == cudaSuccess;
+    const size_t bnd_bytes = 2 * ((size_t) g.n_expert + 1) * sizeof(int32_t);
+    const size_t ptr_bytes = (size_t) g.n_expert * sizeof(void*);
+    bool ok = cudaMemset(ring_ + bytes - past, 0, past) == cudaSuccess;
     for (int i = 0; i < 2 && ok; ++i)
-        ok = cudaEventCreateWithFlags(&ring_copied_[i], cudaEventDisableTiming) == cudaSuccess &&
+        ok = cudaMalloc((void**) &rb_dev_[i], bnd_bytes) == cudaSuccess &&
+             cudaHostAlloc((void**) &rb_pin_[i], bnd_bytes, cudaHostAllocDefault) == cudaSuccess &&
+             cudaMalloc((void**) &rb_w_gu_dev_[i], ptr_bytes) == cudaSuccess &&
+             cudaHostAlloc((void**) &rb_w_gu_pin_[i], ptr_bytes, cudaHostAllocDefault) == cudaSuccess &&
+             cudaMalloc((void**) &rb_w_d_dev_[i], ptr_bytes) == cudaSuccess &&
+             cudaHostAlloc((void**) &rb_w_d_pin_[i], ptr_bytes, cudaHostAllocDefault) == cudaSuccess &&
+             cudaEventCreateWithFlags(&ring_copied_[i], cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&ring_done_[i], cudaEventDisableTiming) == cudaSuccess &&
              cudaEventRecord(ring_done_[i], stream_) == cudaSuccess;
     if (!ok) {
@@ -423,26 +516,36 @@ bool PromptMoe::open_ring() {
         return false;
     }
     ring_layer_[0] = ring_layer_[1] = -1;
+    ring_has_copy_[0] = ring_has_copy_[1] = false;
     return true;
 }
 
 void PromptMoe::close_ring() {
     // the session's stream is gone by the time the pass is destroyed, so only a ring still open waits for it
-    if (!ring_ && !rb_dev_ && !rb_pin_ && !ring_copied_[0] && !ring_copied_[1]) return;
+    const bool any = ring_ || rb_dev_[0] || rb_dev_[1] || rb_pin_[0] || rb_pin_[1] ||
+                     rb_w_gu_dev_[0] || rb_w_gu_dev_[1] || rb_w_gu_pin_[0] || rb_w_gu_pin_[1] ||
+                     rb_w_d_dev_[0] || rb_w_d_dev_[1] || rb_w_d_pin_[0] || rb_w_d_pin_[1] ||
+                     ring_copied_[0] || ring_copied_[1] || ring_done_[0] || ring_done_[1];
+    if (!any) return;
     if (copy_) cudaStreamSynchronize(copy_);
     if (stream_) cudaStreamSynchronize(stream_);
     if (ring_) cudaFree(ring_);
-    if (rb_dev_) cudaFree(rb_dev_);
-    if (rb_pin_) cudaFreeHost(rb_pin_);
     ring_ = nullptr;
-    rb_dev_ = nullptr;
-    rb_pin_ = nullptr;
     ring_cap_ = 0;
     for (int i = 0; i < 2; ++i) {
+        if (rb_dev_[i]) cudaFree(rb_dev_[i]);
+        if (rb_pin_[i]) cudaFreeHost(rb_pin_[i]);
+        if (rb_w_gu_dev_[i]) cudaFree(rb_w_gu_dev_[i]);
+        if (rb_w_gu_pin_[i]) cudaFreeHost(rb_w_gu_pin_[i]);
+        if (rb_w_d_dev_[i]) cudaFree(rb_w_d_dev_[i]);
+        if (rb_w_d_pin_[i]) cudaFreeHost(rb_w_d_pin_[i]);
         if (ring_copied_[i]) cudaEventDestroy(ring_copied_[i]);
         if (ring_done_[i]) cudaEventDestroy(ring_done_[i]);
+        rb_dev_[i] = rb_pin_[i] = nullptr;
+        rb_w_gu_dev_[i] = rb_w_gu_pin_[i] = rb_w_d_dev_[i] = rb_w_d_pin_[i] = nullptr;
         ring_copied_[i] = ring_done_[i] = nullptr;
         ring_layer_[i] = -1;
+        ring_has_copy_[i] = false;
     }
 }
 
@@ -475,6 +578,7 @@ void PromptMoe::plan_away(int il, int T, std::vector<uint8_t>& away) const {
 void PromptMoe::ring_begin(int T) {
     if (!ring_) return;
     ring_layer_[0] = ring_layer_[1] = -1;
+    ring_has_copy_[0] = ring_has_copy_[1] = false;
     for (int l = 0; l < m_.geo().n_model_layers(); ++l)
         if (m_.has_experts(l)) {
             ring_start(l, T);
@@ -484,20 +588,42 @@ void PromptMoe::ring_begin(int T) {
 
 void PromptMoe::ring_start(int il, int T) {
     const int slot = il & 1;
-    const int NE = m_.geo().n_expert;
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    core::ExpertTier* tier = m_.tier();
+    const bool zero_copy = mmq::read_past_bytes(el.gu_type, g.n_embd) == 0 &&
+                           mmq::read_past_bytes(el.d_type, g.n_ff_exp) == 0;
     plan_away(il, T, ring_away_[slot]);
     std::vector<int32_t>& pos = ring_pos_[slot];
+    std::vector<const uint8_t*>& ptr = ring_ptr_[slot];
     pos.assign((size_t) NE, -1);
-    cudaStreamWaitEvent(copy_, ring_done_[slot], 0);   // the layer that used the slot has multiplied
+    ptr.assign((size_t) NE, nullptr);
     uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
     std::string err;
     int p = 0;
-    for (int e = 0; e < NE && p < ring_cap_; ++e) {
+    bool waited = false;
+    for (int e = 0; e < NE; ++e) {
         if (ring_away_[slot][(size_t) e]) continue;
-        if (!copy_expert(il, e, base + stride_ * (size_t) p, err)) break;
+        if (zero_copy) {
+            const core::ExpertTier::Source src = tier->locate(il, e);
+            if (src.dev) {
+                ptr[(size_t) e] = src.dev;
+                continue;
+            }
+        }
+        if (p >= ring_cap_) continue;
+        if (!waited) {
+            cudaStreamWaitEvent(copy_, ring_done_[slot], 0);   // the layer that used the slot has multiplied
+            waited = true;
+        }
+        uint8_t* dst = base + stride_ * (size_t) p;
+        if (!copy_expert(il, e, dst, err)) break;
         pos[(size_t) e] = p++;
+        ptr[(size_t) e] = dst;
     }
-    cudaEventRecord(ring_copied_[slot], copy_);
+    ring_has_copy_[slot] = waited;
+    if (waited) cudaEventRecord(ring_copied_[slot], copy_);
     ring_layer_[slot] = il;
 }
 
@@ -506,22 +632,29 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
     (void) ids;
     const Geometry& g = m_.geo();
     const int K = g.n_used, NE = g.n_expert;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    const bool zero_copy = mmq::read_past_bytes(el.gu_type, g.n_embd) == 0 &&
+                           mmq::read_past_bytes(el.d_type, g.n_ff_exp) == 0;
     const int slot = il & 1;
     if (ring_layer_[slot] != il) ring_start(il, T);
     auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
     const std::vector<int32_t>& pos = ring_pos_[slot];
-    // the main card's rows in slot order, the second card's after them; an expert in neither (a slot too small for
-    // the layer) goes to the staged path's buffers through the second card's share or, without one, is refused
-    std::vector<int> peer_e;
+    const std::vector<const uint8_t*>& ptr = ring_ptr_[slot];
+    // the main card's rows in expert/slot order, the second card's after them; an expert in neither (a slot too small
+    // for the layer) goes to the staged path's buffers through the second card's share or, without one, is refused
+    std::vector<int> peer_e, active;
     int64_t at = 0;
     int n_slot = 0;
     for (int e = 0; e < NE; ++e) {
-        if (pos[(size_t) e] >= 0) {
-            n_slot = std::max(n_slot, pos[(size_t) e] + 1);
-            for (int32_t i = start_[(size_t) e]; i < start_[(size_t) e + 1]; ++i) {
-                tok_pin_[at] = pairs_[(size_t) i] / K;
-                map_pin_[pairs_[(size_t) i]] = (int32_t) at;
-                ++at;
+        if (ptr[(size_t) e] != nullptr) {
+            if (pos[(size_t) e] >= 0) n_slot = std::max(n_slot, pos[(size_t) e] + 1);
+            if (n_rows(e)) {
+                if (zero_copy) active.push_back(e);
+                for (int32_t i = start_[(size_t) e]; i < start_[(size_t) e + 1]; ++i) {
+                    tok_pin_[at] = pairs_[(size_t) i] / K;
+                    map_pin_[pairs_[(size_t) i]] = (int32_t) at;
+                    ++at;
+                }
             }
         } else if (n_rows(e)) {
             if (!m_.tier()->share_for(il)) {
@@ -534,38 +667,83 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
     }
     const int64_t main_rows = at;
     if (!start_peer(il, T, x, peer_e, at, clamp, err)) return false;
-    if (main_rows && cudaMemcpyAsync(tok_, tok_pin_, (size_t) main_rows * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
-        err = "glm5next prompt: the row tokens' upload failed";
-        return false;
-    }
-    // the launches: runs of consecutive slot places, an expert with no rows taking an empty bound
-    std::vector<int> by_place((size_t) n_slot, -1);
-    for (int e = 0; e < NE; ++e)
-        if (pos[(size_t) e] >= 0) by_place[(size_t) pos[(size_t) e]] = e;
-    struct L { int p0, n; int64_t r0, rows, max_rows; int b; };
-    std::vector<L> launches;
-    int nbnd = 0;
-    int64_t r = 0;
-    for (int p = 0; p < n_slot;) {
-        L l{p, 0, r, 0, 0, nbnd};
-        rb_pin_[nbnd++] = 0;
-        while (p < n_slot && l.n < kPromptRingLaunch) {
-            const int64_t c = by_place[(size_t) p] >= 0 ? n_rows(by_place[(size_t) p]) : 0;
-            if (l.n > 0 && l.rows + c > cap_) break;
-            l.rows += c;
-            l.max_rows = std::max(l.max_rows, c);
-            rb_pin_[nbnd++] = (int32_t) l.rows;
-            ++l.n;
-            ++p;
+    if (main_rows) {
+        if (cudaMemcpyAsync(tok_, tok_pin_, (size_t) main_rows * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "glm5next prompt: the row tokens' upload failed";
+            return false;
         }
-        r += l.rows;
-        if (l.rows) launches.push_back(l);
+        cudaEventRecord(host_done_, stream_);
+        mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g.n_embd, g.n_embd, T, stream_);
     }
-    cudaMemcpyAsync(rb_dev_, rb_pin_, (size_t) nbnd * 4, cudaMemcpyHostToDevice, stream_);
-    cudaStreamWaitEvent(stream_, ring_copied_[slot], 0);
-    const uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
-    for (const L& l : launches)
-        products(il, x, base + stride_ * (size_t) l.p0, rb_dev_ + l.b, l.n, l.r0, l.rows, l.max_rows, clamp);
+    cudaEventSynchronize(ring_done_[slot]);   // rb_pin_[slot] and rb_w_*_pin_[slot] from il - 2 are free
+    if (zero_copy) {
+        const size_t down_off = m_.expert_layout(il).down_off;
+        struct L { int w0, n; int64_t r0, rows, max_rows; int b; };
+        std::vector<L> launches;
+        int nbnd = 0, nw = 0;
+        int64_t r = 0;
+        for (size_t i = 0; i < active.size();) {
+            L l{nw, 0, r, 0, 0, nbnd};
+            rb_pin_[slot][nbnd++] = 0;
+            while (i < active.size() && l.n < kPromptRingLaunch) {
+                const int e = active[i];
+                const int64_t c = n_rows(e);
+                if (l.n > 0 && l.rows + c > cap_) break;
+                l.rows += c;
+                l.max_rows = std::max(l.max_rows, c);
+                rb_pin_[slot][nbnd++] = (int32_t) l.rows;
+                rb_w_gu_pin_[slot][nw] = ptr[(size_t) e];
+                rb_w_d_pin_[slot][nw] = ptr[(size_t) e] + down_off;
+                ++nw;
+                ++l.n;
+                ++i;
+            }
+            r += l.rows;
+            launches.push_back(l);
+        }
+        if (nbnd > 0) {
+            cudaMemcpyAsync(rb_dev_[slot], rb_pin_[slot], (size_t) nbnd * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(rb_w_gu_dev_[slot], rb_w_gu_pin_[slot], (size_t) nw * sizeof(void*), cudaMemcpyHostToDevice,
+                            stream_);
+            cudaMemcpyAsync(rb_w_d_dev_[slot], rb_w_d_pin_[slot], (size_t) nw * sizeof(void*), cudaMemcpyHostToDevice,
+                            stream_);
+        }
+        if (ring_has_copy_[slot]) cudaStreamWaitEvent(stream_, ring_copied_[slot], 0);
+        for (const L& l : launches)
+            products(il, T, nullptr, rb_w_gu_dev_[slot] + l.w0, rb_w_d_dev_[slot] + l.w0, rb_dev_[slot] + l.b, l.n, l.r0,
+                     l.rows, l.max_rows, clamp);
+    } else {
+        // the launches: runs of consecutive slot places, an expert with no rows taking an empty bound
+        std::vector<int> by_place((size_t) n_slot, -1);
+        for (int e = 0; e < NE; ++e)
+            if (pos[(size_t) e] >= 0) by_place[(size_t) pos[(size_t) e]] = e;
+        struct L { int p0, n; int64_t r0, rows, max_rows; int b; };
+        std::vector<L> launches;
+        int nbnd = 0;
+        int64_t r = 0;
+        for (int p = 0; p < n_slot;) {
+            L l{p, 0, r, 0, 0, nbnd};
+            rb_pin_[slot][nbnd++] = 0;
+            while (p < n_slot && l.n < kPromptRingLaunch) {
+                const int64_t c = by_place[(size_t) p] >= 0 ? n_rows(by_place[(size_t) p]) : 0;
+                if (l.n > 0 && l.rows + c > cap_) break;
+                l.rows += c;
+                l.max_rows = std::max(l.max_rows, c);
+                rb_pin_[slot][nbnd++] = (int32_t) l.rows;
+                ++l.n;
+                ++p;
+            }
+            r += l.rows;
+            if (l.rows) launches.push_back(l);
+        }
+        if (nbnd > 0)
+            cudaMemcpyAsync(rb_dev_[slot], rb_pin_[slot], (size_t) nbnd * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        if (ring_has_copy_[slot]) cudaStreamWaitEvent(stream_, ring_copied_[slot], 0);
+        const uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
+        for (const L& l : launches)
+            products(il, T, base + stride_ * (size_t) l.p0, nullptr, nullptr, rb_dev_[slot] + l.b, l.n, l.r0, l.rows,
+                     l.max_rows, clamp);
+    }
     cudaEventRecord(ring_done_[slot], stream_);
     // The next routed layer's copies go out once this layer's products are queued, so the card has work while this
     // thread issues them: they run behind this layer's copies, while it multiplies and the next attention reads.

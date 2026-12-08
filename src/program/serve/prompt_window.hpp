@@ -40,17 +40,19 @@ bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
     return true;
 }
 
-/// Apply leading stops for active slots. A line that is exactly "TRACE" is passed over and stays in the queue:
-/// dispatch takes it later, and its trace_reply is a no-op once a window's gaps_flush answered it. Any other
-/// command keeps its place before the next window.
+/// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
+/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), a held prompt's PFREE, and
+/// a stop for a slot that is not running (one that ended meanwhile, or the slot being admitted). The server sends PFREE
+/// and BSTOP as a request ends, so holding the windows behind them left the running slots without one for the rest of
+/// a long read. Any other command keeps its place before the next window.
 template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
-        if (cmd == "TRACE") { ++i; continue; }   // passed over, not popped: the walk continues past it
+        if (cmd == "TRACE" || cmd.rfind("PFREE ", 0) == 0) { ++i; continue; }   // passed over, not popped
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
         const int b = std::atoi(cmd.c_str() + 6);
-        if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) return false;
+        if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) { ++i; continue; }
         slots[(size_t) b].stop = true;
         lines.erase(lines.begin() + (long) i);
     }
@@ -79,6 +81,14 @@ struct PromptGridSlice {
     bool between = false;
     int next_n = 0;
 };
+
+inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, bool slot_idle, int prompt_cache) {
+    return (batch_on || (admit_slot >= 0 && n_slots > 1 && prompt_cache > 0)) && slot_idle;
+}
+
+inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, int prompt_cache) {
+    return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
+}
 
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
                                         int window_rows, int alone_rows, int beside_rows) {

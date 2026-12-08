@@ -43,7 +43,6 @@ public:
 
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<GlmModel>(); }
 
-    const char* model_name(const core::Json&) const override { return "GLM-5.3-Flash"; }
 
     // One sequence: the KDA state and the conv window are per sequence and the model has no batch window, so it takes
     // no slot flags.
@@ -70,7 +69,7 @@ public:
     PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4}; }
 
     model::TokenNames token_names() const override {
-        return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", ""};
+        return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", "", ""};
     }
 
     // The name follows `<tool_call>` with nothing between them, so it is delimited by the `<arg_key>` that opens the

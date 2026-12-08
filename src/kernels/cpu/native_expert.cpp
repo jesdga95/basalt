@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
@@ -111,7 +112,20 @@ void gu_rows_kq(const NativeFmt& f, const uint8_t* blob, const void* const* act,
     }
 }
 
-// Bit-exact AVX2 multi-token gate/up for IQ2/IQ3/IQ4_XS layers with clamped, softcapped, or GELU activations.
+bool iq_any_exact_256_supported(int type) noexcept {
+    return iq256_supported(type) || iq1_256_supported(type);
+}
+
+void iq_any_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                           float* const* out, int r0, int r1) {
+    if (iq1_256_supported(type)) {
+        iq1_256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+    } else {
+        iq_exact_256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+    }
+}
+
+// Bit-exact AVX2 multi-token gate/up for IQ1/IQ2/IQ3/IQ4_XS layers (including mixed pairs and clamped/softcapped/GELU).
 void gu_rows_iq_exact_256(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                           int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
@@ -125,33 +139,13 @@ void gu_rows_iq_exact_256(const NativeFmt& f, const uint8_t* blob, const void* c
             const int b = a + kTile < r1 ? a + kTile : r1;
             float* up[kTok];
             for (int t = 0; t < m; ++t) up[t] = ub[t];
-            iq_exact_256_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, m, ff + t0, a, b);
-            iq_exact_256_rows(f.up_type, blob + f.up_off + (size_t) a * f.up_row, f.up_row, (int) f.n_embd, act + t0, m,
-                              up, 0, b - a);
+            iq_any_exact_256_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, m, ff + t0, a, b);
+            iq_any_exact_256_rows(f.up_type, blob + f.up_off + (size_t) a * f.up_row, f.up_row, (int) f.n_embd,
+                                  act + t0, m, up, 0, b - a);
             for (int t = 0; t < m; ++t)
                 for (int r = a; r < b; ++r) ff[t0 + t][r] = swiglu(glu, ff[t0 + t][r], ub[t][r - a]);
         }
         t0 += m;
-    }
-}
-
-void gu_rows_iq1_256(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
-                     int r0, int r1) {
-    const SwiGlu glu = glu_of(f);
-    constexpr int kTile = 64, kTok = 8;
-    float ub[kTok][kTile];
-    for (int t0 = 0; t0 < nt; t0 += kTok) {
-        const int m = nt - t0 < kTok ? nt - t0 : kTok;
-        for (int a = r0; a < r1; a += kTile) {
-            const int b = a + kTile < r1 ? a + kTile : r1;
-            float* up[kTok];
-            for (int t = 0; t < m; ++t) up[t] = ub[t];
-            iq1_256_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, m, ff + t0, a, b);
-            iq1_256_rows(f.up_type, blob + f.up_off + (size_t) a * f.up_row, f.up_row, (int) f.n_embd, act + t0, m, up,
-                         0, b - a);
-            for (int t = 0; t < m; ++t)
-                for (int r = a; r < b; ++r) ff[t0 + t][r] = swiglu(glu, ff[t0 + t][r], ub[t][r - a]);
-        }
     }
 }
 
@@ -203,17 +197,17 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
-    if (exl3_supported(gu_type) || exl3_supported(d_type)) {
+    const bool pair = stq_pair_supported(gu_type) || stq_pair_supported(d_type);
+    if (exl3_supported(gu_type) || exl3_supported(d_type) || pair) {
         if constexpr (platform::kArm64) {
             err = "native experts: EXL3 experts need an x86-64 build (no NEON kernels)";
             return false;
         }
-        if (!exl3_supported(gu_type) || !exl3_supported(d_type) || up_type != gu_type) {
+        // one trellis codebook per layer: the mul1 ids and the PAIR1 ids do not mix
+        if ((!exl3_supported(gu_type) && !stq_pair_supported(gu_type)) ||
+            (!exl3_supported(d_type) && !stq_pair_supported(d_type)) || up_type != gu_type ||
+            stq_pair_supported(gu_type) != stq_pair_supported(d_type)) {
             err = "native experts: an EXL3 layer needs EXL3 gate, up and down of one gate/up type";
-            return false;
-        }
-        if (swiglu_limit > 0.f) {   // the EXL3 gate/up kernel has the plain SwiGLU built in
-            err = "native experts: the EXL3 types take no SwiGLU limit";
             return false;
         }
         if (n_embd <= 0 || n_ff <= 0) {
@@ -235,11 +229,11 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         f.gu_act = f.d_act = kNativeActF32;
         f.n_embd = n_embd;
         f.n_ff = f.n_ffk = n_ff;
-        f.swiglu_limit = 0.f;
+        f.swiglu_limit = swiglu_limit > 0.f ? swiglu_limit : 0.f;
         f.gate_softcap = f.up_softcap = 0.f;
-        f.gu_row = exl3_matrix_bytes(gu_type, n_embd, 1);
+        f.gu_row = pair ? stq_pair_matrix_bytes(gu_type, n_embd, 1) : exl3_matrix_bytes(gu_type, n_embd, 1);
         f.up_row = f.gu_row;
-        f.d_row = exl3_matrix_bytes(d_type, n_ff, 1);
+        f.d_row = pair ? stq_pair_matrix_bytes(d_type, n_ff, 1) : exl3_matrix_bytes(d_type, n_ff, 1);
         f.up_off = f.gu_row * (size_t) n_ff;
         f.down_off = 2 * f.up_off;
         f.tail = exl3_vec_bytes(n_embd, n_ff);
@@ -380,13 +374,14 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-    if (exl3_supported(f.gu_type)) {
+    if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
         // no loader sets a softcap or limit on an EXL3 layer; the kernels have none, so this guards a caller bug
         if (f.gate_softcap > 0.f || f.up_softcap > 0.f || f.swiglu_limit > 0.f || f.gelu) {
             basalt::log::error("basalt", "native_gu_rows: the EXL3 types take no GELU gate, SwiGLU softcap or limit");
             std::abort();
         }
-        exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
+        if (stq_pair_supported(f.gu_type)) stq_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
+        else exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         return;
     }
     // The multi-token kernels decode the weights once for all tokens; the single-token ggml dot below serves the
@@ -395,6 +390,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // only: an AVX-512 CPU keeps the ggml dot for it.
     static const bool avx512 = cpu_avx512_ok();
     static const bool avx2 = cpu_avx2_ok();
+    static const bool avxvnni = cpu_avxvnni_ok();
     static const bool cpu512 = avx512;
     // only the NVFP4 rows below take the softcapped SwiGLU: a softcapped layer of another type takes the ggml dot
     const bool soft = f.gate_softcap > 0.f || f.up_softcap > 0.f;
@@ -409,19 +405,15 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
                 return;
             }
         }
-        if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && f.n_embd > 0 && f.n_embd % 256 == 0 &&
-            iq256_supported(f.gu_type) && iq256_supported(f.up_type)) {
+        if (!avx512 && avx2 && f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0 &&
+            iq_any_exact_256_supported(f.gu_type) && iq_any_exact_256_supported(f.up_type) &&
+            (nt >= 2 || (avxvnni && iq1_256_supported(f.gu_type) && iq1_256_supported(f.up_type)))) {
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
         if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512) &&
             kq256_use_type(f.up_type, nt, avx2, avx512)) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
-            return;
-        }
-        if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) &&
-            iq1_256_supported(f.up_type) && iq1_256_fits((int) f.n_embd)) {
-            gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
         gu_rows_ggml(f, blob, act, nt, ff, r0, r1, 1.f, 1.f);
@@ -446,8 +438,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
-        gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
+    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || avxvnni) && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
+        gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
     if (f.gu_type == GGML_TYPE_MXFP8 && f.up_type == GGML_TYPE_MXFP8 && f.n_ff <= kNativeMaxFF) {
@@ -482,7 +474,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
-    // MXFP4 multi-token AVX2 / AVX-VNNI kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
+    // MXFP4 multi-token AVX-512 / AVX2 / AVX-VNNI kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
+    if (avx512 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+        mxfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
+        return;
+    }
     if (avx2 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
@@ -492,12 +488,14 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
-    if (exl3_supported(f.d_type)) {
-        exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
+    if (exl3_supported(f.d_type) || stq_pair_supported(f.d_type)) {
+        if (stq_pair_supported(f.d_type)) stq_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
+        else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         return;
     }
     static const bool avx512 = cpu_avx512_ok();
     static const bool avx2 = cpu_avx2_ok();
+    static const bool avxvnni = cpu_avxvnni_ok();
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
     // the ggml dot is single-token.
     if (avx2 && f.d_type == 20 && iq4nl256_fits((int) f.n_ff)) {   // the same rule as the gate/up rows
@@ -517,7 +515,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
-    if (!avx512 && avx2 && !f.tail && nt >= 2 && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
+    if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
         iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
@@ -527,6 +525,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     if (!avx512 && avx2 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
+        return;
+    }
+    if (avx512 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+        mxfp4_512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {

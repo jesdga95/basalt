@@ -46,9 +46,9 @@ int cache_fill(Context& context) {
     auto peer_split_bytes = [&](int dev0) -> int64_t {
         const int64_t gs = basalt::core::Verifier::gs_peer_bytes(wt, g, dev0, o.peer_device);
         if (gs == 0) return 0;
-        const int64_t hs = native_head.loaded()
+        const int64_t hs = native_head.weights() != nullptr
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd,
-                                                    std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), dev0, o.peer_device) : 0;
+                                                    basalt::models::qwen4exp::window_rows(o), dev0, o.peer_device) : 0;
         return hs + gs;
     };
     // what one peer card can hold of experts: its free memory less its tier's buffers and reserve
@@ -90,7 +90,8 @@ int cache_fill(Context& context) {
             const uint64_t vram = cuda0_fixed_bytes + cache_bytes_now;
             uint64_t outside = expert_total_bytes - cache_bytes_now;   // the experts no cache on the primary holds
             uint64_t ram = basalt::core::ram_tier_room(
-                *free_ram, std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())), o.resident_pin);
+                o.resident_pin ? std::min(*free_ram, basalt::platform::pinnable_memory()) : *free_ram,
+                std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())), o.resident_pin);
             if (o.resident_cpu_experts && (o.resident_budget > 0 || o.resident_soft)) {
                 const uint64_t margin = 256ull << 20;
                 ram = ram > margin ? ram - margin : 0;

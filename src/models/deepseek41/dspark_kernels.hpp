@@ -14,13 +14,14 @@ constexpr int kMxfp4Pad = 16;          ///< bytes a matrix allocation carries pa
 /// Bytes of one expert matrix row of `n_in` elements (n_in a multiple of 128).
 inline size_t mxfp4_row_bytes(int n_in) { return (size_t) (n_in / kMxfp4BlockElems) * kMxfp4BlockBytes; }
 
-/// h[p][r] = swiglu(gate_e[r] . x[t], up_e[r] . x[t]) for pair p = t * K + k, e = ids[p]; the weights are MXFP4
+/// h_q8_1[p] = q8_1(swiglu(gate_e . x[t], up_e . x[t])) for pair p = t * K + k, e = ids[p]; the weights are MXFP4
 /// matrices [n_expert][n_ff][n_in] (expert e at e * n_ff * row bytes, 4-byte aligned, followed by kMxfp4Pad readable
 /// bytes); x is q8_1 [T][n_in] (kernels::native_quantize_q8_1), the dots int8 (dp4a) per 32 values as llama.cpp's
-/// MXFP4 kernels take them; the clamp is the SwiGLU limit. n_in is a multiple of 128 and at most 6144.
-/// With `live_rows` (device, may be null) the pairs of tokens from *live_rows on are skipped: their h is left as it is.
+/// MXFP4 kernels take them; the clamp is the SwiGLU limit. n_in is a multiple of 128 and at most 6144; n_ff is a
+/// multiple of 32. h_q8_1 is [pairs][n_ff] q8_1 (bitwise equal to FP32 outputs followed by native_quantize_q8_1).
+/// With `live_rows` (device, may be null) the pairs of tokens from *live_rows on are skipped: their h_q8_1 is left as is.
 void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1, const int32_t* ids,
-                        int n_tokens, int k, float clamp, const int32_t* live_rows, float* h, void* stream);
+                        int n_tokens, int k, float clamp, const int32_t* live_rows, void* h_q8_1, void* stream);
 
 /// d[p][r] = down_e[r] . h[p] with down_e [n_out][n_ff] MXFP4 (expert e at e * n_out * row bytes) and h q8_1
 /// [pairs][n_ff]. With `live_rows` (device, may be null) the pairs of tokens from *live_rows on get zeros.
@@ -62,5 +63,30 @@ void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logit
 
 /// *out = sigmoid(w[0..n_hidden) . h + w[n_hidden..n_hidden+256) . w1p).
 void dspark_conf(const float* w, const float* h, const float* w1p, int n_hidden, float* out, void* stream);
+
+constexpr int kDsparkQMax = 64;   ///< maximum proposal support size (matches kernels::kSamplerNarrowMax)
+
+/// Device-staged sampling parameters for one stochastic DSpark draft block, read from device memory so the draw head
+/// graph captures once per block length and replays across changing positions, seeds, and sampling settings.
+struct DsparkDrawMeta {
+    int64_t pos = 0;           ///< anchor position; draft step `step_i` proposes position `pos + 1 + step_i`
+    uint64_t seed = 0;         ///< request Philox seed (kPhiloxDraft stream)
+    int32_t top_k = 64;        ///< 1..kDsparkQMax
+    int32_t min_keep = 1;
+    float temperature = 0.0f;  ///< > 0 enables stochastic draw
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+};
+
+/// Scratch bytes `dspark_sample_row` needs for one row (at most 64 blocks of kDsparkQMax int2 candidates).
+size_t dspark_sample_workspace_bytes();
+
+/// Stochastic draft draw from one vocab-sized logit row `logits[n_vocab]`, using the exact selection order and
+/// top_k -> top_p -> min_p -> temperature chain of `basalt::kernels::sample_tokens`, Philox(seed, pos + 1 + step_i,
+/// kPhiloxDraft). Writes the drawn token to `*pick_out` and its normalized proposal support to `q_ids_out[kDsparkQMax]`
+/// (-1 padded) and `q_p_out[kDsparkQMax]` (0.0f padded). `meta` is a device pointer; `workspace` holds at least
+/// `dspark_sample_workspace_bytes()` bytes. Capturable in a CUDA graph.
+void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* meta, int step_i, int32_t* pick_out,
+                       int32_t* q_ids_out, float* q_p_out, void* workspace, void* stream);
 
 }  // namespace basalt::models::deepseek41

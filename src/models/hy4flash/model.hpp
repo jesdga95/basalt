@@ -4,10 +4,14 @@
 // card 0 runs the first layers, card 1 the rest with the output head and the drafter (cards(), card_of()).
 #pragma once
 
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_table.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/pack.hpp"
@@ -31,7 +35,10 @@ struct DevTensor {
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
-constexpr int kMaxWindow = 8;   // rows of a decode window, and of one expert group
+constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
+constexpr int kBatchRows = 64;  // the widest batch window: the slots' windows side by side, one slot's at least a row
+/// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
+constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxWindow, kBatchRows); }
 constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residual streams and the experts' pairs)
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
@@ -86,7 +93,19 @@ public:
     const std::string& path() const { return path_; }
     /// The pack, opened read-only through the file cache.
     int fd() const { return fd_; }
+    /// What --vram-reserve-mib comes to here (the default spare follows the card count; a split's cut is known only later).
+    program::VramReserve vram_reserve() const;
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
+    /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kBatchRows.
+    int batch_rows() const { return window_rows(sessions()); }
+    /// Card `card`'s KV pool (continuous.md): every session backs its latent caches, pooled keys and its slot state there
+    /// as its conversation grows; the expert tier gives its copies way to them.
+    core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }
+    /// The device bytes a slot's drafter takes beside its pooled state (measured as the first one is made; 0 before).
+    uint64_t& drafter_bytes() const { return drafter_bytes_; }
+    /// The sessions whose own decode windows hold captured graphs (a session's graphs read its caches): the most recent few
+    /// keep them, an older one's go when another session captures.
+    std::vector<void*>& solo_graph_owners() const { return solo_owners_; }
     int device() const { return device_; }
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
     int cards() const { return cut_ > 0 ? 2 : 1; }
@@ -125,12 +144,16 @@ private:
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable model::BatchShared batch_;
     mutable std::array<std::shared_ptr<void>, 2> scratch_;
+    mutable std::array<core::SharedKvPool, 2> kv_pool_;
+    mutable uint64_t drafter_bytes_ = 0;
+    mutable std::vector<void*> solo_owners_;
     model::GpuCards gpus_;                    ///< the cards the load received
     model::LoadRequest flags_;
     std::string path_;
     std::vector<uint8_t> embd_;
     uint32_t embd_type_ = 0;
     std::string diag_dump_;
+    core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
     int device_ = 0, fd_ = -1;
     int cut_ = 0, second_ = -1;               ///< the split: card 1's first layer and its CUDA device (-1: no split)
@@ -148,7 +171,8 @@ private:
     int64_t ctx_ = kDefaultContext;
 };
 
-/// A session over `model`; null with `err` set. `secondary` starts dormant (0 physical VRAM for rings/KV/drafter until used).
-std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& err, bool secondary = false);
+/// A session over `model`; null with `err` set. Its caches and slot state are reserved address ranges, backed from the card's
+/// KV pool as its conversation grows (kv_back).
+std::unique_ptr<model::ModelSession> make_session(Hy4Model& model, std::string& err);
 
 }  // namespace basalt::models::hy4flash

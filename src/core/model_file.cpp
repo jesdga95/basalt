@@ -465,6 +465,7 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.mtp_dense_index = m.range("mtp/dense.index");
     s.mtp_experts = m.range("mtp/experts");
     s.mtp_draft_vocab = m.range("mtp/draft_vocab");
+    s.dflash2 = m.range("dflash2");
     s.vision = m.range("vision/mmproj");
     s.model_path = m.path();
 }
@@ -522,5 +523,48 @@ bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::stri
     }
     return true;
 }
+
+// ================================ the hc_fp8 table ================================
+
+namespace {
+std::map<std::string, HcFp8Copy>& hc_fp8_table() {
+    static std::map<std::string, HcFp8Copy> t;
+    return t;
+}
+}  // namespace
+
+bool hc_fp8_read(const ModelFile& mf, std::string& err) {
+    auto& t = hc_fp8_table();
+    t.clear();
+    const Json* rec = mf.meta().get("hc_fp8");
+    if (rec == nullptr) return true;
+    const FileRange r = mf.range("hc_fp8");
+    const Json* tensors = rec->get("tensors");
+    if (r.empty() || tensors == nullptr || !tensors->is_object()) {
+        err = "meta.hc_fp8 does not describe the hc_fp8 section";
+        return false;
+    }
+    for (const auto& [name, e] : tensors->members) {
+        const Json *rows = e.get("rows"), *cols = e.get("cols"), *codes = e.get("codes"), *scales = e.get("scales");
+        if (rows == nullptr || cols == nullptr || codes == nullptr || scales == nullptr ||
+            codes->u64() + rows->u64() * cols->u64() > r.bytes || scales->u64() + rows->u64() * 2 > r.bytes) {
+            err = "meta.hc_fp8: " + name + " lies outside the section";
+            t.clear();
+            return false;
+        }
+        t[name] = HcFp8Copy{r.path, (uint32_t) rows->u64(), (uint32_t) cols->u64(), r.offset + codes->u64(),
+                            r.offset + scales->u64()};
+    }
+    return true;
+}
+
+const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols) {
+    const auto it = hc_fp8_table().find(name);
+    if (it == hc_fp8_table().end() || (int) it->second.rows != rows || (int) it->second.cols != cols) return nullptr;
+    return &it->second;
+}
+
+bool hc_fp8_loaded() { return !hc_fp8_table().empty(); }
+const std::map<std::string, HcFp8Copy>& hc_fp8_all() { return hc_fp8_table(); }
 
 }  // namespace basalt::core

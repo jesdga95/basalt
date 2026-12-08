@@ -90,7 +90,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid) return {st.k_q, st.v_q4, st.k_scale, nullptr, st.idx_pooled};
-    if (st.kv_k8v5) return {st.k_q80, st.v_q51, nullptr, nullptr, st.idx_pooled};
+    if (st.kv_k8v5)
+        return {host ? st.host.k_q80 : st.k_q80, host ? st.host.v_q51 : st.v_q51, nullptr, nullptr, st.idx_pooled};
     if (st.kv_q4)
         return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4, nullptr, nullptr, st.idx_pooled};
     if (st.kv_int8)
@@ -177,15 +178,21 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
     return true;
 }
 
-// The pool array i (K, V, their scales: 0..3) of `st` holding `bytes` of image: its page bytes and its pages' stride.
+// The pool array i (K, V, their scales: 0..3; 4 the pooled indexer keys) of `st` holding `bytes` of image: its page bytes
+// (a pooled row for 4) and its pages' stride.
 void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size_t& page, size_t& stride) {
+    if (i == 4) {
+        page = l.pooled_rows > 0 && bytes ? bytes / (size_t) l.pooled_rows : 0;
+        stride = page != 0 ? (size_t) st.idx_pooled_stride * sizeof(float) : 0;
+        return;
+    }
     page = l.cells > 0 && bytes ? bytes / (size_t) (l.cells / l.page_size) : 0;
     stride = i < 4 && st.page_mul > 1 && st.kv_group != nullptr ? page * (size_t) st.page_mul : page;
 }
 } // namespace
 
-bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                                   int64_t upto, bool index, size_t& bytes, std::string& error) {
+static bool capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                          int64_t upto, bool index, size_t& bytes, std::string& error, size_t* full_segments) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
@@ -198,18 +205,25 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
             return false;
         }
     }
+    if (full_segments)
+        for (const size_t n : sizes) *full_segments += n / ConversationBuffer::segment_bytes;
     return true;
 }
 
-size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index) {
+bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                   int64_t upto, bool index, size_t& bytes, std::string& error) {
+    return capture_bytes(image, st, g, upto, index, bytes, error, nullptr);
+}
+
+size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, size_t* full_segments) {
     size_t bytes = 0;
     std::string error;
-    return conversation_kv_capture_bytes({}, st, g, upto, index, bytes, error) ? bytes : 0;
+    return capture_bytes({}, st, g, upto, index, bytes, error, full_segments) ? bytes : 0;
 }
 
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
-                          int64_t unchanged_tokens, size_t* reused_bytes) {
+                          int64_t unchanged_tokens, size_t* reused_bytes, ConversationSegmentPool* pool) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
@@ -225,6 +239,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.page_size = l.page_size;
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
+    image.held_from = -1;   // a draft store's save sets it
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
@@ -234,7 +249,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
-        dst[i]->resize_for_overwrite(sizes[i]);   // every new byte is copied in below
+        dst[i]->resize_for_overwrite(sizes[i], pool);   // every new byte is copied in below
         size_t page = 0, stride = 0;
         page_span(st, l, sizes[i], i, page, stride);
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
