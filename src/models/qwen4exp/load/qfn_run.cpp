@@ -309,6 +309,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         } catch (const std::exception& e) {
             return fatal_start_error(o.model + ": " + e.what());
         }
+        g0.idx_top_k = basalt::core::qsa_idx_top_k_budget(g0.idx_top_k);   // --indexer-fp8: the doubled budget
         if (g0.dense()) {   // no experts: an empty layout, and none of the checks and the report below
             basalt::kernels::cpu::expert_layout_none(g0.n_layers);
             basalt::log::info("basalt generate", "dense model: %lld layers, feed-forward width %lld, no experts", (long long) g0.n_layers,

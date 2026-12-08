@@ -302,8 +302,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
-/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
-/// in whole blocks) must fit at once, with room to spare.
+/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x the
+/// selection width in whole blocks) must fit at once, with room to spare.  The width follows the budget,
+/// so --indexer-fp8 doubles this floor.
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
@@ -360,6 +361,12 @@ bool qsa_kv_rotated();
 /// bit for bit what ran before.
 void qsa_set_indexer_fp8(bool enabled);
 bool qsa_indexer_fp8();
+/// The selection budget this engine runs the QSA indexer with: the pack's `attention.indexer.top_k`,
+/// doubled under `--indexer-fp8`.  The codes' E4M3 rounding moves marginal deep-context block selections
+/// (a few percent of score noise against a ~512-block cut), so the budget - not the storage, which stays
+/// the official unscaled E4M3 - is what compensates; the fp32 path keeps the pack's own value bit for bit.
+/// Every shapes fill and buffer carve takes this, not the geometry's raw field.
+int64_t qsa_idx_top_k_budget(int64_t pack_top_k);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
 inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
