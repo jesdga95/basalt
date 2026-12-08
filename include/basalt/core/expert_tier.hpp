@@ -546,12 +546,14 @@ private:
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     cudaEvent_t fetch_ev_ = nullptr;
-    cudaEvent_t fetch_done_ev_ = nullptr;   ///< recorded on main after fetched scratch blobs are consumed
-    uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting scratch blobs for cold RAM misses (ExpertTierSpec::fetch_scratch)
-    uint64_t fetch_scratch_stride_ = 0;
-    int fetch_scratch_cap_ = 0;
+    cudaEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< recorded on main after each scratch bank is consumed
+    uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting flat byte-packed scratch arena (1 or 2 banks, allocated in attach())
+    uint64_t fetch_scratch_bank_bytes_ = 0; ///< usable byte capacity per bank (256-byte aligned)
+    uint64_t fetch_scratch_max_blob_ = 0;   ///< largest aligned layer blob_bytes (for attach() sizing)
+    int fetch_scratch_banks_ = 0;           ///< 0 (off), 1 (single-buffered), or 2 (double-buffered)
+    int fetch_scratch_bank_ = 0;            ///< active bank for current fetch() -> release_fetch()
     bool fetch_scratch_used_ = false;
-    bool fetch_scratch_released_ = false;
+    bool fetch_scratch_released_[2] = {false, false};
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
@@ -595,6 +597,8 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool open_route(std::string& err);
+    void open_fetch_scratch(bool after_reclaim = false);
+    void close_fetch_scratch();
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)

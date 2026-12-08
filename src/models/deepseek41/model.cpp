@@ -298,6 +298,12 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
+    // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
+    uint64_t max_layer_blob = 0;
+    for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
+    if (max_layer_blob > 0)
+        s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
