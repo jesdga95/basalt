@@ -75,7 +75,7 @@ struct PooledAlloc {
                     Block& c = p.blocks[at];
                     T* r = static_cast<T*>(c.ptr);
                     const size_t take = (bytes + kAlign - 1) / kAlign * kAlign;
-                    if (c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
+                    if (c.bytes >= take && c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
                         c.ptr = static_cast<uint8_t*>(c.ptr) + take;
                         c.bytes -= take;
                         p.out[r] = take;

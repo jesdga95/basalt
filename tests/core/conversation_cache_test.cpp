@@ -738,6 +738,26 @@ int run_conversation_cache_test() {
         check(CheckpointBytes::allocator_type::locked_bytes() == before + 2 * big, "and stay counted");
     }
     {
+        // unaligned reserved block smaller than the page-rounded take must be handed out whole instead of underflowing
+        const size_t res_bytes = (size_t(7) << 20) + 2000;
+        const size_t req_bytes = (size_t(7) << 20) + 1000;
+        (void) CheckpointBytes::allocator_type::release_pooled();
+        check(CheckpointBytes::allocator_type::reserve(res_bytes, 1), "one unaligned block reserved");
+        const uint8_t* p1 = nullptr;
+        {
+            CheckpointBytes first;
+            first.resize(req_bytes);
+            p1 = first.data();
+            first[0] = 1;
+            first[req_bytes - 1] = 2;
+            check(CheckpointBytes::allocator_type::release_pooled() == 0,
+                  "no bogus unreserved split piece remains while whole block is held");
+        }
+        CheckpointBytes whole;
+        whole.resize(res_bytes);
+        check(whole.data() == p1, "the whole unaligned reserved block returns intact for reuse");
+    }
+    {
         // The bulk (memcmp) key compare against the element-wise reference: every divergence index, a full match, and
         // the lengths around a page boundary.  A key is int32; a prompt may be either width, and the prefix has to
         // answer the same for both.
