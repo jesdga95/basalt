@@ -174,7 +174,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
         if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::exl3_supported(f.d_type) ||
             basalt::kernels::cpu::stq_pair_supported(f.gu_type) || basalt::kernels::cpu::stq_pair_supported(f.d_type)) {
-            err = "peer experts: EXL3 experts are not supported";
+            err = "peer experts: EXL3/STQ experts are not supported (use single GPU or --gpu-mode split)";
             return false;
         }
     int count = 0;

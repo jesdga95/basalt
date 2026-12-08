@@ -335,10 +335,17 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
     d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
     bool has_stq = false;
+    auto is_stq_or_exl3 = [](int t) {
+        return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
+    };
     for (const ExpertLayer& e : pack_.experts) {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
-        if (basalt::kernels::cpu::exl3_supported(e.gu_type) || basalt::kernels::cpu::stq_pair_supported(e.gu_type))
-            has_stq = true;
+        if (is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type)) has_stq = true;
+        for (int t : e.expert_gu_type)
+            if (is_stq_or_exl3(t)) { has_stq = true; break; }
+        if (!has_stq)
+            for (int t : e.expert_d_type)
+                if (is_stq_or_exl3(t)) { has_stq = true; break; }
     }
     if (has_stq) {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
