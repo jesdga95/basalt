@@ -98,6 +98,9 @@ class Arch:
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
+    def check_ple_table(self, kv: dict, shape) -> None:
+        """Raise ConvertError when a `--ple-gguf` table does not fit the model (default: nothing to check)."""
+
 
 REGISTRY: dict[str, Arch] = {}
 

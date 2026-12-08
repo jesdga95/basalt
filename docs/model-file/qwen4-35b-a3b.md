@@ -63,6 +63,25 @@ for `mtp/experts` (so the drafter is a little weaker than the checkpoint-built o
 convert without rounding). Without `--mmproj` there is no vision section, so pass `--no-vision` rather than relying on the
 default. The shipped draft vocabulary is added automatically for the 248320-token vocabulary; `--draft-vocab FILE` selects another one.
 
+Unsloth's engram file (`engram/Qwen4-35B-A3B-engram-BF16.gguf_file`) carries the n-gram table BF16, [128, 160003584],
+40,960,917,504 bytes; the GGUF shards carry it Q8_0 (about 20.3 GiB). `--ple-gguf` takes the table from the standalone
+file byte for byte, type and shape as stored, instead of the shards' copy: the engine reads BF16 PLE rows unchanged, so
+the table is not rounded. `--verify` must be given the same flag; without it, the pack's BF16 table is compared with
+the shards' Q8_0 copy and reported as differing by design.
+The BF16 table is ~18 GiB (19.2 GB) larger than the shards' Q8_0 copy inside the pack, its direct-I/O rows are 256 B instead of
+136 B, `--ple-io ram` holds the whole 38 GiB table, and the device gather decodes IQ4_NL/Q8_0/EXL3 rows only (BF16 stays
+on the host path). Choose it for quality, not for speed.
+The pack records the source and type in `meta.ple`. The engram file's own GGUF metadata is ignored: the n-gram
+constants come from the shards, so editing the engram's `qwen4exp.ple.*` keys changes nothing.
+
+```sh
+python3 tools/convert/convert.py --gguf Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+    --ple-gguf engram/Qwen4-35B-A3B-engram-BF16.gguf_file --compat-bf16 --no-vision --out Qwen4-35B-A3B-Q8_K_XL-BF16PLE.basalt
+
+python3 tools/convert/convert.py --verify Qwen4-35B-A3B-Q8_K_XL-BF16PLE.basalt \
+    --gguf Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf --ple-gguf engram/Qwen4-35B-A3B-engram-BF16.gguf_file
+```
+
 The trunk's BF16 attention, GDN and shared-expert projections (`.attn_qkv`, `.attn_gate`, `.ssm_out`, the QSA
 `.attn_q/.attn_k/.attn_v/.attn_output` and `.ffn_gate_shexp/.ffn_up_shexp/.ffn_down_shexp`) cannot be served as they
 are: the engine's native dense path uploads only quantized matrices, so the converter dequantizes each and rounds it

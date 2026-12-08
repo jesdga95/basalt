@@ -1,7 +1,8 @@
 """Build the single .basalt model file from the source GGUF shards.
 
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \\
-        [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
+        [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--ple-gguf FILE] [--name NAME] [--compat-bf16] [--no-vision]
+        [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --hf-dir HF_DIR --out MODEL.basalt [--name NAME] [--force]
     python3 tools/convert/convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 --hf-dir HF_DIR --mmproj MMPROJ.gguf [--dfly FILE] --out MODEL.basalt \\
@@ -22,10 +23,14 @@
 
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
+  --ple-gguf FILE    with --gguf or --verify: `per_layer_token_embd.weight` from this standalone GGUF byte for byte,
+                     instead of the model shards' copy; type and shape are as stored (a BF16 table stays BF16, whose
+                     rows the engine reads natively). --verify must be given the same flag to compare the pack against it
   --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
                      (BASE's vocabulary must be the GGUF's); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A
                      tensor with a section of its own (the Engram table) whose shard stops after its header is copied
-                     from BASE's section of the same tensor
+                     from BASE's section of the same tensor. A qwen4exp pack has no such section: a shard that stops
+                     inside the table needs --ple-gguf, or must carry the rows itself
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
@@ -675,7 +680,8 @@ def source_tensors(model: S.SourceModel, own_sections=()):
         a, n = g.data_start + t.offset, t.expected_bytes()
         tensors.append((name, p, a, n, t))
     order = {p: i for i, p in enumerate(model.paths)}
-    tensors.sort(key=lambda x: (order[x[1]], x[2]))      # sequential reads per shard
+    # An override tensor (--ple-gguf) can live outside model.paths, so its file has no order: it sorts after them.
+    tensors.sort(key=lambda x: (order.get(x[1], len(order)), x[2]))      # sequential reads per shard
     return kv, tensors
 
 
@@ -804,6 +810,15 @@ def convert(a) -> None:
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
+    ple_gguf = Path(a.ple_gguf) if getattr(a, "ple_gguf", None) else None
+    if ple_gguf is not None:
+        if S.PLE_TENSOR in arch.own_sections:
+            die(f"{arch.name} packs keep {S.PLE_TENSOR} in the {arch.own_sections[S.PLE_TENSOR]!r} section; "
+                "--ple-gguf applies only to a pack that serves it from the gguf section")
+        if S.PLE_TENSOR not in arch.not_in_dense:
+            die(f"{arch.name} packs have no {S.PLE_TENSOR} to replace; --ple-gguf does not apply")
+        if not ple_gguf.is_file():
+            die(f"missing input: {ple_gguf}")
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
@@ -845,7 +860,7 @@ def convert(a) -> None:
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
-                              size_of=lambda name, t: arch.own_section_bytes(name, t))
+                              size_of=lambda name, t: arch.own_section_bytes(name, t), ple_gguf=ple_gguf)
         raw_kv = {k: v for g in model.files for k, v in g.metadata.items()}
         # The next-n block is the drafter when the arch can build the engine's MTP sections from it and no base pack or
         # fetched drafter supplies one; otherwise it is left out of the trunk (drop_nextn) and the base's drafter is used,
@@ -863,6 +878,8 @@ def convert(a) -> None:
         if not keep_nextn:
             arch.split_source(model, raw_kv, drop_nextn=True)
         kv, tensors = source_tensors(model, arch.own_sections)
+        if ple_gguf is not None:
+            arch.check_ple_table(kv, model.where[S.PLE_TENSOR][1].shape)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -1050,7 +1067,8 @@ def convert(a) -> None:
             if dspark is not None:
                 job.file("dspark/gguf", dspark)
 
-            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else []) + ([dspark] if dspark else [])]
+            sources = [source_record(p) for p in model.paths + ([mmproj] if vision and base is None else [])
+                       + ([dspark] if dspark else []) + ([model.ple_path] if model.ple_path else [])]
             meta = {
                 "format": "basalt", "version": 2, "name": a.name,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -1064,6 +1082,8 @@ def convert(a) -> None:
                             for n, _, _, nb, t in tensors}, **own_entries},
                 "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records, "gguf": requant_records,
                                 **({"mtp": gguf_mtp.records} if gguf_mtp is not None else {})},
+                **({"ple": {"source": model.ple_path.name, "type": model.where[S.PLE_TENSOR][1].type_name,
+                            "shape": [int(d) for d in model.where[S.PLE_TENSOR][1].shape]}} if model.ple_path else {}),
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
@@ -1654,9 +1674,14 @@ def main():
                          "else from the checkpoint or the GGUF")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+    ap.add_argument("--ple-gguf", metavar="FILE",
+                    help="with --gguf or --verify: per_layer_token_embd.weight from this GGUF, byte for byte (type and shape "
+                         "as stored: a BF16 table stays BF16, a Q8_0 or IQ4_NL one makes a smaller pack), instead of "
+                         "from the model shards")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
-    ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+    ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf (and --ple-gguf, when "
+                                                       "the pack took its table from one) and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
@@ -1750,6 +1775,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.ple_gguf and not a.gguf:
+        ap.error("--ple-gguf takes --gguf")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -1814,7 +1841,7 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers)
+            ok = verify_pack.verify(a.verify, a.gguf, a.workers, ple_gguf=a.ple_gguf)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
@@ -1912,8 +1939,9 @@ def main():
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
     if a.nvfp4:
-        if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
-            ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
+        if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark or a.ple_gguf:
+            ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, "
+                     "--no-vision and --force (no --ple-gguf)")
         if source_architecture(Path(a.gguf[0])) != "hy_v4_flash" or not a.hf_dir:
             ap.error("--nvfp4 takes a hy_v4_flash BF16 GGUF and --hf-dir")
         if not a.mmproj and not a.no_vision:
@@ -1922,6 +1950,8 @@ def main():
         return
     src_arch = source_architecture(Path(a.gguf[0]))
     if src_arch in ("inkling2_loop", "inkling2"):
+        if a.ple_gguf:
+            ap.error("--ple-gguf goes with a GGUF whose PLE table is served from gguf (qwen4exp)")
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return

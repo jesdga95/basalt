@@ -176,6 +176,9 @@ class TinyGgufTest(unittest.TestCase):
         self.assertEqual(meta["gguf_kv"]["qwen4exp.feed_forward_length"], 384)
 
 T_EMBED, T_FF, T_EXPERT = 64, 64, 2
+# the n-gram table a `--ple-gguf` file supplies: its own dim and row count, small enough for a test shard
+PLE = "per_layer_token_embd.weight"
+T_PLE_DIM, T_PLE_ROWS = 32, 96
 T_HC, T_LOW_RANK, T_KV, T_HEAD, T_NH, T_NKV = 4, 64, 64, 16, 8, 4
 T_Q, T_O = 2 * T_NH * T_HEAD, T_NH * T_HEAD   # q_proj's rows, o_proj's columns (the engine's dims)
 T_D = T_EMBED * T_HC
@@ -235,7 +238,7 @@ class GgufMtpTest(unittest.TestCase):
         convert.export_tokenizer = self._orig
         self.tmp.cleanup()
 
-    def gguf(self, path, drop=(), projection="BF16"):
+    def gguf(self, path, drop=(), projection="BF16", ple=False, ple_meta=False):
         rng = np.random.default_rng(11)
         g = GGUFWriter()
         self.raw, self.f32vals = {}, {}
@@ -331,13 +334,36 @@ class GgufMtpTest(unittest.TestCase):
             raw("blk.1.ffn_up_exps.weight", [T_EMBED, T_FF, T_EXPERT])
         if keep("blk.1.ffn_down_exps.weight"):
             raw("blk.1.ffn_down_exps.weight", [T_FF, T_EMBED, T_EXPERT])
+        if ple:
+            # Q8_0: a type and bytes the engram's BF16 table never matches
+            raw(PLE, [T_PLE_DIM, T_PLE_ROWS], "Q8_0")
+        if ple_meta:
+            g.add("qwen4exp.ple.layers", [1])          # a table-less release still declares its PLE layers
         return g.write(path)
+
+    def engram(self, name="engram.gguf_file", shape=(T_PLE_DIM, T_PLE_ROWS), tensor=PLE, truncate=0, type_name="BF16"):
+        """A standalone PLE GGUF like Unsloth's engram file: one BF16 `per_layer_token_embd.weight` and split keys.
+        Returns (path, its bytes); `truncate` leaves the last bytes off, so its directory still names the whole table."""
+        rng = np.random.default_rng(23)
+        values = rng.standard_normal(int(np.prod(shape))).astype(np.float32)
+        data = (ggufq.quantize(values, ggufq.GGMLQuantizationType.BF16).tobytes() if type_name == "BF16"
+                else values.astype(np.float16).tobytes())
+        g = GGUFWriter()
+        g.add("split.no", 0, "u32")
+        g.add("split.count", 1, "u32")
+        g.add("split.tensors.count", 1, "u32")
+        g.add_raw(tensor, list(shape), type_name, data)
+        path = self.t / name
+        g.write(path)
+        if truncate:
+            path.write_bytes(path.read_bytes()[:-truncate])
+        return path, data
 
     def args(self, **kw):
         d = dict(gguf=[str(self.gguf_file)], mmproj=None, out=str(self.t / "out.basalt"), mtp_source=None,
                  mtp_dense=None, draft_vocab=None, profile=None, profile_from=None, hc8=None, name="Tiny",
                  compat_bf16=True, no_vision=True, force=False, sections_from=None, dspark=None, dfly=None,
-                 workers=1, dry_run=False)
+                 workers=1, dry_run=False, ple_gguf=None)
         d.update(kw)
         return type("A", (), d)()
 
@@ -484,6 +510,183 @@ class GgufMtpTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             self.convert(mtp_source=str(self.t / "mtp-dir"))
         self.assertIn("drop --mtp-source", str(cm.exception))
+
+    def test_source_model_takes_the_table_from_the_ple_gguf(self):
+        shard = self.gguf(self.t / "shard.gguf", ple=True)
+        engram, data = self.engram()
+        src = S.SourceModel([shard], ple_gguf=engram)
+        _, t, p = src.where[PLE]
+        self.assertEqual(p, engram)
+        self.assertEqual((t.type_name, [int(x) for x in t.shape]), ("BF16", [T_PLE_DIM, T_PLE_ROWS]))
+        self.assertEqual(src.bytes(PLE).tobytes(), data)
+        self.assertEqual(src.paths, [shard])
+        self.assertNotIn(PLE, src.short)
+
+    def test_source_model_refuses_a_file_without_the_table(self):
+        shard = self.gguf(self.t / "shard.gguf", ple=True)
+        engram, _ = self.engram(tensor="some.other.weight")
+        with self.assertRaises(S.ConvertError) as cm:
+            S.SourceModel([shard], ple_gguf=engram)
+        self.assertIn(PLE, str(cm.exception))
+
+    def test_missing_ple_gguf_is_refused(self):
+        missing = self.t / "nope.gguf"
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(ple_gguf=str(missing)))
+        self.assertIn("missing input", str(cm.exception))
+        with self.assertRaises(S.ConvertError) as cm2:
+            verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf_file), ple_gguf=str(missing))
+        self.assertIn("missing input", str(cm2.exception))
+
+    def test_source_model_refuses_a_wrong_shape(self):
+        shard = self.gguf(self.t / "shard.gguf", ple=True)
+        engram, _ = self.engram(shape=(T_PLE_DIM, T_PLE_ROWS + 1))
+        with self.assertRaises(S.ConvertError):
+            S.SourceModel([shard], ple_gguf=engram)
+
+    def test_source_model_refuses_a_truncated_table(self):
+        shard = self.gguf(self.t / "shard.gguf", ple=True)
+        engram, _ = self.engram(truncate=16)
+        with self.assertRaises(S.ConvertError) as cm:
+            S.SourceModel([shard], ple_gguf=engram)
+        self.assertIn("truncat", str(cm.exception))
+
+    def test_source_model_refuses_a_type_the_engine_cannot_read(self):
+        shard = self.gguf(self.t / "shard.gguf", ple=True)
+        engram, _ = self.engram(type_name="F16")
+        with self.assertRaises(S.ConvertError) as cm:
+            S.SourceModel([shard], ple_gguf=engram)
+        self.assertIn("F16", str(cm.exception))
+
+    def test_source_model_refuses_rows_the_engine_cannot_read(self):
+        shard = self.gguf(self.t / "shard.gguf", ple=True)
+        engram, _ = self.engram(shape=(T_PLE_DIM - 8, T_PLE_ROWS))     # 24 values: not whole 32-value blocks
+        with self.assertRaises(S.ConvertError) as cm:
+            S.SourceModel([shard], ple_gguf=engram)
+        self.assertIn("32-value blocks", str(cm.exception))
+
+    def test_a_short_shard_table_is_replaced_by_the_engram(self):
+        shard = self.gguf(self.t / "short.gguf", ple=True)
+        row = T_PLE_DIM // 32 * 34                       # the Q8_0 table is the shard's last tensor
+        shard.write_bytes(shard.read_bytes()[:-row * T_PLE_ROWS // 2])
+        engram, data = self.engram()
+        src = S.SourceModel([shard], ple_gguf=engram)
+        self.assertEqual(src.ple_path, engram)
+        self.assertNotIn(PLE, src.short)
+        self.assertEqual(src.bytes(PLE).tobytes(), data)
+        self.convert(gguf=[str(shard)], ple_gguf=str(engram), out=str(self.t / "short.basalt"))
+        self.assertTrue(verify_pack.verify(str(self.t / "short.basalt"), str(shard), ple_gguf=str(engram)))
+
+    def test_a_shard_without_the_table_takes_the_engram(self):
+        shard = self.gguf(self.t / "notable.gguf")          # no per_layer_token_embd.weight at all
+        engram, data = self.engram()
+        m = self.convert(gguf=[str(shard)], ple_gguf=str(engram), out=str(self.t / "notable.basalt"))
+        e = json.loads(m.read("meta"))["tensors"][PLE]
+        self.assertEqual((e["type"], e["bytes"]), ("BF16", T_PLE_DIM * T_PLE_ROWS * 2))
+        self.assertEqual(m.read("gguf")[e["offset"]:e["offset"] + e["bytes"]], data)
+        self.assertTrue(verify_pack.verify(str(self.t / "notable.basalt"), str(shard), ple_gguf=str(engram)))
+
+    def test_convert_checks_the_table_against_the_model(self):
+        shard = self.gguf(self.t / "plefit.gguf", ple=True, ple_meta=True)
+        engram, _ = self.engram()
+        with self.assertRaises(SystemExit) as cm:
+            self.convert(gguf=[str(shard)], ple_gguf=str(engram), out=str(self.t / "plefit.basalt"))
+        self.assertIn("qwen4exp.embedding_length 64 needs 4", str(cm.exception))
+
+    def test_convert_writes_the_engram_table(self):
+        shard = self.gguf(self.t / "ple.gguf", ple=True)
+        engram, data = self.engram()
+        m = self.convert(gguf=[str(shard)], ple_gguf=str(engram), out=str(self.t / "ple.basalt"))
+        meta = json.loads(m.read("meta"))
+        e = meta["tensors"][PLE]
+        self.assertEqual((e["type"], e["type_id"], e["bytes"]), ("BF16", 30, T_PLE_DIM * T_PLE_ROWS * 2))
+        self.assertEqual([int(x) for x in e["shape"]], [T_PLE_DIM, T_PLE_ROWS])
+        gguf = m.read("gguf")
+        self.assertEqual(gguf[e["offset"]:e["offset"] + e["bytes"]], data)
+        self.assertNotIn("split.no", meta["gguf_kv"])
+        self.assertNotIn("split.tensors.count", meta["gguf_kv"])
+        self.assertIn(engram.name, [s["path"] for s in meta["sources"]])
+        self.assertNotIn(self.raw[PLE], gguf)              # the shards' Q8_0 copy is not duplicated
+        self.assertEqual((meta["ple"]["source"], meta["ple"]["type"]), (engram.name, "BF16"))
+
+    def test_verify_compares_the_table_with_the_engram(self):
+        shard = self.gguf(self.t / "ple.gguf", ple=True)
+        engram, _ = self.engram()
+        self.convert(gguf=[str(shard)], ple_gguf=str(engram), out=str(self.t / "ple.basalt"))
+        self.assertTrue(verify_pack.verify(str(self.t / "ple.basalt"), str(shard), ple_gguf=str(engram)))
+        self.assertFalse(verify_pack.verify(str(self.t / "ple.basalt"), str(shard)))
+
+    def test_convert_refuses_an_arch_with_an_engram_section(self):
+        p = self.t / "hy.gguf"
+        g = GGUFWriter()
+        g.add("general.architecture", "hy_v4_flash")
+        g.write(p)
+        engram, _ = self.engram()
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf=[str(p)], ple_gguf=str(engram)))
+        self.assertIn("engram", str(cm.exception))
+
+    def test_ple_gguf_takes_gguf(self):
+        run = subprocess.run([sys.executable, str(Path(convert.__file__)), "--ple-gguf", str(self.t / "x.gguf")],
+                             capture_output=True, text=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("--ple-gguf takes --gguf", run.stderr)
+
+    def test_verify_takes_ple_gguf(self):
+        shard = self.gguf(self.t / "ple.gguf", ple=True)
+        engram, _ = self.engram()
+        self.convert(gguf=[str(shard)], ple_gguf=str(engram), out=str(self.t / "ple.basalt"))
+        base = [sys.executable, str(Path(convert.__file__)), "--verify", str(self.t / "ple.basalt"),
+                "--gguf", str(shard), "--workers", "1"]
+        good = subprocess.run(base + ["--ple-gguf", str(engram)], capture_output=True, text=True)
+        self.assertEqual(good.returncode, 0, good.stderr + good.stdout)
+        bad = subprocess.run(base, capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 1, bad.stderr + bad.stdout)
+
+    def test_nvfp4_refuses_ple_gguf(self):
+        shard = self.gguf(self.t / "ple.gguf", ple=True)
+        engram, _ = self.engram()
+        run = subprocess.run([sys.executable, str(Path(convert.__file__)), "--nvfp4", "--gguf", str(shard),
+                              "--ple-gguf", str(engram), "--out", str(self.t / "x.basalt")],
+                             capture_output=True, text=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("no --ple-gguf", run.stderr)
+
+    def test_inkling2_refuses_ple_gguf(self):
+        p = self.t / "inkling.gguf"
+        g = GGUFWriter()
+        g.add("general.architecture", "inkling2")
+        g.write(p)
+        engram, _ = self.engram()
+        run = subprocess.run([sys.executable, str(Path(convert.__file__)), "--gguf", str(p),
+                              "--ple-gguf", str(engram), "--out", str(self.t / "x.basalt")],
+                             capture_output=True, text=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("served from gguf (qwen4exp)", run.stderr)
+
+    def test_an_arch_without_the_table_refuses_ple_gguf(self):
+        p = self.t / "glm.gguf"
+        g = GGUFWriter()
+        g.add("general.architecture", "glm5-next")
+        g.write(p)
+        engram, _ = self.engram()
+        with self.assertRaises(SystemExit) as cm:
+            convert.convert(self.args(gguf=[str(p)], ple_gguf=str(engram)))
+        self.assertIn("does not apply", str(cm.exception))
+
+    def test_ple_table_must_fit_the_model(self):
+        arch = A.for_architecture("qwen4exp")
+        kv = {"qwen4exp.embedding_length": 2048,
+              "qwen4exp.ple.head_offsets": [0, 100], "qwen4exp.ple.head_vocab_sizes": [100, 100]}
+        arch.check_ple_table(kv, [128, 300])             # 128 * 16 == 2048 and 300 rows >= 200: fits
+        with self.assertRaises(S.ConvertError):
+            arch.check_ple_table(kv, [64, 300])          # the row width is n_embd / 16
+        with self.assertRaises(S.ConvertError):
+            arch.check_ple_table(kv, [128, 199])         # too few rows for the heads
+        with self.assertRaises(S.ConvertError):
+            arch.check_ple_table({**kv, "qwen4exp.ple.head_vocab_sizes": [100]}, [128, 300])
+        with self.assertRaises(S.ConvertError):
+            arch.check_ple_table({"qwen4exp.embedding_length": 2048, "qwen4exp.ple.layers": [1]}, [64, 300])
 
     def test_requant_hook_guards_and_pack_kv(self):
         arch = A.for_architecture("qwen4exp")

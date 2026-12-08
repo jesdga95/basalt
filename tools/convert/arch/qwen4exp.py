@@ -107,6 +107,26 @@ class Qwen4Exp(Arch):
     def native(self, name, type_name):
         return self.form_of(name) is None or (re.fullmatch(r"blk\.\d+\.ple_key\.weight", name) is not None and type_name in NATIVE_PLE_KEY)
 
+    def check_ple_table(self, kv, shape):
+        """A `--ple-gguf` table must fit the model: rows of n_embd/16 values (whole 32-value blocks), and at least the
+        rows the PLE heads address. Only a GGUF with the PLE metadata is checked."""
+        ples = kv.get("qwen4exp.ple.layers")
+        offsets, sizes = kv.get("qwen4exp.ple.head_offsets"), kv.get("qwen4exp.ple.head_vocab_sizes")
+        if not ples and not offsets:
+            return
+        from model_sections import ConvertError
+        n_embd = int(kv.get("qwen4exp.embedding_length") or 0)
+        if n_embd and int(shape[0]) * 16 != n_embd:
+            raise ConvertError(f"the PLE table has rows of {int(shape[0])} values; qwen4exp.embedding_length {n_embd} "
+                               f"needs {n_embd // 16}")
+        if not offsets or not sizes:
+            return
+        if len(offsets) != len(sizes):
+            raise ConvertError(f"qwen4exp.ple.head_offsets has {len(offsets)} values, head_vocab_sizes {len(sizes)}")
+        need = max(int(o) + int(s) for o, s in zip(offsets, sizes))
+        if int(shape[1]) < need:
+            raise ConvertError(f"the PLE table has {int(shape[1])} rows; the heads address {need}")
+
     def split_source(self, model, kv, drop_nextn=True):
         """llama.cpp's converter writes the matmuls that read one input as one weight [a | b] (rows of a, then rows of b) when the
         checkpoint is not pre-quantized: `attn_qkv_gate`, `ssm_beta_alpha`, `hc_attn_down_inject`, `hc_ffn_down_inject`. The pack

@@ -14,11 +14,17 @@ not in it.
 
 ```sh
 python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
-    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
+    [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--ple-gguf FILE] [--compat-bf16] [--name NAME]
 ```
 
 `--help` describes every input. `--compat-bf16` converts GGUF projections stored as BF16 in another type. A pack built this way
 without the official tuned drafter is slower than the official file.
+
+`--ple-gguf FILE` takes the PLE n-gram table from a standalone GGUF byte for byte (type and shape as stored: a BF16 table
+stays BF16, whose rows the engine reads natively; a Q8_0 or IQ4_NL table also works and makes a smaller pack) instead of
+the model shards' copy; `--verify` needs the same flag.
+The BF16 table is about 18 GiB (19.2 GB) larger than the shards' Q8_0 copy, with 256-byte direct-I/O rows; the Qwen4
+page has the memory and device-path details.
 
 A Qwen4 GGUF whose last block is llama.cpp's next-n block gets that block as the engine's `mtp/dense`, `mtp/dense.index`
 and `mtp/experts` sections; the trunk's `qwen4exp.block_count` drops by one and `nextn_predict_layers` stays. Those packs

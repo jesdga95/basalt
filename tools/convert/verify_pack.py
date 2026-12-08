@@ -74,8 +74,12 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, ple_gguf=None) -> bool:
+    if ple_gguf is not None and not Path(ple_gguf).is_file():
+        raise S.ConvertError(f"missing input: {ple_gguf}")
     if "quantized_from" in json.loads(ModelFile(pack).read("meta")):
+        if ple_gguf is not None:
+            raise S.ConvertError("the hy4flash pack's Engram table comes from the BF16 GGUF; --ple-gguf does not apply")
         import hy4flash_bf16
         return hy4flash_bf16.verify(pack, first_gguf, workers)
     t0 = time.time()
@@ -87,6 +91,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     m = ModelFile(pack)
     meta = json.loads(m.read("meta"))
+    ple_meta = meta.get("ple")
+    if ple_meta and ple_gguf is None:
+        print(f"note: the pack's PLE table came from {ple_meta.get('source')}; pass --ple-gguf to compare it", flush=True)
     if isinstance(first_gguf, (str, Path)):
         paths = S.expand_shards(Path(first_gguf))
     else:
@@ -95,13 +102,20 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     # The arch read from the first shard's own metadata ahead of the SourceModel: the own-section row geometry below
     # sizes its tensors, so this cannot wait for src.
     arch = A.for_architecture(S.GGUFFile(paths[0]).metadata.get("general.architecture"))
+    if ple_gguf is not None and S.PLE_TENSOR in arch.own_sections:
+        raise S.ConvertError(f"{arch.name} packs keep {S.PLE_TENSOR} in their {arch.own_sections[S.PLE_TENSOR]!r} "
+                             "section; --ple-gguf applies only to a pack that serves it from the gguf section")
+    if ple_gguf is not None and S.PLE_TENSOR not in arch.not_in_dense:
+        raise S.ConvertError(f"{arch.name} packs have no {S.PLE_TENSOR} to replace; --ple-gguf does not apply")
     # A pack built with --sections-from may carry an own-section tensor whose source shard stops after its header;
     # that absence is described, and those tensors' bytes are reported rather than compared. Only the sections the
     # build recorded as copied may be short: without that record (a build that did not use --sections-from) a short
     # own section is truncation.
     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
-    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
+    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t), ple_gguf=ple_gguf)
+    if ple_gguf is not None and S.PLE_TENSOR in src.where:
+        arch.check_ple_table(meta.get("gguf_kv", {}), src.where[S.PLE_TENSOR][1].shape)
     # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     # The block was kept for the MTP writer when the pack has no base; a pack made with --sections-from dropped it.
     keep_nextn = "sections_from" not in meta and str((meta.get("mtp") or {}).get("from", "")).startswith("gguf")
@@ -244,9 +258,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     def one(name):
         if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
             return name, None
+        t = src.where[name][1]
+        nb = src.size_of(name, t)
+        if nb and nb > (1 << 30):
+            print(f"  hashing {name} ({nb / (1 << 30):.1f} GiB)", flush=True)
         raw = src.bytes(name)    # size_of's row geometry applies, so an own-section tensor hashes whole rows
         a = sha(raw)
-        t = src.where[name][1]
         conv_res = None
         requant_res = None
         for loc in where[name]:

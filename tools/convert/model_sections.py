@@ -115,10 +115,12 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
+    def __init__(self, paths, described=frozenset(), size_of=None, ple_gguf=None):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
-            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
+            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says.
+            `ple_gguf`: a standalone GGUF whose `per_layer_token_embd.weight` replaces the shards' copy, type and bytes
+            as stored (an override tensor can live outside `paths`; `ple_path` names it)."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
@@ -127,16 +129,61 @@ class SourceModel:
         self._maps: dict[pathlib.Path, np.ndarray] = {}
         self.where: dict[str, tuple] = {}
         self.short: set[str] = set()
+        self.ple_path: pathlib.Path | None = None
+        # A shard's own copy of the override table may be short (only its header present): it is tolerated because
+        # _override_ple replaces it, and its name then leaves `short`.
+        tolerates_short = set(described)
+        if ple_gguf is not None:
+            tolerates_short.add(PLE_TENSOR)
         for p, g, size in zip(self.paths, self.files, self.sizes):
             for t in g.tensors:
                 n = self.size_of(t.name, t)
-                if n is not None and g.data_start + t.offset + n > size and t.name in described:
+                if n is not None and g.data_start + t.offset + n > size and t.name in tolerates_short:
                     self.short.add(t.name)
                 elif n is None or g.data_start + t.offset + n > size:
+                    if t.name == PLE_TENSOR:
+                        raise ConvertError(f"{p.name}: {PLE_TENSOR} is truncated; pass --ple-gguf with the standalone table")
                     raise ConvertError(f"{p.name}: unsupported or truncated tensor {t.name}")
                 if t.name in self.where:
                     raise ConvertError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, p)
+        if ple_gguf is not None:
+            self._override_ple(pathlib.Path(ple_gguf))
+
+    def _override_ple(self, path: pathlib.Path) -> None:
+        """Read `path`'s `per_layer_token_embd.weight` into `where`: its own TensorInfo, so the stored type (a BF16 table
+        stays BF16) and its bytes are kept. The shard's copy, if any, must have the same shape."""
+        try:
+            g = GGUFFile(path)
+        except (ValueError, KeyError, struct.error) as e:
+            raise ConvertError(f"{path}: {e}") from None
+        found = [t for t in g.tensors if t.name == PLE_TENSOR]
+        if not found:
+            raise ConvertError(f"{path}: no {PLE_TENSOR} tensor")
+        if len(found) > 1:
+            raise ConvertError(f"{path}: {len(found)} {PLE_TENSOR} tensors; the override file carries exactly one")
+        t = found[0]
+        if len(t.shape) != 2:
+            raise ConvertError(f"{path}: {PLE_TENSOR} has {len(t.shape)} dimensions, a table has 2")
+        if t.type_name not in PLE_ROW_TYPES:
+            raise ConvertError(f"{path}: {PLE_TENSOR} is {t.type_name}; the engine reads "
+                               f"{', '.join(sorted(PLE_ROW_TYPES))} rows")
+        if int(t.shape[0]) % 32 or not 0 < int(t.shape[0]) <= PLE_DIM:
+            raise ConvertError(f"{path}: {PLE_TENSOR} has rows of {int(t.shape[0])} values; the engine reads whole "
+                               f"32-value blocks, at most {PLE_DIM}")
+        n = self.size_of(PLE_TENSOR, t)
+        if n is None:
+            raise ConvertError(f"{path}: {PLE_TENSOR} is {t.type_name}, whose size is not the GGUF block geometry")
+        if PLE_TENSOR in self.where:
+            shard_t = self.where[PLE_TENSOR][1]
+            if [int(x) for x in t.shape] != [int(x) for x in shard_t.shape]:
+                raise ConvertError(f"{path}: {PLE_TENSOR} is {list(t.shape)}, the shards' is {list(shard_t.shape)}")
+        if g.data_start + t.offset + n > path.stat().st_size:
+            raise ConvertError(f"{path}: {PLE_TENSOR} is truncated: {n} bytes at {t.offset}, the file ends "
+                               f"{max(0, path.stat().st_size - g.data_start - t.offset)} bytes into it")
+        self.where[PLE_TENSOR] = (g, t, path)
+        self.short.discard(PLE_TENSOR)
+        self.ple_path = path
 
     def bytes(self, name: str) -> np.ndarray:
         return self.bytes_len(name, self.size_of(name, self.where[name][1]))
@@ -625,6 +672,10 @@ def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:
 
 # ------------------------------------------------------------------ the n-gram table from a per-tensor FP8 checkpoint
 PLE_DIM = 160
+PLE_TENSOR = "per_layer_token_embd.weight"
+# The row types the engine's PleReader decodes (src/models/qwen4exp/kernels/ngram.cpp). EXL3 rows are C++-side type ids
+# the Python reader cannot size, so a standalone table cannot carry them.
+PLE_ROW_TYPES = frozenset({"IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16"})
 
 
 def _build_fp8_e4m3_table() -> np.ndarray:
