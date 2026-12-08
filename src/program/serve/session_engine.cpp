@@ -3,6 +3,7 @@
 #include "session_engine.hpp"
 
 #include "batch_plan.hpp"
+#include "media_cache.hpp"
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
@@ -42,7 +43,8 @@ class SessionRuntime;
 /// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid.
 struct Block {
     int64_t at = 0;
-    std::vector<float> rows;
+    std::shared_ptr<const std::vector<float>> rows;
+    uint64_t hash = 0;
     int n_rows = 0;
     basalt::model::ImageGrid grid;
 };
@@ -155,7 +157,7 @@ public:
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
-                    sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1" : "");
+                    sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
         kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
@@ -258,6 +260,7 @@ public:
     void between_requests(const std::string&) override {}
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
+    MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.
     int64_t disk_min_tokens() const override { return sessions_[0]->disk_min_tokens(); }
@@ -1672,38 +1675,54 @@ Flow SessionRequest::prepare_image() {
     if (n <= 0) bad = "empty prompt";
     std::FILE* ef = bad.empty() ? basalt::platform::open_file_utf8(emb_path, "rb") : nullptr;
     if (bad.empty() && ef == nullptr) bad = "cannot open " + emb_path;
+    bool manifest = false;
+    if (ef != nullptr) {
+        char magic[5] = {};
+        manifest = std::fread(magic, 1, 5, ef) == 5 && std::memcmp(magic, "SVM1\n", 5) == 0;
+        if (!manifest) std::rewind(ef);
+    }
     const int64_t vpad = runtime_.o.video_pad_id;
     const int64_t expected_embd = rt_.desc().n_embd;
     const auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (vpad >= 0 && id == vpad); };
     for (int64_t i = 0; bad.empty() && i < n;) {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
-        int32_t hdr[5];
-        if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
-            (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) {
-            bad = "bad embeddings file";
-            break;
+        Block b;
+        int32_t hdr[5] = {};
+        if (manifest) {
+            std::string handle;
+            for (int c; (c = std::fgetc(ef)) != EOF && c != '\n';) {
+                if (handle.size() >= 256) { bad = "bad media manifest"; break; }
+                handle.push_back((char) c);
+            }
+            if (!bad.empty()) break;
+            if (!rt_.media_cache.get(handle, b)) { bad = "media cache miss"; break; }
+            hdr[1] = b.n_rows;
+        } else {
+            if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
+                (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) { bad = "bad embeddings file"; break; }
         }
-        // a run is one record's rows: a picture, or one two-frame group of a video (groups sit between their times)
         int64_t run = 0;
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
         if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
-        if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
-            bad = "bad embeddings file";
-            break;
-        }
-        Block b;
         b.at = i;
-        b.n_rows = hdr[1];
-        if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
-        b.rows.resize((size_t) hdr[1] * (size_t) hdr[4]);
-        if (std::fread(b.rows.data(), sizeof(float), b.rows.size(), ef) != b.rows.size()) { bad = "short embeddings file"; break; }
-        const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
-        uint64_t h = fnv1a(grid, sizeof grid);
-        h = fnv1a(b.rows.data(), b.rows.size() * sizeof(float), h);
-        runtime_.req_imgs.push_back({i, h});
+        if (!manifest) {
+            if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
+                bad = "bad embeddings file"; break;
+            }
+            b.n_rows = hdr[1];
+            if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
+            auto rows = std::make_shared<std::vector<float>>((size_t) hdr[1] * (size_t) hdr[4]);
+            if (std::fread(rows->data(), sizeof(float), rows->size(), ef) != rows->size()) { bad = "short embeddings file"; break; }
+            const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
+            b.hash = fnv1a(grid, sizeof grid);
+            b.hash = fnv1a(rows->data(), rows->size() * sizeof(float), b.hash);
+            b.rows = std::move(rows);
+        }
+        runtime_.req_imgs.push_back({i, b.hash});
         blocks_.push_back(std::move(b));
         i += run;
     }
+    if (bad.empty() && manifest && std::fgetc(ef) != EOF) bad = "extra media manifest records";
     if (ef != nullptr) std::fclose(ef);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
     if (!bad.empty()) {
@@ -1794,7 +1813,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (b.at >= to || b.at + b.n_rows > to) break;
                 const int64_t b_end = b.at + b.n_rows;
                 if (cap_span && !spans.empty() && b_end - at > mixed_target) break;
-                spans.push_back({b.at, b.rows.data(), b.n_rows, b.grid});
+                spans.push_back({b.at, b.rows ? b.rows->data() : nullptr, b.n_rows, b.grid});
                 last_img_end = b_end;
                 ++next_block_;
             }
@@ -1842,7 +1861,7 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) at = end;
         } else if (image) {
             const Block& b = blocks_[next_block_++];
-            r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
+            r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
             at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
@@ -2104,6 +2123,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
     const bool video = cmd.rfind("ENCV ", 0) == 0;
+    const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
@@ -2173,8 +2193,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
             if (fo) std::fclose(fo);
             if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); break; }
+            std::string handle;
+            if (retain) {
+                Block block;
+                block.n_rows = rows_n;
+                block.grid = grid;
+                const int64_t dims[3] = {rows_n, grid.nx, grid.ny};
+                block.hash = fnv1a(dims, sizeof dims);
+                block.hash = fnv1a(rows.data(), rows.size() * sizeof(float), block.hash);
+                block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
+                handle = media_cache.put(std::move(block));
+            }
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
-                              std::to_string(ms_since(te)));
+                              std::to_string(ms_since(te)) + (handle.empty() ? "" : " media=" + handle));
         }
     }
     session().images_done();

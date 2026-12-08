@@ -2416,7 +2416,8 @@ if(BUILD_TESTING)
     tests/program/conv_cache_test.cpp
     tests/program/prefix_anchor_test.cpp
     tests/program/prompt_parts_test.cpp
-    tests/program/batch_plan_test.cpp)
+    tests/program/batch_plan_test.cpp
+    tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
   target_link_libraries(program_header_tests PRIVATE warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)

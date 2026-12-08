@@ -64,3 +64,20 @@ The retained buffers count against the conversation RAM budget, and capture admi
 Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
+
+### Image embedding handles
+
+The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with
+`--vision dynamic`. `INFO media_cache=1` advertises `ENCM`, which writes the same
+verified SVE output as `ENC` and adds an opaque `media=<handle>` to each reply.
+`GENI` also accepts an `SVM1` file: its first line is `SVM1`, followed by one
+handle per image in prompt order. The engine retains up to 256 MiB in an LRU.
+Active requests share ownership of the rows independently of that budget.
+
+A missing handle returns `ERR media cache miss` before prompt evaluation. The
+server retries once from the immutable bytes verified when the encoder published
+them, then drops the affected handles so later requests use those bytes directly.
+Attaching another engine also drops handles. The verified Python bytes share the
+existing image cache budget and eviction lifetime. Engines without the capability,
+sidecar vision and videos retain the SVE protocol. Mixed image/video requests use
+SVE for every record. The existing KV checkpoint policy applies.
