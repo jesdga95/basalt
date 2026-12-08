@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import struct
 import sys
@@ -13,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
+import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_append  # noqa: E402
@@ -398,13 +400,61 @@ def splice_experts_mxfp8(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def hc8_with_draft(base: ModelFile, src: Path, dense_index: bytes, mtp_dense: bytes, mtp_index: bytes) -> bytes:
+    """BASE's hc8 section with the draft layer's copies made from `mtp_dense`: the main layers' copies come from BASE's
+    dense section as before, and must come out as BASE's bytes (table, offsets and blobs)."""
+    off, size = base.section("dense")
+    with open(src, "rb") as f:
+        def read(name, o, n):
+            if name == "mtp/dense":
+                return mtp_dense[o:o + n]
+            f.seek(off + o)
+            return f.read(n)
+        try:
+            new = H.section(read, dense_index, mtp_index)
+        except H.Hc8Error as e:
+            die(f"hc8: {e}")
+    old = base.read("hc8")
+    if len(new) != len(old):
+        die(f"{src}: hc8 would take {len(new)} bytes, not {len(old)}")
+    n = H.HEADER.unpack_from(old, 0)[2]
+    table_end = H.HEADER.size + n * H.ENTRY.size
+    if new[:table_end] != old[:table_end]:
+        die(f"{src}: hc8's table would change")
+    for i in range(n):
+        raw, _, _, _, _, at, nb = H.ENTRY.unpack_from(old, H.HEADER.size + i * H.ENTRY.size)
+        name = raw.rstrip(b"\0").decode()
+        if not name.startswith("mtp.") and new[at:at + nb] != old[at:at + nb]:
+            die(f"{src}: hc8's copy of {name} would change; its dense section is not what hc8 was made from")
+    return new
+
+
+def mtp_sources(meta: dict, shards: list[dict], src: Path) -> None:
+    """meta after --mtp takes the draft layer from the checkpoint shards `shards` (source records). A pack converted from
+    the checkpoint updates those shards' rows of meta.sources. A pack converted from a GGUF took its draft layer from
+    --sections-from's pack: meta.mtp.checkpoint names the shards and sections_from no longer lists mtp/* as copied."""
+    sources = {r["path"]: r for r in meta.get("sources") or []}
+    if any(p.endswith(".gguf") for p in sources):         # beside them, an attached drafter's own files (--drafter)
+        meta["mtp"]["checkpoint"] = shards
+        sf = meta.get("sections_from")
+        if sf and "copied" in sf:
+            sf["copied"] = [n for n in sf["copied"] if not n.startswith("mtp/")]
+        return
+    for r in shards:
+        if r["path"] not in sources:
+            die(f"{src}: meta.sources has no {r['path']}; the pack comes from a checkpoint with other shards")
+        sources[r["path"]].update(r)
+
+
 def splice_mtp(a) -> None:
-    """--splice BASE --mtp --checkpoint DIR --out PACK: BASE (a qwen4exp --one-copy pack whose draft layer is its
-    checkpoint's mtp.* tensors) with that layer converted again from DIR's mtp.* tensors: mtp/dense, mtp/experts and the
-    draft layer's matrices in hc_fp8, as a build from DIR followed by --hc-fp8 and --one-copy writes them. DIR holds the
-    same tensors at the same shapes (config.json and the shards with mtp.* tensors suffice), so every section keeps its
-    place and size. meta.sources follows DIR's shards; every other section, and every other tensor of hc_fp8, is copied
-    byte for byte."""
+    """--splice BASE --mtp --checkpoint DIR --out PACK: BASE (a qwen4exp pack whose draft layer is its checkpoint's mtp.*
+    tensors) with that layer converted again from DIR's mtp.* tensors, as a build from DIR writes it. Two kinds of BASE:
+    a --one-copy pack (mtp/dense, mtp/experts and the draft layer's matrices in hc_fp8, as a build followed by --hc-fp8
+    and --one-copy writes them), or a pack whose draft layer is only in mtp/* and hc8 (a --checkpoint build, or a --gguf
+    one with --sections-from: mtp/dense, mtp/experts and hc8's copies of the draft layer's matrices). DIR holds the same
+    tensors at the same shapes (config.json and the shards with mtp.* tensors suffice), so every section keeps its place
+    and size. meta.sources follows DIR's shards (a pack converted from a GGUF records them in meta.mtp.checkpoint
+    instead); every other section, and every other copy in hc_fp8 or hc8, is copied byte for byte."""
     import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
@@ -420,13 +470,16 @@ def splice_mtp(a) -> None:
     if rec.get("from") != "checkpoint mtp.*" or (rec.get("dense") or {}).get("tuning"):
         die(f"{src}: its draft layer is not its checkpoint's mtp.* tensors as converted; --mtp converts only those")
     fp8 = (meta.get("hc_fp8") or {}).get("tensors") or {}
-    if "hc8" in base.sections or not fp8 or any(n.startswith("mtp.") for n in (meta.get("dense_i8") or {}).get("tensors") or {}):
-        die(f"{src} holds draft-layer tensors in more than one form; --mtp takes a --one-copy pack")
+    draft_i8 = any(n.startswith("mtp.") for n in (meta.get("dense_i8") or {}).get("tensors") or {})
+    one_copy = "hc8" not in base.sections and bool(fp8) and not draft_i8
+    if not one_copy and ("hc8" not in base.sections or fp8 or draft_i8):
+        die(f"{src} holds draft-layer tensors in more than one form; --mtp takes a --one-copy pack, or one whose draft "
+            "layer is only in mtp/* and hc8")
     draft_fp8 = {n: e for n, e in fp8.items() if n.startswith("mtp.")}
     try:
         ck = C.Checkpoint(a.checkpoint)
         mtp = C.CheckpointMtp(ck, {n[len("mtp."):] for n in draft_fp8})
-        hc = C.HcFp8(ck, draft_only=True)
+        hc = C.HcFp8(ck, draft_only=True) if one_copy else None
         dense = b"".join(mtp.dense_chunks())
     except S.ConvertError as e:
         die(str(e))
@@ -435,14 +488,14 @@ def splice_mtp(a) -> None:
         die(f"{a.checkpoint}: its draft layer's tensors or shapes are not {src}'s (mtp/dense.index would change)")
     if mtp.expert_bytes != base.section("mtp/experts")[1]:
         die(f"{a.checkpoint}: its draft experts take {mtp.expert_bytes} bytes, {src}'s {base.section('mtp/experts')[1]}")
-    hc_at = base.section("hc_fp8")[1] - hc.total     # the draft layer's matrices are the section's last
-    if {n: {**e, "codes": hc_at + e["codes"], "scales": hc_at + e["scales"]} for n, e in hc.entries.items()} != draft_fp8:
-        die(f"{src}: hc_fp8 does not end with the draft layer's matrices at {a.checkpoint}'s shapes")
-    sources = {r["path"]: r for r in meta.get("sources") or []}
-    for path in sorted({ck.t[n][0] for n in ck.t if n.startswith("mtp.")}):
-        if path.name not in sources:
-            die(f"{src}: meta.sources has no {path.name}; the pack comes from a checkpoint with other shards")
-        sources[path.name].update(source_record(path))
+    if one_copy:
+        hc_at = base.section("hc_fp8")[1] - hc.total     # the draft layer's matrices are the section's last
+        if {n: {**e, "codes": hc_at + e["codes"], "scales": hc_at + e["scales"]} for n, e in hc.entries.items()} != draft_fp8:
+            die(f"{src}: hc_fp8 does not end with the draft layer's matrices at {a.checkpoint}'s shapes")
+        new_hc8 = None
+    else:
+        new_hc8 = hc8_with_draft(base, src, base.read("dense.index"), dense, index)
+    mtp_sources(meta, [source_record(p) for p in sorted({ck.t[n][0] for n in ck.t if n.startswith("mtp.")})], src)
     rec["source_sha256"] = mtp.source_sha256()
     partial, w = S.stage_pack(out)
     job = Job(w)
@@ -454,13 +507,19 @@ def splice_mtp(a) -> None:
                 if name == "meta":
                     continue
                 off, size = base.section(name)
+                # a section added later with --into sits past the gap the old meta left (zeroed): keep that gap
+                w.f.seek(0, os.SEEK_END)
+                if w.f.tell() < off:
+                    w.f.write(b"\0" * (off - w.f.tell()))
                 if name == "mtp/dense":
                     job.bytes(name, dense)
                 elif name == "mtp/dense.index":
                     job.bytes(name, index)
                 elif name == "mtp/experts":
                     job.chunks(name, mtp.expert_chunks(pool))
-                elif name == "hc_fp8" and hc.total:
+                elif name == "hc8" and new_hc8 is not None:
+                    job.bytes(name, new_hc8)
+                elif name == "hc_fp8" and hc is not None and hc.total:
                     t = time.time()
                     w.add_parts(name, [(str(src), off, hc_at), Stream(hc.total, hc.chunks(pool))], C.I8_ALIGN)
                     job._report(name, w.entries[-1][2], time.time() - t)
