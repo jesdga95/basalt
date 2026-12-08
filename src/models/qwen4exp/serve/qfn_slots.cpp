@@ -718,10 +718,13 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         if (!res.ok()) { e = res.message; return false; }
         if (!commit_settle(e)) return false;
         if (mtp_on) {
-            // the draft layer's PLE rows follow the slot's own state when the window ran in a batch
-            if (!self.solo_now()) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
-            const bool ok = mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
-            if (!self.solo_now()) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
+            // a window that ran in a batch is the slot's own: its draft rows go to the slot's K/V, and the draft layer's
+            // PLE rows follow the slot's state
+            const bool own = !self.solo_now();
+            if (own) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
+            const bool ok = own && batch_spec ? mtp.prefill_store(self.slot(), ver.final_R_all(), nxt.data(), T, q, e)
+                                              : mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
+            if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
         }
         q += T;
