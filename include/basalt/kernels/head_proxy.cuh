@@ -98,14 +98,13 @@ struct alignas(16) ScoreShared {
     float red[4][32];
 };
 
-// Tile `tile` (32 rows) by a block of 128 threads: four warps split the row length, lane = row.  Writes the tile's best
-// kPer approximate scores and the tile's softmax partial (max, sum of exp(score - max)).  MAP_EARLY: the map is read
-// before the grid dependency wait (a map no kernel in flight writes); else after it.
-template <int N_IN, bool MAPPED, bool MAP_EARLY = true>
-__device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, const uint4* __restrict__ wq,
-                                           const uint32_t* __restrict__ sc, const X81* __restrict__ x, int n_rows,
-                                           const int32_t* __restrict__ map, float2* __restrict__ cand,
-                                           float2* __restrict__ part) {
+// Tile `tile` (32 rows) by a block of 128 threads: four warps split the row length.  Warp 0's lane l gets row
+// tile * 32 + l's approximate score (-inf for a row past n_rows or one the map leaves out); the other warps get 0.
+// MAP_EARLY: the map is read before the grid dependency wait (a map no kernel in flight writes); else after it.
+template <int N_IN, bool MAPPED, bool MAP_EARLY>
+__device__ __forceinline__ float tile_scores(ScoreShared<N_IN>& sh, int tile, const uint4* __restrict__ wq,
+                                             const uint32_t* __restrict__ sc, const X81* __restrict__ x, int n_rows,
+                                             const int32_t* __restrict__ map) {
     constexpr int kNw4 = nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
     static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters, one q8_1 block a thread");
     int* xi = sh.xi;
@@ -159,9 +158,22 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
     }
     red[warp][lane] = acc;
     __syncthreads();
-    if (warp != 0) return;
+    if (warp != 0) return 0.0f;
     float v = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
     if (row >= n_rows || id < 0) v = __int_as_float(0xff800000);
+    return v;
+}
+
+// Tile `tile` (32 rows) by a block of 128 threads (tile_scores): writes the tile's best kPer approximate scores and the
+// tile's softmax partial (max, sum of exp(score - max)).
+template <int N_IN, bool MAPPED, bool MAP_EARLY = true>
+__device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, const uint4* __restrict__ wq,
+                                           const uint32_t* __restrict__ sc, const X81* __restrict__ x, int n_rows,
+                                           const int32_t* __restrict__ map, float2* __restrict__ cand,
+                                           float2* __restrict__ part) {
+    float v = tile_scores<N_IN, MAPPED, MAP_EARLY>(sh, tile, wq, sc, x, n_rows, map);
+    if ((threadIdx.x >> 5) != 0) return;
+    const int lane = threadIdx.x & 31;
     float m = v;
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -201,11 +213,34 @@ __device__ __forceinline__ unsigned long long cand_key(float2 c) {
     return ((unsigned long long) o << 32) | (unsigned) (0xffffffffu - (unsigned) __float_as_int(c.y));
 }
 
+// Warp 0, after f.hist holds the byte at `shift` of the keys that match `want` so far: that byte of the f.need-th
+// largest key goes into f.want, and f.need drops by the count of keys above it.
+__device__ __forceinline__ void radix_digit(Final& f, int shift, unsigned long long want) {
+    if ((threadIdx.x >> 5) != 0) return;
+    const int lane = threadIdx.x & 31;
+    int b[8], s = 0;   // lane l holds bins 255 - 8l .. 248 - 8l; the digit is the bin where the count from the top reaches need
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { b[j] = f.hist[255 - 8 * lane - j]; s += b[j]; }
+    int incl = s;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, incl, o);
+        if (lane >= o) incl += v;
+    }
+    const int need = f.need, excl = incl - s;
+    if (excl < need && incl >= need) {
+        int acc = excl, j = 0;
+        while (acc + b[j] < need) acc += b[j++];
+        f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
+        f.need = need - acc;
+    }
+}
+
 // The kMaxCand-th largest key among the nc candidates within delta of m (more than kMaxCand of them): a radix
 // select over the key's bytes, most significant first.
 __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const float2* __restrict__ cand, float m,
                                                       float delta = kDelta) {
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tid = threadIdx.x;
     const float ninf = __int_as_float(0xff800000);
     if (tid == 0) { f.want = 0ull; f.need = kMaxCand; }
     unsigned long long mask = 0ull;
@@ -220,24 +255,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
             if ((k & mask) == want) atomicAdd(&f.hist[(int) ((k >> shift) & 255u)], 1);
         }
         __syncthreads();
-        if (warp == 0) {   // lane l holds bins 255 - 8l .. 248 - 8l; the digit is the bin where the count from the top reaches need
-            int b[8], s = 0;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) { b[j] = f.hist[255 - 8 * lane - j]; s += b[j]; }
-            int incl = s;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const int v = __shfl_up_sync(0xffffffffu, incl, o);
-                if (lane >= o) incl += v;
-            }
-            const int need = f.need, excl = incl - s;
-            if (excl < need && incl >= need) {
-                int acc = excl, j = 0;
-                while (acc + b[j] < need) acc += b[j++];
-                f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
-                f.need = need - acc;
-            }
-        }
+        radix_digit(f, shift, want);
         mask |= 255ull << shift;
         __syncthreads();
     }
