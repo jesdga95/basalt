@@ -261,7 +261,7 @@ inline int peer_bus_count(int pinned, int file) { return adaptive_peer_bus_count
 /// by kBusShareStep toward whatever the machine's bus and CPU finish first.
 constexpr float kBusShareInit = 0.50f;
 constexpr float kBusShareMin = 0.15f;
-constexpr float kBusShareMax = 0.75f;
+constexpr float kBusShareMax = 0.85f;
 constexpr float kBusShareStep = 0.005f;
 constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
 constexpr int kBusRegimes = 2;
