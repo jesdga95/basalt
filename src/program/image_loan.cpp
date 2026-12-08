@@ -5,6 +5,20 @@
 
 namespace basalt::program {
 
+int64_t kv_startup_budget(int64_t free_bytes, int64_t tracked_bytes) {
+    constexpr int64_t bucket = 32ll << 20;
+    return tracked_bytes + free_bytes / bucket * bucket;
+}
+
+KvVramRoom kv_budget_room(std::optional<int64_t> budget, int64_t tracked_bytes, int64_t reserve, int64_t live_free) {
+    const int64_t live = live_free - reserve;
+    if (!budget) return {live, live};
+    // Live room only overrides the plan when it is far below it: an untracked allocation, not driver noise.
+    constexpr int64_t kLiveSlack = 256ll << 20;
+    const int64_t planned = *budget - tracked_bytes - reserve;
+    return {planned, live < planned - kLiveSlack ? live : planned};
+}
+
 int64_t image_lend_floor(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live) {
     int64_t floor = 0;
     if (in_ram.empty()) return floor;
@@ -53,11 +67,11 @@ int64_t kv_tail_bytes(int64_t kv_unbacked, int64_t reserve, int64_t headroom, in
     return (want + gran - 1) / gran * gran;
 }
 
-int64_t kv_ceiling_cells(const std::vector<int64_t>& backed, const std::vector<int64_t>& max_cells, int64_t spare,
-                         const std::function<int64_t(size_t, int64_t)>& grow) {
-    int64_t total = 0;
+KvCeiling kv_ceiling(const std::vector<int64_t>& backed, const std::vector<int64_t>& max_cells, int64_t spare,
+                     const std::function<int64_t(size_t, int64_t)>& grow) {
+    KvCeiling out;
     for (size_t i = 0; i < backed.size() && i < max_cells.size(); ++i) {
-        if (backed[i] < 0) { total += max_cells[i]; continue; }
+        if (backed[i] < 0) { out.cells += max_cells[i]; continue; }
         int64_t best = std::min(backed[i], max_cells[i]);
         for (int64_t lo = best / 256 + 1, hi = (max_cells[i] + 255) / 256; lo <= hi;) {
             const int64_t mid = lo + (hi - lo) / 2;
@@ -65,10 +79,12 @@ int64_t kv_ceiling_cells(const std::vector<int64_t>& backed, const std::vector<i
             if (grow(i, c) <= spare) { best = c; lo = mid + 1; }
             else hi = mid - 1;
         }
-        spare -= grow(i, best);
-        total += best;
+        const int64_t add = grow(i, best);
+        spare -= add;
+        out.grow_bytes += add;
+        out.cells += best;
     }
-    return total;
+    return out;
 }
 
 }  // namespace basalt::program

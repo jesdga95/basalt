@@ -227,6 +227,22 @@ int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
     return slots_within(kept);
 }
 
+// The largest segment start below `pos` among the segments mapped now: `shrink` keeps the segments whose
+// start is below the keep, so this is the boundary a keep at `pos` would stop at - the last mapped
+// segment's own start when `pos` is the mapped end.  -1 when there is none (not segmented, or one segment).
+// Read-only; the same `seg_off_[i] < pos` rule `shrink` and `slots_after_shrink` select with.
+int64_t ExpertCache::seg_start_below(int64_t pos) const {
+    if (segs_.empty() || pos <= 0) return -1;
+    const int64_t n = std::min<int64_t>((int64_t) segs_.size(), mapped_segs_);   // starts at or past the mapped end are no candidates
+    int64_t lo = 0, hi = n;   // the count of mapped starts below `pos`; seg_off_ is ascending (open_segmented lays them out in order)
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (seg_off_[(size_t) mid] < pos) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 ? seg_off_[(size_t) (lo - 1)] : -1;
+}
+
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     if (segs_.empty()) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";

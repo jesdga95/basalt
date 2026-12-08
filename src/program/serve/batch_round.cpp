@@ -211,7 +211,32 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
+    if (sl.script_guard.on && script_vocab) {
+        const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, sl.max_new - sl.produced),
+                                                     std::max<int64_t>(1, ctx - sl.p - 1));
+        std::string why;
+        if (!sl.script_guard.check_window(
+                script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
+                [&](int miss, const std::vector<float>& bias, int32_t& t) {
+                    const basalt::model::Result r = s.resample_row(miss, bias.data(), t);
+                    if (!r.ok()) why = r.message;
+                    return r.ok();
+                }))
+            return failed(why.empty() ? "the script filter draw failed" : why);
+    }
     if (sl.guard != nullptr && sl.guard->on()) {
+        std::shared_ptr<const std::vector<float>> g_sb;
+        std::vector<float> g_comb;
+        const std::vector<float>* g_bias_ptr = &sl.bias;
+        if (sl.script_guard.on && script_vocab) {
+            if (sl.bias.empty()) {
+                g_sb = script_vocab->bias(sl.script_guard.banned_mask, sl.script_guard.hard_ban);
+                g_bias_ptr = g_sb.get();
+            } else {
+                script_vocab->combined_bias(sl.bias, sl.script_guard.banned_mask, sl.script_guard.hard_ban, g_comb);
+                g_bias_ptr = &g_comb;
+            }
+        }
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
         const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
         int scan_from = 0;
@@ -233,7 +258,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             int32_t y = -1;
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
-                {},
+                *g_bias_ptr,
                 [&](const std::vector<float>& bias, int32_t& t) {
                     const basalt::model::Result r = s.resample_row(miss, bias.data(), t);
                     if (!r.ok()) why = r.message;
@@ -736,11 +761,17 @@ bool Runtime::batch_round() {
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
-            per_slot_cap = std::max(1, cap / std::max(1, total_act));
+            per_slot_cap = full_window_rows(cap, total_act);
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
+            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            for (int i = 0; i < n_local; ++i)
+                if (share[(size_t) i] < rows[(size_t) i]) {
+                    slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
+                    rows[(size_t) i] = wins[(size_t) i].T;
+                }
         } else if (slot_session(slots_in[0]).own_window(s0.dprob, s0.n_dr) > 0) {
             int64_t max_pos = 0;
             for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);

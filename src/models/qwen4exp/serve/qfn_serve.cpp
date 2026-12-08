@@ -1,6 +1,8 @@
 // src/models/qwen4exp/serve/qfn_serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
+#include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/load_progress.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -172,6 +174,42 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
                       std::chrono::duration<double>(Clock::now() - t0).count());
 }
 
+// The elastic KV's ceiling with everything loaded, warmed and reserved: the start states it once, as the log line and as
+// the word the INFO facts carry at READY (its cells, and the VRAM the sessions' state can still take on the card).
+void QfnEngine::state_kv_ceiling() {
+    const basalt::program::KvCeiling c = kv_ceiling_fit();
+    if (c.cells < 0) return;
+    const int n = std::max(o.batch, 1);
+    basalt::core::log_elastic_kv_ceiling(c.cells, n, (int64_t) n * o.max_context, cache_floor_slots());
+    kv_room_info = basalt::core::kv_room_word(basalt::core::LoadProgress::cuda(0), (uint64_t) c.grow_bytes, c.cells);
+}
+
+void QfnEngine::init_repro_kv_budget() {
+    if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
+    const basalt::core::OnDevice on_main(0);
+    size_t free_b = 0, total_b = 0;
+    if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt serve", "reproducible elastic KV: startup free VRAM query failed (%s), using live room",
+                          cudaGetErrorString(status));
+        return;
+    }
+    const int64_t tracked = tracked_kv_vram();
+    repro_kv_budget_ = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
+    basalt::log::info("basalt serve", "reproducible elastic KV: %lld MiB free in the startup budget",
+                      (long long) ((*repro_kv_budget_ - tracked) >> 20));
+}
+
+basalt::model::Result QfnSession::prepare() {
+    // Take the shared snapshot once, after the server has reserved its checkpoint buffers; the ceiling is stated then too,
+    // with nothing left to allocate.
+    if (b_ == 0) {
+        e_.init_repro_kv_budget();
+        e_.state_kv_ceiling();
+    }
+    return {};
+}
+
 int QfnEngine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
@@ -183,14 +221,21 @@ int QfnEngine::serve() {
         basalt::log::error("basalt serve", "the qwen4exp adapter is not registered");
         return 1;
     }
+    if (o.diag_batch_check) {   // the diag drives batch windows over a post-window commit: it never wedges, and it
+        warm_dflash2_commit();  // keeps its own memory layout - only the commit kernels' warm runs ahead of it
+        return batch_check(started);
+    }
     warm_solo_graphs();
     warm_batch_graphs();
+    warm_dflash2_commit();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
+        init_repro_kv_budget();
         const int rc = batch_check(started);
         at_exit();
         return rc;
     }
+    loan_return_ready_ = true;
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;

@@ -14,7 +14,7 @@
 // different expert ranges.  Part 2 (timing): one layer at the engine's chunks (2048, 3584, 8192 tokens; 512 experts,
 // top 10) on both paths and on MMQ's products alone (no gathers), for the IQ2_XS, IQ3_XXS and IQ3_S packs' most
 // common layers, with the grouping checked and a sample of rows against the reference.  The v2 kernels
-// (the v2 kernels: IQ3_XXS gate/up, IQ4_NL down) in both parts where a pair has them: against the reference as
+// (fused::native_v2_covers) in both parts where a pair has them: against the reference as
 // above, within a tenth of the fused path's own error of its outputs, and timed next to it.  --no-ref, --no-timing,
 // --only=NAME, --chunks=A,B.  Exit 77 without a CUDA device with int8 tensor cores.
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
@@ -390,9 +390,9 @@ void reference_part(const Pair& p, cudaStream_t s) {
     if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
 
-    // v2 (the v2 kernels: IQ3_XXS gate/up, IQ4_NL down): against the reference as above, and next to the kernels
+    // v2 (fused::native_v2_covers): against the reference as above, and next to the kernels
     // above it differs only in the rounding order (H's int8 codes may move by one)
-    if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL) {
+    if (fused::native_v2_covers((int) p.gu, (int) p.d, (int) p.up())) {
         fused::native_v2_override(1);
         if (!fused::native_v2_ready()) {
             std::printf("  v2: does not run on this device - skipped\n");
@@ -581,7 +581,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's (timing)");
     }
     // v2 at the real shape: timed back to back, and against the fused kernels' outputs above
-    if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL) {
+    if (fused::native_v2_covers((int) p.gu, (int) p.d, (int) p.up())) {
         fused::native_v2_override(1);
         if (fused::native_v2_ready()) {
             for (float spent = 0; spent < 300.0f;) spent += once(fused_run);
@@ -644,8 +644,9 @@ int main(int argc, char** argv) {
             if (ref) reference_part(p, s);
         }
         if (timing) {
-            // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3]}) {
+            // the IQ2_XS pack's layers (IQ2_S / Q2_0, IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's, and
+            // IQ2_XS gate/up's
+            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);
             }

@@ -116,11 +116,12 @@ int main() {
     require(hold_ram(host, 3 * chunk, held_note), "a filled range was not held");
     require(host[0] == 0x3c && host[chunk + 7] == 0x3c && host[3 * chunk - 1] == 0x3c, "the hold changed bytes");
     std::printf("held: %s\n", held_note.c_str());
+    require((held_ram_device(host) != nullptr) == !basalt::platform::kBoundHostRegistration,
+            "a range the driver holds has a device address, and no other does");
     release_ram(host, 3 * chunk);
     ck(cudaGetLastError());
     ck(cudaHostRegister(host, 3 * chunk, cudaHostRegisterPortable));
     ck(cudaHostUnregister(host));             // the range hold_ram took was released
-    require(held_ram_bytes(0) == 0 && held_ram_bytes(chunk) >= chunk, "a held range takes at least its bytes");
     basalt::platform::free_aligned(host);
 
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.

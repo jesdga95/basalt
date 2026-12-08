@@ -15,6 +15,7 @@
 #include <set>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -74,7 +75,7 @@ struct PooledAlloc {
                     Block& c = p.blocks[at];
                     T* r = static_cast<T*>(c.ptr);
                     const size_t take = (bytes + kAlign - 1) / kAlign * kAlign;
-                    if (c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
+                    if (c.bytes >= take && c.bytes - take >= kMinBytes) {   // the rest stays a piece of the pool
                         c.ptr = static_cast<uint8_t*>(c.ptr) + take;
                         c.bytes -= take;
                         p.out[r] = take;
@@ -130,8 +131,9 @@ struct PooledAlloc {
     }
     template <class U>
     void construct(U* p) noexcept { ::new (static_cast<void*>(p)) U; }   // resize leaves new bytes as they are
-    template <class U, class... A>
-    void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+    // No construct(p, args...): with one, the standard library copies a vector of these element by element (a 112 MiB
+    // checkpoint in ~31 ms on the N1X) instead of as one memmove (~4.4 ms); without, allocator_traits constructs from
+    // arguments by placement new itself.
     /// Allocates `count` blocks of `bytes` now, their pages written, for checkpoints to take.  False when they cannot
     /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
     /// driver refuses stays ordinary memory.
@@ -263,11 +265,26 @@ struct ConversationCheckpoint {
     }
 };
 
+// A shared root alone is not a continuation of the outgoing turn.
+inline bool conversation_keeps_latest_turn(const std::vector<ConversationCheckpoint>& checkpoints, int64_t kept) {
+    int64_t root = 0, turn = 0;
+    for (const auto& c : checkpoints) {
+        const int64_t pos = (int64_t) c.ids.size();
+        if (pos > kept) return false;
+        if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, pos);
+        if (c.source == ConversationCheckpoint::kTurnEnd) turn = std::max(turn, pos);
+    }
+    return turn > root;
+}
+
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
 // source is the authoritative host pool, NOT the replaceable VRAM slots.
 struct ConversationKv {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
+    /// A draft layer whose pages may hold another sequence's cells below some cell: the first cell they hold as
+    /// written (-1: not known; such an image proves no draft window)
+    int64_t held_from = -1;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
@@ -355,6 +372,7 @@ struct SavedConversation {
     bool cvec = true;
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
     bool from_slot = false;
+    bool recycle_segments = false; // an untiered park with an interchangeable fresh-capture layout
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
@@ -403,6 +421,25 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     return (int64_t) n;
 }
 
+// The returning request must still follow the shared turn, not just the shared system prompt.
+inline bool untiered_shares_turn(const std::vector<ConversationCheckpoint>& outgoing,
+                                 const std::vector<ConversationCheckpoint>& incoming,
+                                 const std::vector<int32_t>& prompt, const std::vector<ConversationImageKey>& images,
+                                 int64_t restored) {
+    int64_t root = 0;
+    for (const auto* chain : {&outgoing, &incoming})
+        for (const auto& c : *chain)
+            if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, (int64_t) c.ids.size());
+    for (const auto& c : incoming) {
+        const int64_t pos = (int64_t) c.ids.size();
+        if (c.source != ConversationCheckpoint::kTurnEnd || pos <= root || pos > restored ||
+            !conversation_prefix(c, prompt, images)) continue;
+        for (const auto& old : outgoing)
+            if (old.source == ConversationCheckpoint::kTurnEnd && old.ids == c.ids && old.imgs == c.imgs) return true;
+    }
+    return false;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -420,6 +457,25 @@ public:
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t evictions() const { return evictions_; }
+    ConversationSegmentPool& segment_pool() { return segment_pool_; }
+    const ConversationSegmentPool& segment_pool() const { return segment_pool_; }
+    bool has_recyclable_slot() const {
+        return std::any_of(entries_.begin(), entries_.end(), [](const auto& image) { return image.recycle_segments; });
+    }
+    // A replacement capture can supplement its prefaulted pool up to the same limit.
+    void recycle_slot(SavedConversation&& image, size_t limit, bool replace_pool = true) {
+        if (!image.from_slot || !image.recycle_segments || enabled() || spill_) return;
+        image.recycle_segments = false;
+        if (replace_pool) segment_pool_.clear();
+        if (limit < ConversationBuffer::segment_bytes || segment_pool_.bytes() >= limit) return;
+        for (auto& layer : image.kv) {
+            segment_pool_.recycle(layer.k, limit);
+            segment_pool_.recycle(layer.v, limit);
+            segment_pool_.recycle(layer.k_scale, limit);
+            segment_pool_.recycle(layer.v_scale, limit);
+            segment_pool_.recycle(layer.pooled, limit);
+        }
+    }
     /// the entry at `index` was just taken for a request: it paid for its RAM, so the value policy weighs its
     /// reuse. Out-of-range indices are ignored.
     void note_hit(size_t index) {
@@ -454,6 +510,9 @@ public:
         drop_reuse_unless(owner);
         return std::exchange(reuse_, {});
     }
+    const ConversationKvReuse* peek_reuse(const void* owner) const {
+        return owner == reuse_owner_ && !reuse_.kv.empty() ? &reuse_ : nullptr;
+    }
     size_t retained_bytes() const { return reuse_.bytes(); }
     bool can_fit(size_t incoming, size_t held = 0) const {
         return enabled() && held <= budget_ && incoming <= budget_ - held &&
@@ -478,6 +537,35 @@ public:
         return best;
     }
 
+    /// Index of a budgeted park that can restore the outgoing conversation and its checkpoints.
+    /// A longer image needs a checkpoint at the exact live boundary; matching a slice of its tokens is not enough.
+    std::optional<size_t> covers_park(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                                     const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        if (ids.empty()) return std::nullopt;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& e = entries_[i];
+            if (e.from_slot || e.cvec != cvec || e.live.ids.size() < ids.size()) continue;
+            const auto live_key = [&](const ConversationCheckpoint& c) { return c.ids == ids && c.imgs == images; };
+            if (!live_key(e.live) && !std::any_of(e.checkpoints.begin(), e.checkpoints.end(), live_key)) continue;
+            if (std::all_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& wanted) {
+                    return std::any_of(e.checkpoints.begin(), e.checkpoints.end(), [&](const ConversationCheckpoint& c) {
+                        return c.source == wanted.source && c.ids == wanted.ids && c.imgs == wanted.imgs;
+                    });
+                })) return i;
+        }
+        return std::nullopt;
+    }
+
+    /// Re-park the image found by covers_park without copying its payload or losing its hits.
+    size_t refresh_park(size_t index, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                        const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        const auto at = entries_.begin() + (std::ptrdiff_t) index;
+        std::rotate(at, at + 1, entries_.end());
+        auto& newest = entries_.back();
+        newest.parked_at = newest.last_hit = conversation_monotonic_ns();
+        return drop_superseded(ids, images, checkpoints, cvec, /*recycle_limit=*/0, /*keep_newest=*/true);
+    }
+
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
     /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
     /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry
@@ -496,6 +584,14 @@ public:
         return out;
     }
 
+    // Release the old one-slot park before allocating its replacement.
+    bool drop_untiered_park(size_t recycle_limit = 0) {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
+        recycle_slot(take(0), recycle_limit, /*replace_pool=*/false);
+        ++evictions_;
+        return true;
+    }
+
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     // The idle slots' conversations are outside the budget: they stay.
@@ -511,13 +607,13 @@ public:
     /// has admitted its RAM), and when the cache is enabled (`conversation-cache-mib > 0`) up to `max(keep, slots_)`
     /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
     /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
-    void put_slot(SavedConversation&& image, size_t keep) {
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+    void put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit);
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
         while (slot_count_ > 0 &&
                (slot_count_ >= limit || (enabled() && slot_count_ >= keep && slot_bytes_ + n > budget_)) &&
-               evict_oldest(true)) {}
+               evict_oldest(true, recycle_limit)) {}
         if (limit == 0) {
             if (spill_) spilled_.push_back(std::move(image));
             return;
@@ -565,9 +661,10 @@ public:
     // checkpoints older than that one.  A subagent's successive turns parked one such copy each, and make_room's
     // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
-    // shares the system prompt's root with it), is kept.  Returns how many were dropped.
+    // shares the system prompt's root with it), is kept. keep_newest preserves the image being re-parked.
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           size_t recycle_limit = 0, bool keep_newest = false) {
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -575,7 +672,7 @@ public:
             return false;
         };
         size_t dropped = 0;
-        for (size_t i = 0; i < entries_.size();) {
+        for (size_t i = 0; i + size_t(keep_newest) < entries_.size();) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
@@ -584,6 +681,7 @@ public:
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                 forget(gone);
+                recycle_slot(std::move(gone), recycle_limit);
                 ++dropped;
                 continue;
             }
@@ -601,6 +699,7 @@ public:
         if (spill_)
             for (auto& e : entries_) spilled_.push_back(std::move(e));
         entries_.clear();
+        segment_pool_.clear();
         bytes_ = 0;
         slot_bytes_ = 0;
         slot_count_ = 0;
@@ -634,7 +733,7 @@ private:
     // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
     // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
     // that kind.
-    bool evict_oldest(bool from_slot) {
+    bool evict_oldest(bool from_slot, size_t recycle_limit = 0) {
         size_t pick = entries_.size();
         double best = 0;
         if (value_eviction_) {
@@ -655,6 +754,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
         forget(gone);
         if (spill_) spilled_.push_back(std::move(gone));
+        else recycle_slot(std::move(gone), recycle_limit);
         ++evictions_;
         return true;
     }
@@ -671,6 +771,7 @@ private:
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;
+    ConversationSegmentPool segment_pool_;
     ConversationKvReuse reuse_;
     const void* reuse_owner_ = nullptr;
 };

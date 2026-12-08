@@ -339,6 +339,70 @@ int main() {
         expect_reject(sp, "engram pad_token_id out of range", "pad_token_id");
     }
 
+    // 7. v8 per-expert layout (STQ-Trellis mixed rates).
+    {
+        Spec sp;
+        // layer 0: 4 experts with sizes 64, 48, 32, 32 (total 176, max 64); layer 1: uniform 4 * 32 = 128
+        sp.layout = "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 4, total 304)\n"
+                    "0 208 208 0 64 208\n"
+                    "e 0 3 192 192 192 32\n"
+                    "e 0 0 208 208 208 64\n"
+                    "e 0 1 200 196 200 48\n"
+                    "e 0 2 192 192 192 32\n"
+                    "1 192 192 176 32 192\n";
+        sp.experts_bytes = 304;
+        Pack p;
+        std::string err;
+        check(try_open(sp, p, err), "v8 mixed per-expert + uniform pack opens", err);
+        if (p.experts.size() == 2) {
+            const ExpertLayer& l0 = p.experts[0];
+            const ExpertLayer& l1 = p.experts[1];
+            check(l0.has_per_expert() && !l1.has_per_expert(), "v8 per-expert flag per layer");
+            check(l0.blob_bytes == 64 && l0.total_bytes(4) == 176, "v8 layer 0 slot and total bytes");
+            check(l0.blob_offset(0) == 0 && l0.blob_offset(1) == 64 && l0.blob_offset(2) == 112 &&
+                      l0.blob_offset(3) == 144,
+                  "v8 layer 0 cumulative offsets");
+            check(l0.gu_type_of(1) == 200 && l0.d_type_of(1) == 196 && l0.blob_size(1) == 48,
+                  "v8 layer 0 mixed gu/d expert");
+            check(l1.blob_offset(2) == 176 + 64 && l1.total_bytes(4) == 128, "v8 uniform layer 1");
+        }
+    }
+    {
+        Spec sp;
+        sp.layout = "# experts v8\n"
+                    "0 208 208 0 64 208\n"
+                    "e 0 0 208 208 208 64\n"
+                    "e 0 1 192 192 192 32\n"
+                    "e 0 2 192 192 192 32\n"
+                    "1 192 192 128 32 192\n";
+        sp.experts_bytes = 256;
+        expect_reject(sp, "v8 missing expert line", "missing expert");
+    }
+    {
+        Spec sp;
+        sp.layout = "# experts v8\n"
+                    "0 208 208 0 64 208\n"
+                    "e 0 0 208 208 200 64\n"
+                    "e 0 1 192 192 192 32\n"
+                    "e 0 2 192 192 192 32\n"
+                    "e 0 3 192 192 192 32\n"
+                    "1 192 192 160 32 192\n";
+        sp.experts_bytes = 288;
+        expect_reject(sp, "v8 gate/up type mismatch", "gate and up differ");
+    }
+    {
+        Spec sp;
+        sp.layout = "# experts v8\n"
+                    "0 208 208 0 80 208\n"
+                    "e 0 0 208 208 208 64\n"
+                    "e 0 1 192 192 192 32\n"
+                    "e 0 2 192 192 192 32\n"
+                    "e 0 3 192 192 192 32\n"
+                    "1 192 192 160 32 192\n";
+        sp.experts_bytes = 288;
+        expect_reject(sp, "v8 slot bytes mismatch", "widest expert");
+    }
+
     if (g_fail == 0) std::printf("ds41_pack_test: ok\n");
     return g_fail ? 1 : 0;
 }
