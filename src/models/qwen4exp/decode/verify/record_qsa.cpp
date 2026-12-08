@@ -138,6 +138,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true,
                                  st.idx_pooled_fp8);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            qsa_block_watch(l, 0, v_.scores_, v_.step_, v_.sel_, n, v_.max_blocks_, v_.cap_, v_.qs_[2]);
         } else {
             {
                 PdlScope pb(pdl);   // after the indexer query post
@@ -146,6 +147,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             }
             PdlScope pt(pdl);   // after the scores kernel
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            qsa_block_watch(l, 0, v_.scores_, v_.step_, v_.sel_, n, v_.max_blocks_, v_.cap_, v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
@@ -294,6 +296,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true,
                                  st.idx_pooled_fp8);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+            qsa_block_watch(l, 0, v_.scores_, v_.step_, v_.sel_, n, v_.max_blocks_, v_.cap_, cs);
         }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
@@ -323,6 +326,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pt(pdl);   // after the scores kernel
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
                        v_.sel_, cs);
+        qsa_block_watch(l, 0, v_.scores_, v_.step_, v_.sel_, n, v_.max_blocks_, v_.cap_, cs);
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
