@@ -1,6 +1,7 @@
 // tests/models/qwen35/moe_parity_test.cpp - a qwen35moe pack's routed experts: the tensor-core W4A16 kernels (decode) against the
 // grouped products (prompt chunks: the FP4 block-scaled path the engine runs, and the MMQ path it replaced), on the first
-// layer's real experts with the same routing, and a double-precision host reference.  Usage:
+// layer's real experts with the same routing, and a double-precision host reference, at the pack's own hidden size and expert
+// width (Qwen3.6-35B-A3B's 2048 x 512, Ornith-1.5-122B's 3072 x 1024).  Usage:
 //   qwen35_moe_parity_test PACK.basalt [rows]     (skipped, exit 77, without a pack)
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -29,11 +30,21 @@ namespace fp4 = basalt::prefill::fp4;
 
 int main(int argc, char** argv) {
     if (argc < 2) return 77;
-    const int H = 2048, F = 512, E = 256, K = 8, N = argc > 2 ? std::atoi(argv[2]) : 256, kType = 40;
+    const int N = argc > 2 ? std::atoi(argv[2]) : 256, kType = 40;
     basalt::core::ModelFile file;
     basalt::core::ModelSources srcs;
     std::string err;
     if (!file.open(argv[1], err)) { std::printf("open: %s\n", err.c_str()); return 77; }
+    // the pack's widths: its routed experts are hidden x ff, E of them, K used
+    if (!file.load_meta(err)) { std::printf("meta: %s\n", err.c_str()); return 1; }
+    const basalt::core::Json* kv = file.meta().get("gguf_kv");
+    const auto key = [&](const char* k) {
+        const basalt::core::Json* v = kv ? kv->get(std::string("qwen35moe.") + k) : nullptr;
+        return v && v->is_number() ? (int) v->i64() : 0;
+    };
+    const int H = key("embedding_length"), F = key("expert_feed_forward_length"), E = key("expert_count"), K = key("expert_used_count");
+    if (H <= 0 || F <= 0 || E <= 0 || K <= 0) { std::printf("not a qwen35moe pack\n"); return 1; }
+    std::printf("hidden %d, expert width %d, %d experts, %d used\n", H, F, E, K);
     basalt::core::model_sources(file, srcs);
     const size_t blob = moe::blob_bytes(H, F), layer = blob * E;
     std::vector<uint8_t> host(layer);

@@ -1,9 +1,10 @@
 // tests/kernels/moe_ffn_parity.cpp - the routed-expert kernels of moe_ffn.hpp at the Qwen3.6-35B-A3B geometry (hidden 2048, expert
-// width 512, 256 experts, 8 used) on random weights and activations, against a CPU reference in double precision.
+// width 512, 256 experts, 8 used), or with `3072 1024` at Ornith-1.5-122B's widths, on random weights and activations, against a
+// CPU reference in double precision.
 //
 //   - top_k, router, combine, group: against their definitions on the CPU.
 //   - the tensor-core gate_up and down (W4A16): against the dequantized weights with the activations rounded to f16 as the
-//     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 128 rows.
+//     kernels read them; a pair's rows are bitwise the same alone and in windows of 8 to 512 rows.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
 #include "basalt/kernels/expert_plan.hpp"
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -26,7 +28,8 @@
 namespace moe = basalt::kernels::moe;
 
 namespace {
-constexpr int H = 2048, F = 512, E = 256, K = 8;
+int H = 2048, F = 512;   // the hidden size and the expert width (argv: H F)
+constexpr int E = 256, K = 8;
 std::mt19937 rng(11);
 int fails = 0;
 
@@ -107,7 +110,16 @@ float bf16_to_f(uint16_t b) { return u2f((uint32_t) b << 16); }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3) {
+        H = std::atoi(argv[1]);
+        F = std::atoi(argv[2]);
+    }
+    if ((argc != 1 && argc != 3) || !((H == 2048 && F == 512) || (H == 3072 && F == 1024))) {
+        std::fprintf(stderr, "usage: moe_ffn_parity [HIDDEN FF] (2048 512, the default, or 3072 1024)\n");
+        return 2;
+    }
+    std::printf("hidden %d, expert width %d\n", H, F);
     const size_t blob = moe::blob_bytes(H, F), tail_at = moe::tail_offset(H, F);
     const size_t mat_bytes = (size_t) F * (H / 64) * 36;                  // gate (and up, and down: the same size)
     std::printf("qwen35moe expert kernels: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
@@ -290,7 +302,7 @@ int main() {
         std::vector<unsigned long long> tb(E);
         for (int e = 0; e < E; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
         unsigned long long* dtb = up(tb);
-        const int RW = 128, PW = RW * K;
+        const int RW = 512, PW = RW * K;   // the most rows one plan takes (kPlanMaxPairs pairs): every tile shape
         std::vector<float> gx((size_t) RW * H);
         for (float& v : gx) v = nd(rng);
         for (int t = 0; t < RW; ++t) gx[(size_t) t * H + rng() % H] *= 12.0f;
@@ -357,13 +369,13 @@ int main() {
             report("gate_up_tile", "double, f16 activations", sh, 2e-3, hmax);
             report("down_tile", "double, the kernel's f16 h", sy, 1e-4, ymax);
         }
-        // invariance: row 5 alone, then inside windows of 8, 31, 64 and 128 rows
+        // invariance: row 5 alone, then inside windows of 8, 31, 64, 128 and 512 rows (each gate/up and down shape)
         int bad_t = 0;
         for (const int spread : {E, 12}) {
             const auto all = choices(RW, spread);
             std::vector<float> y1, h1;
             run(5, 1, std::vector<int32_t>(all.begin() + 5 * K, all.begin() + 6 * K), y1, h1);
-            for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 31}, {0, 64}, {0, 128}}) {
+            for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 31}, {0, 64}, {0, 128}, {0, 512}}) {
                 std::vector<float> yy, hh;
                 run(t0, n, std::vector<int32_t>(all.begin() + (size_t) t0 * K, all.begin() + (size_t) (t0 + n) * K), yy, hh);
                 const int row = 5 - t0;

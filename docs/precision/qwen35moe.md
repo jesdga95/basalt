@@ -33,14 +33,16 @@ What the `qwen35moe` model computes in, where it rounds, and how far that is fro
 ## Measured error
 
 Real experts from the first layer, random tokens routed as in a chunk, against a double-precision reference (dequantize the blob,
-add in double). Relative RMS of the routed output (`qwen35_moe_parity_test`):
+add in double). Relative RMS of the routed output (`qwen35_moe_parity_test`, which takes the widths from the pack):
 
-| Path | Against the double reference | Against the decode path |
-| --- | --- | --- |
-| FP16 activations, tensor cores (decode) | 0.035% | |
-| FP4, two terms (prompt chunks) | 1.5% | 1.5% |
+| Path | Qwen3.6-35B-A3B (2048 x 512): against the double reference | against the decode path | Ornith-1.5-122B (3072 x 1024): against the double reference | against the decode path |
+| --- | --- | --- | --- | --- |
+| FP16 activations, tensor cores (decode) | 0.035% | | 0.034% | |
+| FP4, two terms (prompt chunks) | 1.5% | 1.5% | 3.6% | 3.7% |
 
 The FP4 path is noisier per product than the decode path. The quality suite's conversations are read as prompts of 64 or more rows in a layer,
-so its scores include it.
+so its scores include it. The 122B's SwiGLU rows have heavier tails (the largest value about 14 times the row's RMS, against about 8
+for Ornith-1.5-35B-A3B at the 35B-A3B widths), and with one FP32 scale per row the second FP4 term of a typical block sits lower in
+UE4M3's range, so its products round more coarsely; the decode path is unaffected.
 
 Rounding to one FP4 term instead of two is not used: it is no faster here and it loses quality.
