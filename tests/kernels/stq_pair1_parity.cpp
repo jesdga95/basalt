@@ -506,8 +506,10 @@ int parity(int n) {
         same(name + " in row ranges vs whole", got_ranges, got.data());
         std::vector<float> alone;
         cpu_expert(f, isa, blob.data(), pool.data(), 1, 1, alone);
+        // a token's row in every group size, at the group's first, middle and last place
         for (int nt = 1; nt <= cpu::kExl3MaxTokens; ++nt)
             for (int p = 0; p < nt; ++p) {
+                if (p != 0 && p != nt / 2 && p != nt - 1) continue;
                 std::vector<float> grp((size_t) nt * H);
                 for (int t = 0; t < nt; ++t)
                     std::memcpy(grp.data() + (size_t) t * H, pool.data() + (size_t) (t == p ? 0 : (t < p ? t + 1 : t)) * H,

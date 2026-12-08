@@ -1030,7 +1030,8 @@ class Service:
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
-            reading = self.status.get("busy") and self.status.get("first_token") is None
+            many = [st for st, _ in self.live_reqs.values()] or [self.status]
+            reading = any(s.get("busy") and s.get("first_token") is None for s in many)
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     def slot_stats(self) -> dict:

@@ -20,6 +20,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
 
@@ -94,8 +95,7 @@ uint64_t layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFo
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
     bytes = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
-    const std::string ranking = profile_dir.empty() ? std::string()
-        : profile_dir + "/deepseek41-" + std::to_string(pack.geo.n_layers) + "x" + std::to_string(pack.geo.n_expert) + "-dspark.prof";
+    const std::string ranking = dspark_ranking_path(profile_dir);
     uint64_t rbytes = 0;
     const int keep = draft_experts > 0 && !ranking.empty() && platform::file_size(ranking, rbytes) && rbytes > 0 ? draft_experts : 0;
     try {

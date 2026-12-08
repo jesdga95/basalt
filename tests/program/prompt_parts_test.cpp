@@ -150,6 +150,40 @@ int run_prompt_parts_test() {
               "the older turn end and the other branch stay in the chain, in order");
     }
     {
+        struct Image { int64_t start; };
+        using basalt::program::serve::media_end_boundary;
+        std::vector<Image> imgs{{10}, {30}};
+        std::vector<int32_t> ids(65, 1);
+        std::fill(ids.begin() + 30, ids.begin() + 40, 8);
+        check(media_end_boundary(imgs, ids, 8, -1) == 40, "after-media anchor is the exact final pad edge");
+        check(media_end_boundary(imgs, ids, 7, -1) == -1, "a missing pad run creates no after-media anchor");
+        check(media_end_boundary(imgs, ids, 7, 8) == 40, "video pads use the same media edge");
+        check(media_end_boundary(std::vector<Image>{}, ids, 8, -1) == -1, "text has no media edge");
+        check(media_end_boundary(std::vector<Image>{{30}}, ids, 8, -1) == 40, "a single image retains its media edge");
+        check(media_end_boundary(std::vector<Image>{{-1}}, ids, 8, -1) == -1, "negative media starts are rejected");
+        check(media_end_boundary(std::vector<Image>{{65}}, ids, 8, -1) == -1, "media starts beyond the prompt are rejected");
+        auto ck = [](size_t n) { return FakeCk{std::vector<int32_t>(n, 1), {}}; };
+        std::vector<int32_t> live(70, 1);
+        std::vector<FakeCk> chain{ck(5), ck(10), ck(30), ck(40), ck(50), ck(60)}, kept;
+        basalt::program::serve::select_slot_checkpoints(chain, live, eq, kept, 40);
+        check(kept.size() == 4 && kept[1].ids.size() == 40 &&
+                  kept[2].ids.size() == 50 && kept[3].ids.size() == 60,
+              "slot admission retains the media end and two latest turn ends");
+        std::vector<FakeCk> text_chain{ck(5), ck(10), ck(30), ck(40), ck(50), ck(60)}, text_kept;
+        basalt::program::serve::select_slot_checkpoints(text_chain, live, eq, text_kept);
+        check(text_kept.size() == 3 && text_kept[1].ids.size() == 50,
+              "text admission retains its three-checkpoint policy");
+        check(basalt::program::serve::slot_checkpoint_victim(text_kept, -1) == 1,
+              "text turn rotation still replaces the oldest non-root checkpoint");
+        for (size_t end = 61; end < 70; ++end) {
+            size_t victim = basalt::program::serve::slot_checkpoint_victim(kept, 40);
+            check(victim < kept.size() && kept[victim].ids.size() >= 50,
+                  "question edits rotate turn ends without losing the media checkpoint");
+            kept.erase(kept.begin() + (std::ptrdiff_t) victim);
+            kept.push_back(ck(end));
+        }
+    }
+    {
         // a chain whose root is not first: the slot still takes it first
         const std::vector<int32_t> live = {1, 2, 3, 4, 5};
         std::vector<FakeCk> checks = {{{1, 2, 3}, {}}, {{1, 2}, {}}, {{1, 2, 3, 4}, {}}};

@@ -368,6 +368,28 @@ Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
 
 size_t QfnSession::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
 
+size_t QfnSession::cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const {
+    size_t bytes = cells_bytes(positions);
+    if (!reuse) return bytes;
+    size_t i = 0;
+    for (size_t k = 0; k <= e_.stages.size(); ++k) {
+        const auto& u = e_.stage_state(k, b_);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+            if (i >= reuse->kv.size()) return SIZE_MAX;
+            const auto& st = u.qsa_states[u.qsa_ord0 + j];
+            size_t peak = 0;
+            std::string err;
+            if (!basalt::core::conversation_kv_capture_bytes(reuse->kv[i], st, e_.g, positions, true, peak, err, reuse->unchanged_tokens > 0))
+                return SIZE_MAX;
+            const size_t fresh = basalt::core::conversation_kv_bytes(st, e_.g, positions, true);
+            const size_t extra = peak > fresh ? peak - fresh : 0;
+            if (extra > SIZE_MAX - bytes) return SIZE_MAX;
+            bytes += extra;
+        }
+    }
+    return bytes;
+}
+
 Result QfnSession::save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
     return save_park_cells(kv, positions, nullptr);
 }
@@ -381,6 +403,13 @@ Result QfnSession::save_park_cells(std::vector<basalt::core::ConversationKv>& kv
                                   basalt::core::ConversationSegmentPool* pool) {
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err, pool)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                     basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    std::string err;
+    if (!e_.slot_save_cells(b_, kv, positions, err, nullptr, &reuse, reused_bytes)) return {Status::Error, err};
     return {};
 }
 
@@ -427,6 +456,7 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
+    if (stopped == 2) return {Status::Refused, err};
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
     return {Status::Error, err};
 }
