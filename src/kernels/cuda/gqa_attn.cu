@@ -347,13 +347,13 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     Word pk[NI], pv[NI];
     uint16_t psk[NI], psv[NI];
     unsigned pmask = 0;
-    const auto fetch = [&](int64_t c0, int64_t hi_max) {
+    const auto fetch = [&](int64_t c0, int64_t hi_max, int to = CHUNK) {   // the cells [0, to) of the chunk
         const int64_t cell0 = c0 % r.cap;
         pmask = 0;
 #pragma unroll
         for (int j = 0; j < NI; ++j) {
             const int idx = tid + j * 128, cell = idx / (HD / 8), d8 = (idx - cell * (HD / 8)) * 8;
-            if (c0 + cell < hi_max) {
+            if (cell < to && c0 + cell < hi_max) {
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
@@ -435,12 +435,48 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     const int64_t first_c0 = (base + blockIdx.x) * CHUNK;
     if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
-    if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
+    // An fp16 cache in device memory stages the first chunk and the queries with every load of a thread in flight at
+    // once. The int8 and nvfp4 instances and a cache split into host memory keep the one-at-a-time staging: their chunk
+    // loop is bound by how its reads are issued, and the code around it changes how the compiler schedules them.
+    const bool burst = !I8 && !F4 && fr.at == INT64_MAX;
+    if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) {
+        if (q8.k8v5 || !burst) {
+            load_kv(first_c0, hi_max, 0, pre);
+        } else {   // every load in flight at once; the cells from `pre` on are staged again after the wait
+            fetch(first_c0, hi_max, pre);
+            commit();
+        }
+    }
     pdl_wait();
-    for (int idx = tid; idx < R * HD; idx += 128) {
-        const int i = idx / HD, d = idx - i * HD, m = m0 + i;
-        const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
-        qs[i][decode_smem_col<kDyn>(i, d)] = __float2half_rn(v);
+    // the float4 query loads need a 16-byte aligned base (the rows' offsets are whole multiples of 4 floats)
+    if (!burst || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
+        for (int idx = tid; idx < R * HD; idx += 128) {
+            const int i = idx / HD, d = idx - i * HD, m = m0 + i;
+            const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
+            qs[i][decode_smem_col<kDyn>(i, d)] = __float2half_rn(v);
+        }
+    } else {   // the queries: every load of a thread issued before its first store
+        constexpr int NQ4 = R * HD / 4 / 128;
+        static_assert(NQ4 * 128 * 4 == R * HD, "decode attention: the query tile in float4 per thread");
+        float4 qv[NQ4];
+#pragma unroll
+        for (int j = 0; j < NQ4; ++j) {
+            const int idx = tid + j * 128, i = idx / (HD / 4), d = (idx - i * (HD / 4)) * 4, m = m0 + i;
+            qv[j] = m < M ? *reinterpret_cast<const float4*>(q + ((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int j = 0; j < NQ4; ++j) {
+            const int idx = tid + j * 128, i = idx / (HD / 4), d = (idx - i * (HD / 4)) * 4, m = m0 + i;
+            const float4 v = m < M ? make_float4(qv[j].x * scale, qv[j].y * scale, qv[j].z * scale, qv[j].w * scale)
+                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const __half2 lo = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
+            const __half2 hi = __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
+            uint2 u;
+            u.x = *reinterpret_cast<const unsigned*>(&lo);
+            u.y = *reinterpret_cast<const unsigned*>(&hi);
+            *reinterpret_cast<uint2*>(&qs[i][decode_smem_col<kDyn>(i, d)]) = u;   // the swizzle moves whole groups of 8
+        }
     }
     [[maybe_unused]] float acc[NTL == 2 ? 1 : NTL][NTL == 2 ? 1 : NT][4];
     if constexpr (NTL != 2) {
