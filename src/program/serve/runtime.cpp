@@ -182,6 +182,30 @@ void Runtime::start_guard() {
     ready_avail = basalt::platform::available_memory();
     ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
     shed_drop = 0;
+    // Shed stale RAM right after the start when the load left the box below its floor, so the
+    // RAM guard does not flag a dip that the load itself caused: parked conversations,
+    // checkpoint blocks kept for reuse and the free heap.
+    if (basalt::platform::available_memory() < guard_floor && conversations) {
+        shed_park_pool();
+        const size_t parked = conversations->size();
+        const size_t freed = conversations->clear();
+        size_t to_disk = 0;
+        for (auto& sc : conversations->take_spilled())
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                disk.put(std::move(sc), disk_queue_cap()))
+                ++to_disk;
+        if (freed > 0)
+            basalt::log::info("basalt serve", "RAM guard at start: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
+                              "to disk", parked, freed >> 20, to_disk);
+        if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
+            basalt::log::info("basalt serve", "RAM guard at start: freed %zu MiB of checkpoint blocks kept for reuse",
+                              pooled >> 20);
+        const uint64_t before = basalt::platform::available_memory();
+        basalt::platform::release_free_heap();
+        const uint64_t after = basalt::platform::available_memory();
+        basalt::log::info("basalt serve", "RAM guard at start: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
+                          (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+    }
 }
 
 void Runtime::shed_if_low() {
