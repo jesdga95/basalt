@@ -69,30 +69,38 @@ How each stage rounds and what it costs in quality: [precision](../precision/qwe
 ## Qwen4-35B-A3B EXL3 pack
 
 From an ExLlamaV3 checkpoint ([Qwen4-35B-A3B-exl3](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3), one branch per bitrate),
-as the [Flash-Next EXL3 pack](qwen38-flash-next.md#flash-next-exl3-pack) is; the tokenizer, drafter, vision and n-gram table come
-from BASE. BASE is a Q8_0 pack converted from a GGUF ([Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)):
-the published pack keeps its dense projections only as `dense_i8`, which `--exl3` cannot take its tensor list from.
+as the [Flash-Next EXL3 pack](qwen38-flash-next.md#flash-next-exl3-pack) is; the tokenizer, chat protocol, drafter, vision and
+n-gram table come from BASE. BASE is either the published pack, which needs no other download, or a Q8_0 pack converted
+from a GGUF ([Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)), which gives a Q8_0 n-gram table:
 
 ```sh
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "Q8_0/*" --local-dir gguf
 hf download turboderp/Qwen4-35B-A3B-exl3 --revision 6.08bpw_h6_ng8 --local-dir exl3-608 --exclude "cal_trace.*"
 
-# 1. BASE: the GGUF's weights with the published pack's DFlash 2 drafter and vision
+# BASE: the published pack
+python3 tools/convert/convert.py --sections-from Qwen4-35B-A3B-NVFP4.basalt --exl3 exl3-608 --ngram-from-base \
+    --out Qwen4-35B-A3B-EXL3-6.08.basalt
+
+# or BASE: a Q8_0 pack from the GGUF, with the published pack's DFlash 2 drafter and vision
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "Q8_0/*" --local-dir gguf
 python3 tools/convert/convert.py --gguf gguf/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --compat-bf16 \
     --sections-from Qwen4-35B-A3B-NVFP4.basalt --name "Qwen4-35B-A3B Q8_0" --out Qwen4-35B-A3B-Q8_0.basalt
-
-# 2. the EXL3 pack
 python3 tools/convert/convert.py --sections-from Qwen4-35B-A3B-Q8_0.basalt --exl3 exl3-608 --ngram-from-base \
     --out Qwen4-35B-A3B-EXL3-6.08.basalt
 ```
+
+The published pack as BASE gives its IQ4_NL n-gram table (10.7 GiB, a 39.0 GiB pack) and the GGUF its Q8_0 one (20.3 GiB,
+48.6 GiB); KLD 0.0360 against 0.0321, the same decode speed without drafting
+([precision](../precision/qwen4-35b-a3b.md#exl3-packs)).
 
 - The checkpoint's `ngram_embedding.safetensors` has rows of 128 values (`n_embd` 2048 / 16); the engine's EXL3 n-gram rows
   (`180 + K`) are 160, so `--ngram-from-base` keeps BASE's table.
 - Leave `cal_trace.safetensors` (calibration input ids) out of the download: the converter refuses a non-shard file that is
   not a model file.
-- The GGUF names the unused ids 248077 and up `[PADn]` where the published pack has `<|reserved_token_n|>`; `--sections-from`
-  takes them as the same vocabulary. The GGUF has no `bos_token_id`, which `--exl3` accepts because neither side adds a BOS.
-- The drafter is BASE's `dflash2`, with `mtp/draft_vocab`. The published pack is `--one-copy`, so its MTP layer's
-  hyper-connection matrices exist only in `hc_fp8`, which `--sections-from` does not copy; step 1 prints a note and leaves the
-  MTP layer out. The pack drafts with DFlash 2 only, so a layer split runs without a drafter
-  ([drafting](../models/qwen4-35b-a3b.md#drafting)).
+- The published pack names the unused ids 248077 and up `<|reserved_token_n|>` and lists every split of each `tiktoken.model`
+  entry as a merge (500,709); the checkpoint's `merges.txt` has one split each (247,587). `--exl3` takes both as the
+  checkpoint's tokenizer. The GGUF names those ids `[PADn]` and has no `bos_token_id`, which `--sections-from` and `--exl3`
+  accept (neither side adds a BOS).
+- The drafter is BASE's `dflash2`, with `mtp/draft_vocab`. `hc_fp8`, `dense_i8` and `head_i8` are the published pack's own
+  roundings of its weights and are not copied. The published pack is `--one-copy`, so without `hc_fp8` its MTP layer cannot run:
+  it is left out with a note (by `--exl3`, or by `--sections-from` in the GGUF route), and the pack drafts with DFlash 2 only,
+  so a layer split runs without a drafter ([drafting](../models/qwen4-35b-a3b.md#drafting)).
