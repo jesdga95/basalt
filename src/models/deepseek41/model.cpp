@@ -12,7 +12,10 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
@@ -113,6 +116,10 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 }  // namespace
 
 DsModel::~DsModel() {
+    if (head_vproxy_) {
+        core::OnDevice here(head_vproxy_dev_);
+        cudaFree(head_vproxy_);
+    }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
         core::OnDevice here(t.device);
@@ -156,6 +163,21 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
+    }
+    // Allocate the Q6_K output head's 2-bit verify proxy now so free-memory budgeting accounts for it;
+    // attach() packs it once output.weight has landed on the head card.
+    const Geometry& g = pack_.geo;
+    if (const DevTensor* ow = tensor("output.weight");
+        ow && ow->type == 14 && kernels::q6k_vhead_supported(g.n_embd, g.n_vocab, 1)) {
+        const size_t pb = kernels::q6k_vproxy_bytes(g.n_embd, g.n_vocab);
+        head_vproxy_dev_ = ow->device;
+        core::OnDevice here(head_vproxy_dev_);
+        if (pb > 0 && cudaMalloc(&head_vproxy_, pb) == cudaSuccess) {
+            total += pb;
+        } else {
+            head_vproxy_ = nullptr;
+            cudaGetLastError();
+        }
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
@@ -219,7 +241,20 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.n_ff = g.n_ff_exp;
     for (int l = lo; l < lo + n; ++l) {
         const ExpertLayer& e = pack_.experts[(size_t) l];
-        s.layers.push_back({e.gu_type, e.d_type, e.offset, e.blob_bytes, g.clamp_exp[(size_t) l]});
+        core::ExpertTierSpec::Layer tl;
+        tl.gu_type = e.gu_type;
+        tl.d_type = e.d_type;
+        tl.offset = e.offset;
+        tl.blob_bytes = e.blob_bytes;
+        tl.clamp = g.clamp_exp[(size_t) l];
+        if (e.has_per_expert()) {
+            tl.expert_gu_type = e.expert_gu_type;
+            tl.expert_up_type = e.expert_gu_type;
+            tl.expert_d_type = e.expert_d_type;
+            tl.expert_offset = e.expert_off;
+            tl.expert_bytes = e.expert_bytes;
+        }
+        s.layers.push_back(std::move(tl));
         s.share_stride = std::max<uint64_t>(s.share_stride, staged_stride(e));
     }
     s.path = path_;
@@ -299,8 +334,15 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.n_ff_exp = g.n_ff_exp;
     d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
     d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
+    bool has_stq = false;
     for (const ExpertLayer& e : pack_.experts) {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
+        if (basalt::kernels::cpu::exl3_supported(e.gu_type) || basalt::kernels::cpu::stq_pair_supported(e.gu_type))
+            has_stq = true;
+    }
+    if (has_stq) {
+        // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
+        d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
@@ -430,6 +472,12 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (const auto& [name, t] : pack_.tensors)
         if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_dev_bytes(name, t);
+    const TensorRef* ow = pack_.find("output.weight");
+    const uint64_t vproxy_bytes =
+        ow && ow->type == 14 && kernels::q6k_vhead_supported(g.n_embd, g.n_vocab, 1)
+            ? (uint64_t) kernels::q6k_vproxy_bytes(g.n_embd, g.n_vocab)
+            : 0;
+    head_side += vproxy_bytes;
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
@@ -438,8 +486,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
         if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
             // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
-            const TensorRef* ow = pack_.find("output.weight");
-            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
+            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0) + vproxy_bytes;
             if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
                 req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
                 card0_side += split_dsp_card0_;
@@ -473,7 +520,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device && n_moe > 0 && room_total > base_total) {
         const uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
         for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
-            const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
+            const uint64_t full_e = pack_.experts[(size_t) l].total_bytes(g.n_expert);
             if (full_e > 0) s.layer[(size_t) l] += std::min(per_moe, full_e);
         }
     }
@@ -553,9 +600,14 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
         forced_card0 && need[0] > split_dsp_card0_ ? need[0] - split_dsp_card0_ : need[0],
         (!forced_card0 && !forced_other && need[1] > split_dsp_head_) ? need[1] - split_dsp_head_ : need[1],
     };
+    std::vector<uint64_t> layer_avg_blob((size_t) g.n_layers, 0);
+    for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
+        const ExpertLayer& el = pack_.experts[(size_t) l];
+        layer_avg_blob[(size_t) l] =
+            el.has_per_expert() ? (el.total_bytes(g.n_expert) / (uint64_t) el.expert_bytes.size()) : el.blob_bytes;
+    }
     uint64_t expert_slot_bytes[2] = {0, 0};
-    for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l)
-        expert_slot_bytes[l >= cut_l] += pack_.experts[(size_t) l].blob_bytes;
+    ctxp::mean_expert_slot_bytes(layer_avg_blob, cut_l, expert_slot_bytes);
     const uint64_t room[2] = {split_room_.size() > 0 ? split_room_[0] : 0,
                               split_room_.size() > 1 ? split_room_[1] : 0};
     if (forced_card0)
@@ -623,14 +675,36 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     desc_.n_ff_exp = g.n_ff_exp;
     desc_.n_expert_shared = g.n_shared;
     desc_.context_length = g.context_length;
-    // the grouped kernels take every layer's routed pair: refuse an unsupported pack at load, not at the first token
+    // the grouped kernels take every layer's routed pair (and every per-expert pair in a v8 pack): refuse unsupported at load
+    auto check_pair = [&](int l, int gu_t, int d_t, uint64_t want_bytes, int expert_idx) -> bool {
+        const bool exl3 = basalt::kernels::cpu::exl3_supported(gu_t) || basalt::kernels::cpu::stq_pair_supported(gu_t);
+        if (!(exl3 ? basalt::kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
+                   : basalt::kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp))) {
+            err = "layer " + std::to_string(l) +
+                  (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
+                  ": no grouped expert kernels for gate/up " +
+                  std::string(basalt::ggml_type_name((uint32_t) gu_t)) + " (" + std::to_string(gu_t) +
+                  "), down " + std::string(basalt::ggml_type_name((uint32_t) d_t)) + " (" + std::to_string(d_t) + ")";
+            return false;
+        }
+        const kernels::NativeExpertLayout L = kernels::native_expert_layout(gu_t, d_t, g.n_embd, g.n_ff_exp);
+        if (want_bytes > 0 && L.bytes != want_bytes) {
+            err = "layer " + std::to_string(l) +
+                  (expert_idx >= 0 ? (" expert " + std::to_string(expert_idx)) : "") +
+                  ": expert blob size " + std::to_string(want_bytes) + " does not match layout " + std::to_string(L.bytes);
+            return false;
+        }
+        return true;
+    };
     for (int l = 0; l < g.n_layers; ++l) {
         const ExpertLayer& e = pack_.experts[(size_t) l];
-        if (!basalt::kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
-            err = "layer " + std::to_string(l) + ": no grouped expert kernels for gate/up " +
-                  std::string(basalt::ggml_type_name((uint32_t) e.gu_type)) + " (" + std::to_string(e.gu_type) +
-                  "), down " + std::string(basalt::ggml_type_name((uint32_t) e.d_type)) + " (" + std::to_string(e.d_type) + ")";
-            return {model::Status::Error, "deepseek41: " + err};
+        if (e.has_per_expert()) {
+            for (int ex = 0; ex < g.n_expert; ++ex)
+                if (!check_pair(l, e.gu_type_of(ex), e.d_type_of(ex), e.blob_size(ex), ex))
+                    return {model::Status::Error, "deepseek41: " + err};
+        } else {
+            if (!check_pair(l, e.gu_type, e.d_type, e.blob_bytes, -1))
+                return {model::Status::Error, "deepseek41: " + err};
         }
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
@@ -715,6 +789,20 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     std::string err;
+    if (head_vproxy_) {
+        const DevTensor* ow = tensor("output.weight");
+        if (ow && ow->type == 14) {
+            core::OnDevice here(head_vproxy_dev_);
+            kernels::q6k_vproxy_pack(ow->ptr, pack_.geo.n_embd, pack_.geo.n_vocab, head_vproxy_, nullptr);
+            const cudaError_t e = cudaStreamSynchronize(nullptr);
+            if (e != cudaSuccess) {
+                cudaFree(head_vproxy_);
+                head_vproxy_ = nullptr;
+                basalt::log::warn("basalt deepseek41", "head vproxy pack failed: %s (falling back to exact head)",
+                                  cudaGetErrorString(e));
+            }
+        }
+    }
     // the table first: holding it takes memory on every card, which a tier's attach then reads as taken
     if (engram_ && engram_->ram_bytes() > 0) {
         const auto t0 = std::chrono::steady_clock::now();

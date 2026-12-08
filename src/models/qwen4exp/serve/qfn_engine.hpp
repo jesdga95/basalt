@@ -499,7 +499,6 @@ private:
     bool kv_drain(std::string& e);
     /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
-    static constexpr uint64_t kSoloGraphBytes = 48ull << 20;
     void warm_host_planned_graphs();
     void warm_solo_graphs();
     /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
@@ -546,6 +545,7 @@ private:
     int solo_b_ = -1;
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
+    bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);

@@ -224,15 +224,13 @@ public:
         }
         return model_reply(reserve, slots, reply);
     }
-    void sleep_command(bool down, std::string& e) override {
-        std::string reply;
+    void sleep_command(bool down, std::string& e, std::string& reply) override {
         int64_t slots = -1;
         if (const basalt::model::Result r = session().set_low_memory(down, slots); !r.ok()) {
             e = r.message;
             return;
         }
         model_reply(-1, slots, &reply);
-        std::fputs(reply.c_str(), stdout);
     }
     void between_requests(const std::string&) override {}
     Flow run_request() override;
@@ -254,6 +252,7 @@ public:
             const int64_t positions = (int64_t) ids.size();
             if (!disk.fits(session().running_bytes() + session().cells_bytes(positions))) return;   // no copy the writer drops
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
+            if (disk.queued_bytes() + snapshot > kDiskQueueCap) return;   // nor one its queue refuses (as park_current)
             if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
             basalt::core::SavedConversation image;
             std::string se;
@@ -1277,8 +1276,8 @@ private:
         if (!sl.sfx)
             sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                    (size_t) runtime_.o.max_context + 4096);
-        sl.sfx->sync(runtime_.live.data(), runtime_.live.size());
-        sl.sfx->append(x);
+        const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
+        sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
     }
     Flow restore_image() override {
         const int64_t positions = (int64_t) incoming->live.ids.size();

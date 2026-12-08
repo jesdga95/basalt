@@ -127,6 +127,10 @@ int cache_size(Context& context) {
         // reserve too, so the free VRAM after loading is the reserve itself
         constexpr int64_t kWindowStateMib = 40;
         int64_t late_b = o.serve ? (kWindowStateMib << 20) : 0;
+        // the first slot's solo window graphs are captured at the start too (QfnEngine::warm_solo_graphs).  A cache with
+        // the elastic KV's tail gives them room then (QfnEngine::graph_room); any other cannot shrink, so it is sized to
+        // leave their room
+        if (o.serve && slot0_is_solo && kv_floor <= 0) late_b += (int64_t) serve::kSoloGraphBytes;
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const auto window_b = [&](int rows) -> int64_t {
             return o.serve ? (int64_t) basalt::core::Verifier::arena_bytes(wt, g, ss, native_head.loaded() ? &native_head : nullptr,
