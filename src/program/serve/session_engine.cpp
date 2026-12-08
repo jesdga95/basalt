@@ -1060,13 +1060,19 @@ public:
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
 
     static constexpr bool kSpeculates = true;
-    /// No adaptive step: the model's tiers move by themselves.
+    /// Before each decode window, the model's upkeep a batch round runs before its windows (an adaptive expert tier follows
+    /// what the windows route), outside the window's time. The prompt's last window is a read, as a batch admission's is,
+    /// and while slots decode their rounds run it.
     struct TierStep {
-        explicit TierStep(SessionRequest&) {}
-        void before_window(int, int, bool) {}
+        explicit TierStep(SessionRequest& q) : q_(q) {}
+        void before_window(int, int, bool) {
+            q_.round_ = {};
+            if (!q_.first_window && !q_.rt_.batch_running()) q_.round_ = q_.rt_.session().round_begin(1);
+        }
         void after_commit() {}
         void finish() {}
         bool ok() const { return true; }
+        SessionRequest& q_;
     };
     Flow decode_begin() { return Flow::proceed; }
     void seed_tiers() {}
@@ -1166,6 +1172,11 @@ public:
     void upload_history(int) {}
     void mark_before_run() {}
     bool run_window(int T, int e0, int&) {
+        if (!round_.ok()) {   // the round before the window failed: the window does not run
+            refused_ = round_.status == basalt::model::Status::Refused;
+            error_ = round_.message;
+            return false;
+        }
         basalt::model::DecodeRequest d;
         d.tokens = window.data();
         d.n_tokens = T;
@@ -1447,6 +1458,7 @@ private:
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
+    basalt::model::Result round_;   // the round TierStep ran before the window
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
