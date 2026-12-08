@@ -222,7 +222,7 @@ if(_qwen4exp_cuobjdump)
   # qwen4exp and the shared CUDA archives it links into basalt. The linked-binary test checks coverage.
   set(_qwen4exp_kernel_archives
     core kernels kernels_tile window_gemm fp8_tma mmq
-    prefill_i8 prefill_fp4 prefill_mxfp8 vision_cuda
+    prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
     model_qwen4exp_kernels model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
   set(_qwen4exp_stack_inputs)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
@@ -2584,7 +2584,7 @@ add_library(peer_share STATIC src/prefill/peer_share.cpp)
 target_include_directories(peer_share PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(peer_share PUBLIC mmq kernels ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
-target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share prefill_i8)
+target_link_libraries(model_qwen4exp_prefill PUBLIC mmq peer_share prefill_i8 prefill_q8)
 # the FP4 block-scaled tensor-core products (need the a-variant of the architecture)
 # the fused prompt experts: on the MMQ device code, with its flags
 add_library(model_qwen4exp_moe_fused STATIC src/models/qwen4exp/prefill/moe_fused.cu src/models/qwen4exp/prefill/moe_fused_iq.cu)

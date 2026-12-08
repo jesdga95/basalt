@@ -94,6 +94,12 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
 // the tokens one native product runs at once, and the widest row count it has: its FP32 products' buffer
 constexpr int64_t kNativeTokens = 1024;
+// the int8 products' activation plane; a pack with native Q8_0 dense rounds them per 32 values instead
+// (prefill/q8_gemm.hpp), whose fp32 block scales take more room than the per-token ones
+size_t act_plane_bytes(size_t T, bool native_dense) {
+    const size_t i8b = i8::plane_bytes((int64_t) T, D);
+    return native_dense ? std::max(i8b, q8::act_bytes((int64_t) T, D)) : i8b;
+}
 size_t native_floats() { return (size_t) (kNativeTokens * std::max({C, 2 * ZV, N, SFF})); }
 uint64_t gdn_set_bytes(size_t T, bool native_dense) {
     Alloc a; a.count_only = true; bool ok = true;
@@ -383,8 +389,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
-    m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
-    m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
+    m.act_i8 = o.take<uint8_t>(act_plane_bytes(T, m.g->native_dense), ok);
+    m.gemm.bind_i8(m.act_i8, act_plane_bytes(T, m.g->native_dense));
     if (m.g->native_dense) {   // native GGUF blocks' FP32 products, rounded to BF16 rows
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
@@ -557,7 +563,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * D);
     f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
-    o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+    o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;

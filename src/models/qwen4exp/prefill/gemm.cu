@@ -4,6 +4,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
@@ -648,11 +649,16 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
+    if (ldy <= 0) ldy = N;
+    if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi)
+        const Q8Out o{W_blocks, N, Y, ldy};
+        q8_multi(X, T, K, &o, 1, beta != 0.0f ? prefill::q8::Epilogue::Add : prefill::q8::Epilogue::Store);
+        return;
+    }
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;
         if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }
-        if (ldy <= 0) ldy = N;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
             basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
@@ -662,6 +668,77 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     basalt::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+void Gemm::q8_act(const uint16_t* X, int64_t T, int64_t K) {
+    if (prefill::q8::act_bytes(T, K) > i8_act_bytes_) {
+        basalt::log::error("basalt", "prefill q8: %lld x %lld activations past the bound plane", (long long) T, (long long) K);
+        std::exit(1);
+    }
+    prefill::q8::quantize_h(X, false, T, K, K, i8_act_, stream_);
+}
+
+int64_t Gemm::q8_rows(int64_t N, int64_t K) const {
+    // the most rows (all of them, or a multiple of 128) whose planes fit the scratch
+    const auto fits = [&](int64_t n) {
+        return (((size_t) n * (size_t) K + 15) & ~size_t(15)) + prefill::q8::scale_plane_bytes(n, K) <=
+               (size_t) scratch_elems_ * sizeof(uint16_t);
+    };
+    if (fits(N)) return N;
+    int64_t n = (N / 128) * 128;
+    while (n > 0 && !fits(n)) n -= 128;
+    if (n <= 0) {
+        basalt::log::error("basalt", "prefill q8: no scratch for the planes of 128 rows of %lld", (long long) K);
+        std::exit(1);
+    }
+    return n;
+}
+
+prefill::q8::Segment Gemm::q8_planes(const void* W_blocks, int64_t r0, int64_t n, int64_t K, float* Y, int64_t ldy) {
+    int8_t* codes = reinterpret_cast<int8_t*>(scratch_);
+    uint16_t* scales = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(scratch_) +
+                                                   (((size_t) n * (size_t) K + 15) & ~size_t(15)));
+    prefill::q8::from_q8_0(W_blocks, r0, n, K, codes, scales, stream_);
+    return prefill::q8::Segment{codes, n, scales, Y, ldy};
+}
+
+void Gemm::q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n, prefill::q8::Epilogue epi) {
+    if (T <= 0 || n <= 0) return;
+    q8_act(X, T, K);   // once for every output
+    const bool bf = epi == prefill::q8::Epilogue::StoreBF16;
+    const auto out_ptr = [&](const Q8Out& o, int64_t r0) {
+        return bf ? reinterpret_cast<float*>(static_cast<uint16_t*>(o.Y) + r0) : static_cast<float*>(o.Y) + r0;
+    };
+    const auto plane_bytes = [&](int64_t rows) {
+        return (((size_t) rows * (size_t) K + 15) & ~size_t(15)) + ((prefill::q8::scale_plane_bytes(rows, K) + 15) & ~size_t(15));
+    };
+    // every output's planes side by side in the scratch when they fit: one launch for up to three outputs
+    size_t all = 0;
+    for (int i = 0; i < n; ++i) all += plane_bytes(outs[i].N);
+    if (n <= 3 && all <= (size_t) scratch_elems_ * sizeof(uint16_t)) {
+        prefill::q8::Segment sg[3];
+        uint8_t* at = reinterpret_cast<uint8_t*>(scratch_);
+        for (int i = 0; i < n; ++i) {
+            const Q8Out& o = outs[i];
+            int8_t* codes = reinterpret_cast<int8_t*>(at);
+            uint16_t* scales = reinterpret_cast<uint16_t*>(at + (((size_t) o.N * (size_t) K + 15) & ~size_t(15)));
+            prefill::q8::from_q8_0(o.W_blocks, 0, o.N, K, codes, scales, stream_);
+            sg[i] = prefill::q8::Segment{codes, o.N, scales, out_ptr(o, 0), o.ldy > 0 ? o.ldy : o.N};
+            at += plane_bytes(o.N);
+        }
+        prefill::q8::gemm_segmented(sg, n, K, i8_act_, T, epi, stream_);
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        const Q8Out& o = outs[i];
+        const int64_t ldy = o.ldy > 0 ? o.ldy : o.N;
+        const int64_t rows = q8_rows(o.N, K);
+        for (int64_t r0 = 0; r0 < o.N; r0 += rows) {
+            const int64_t m = std::min(rows, o.N - r0);
+            const prefill::q8::Segment sg = q8_planes(o.W_blocks, r0, m, K, out_ptr(o, r0), ldy);
+            prefill::q8::gemm_segmented(&sg, 1, K, i8_act_, T, epi, stream_);
+        }
+    }
 }
 
 namespace {
@@ -693,6 +770,11 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
                        int64_t ldy) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+    if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi), the BF16 rows written by the product itself
+        const Q8Out o{W_blocks, N, Y, ldy};
+        q8_multi(X, T, K, &o, 1, prefill::q8::Epilogue::StoreBF16);
+        return;
+    }
     // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
     // chunk against them, as many at a time as the FP32 buffer holds
     const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
