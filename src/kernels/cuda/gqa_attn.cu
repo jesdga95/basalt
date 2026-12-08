@@ -675,7 +675,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     }
 }
 
-template <int HD, bool I8, bool F4>
+template <int HD, bool I8, bool F4, class SegView = DecSegs>
 bool ensure_decode_dyn_smem(size_t smem) {
     if (smem == 0) return true;
     static std::atomic<int> state[64];   // 0 = unknown, 1 = ok, -1 = unsupported (per specialization and device)
@@ -695,7 +695,7 @@ bool ensure_decode_dyn_smem(size_t smem) {
         state[dev].store(-1, std::memory_order_release);
         return false;
     }
-    const cudaError_t err = cudaFuncSetAttribute(decode_mma_kernel<HD, I8, F4, 2, DecSegs>,
+    const cudaError_t err = cudaFuncSetAttribute(decode_mma_kernel<HD, I8, F4, 2, SegView>,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     if (err == cudaSuccess) {
         state[dev].store(1, std::memory_order_release);
@@ -1704,11 +1704,26 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
 }
 
+int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4) {
+    // Two-tile CTAs pay extra per-CTA work, so only switch when NTL=2 cuts total batch tiles by more than a quarter
+    // (4 * tiles2 < 3 * tiles1: always true for a single wide segment, while keeping narrow-dominated mixed batches on NTL=1).
+    if (tiles1 < 1 || tiles2 < 1 || 4 * tiles2 >= 3 * tiles1 || max_cells < 1) return 1;
+    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    const int gx = decode_splits(n_chunks);
+    if (n_chunks < 4 * gx) return 1;
+    constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
+    bool ok = false;
+    if (i8 && f4) ok = ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
+    else if (i8) ok = ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2);
+    else ok = ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+    return ok ? 2 : 1;
+}
+
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q, uint16_t* gated16) {
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl) {
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
-        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1) {
+        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2)) {
         basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
@@ -1718,12 +1733,29 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     const DevDecSegs segs{meta, kv, kv_stride, max_cells};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
+    constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
+    if (ntl == 2) {
+        const bool ok = (i8 && f4) ? ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2)
+                        : i8       ? ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2)
+                                   : ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+        if (!ok) {
+            basalt::log::error("basalt", "gqa_decode_attn_segs_dev: NTL=2 dynamic shared-memory opt-in failed");
+            std::exit(1);
+        }
+    }
+    const size_t dyn_smem = ntl == 2 ? smem2 : 0;
     const auto run = [&](auto kernel) {
-        launch_pdl(kernel, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
-    if (i8 && f4) run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
-    else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
-    else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
+    if (ntl == 2) {
+        if (i8 && f4) run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
+        else if (i8) run(decode_mma_kernel<256, true, false, 2, DevDecSegs>);
+        else run(decode_mma_kernel<256, false, false, 2, DevDecSegs>);
+    } else {
+        if (i8 && f4) run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
+        else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
+        else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
+    }
     check("gqa decode attention dev");
     launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
                (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
@@ -1806,9 +1838,12 @@ void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_
 
 void gqa_warmup() {
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
-    (void) ensure_decode_dyn_smem<256, false, false>(smem2);
-    (void) ensure_decode_dyn_smem<256, true, false>(smem2);
-    (void) ensure_decode_dyn_smem<256, true, true>(smem2);
+    (void) ensure_decode_dyn_smem<256, false, false, DecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, false, DecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, true, DecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
 }
 
 size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {
