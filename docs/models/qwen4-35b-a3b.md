@@ -99,6 +99,10 @@ with drafting on or off. The converter gives the drafter a draft vocabulary (`da
 lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
 head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
 
+The Qwen4 MTP drafter's int8 KV can reserve memory for the full configured context at startup, even when the target's KV
+is backed elastically. Budget about 1.2 kB per configured cell for the draft KV (about 1.16 GiB at 1,048,576 cells).
+Lowering `--max-context` reduces this reservation. `--mtp-window` is a Flash-Next setting.
+
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
 the MTP instead; with several cards the MTP is the default and `--drafter dflash2` asks for the block drafter, which runs
