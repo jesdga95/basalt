@@ -518,6 +518,21 @@ void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
         kernels::native_mmvq(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
 }
 
+uint64_t Dflash2Drafter::bind_bytes(const NativeHead& head, int64_t n_vocab) const {
+    if (head.i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
+        // with a draft vocabulary: the top-k scratch over its rows and the context rows, and their map, as bind sizes them
+        std::vector<int32_t> base;
+        std::string err;
+        if (dflash2_head_mode(vocab_.empty() ? 0 : vocab_.size()) == Dflash2Head::Listed &&
+            dflash2_read_list(vocab_, n_vocab, c_.top_k, base, err)) {
+            const int64_t rows = listed_rows((int64_t) base.size());
+            return kernels::head_topk::scratch_bytes(rows, rows_max_) + (uint64_t) rows * 4;
+        }
+        return kernels::head_topk::scratch_bytes(n_vocab, rows_max_);
+    }
+    return (uint64_t) c_.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c_.block, (int) n_vocab) * 4;
+}
+
 bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
     if (head == nullptr || !head->loaded() || (head->i8() == nullptr && !kernels::native_mmvq_supported(head->type()))) {
         err = "dflash2: the target's head is not in a form the drafter reads";
@@ -538,7 +553,7 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
             std::vector<int32_t> base;
             if (!dflash2_read_list(vocab_, n_vocab, c_.top_k, base, err)) return false;
             n_base_ = (int64_t) base.size();
-            n_rows_ = (n_base_ + Dflash2CtxRows::kRows + 127) / 128 * 128;
+            n_rows_ = listed_rows(n_base_);
             map_ = (int32_t*) dev((size_t) n_rows_ * 4, ok);
             if (ok && cudaHostAlloc((void**) &h_stage_, (size_t) Dflash2CtxRows::kRows * 4, cudaHostAllocDefault) != cudaSuccess) {
                 h_stage_ = nullptr;

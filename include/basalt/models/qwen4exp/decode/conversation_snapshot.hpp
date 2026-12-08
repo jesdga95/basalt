@@ -59,6 +59,9 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& checkpoint, con
 /// The bytes of one checkpoint of this session's carve: what its host parts add up to, and the size of the device buffer
 /// a deferred save snapshots into.
 size_t conversation_checkpoint_bytes(const SessionState& session, const ModelGeometry& g);
+/// A server's running state carries a head before these parts: the PLE hash's last tokens and the pictures it names.
+inline constexpr int kRunningMaxImages = 4096;
+inline constexpr size_t kRunningHeadBytes = 3 * sizeof(int32_t) + (size_t) kRunningMaxImages * 4 * sizeof(int32_t);
 /// The same save with the host copy off the caller's critical path (basalt/core/checkpoint_transfer.hpp): the checkpoint's
 /// bytes are valid only once the deferral has finished.  Without a deferral buffer it is a plain save.
 bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, ConversationCheckpoint& checkpoint,

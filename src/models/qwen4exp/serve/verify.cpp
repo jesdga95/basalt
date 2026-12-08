@@ -173,6 +173,9 @@ int QfnEngine::init_verify() {
                            dflash2.tap_rows(0));
         return 1;
     }
+    if (window_arena_planned != 0 && ver.arena_held() != window_arena_planned)
+        basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
+                          (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
         ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
         sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);

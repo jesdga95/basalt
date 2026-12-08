@@ -86,6 +86,9 @@ public:
     void skip_prompt_gap(int sess, int64_t tail);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// The device bytes `bind` allocates for `head` after `load`: the int8 head's top-k scratch, or the logits and their
+    /// log-prob scratch.
+    uint64_t bind_bytes(const NativeHead& head, int64_t n_vocab) const;
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return w_ != nullptr; }
@@ -208,6 +211,8 @@ private:
     const float* i8_scales_ = nullptr;
     // the draft vocabulary: position p of the head's list is token map_[p]: the base list, the context rows (a ring), -1 padding
     bool ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
+    /// The positions the head scores for a list of `n_base` tokens: those and the context rows, in whole 128-row producers.
+    static int64_t listed_rows(int64_t n_base) { return (n_base + Dflash2CtxRows::kRows + 127) / 128 * 128; }
     FileRange vocab_;
     int32_t* map_ = nullptr;
     int64_t n_base_ = 0, n_rows_ = 0;   ///< listed tokens, and the positions the head scores (a multiple of 128)
