@@ -19,7 +19,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 |---|---|---|
 | Routed experts (UD-IQ1_M) | IQ1_S, IQ2_XXS or IQ2_XS gate/up; IQ1_S, IQ2_XXS, IQ2_S or IQ2_XS down | q8_1 activations (GPU), Q8_K (CPU); fp32 scales |
 | Routed experts (UD-Q2_K_XL) | IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS gate/up; IQ2_XXS, IQ3_XXS, IQ3_S or MXFP4 down | q8_1 activations (GPU), Q8_K (CPU; MXFP4: Q8_0); fp32 scales |
-| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw) | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), Q8_0 rotated activations (CPU), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw) | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), int15-rounded (SIMD) / int16 (scalar) Hadamard-128 rotated activations (CPU), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
 | Attention and shared-expert projections | Q6_K, Q5_K or Q8_0 | q8_1 (decode); fp16 block-scaled int8 mma (prompt) |
 | Engram table | IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
@@ -48,6 +48,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 - **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
+- **STQ `v8` GPU modes:** Supported on single GPU and multi-GPU `--gpu-mode split`; `--gpu-mode peer` is refused because peer kernels take `q8_1` activations and uniform per-layer strides.
 
 ## Prompt path
 

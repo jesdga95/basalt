@@ -386,6 +386,22 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
 
 // Second card `card` (1 = the first): its plain slots, then its prompt share's buffers, before the slots are sized.
 bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
+    auto is_exl3_or_stq = [](int t) {
+        return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+    };
+    for (const ExpertTierSpec::Layer& el : s_.layers) {
+        bool unsupported = is_exl3_or_stq(el.gu_type) || is_exl3_or_stq(el.d_type);
+        if (!unsupported)
+            for (int t : el.expert_gu_type)
+                if (is_exl3_or_stq(t)) { unsupported = true; break; }
+        if (!unsupported)
+            for (int t : el.expert_d_type)
+                if (is_exl3_or_stq(t)) { unsupported = true; break; }
+        if (unsupported) {
+            err = s_.name + ": peer experts: EXL3/STQ experts are not supported (use single GPU or --gpu-mode split)";
+            return false;
+        }
+    }
     std::string pe;
     auto p = std::make_unique<core::PeerExperts>();
     bool ok = p->open_plain(device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe);
@@ -1462,6 +1478,8 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const uint64_t bytes = blob_bytes_at(layer, e);
     const int32_t slot = oldest_slot(layer, homes_too, best, bytes);
     if (slot < 0 || best == tick_) return -1;   // every fitting slot is in use by this very lookup
+    const bool home = homes_.main > 0 && slot < base_slots();
+    if (home && spare_[(size_t) layer] < 0) return -1;   // compact RAM has no swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
@@ -1470,7 +1488,6 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : slot_stride;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    const bool home = homes_.main > 0 && slot < base_slots();
     int32_t place = -1;
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
         const uint64_t piece = whole ? len : core::policy::kPieceBytes;
@@ -1756,10 +1773,14 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
             const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, need);
-            if (vs < 0 || best == tick_) continue;
-            const int32_t vo = owner_[(size_t) vs];
-            const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-            if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
+            if (vs < 0 || best == tick_) {
+                // Keep peer promotions reachable when the main card has no evictable slot; without peers nothing can claim.
+                if (peers_.empty()) continue;
+            } else {
+                const int32_t vo = owner_[(size_t) vs];
+                const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
+                if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
+            }
         }
         if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
             claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
@@ -2201,7 +2222,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
         const bool all = free_b >= free_floor_ + (uint64_t) lent;
-        const uint64_t keep = v8_tier ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
+        const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
         const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);

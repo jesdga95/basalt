@@ -277,6 +277,12 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
                       std::to_string(layer);
                 return false;
             }
+            if (per_expert) {
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    expert_bytes[i * (size_t) n_expert + (size_t) e] = bytes;
+                    expert_off[i * (size_t) n_expert + (size_t) e] = (uint64_t) e * bytes;
+                }
+            }
             at += layer_bytes;
         }
     }

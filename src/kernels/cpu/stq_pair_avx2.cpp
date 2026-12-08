@@ -15,8 +15,9 @@
 //    `mulhrs(qi, 16384)` (|q15| <= 16384), splitting k = 0..7 into four 2-tile quarters gives 8 products per
 //    int32 lane: max |acc| = 8 * 15464 * 16384 = 2.027e9 < INT32_MAX (mathematically overflow-free, so
 //    AVX-VNNI `vpdpwssd` never saturates and is bit-exact with `vpmaddwd + vpaddd`).
-// 4. One `__m256i acc[NT]` per token holds both output g and g + 8 (zero register spilling up to NT = 8),
-//    accumulated per quarter into float and horizontally reduced by `reduce8_f32`, then scaled by d[b] / 2048.
+// 4. One `__m256i acc[NT]` per token holds both output g and g + 8 (compact inner accumulator; `blk[NT][8]` spills
+//    to L1 stack at higher NT), accumulated per quarter into float and horizontally reduced by `reduce8_f32`, then
+//    scaled by d[b] / 2048.
 // 5. Pair-major band pairing (`band` and `band + 1` together) reads each 2 KiB pair-major weight block and
 //    builds `qa`/`qb` once per 32 output rows instead of twice; non-unrolled g/k loops keep code compact in L1i.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"

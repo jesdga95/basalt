@@ -1,6 +1,7 @@
 // tests/kernels/stq_pair1_parity.cpp - the STQ-Trellis (PAIR1) codec and rows: the shipped fixture tiles at every even
-// rate (Sushi's exl3_pair1_tiles.safetensors, decoded checksums), the scalar / AVX2 / AVX-512 kernels bit for bit
-// against each other, the expert against a double-precision reference, and every token position of every group size.
+// rate (Sushi's exl3_pair1_tiles.safetensors, decoded checksums), exhaustive codebook overflow-bound check across all
+// 21 rates, SIMD ISA parity (AVX2 / AVX2-VNNI / AVX-512 bit-exact with each other; scalar uses full 16-bit qi),
+// the expert against a double-precision reference, and every token position of every group size.
 #include "exl3_reference.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -494,7 +495,8 @@ int parity(int n) {
         std::printf("n %-2d %-6s vs double reference: max abs %.3e rel %.3e worst row %.3e %s\n", n, name.c_str(), e.max_abs,
                     e.rel, e.row, ok ? "ok" : "FAIL");
         failures += !ok;
-        // ISA vs scalar: AVX2 uses INT16 vpmaddwd (w*2048, q14) for overflow-free SIMD speed (~2e-4 rel vs FP32 scalar).
+        // ISA vs scalar: SIMD kernels round activations to q15 (mulhrs(qi, 16384)) with exact w*4096 in int16/int32
+        // (~1e-4 rel vs FP32 scalar using full 16-bit qi). AVX2 <-> AVX2-VNNI <-> AVX-512 are bit-exact with each other.
         std::vector<double> sc_d(sc.begin(), sc.end());
         const Err es = err_of(got, sc_d);
         if (es.rel > 5e-4 || es.row > 5e-3) {
@@ -623,6 +625,50 @@ int vnni_bit_exact_check() {
     return failures;
 }
 
+// Exhaustive codebook bound check across all 21 PAIR1 rates x 65,536 16-bit codewords: verifies the exact int16 weight
+// bound |w * 4096| <= 15464 and that 8 products/lane against |q15| <= 16384 strictly never overflow int32 (`vpdpwssd`).
+int codebook_bound_check() {
+    constexpr int64_t kMaxWeightQ = 15464;
+    constexpr int64_t kMaxActQ15 = 16384;
+    static_assert(8LL * kMaxWeightQ * kMaxActQ15 < (int64_t) INT32_MAX, "PAIR1 quarter accumulator must fit int32");
+    int failures = 0;
+    int64_t worst_q = 0;
+    for (const Rate& r : kPairRates) {
+        const cpu::StqPair& p = cpu::stq_pair_row(r.n);
+        if ((p.mask0 & 0xf000f000u) != 0x80008000u || (p.mask1 & 0xf000f000u) != 0x80008000u ||
+            (p.rot != 3u && p.rot != 19u)) {
+            std::printf("  codebook_bound_check: n=%d violates pure-int mask/rot invariant\n", r.n);
+            ++failures;
+            continue;
+        }
+        int64_t rate_max = 0;
+        for (uint32_t cw = 0; cw < 65536u; ++cw) {
+            uint16_t w0 = 0, w1 = 0;
+            cpu::stq_decode_pair((uint16_t) cw, p, w0, w1);
+            const double f0 = std::fabs((double) basalt::kernels::f32_from_f16(w0) * 4096.0);
+            const double f1 = std::fabs((double) basalt::kernels::f32_from_f16(w1) * 4096.0);
+            const int64_t q0 = (int64_t) std::llround(f0);
+            const int64_t q1 = (int64_t) std::llround(f1);
+            if (std::fabs(f0 - (double) q0) > 1e-6 || std::fabs(f1 - (double) q1) > 1e-6) {
+                std::printf("  codebook_bound_check: n=%d cw=%u non-exact integer weight\n", r.n, cw);
+                ++failures;
+                break;
+            }
+            rate_max = std::max(rate_max, std::max(q0, q1));
+        }
+        worst_q = std::max(worst_q, rate_max);
+        if (rate_max > kMaxWeightQ) {
+            std::printf("  codebook_bound_check: n=%d max |w*4096| = %lld > %lld\n", r.n, (long long) rate_max,
+                        (long long) kMaxWeightQ);
+            ++failures;
+        }
+    }
+    std::printf("PAIR1 codebook bound check (21 rates x 65536 cw): max |w*4096| = %lld <= %lld (8*max*16384 = %lld < INT32_MAX) %s\n",
+                (long long) worst_q, (long long) kMaxWeightQ, (long long) (8LL * worst_q * kMaxActQ15),
+                failures ? "FAIL" : "ok");
+    return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -650,7 +696,8 @@ int main(int argc, char** argv) {
                     }
         return 0;
     }
-    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + vnni_bit_exact_check();
+    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + vnni_bit_exact_check() +
+                   codebook_bound_check();
     for (const Rate& r : kPairRates) failures += parity(r.n);
     std::printf("stq_pair1_parity: %d failures\n", failures);
     return failures ? 1 : 0;
