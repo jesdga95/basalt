@@ -16,8 +16,8 @@ public:
 
     /// Positions [a0, b0) read into the session (across the cards when the part is long enough and they are idle).
     bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e);
-    /// The prompt is read: every lent slot gets its expert back and the memory of its own goes.
-    bool finish(std::string& e);
+    /// Return the prompt's loan and release its own buffers.
+    bool finish(const std::vector<uint32_t>& hist, std::string& e);
 
     struct SplitPlan { int64_t chunk = 0, head = 0; int stages = 0; std::vector<int> cuts; };
 

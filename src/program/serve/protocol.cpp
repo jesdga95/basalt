@@ -133,7 +133,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
             for (auto& sc : conversations->take_spilled())
                 if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
-                    disk.put(std::move(sc), kDiskQueueCap))
+                    disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
         });
     if (shed)

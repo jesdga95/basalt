@@ -380,6 +380,24 @@ Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>
     return {};
 }
 
+bool QfnSession::copies_cells() const {
+    return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec);
+}
+
+bool QfnSession::can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const QfnSession*>(&from);
+    return f != nullptr && &f->e_ == &e_ && f->b_ != b_ && copies_cells() &&
+           (!e_.draft_cells() || e_.mtp.can_copy_store(f->b_, positions));
+}
+
+Result QfnSession::copy_cells_from(basalt::model::ModelSession& from, int64_t positions) {
+    const QfnSession* f = dynamic_cast<const QfnSession*>(&from);
+    if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
+    std::string err;
+    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
     e_.slot_set_history(b_, tokens, n);
     return {};
@@ -391,6 +409,9 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
+    // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
+    // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
+    if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
@@ -404,17 +425,16 @@ void QfnSession::end_prompt() {
     if (!reading_) return;
     reading_ = false;
     std::string err;
-    if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
+    std::vector<uint32_t> hist;
+    int64_t hist_tokens = 0;
+    if (!e_.read_finish(b_, hist, hist_tokens, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
-    if (!e_.drive.d.usage.empty() && e_.stages.empty()) {
-        std::vector<uint32_t> hist;
-        int64_t hist_tokens = 0;
-        if (e_.sp.route_hist_take(hist, hist_tokens) && e_.slots_running_ <= 1)
-            seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert, e_.peer);
-    }
+    if (!hist.empty() && e_.slots_running_ <= 1)
+        seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
+                               e_.g.n_expert, e_.peer);
 }
 
 Result QfnSession::round_begin(int running) {

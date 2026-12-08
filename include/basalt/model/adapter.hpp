@@ -268,6 +268,9 @@ public:
     virtual void admissions_follow(bool more) { (void) more; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
+    /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
+    /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
+    virtual void set_control_vector(bool on) { (void) on; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
@@ -349,6 +352,12 @@ public:
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// The positional state below `positions` copied device to device from `from`, another session of this model whose
+    /// cells below `positions` hold the conversation to continue; copies_cells() says whether the model does.
+    virtual bool copies_cells() const { return false; }
+    /// Check source eligibility without changing either session or issuing device work.
+    virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
+    virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole
@@ -527,6 +536,12 @@ public:
         (void) o;
         return true;
     }
+    /// Whether every cuBLAS handle the model makes runs on a workspace of its own: cublasSetWorkspace after the handle's
+    /// last cublasSetStream, which resets a handle to the default pool. The start then shrinks the default pool each
+    /// handle allocates at creation, which such a model never uses.
+    virtual bool blas_own_workspaces() const { return false; }
+    /// Requested CUDA stack bytes per thread; zero leaves the driver default alone.
+    virtual size_t kernel_stack_limit_bytes() const { return 0; }
     /// What the model runs with several cards: the most cards each mode takes, 0 for a mode it does not run.
     virtual program::GpuModes gpu_modes() const = 0;
     virtual TokenNames token_names() const = 0;

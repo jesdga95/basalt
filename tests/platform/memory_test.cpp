@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -627,6 +628,43 @@ uint64_t lock_test_bytes(bool& reduced) {
     return half >= 16 * page ? half : 0;
 #endif
 }
+#if !defined(_WIN32)
+// A child process with the given locked-memory limits locks 64 MiB: a soft limit below a hard one that holds the
+// region is raised and the lock completes; a hard limit below the region stops it with the limit and the fix named.
+int memlock_limit_cases() {
+    int fail = 0;
+    struct Case { const char* name; uint64_t soft, hard; bool want_ok; };
+    const uint64_t MiB = 1ull << 20;
+    const Case cases[] = {{"soft 8 MiB, hard unlimited", 8 * MiB, ~0ull, true},
+                          {"soft and hard 8 MiB", 8 * MiB, 8 * MiB, false}};
+    for (const Case& c : cases) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            struct rlimit rl {};
+            rl.rlim_cur = c.soft == ~0ull ? RLIM_INFINITY : (rlim_t) c.soft;
+            rl.rlim_max = c.hard == ~0ull ? RLIM_INFINITY : (rlim_t) c.hard;
+            if (setrlimit(RLIMIT_MEMLOCK, &rl) != 0) _exit(3);   // the parent's own hard limit is below the case
+            const uint64_t bytes = 64 * MiB;
+            void* p = std::malloc(bytes);
+            std::memset(p, 1, bytes);
+            const basalt::platform::LockResult r = basalt::platform::lock_resident(p, bytes);
+            std::printf("memlock %-28s -> ok=%d locked=%llu MiB (%s)\n", c.name, (int) r.ok,
+                        (unsigned long long) (r.locked_bytes >> 20), r.note.c_str());
+            std::fflush(stdout);
+            const bool good = c.want_ok ? (r.ok && r.locked_bytes == bytes)
+                                        : (r.locked_bytes < bytes && r.note.find("ulimit -l") != std::string::npos &&
+                                           r.note.find("LimitMEMLOCK") != std::string::npos);
+            _exit(good ? 0 : 1);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        if (code == 3) { std::printf("memlock %-28s -> SKIPPED (this process's hard limit is lower)\n", c.name); continue; }
+        if (code != 0) { std::printf("memlock %-28s -> WRONG\n", c.name); fail = 1; }
+    }
+    return fail;
+}
+#endif
 // The transparent-hugepage hint on aligned, small, unaligned and null ranges. Whether the OS actually promotes pages
 // depends on kernel policy and is not what the seam promises, so this asserts every shape returns without faulting
 // and leaves bytes intact.
@@ -908,6 +946,9 @@ int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
+#if !defined(_WIN32)
+                    memlock_limit_cases() |
+#endif
                     hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);

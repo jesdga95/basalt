@@ -83,6 +83,25 @@ RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
+class Outcome(str):
+    """A refusal's status (still a plain str to compare: "busy", "no ram", ...) with its reason and numbers, which the
+    HTTP body carries: `reason` text and `fields` (e.g. ram_free_mib, state_mib, keep_mib)."""
+
+    def __new__(cls, status: str, reason: str | None = None, **fields):
+        out = super().__new__(cls, status)
+        out.reason, out.fields = reason, fields
+        return out
+
+
+class RamShort(ValueError):
+    """The RAM check's refusal to hold a sleeping engine's GPU state: the message and the numbers in `fields`."""
+
+    def __init__(self, free_mib: int, state_mib: int, keep_mib: int, floor: bool = False):
+        self.fields = {"ram_free_mib": free_mib, "state_mib": state_mib, "keep_mib": keep_mib}
+        super().__init__(f"RAM: {free_mib} MiB free, {state_mib} MiB of GPU state to hold and "
+                         f"{'the ' if floor else ''}{keep_mib} MiB {'floor ' if floor else ''}to keep")
+
+
 class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
@@ -463,8 +482,7 @@ class Service:
     def _ensure_loaded(self):
         if self.stopping.is_set():
             raise EngineDied("the server is stopping")
-        if getattr(self.engine, "asleep", False) is True:
-            self._wake()
+        woke = getattr(self.engine, "asleep", False) is not True or self._wake()
         if self.loaded():
             if self._vision_down():
                 print("[server] restarting the vision encoder", flush=True)
@@ -500,7 +518,7 @@ class Service:
         if self.stopping.is_set():                      # shutdown began while the hook or the VRAM wait ran
             raise EngineDied("the server is stopping")
         again = bool(getattr(self.engine, "known_ctx", 0))   # a first load says nothing: the load bars do
-        if not again:
+        if not again or not woke:                            # (nor the load after a failed wake: _wake said it)
             pass
         elif getattr(self.engine, "unloaded", False):
             print("[server] loading the model again", flush=True)
@@ -737,7 +755,7 @@ class Service:
         moved there."""
         return self.engine.held_mib()
 
-    def park_refusal(self, floor_mib: int) -> str | None:
+    def park_refusal(self, floor_mib: int) -> ValueError | None:
         """Why this engine may not be held asleep (RAM): the sleep's own margin, and the RAM floor once its state is
         in RAM; None when it may."""
         why = self._sleep_fits()
@@ -745,7 +763,7 @@ class Service:
             return why
         avail, state = available_ram_mib(), self._gpu_state_mib()
         if avail is not None and state is not None and avail - state < floor_mib:
-            return f"RAM: {avail} MiB free, {state} MiB of GPU state to hold and the {floor_mib} MiB floor to keep"
+            return RamShort(avail, state, floor_mib, floor=True)
         return None
 
     def evict(self):
@@ -755,8 +773,9 @@ class Service:
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
 
-    def _wake(self):
-        """Wake a sleeping engine (caller holds fifo); a failed wake ends it and the next start loads it again."""
+    def _wake(self) -> bool:
+        """Wake a sleeping engine (caller holds fifo). False: the wake failed and the engine was ended, so the caller
+        loads it again at once, with no wait; the one line here says so."""
         t = time.time()
         try:
             self.engine.wake(vram_check=self._wake_vram_check)
@@ -764,8 +783,10 @@ class Service:
             print(f"[server] error: the model cannot wake: {e}", flush=True)
             raise GpuBusy(f"the model cannot wake: {e}") from None
         except (ValueError, EngineDied) as e:
-            print(f"[server] warning: waking the model failed ({e}); loading it again", flush=True)
-            return
+            log = getattr(self.engine, "log_path", None)
+            print(f"[server] warning: waking the model failed ({e}); loading it again now{', log ' + log if log else ''}",
+                  flush=True)
+            return False
         print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
               flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept
@@ -773,6 +794,7 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
+        return True
 
     WAKE_VRAM_WAIT_S = 15.0                              # for memory just released elsewhere
 
@@ -805,15 +827,15 @@ class Service:
         request wakes it unless `external` holds it until POST /wake. `fits()` replaces the RAM check (it says why the state may not be held, None if it may).
         "asleep", "not loaded", "busy", "no ram" or "unsupported"."""
         if not hasattr(self.engine, "sleep") or not self.engine.can_sleep():
-            return "unsupported"
+            return Outcome("unsupported", "this engine cannot sleep")
         if self.stopping.is_set():                      # shutdown: the engine is being ended, not put to sleep
-            return "busy"
+            return Outcome("busy", "the server is shutting down")
         if not self.fifo.acquire(blocking=False):
-            return "busy"
+            return Outcome("busy", "the engine is in use")
         ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
         if ctl is not None and not ctl.acquire(blocking=False):
             self.fifo.release()
-            return "busy"
+            return Outcome("busy", "the engine's batch control lines are in use")
         try:
             if not self.engine.alive():
                 return "not loaded"
@@ -825,12 +847,12 @@ class Service:
                 return "asleep"
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
-                    return "busy"
+                    return Outcome("busy", "a request is running or queued")
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
-                return "busy"
+                return Outcome("busy", f"not idle for {idle_for:g} s yet")
             # an idle sleep the engine refused is tried again after the next request, not on every round
             if idle_for is not None and self.sleep_refused_at == (self.last_request_at or self.started_at):
-                return "unsupported"
+                return Outcome("unsupported", "the engine refused an idle sleep after the last request")
             t = time.time()
             try:
                 self.engine.sleep(ram_check=fits or self._sleep_fits)
@@ -838,7 +860,10 @@ class Service:
                 if idle_for is not None:
                     self.sleep_refused_at = self.last_request_at or self.started_at
                 print(f"[server] warning: the model stays awake ({e})", flush=True)
-                return "no ram" if "RAM" in str(e) else "unsupported"
+                if isinstance(e, RamShort) or "RAM" in str(e):
+                    return Outcome("no ram", "the GPU state would not fit in RAM" if isinstance(e, RamShort) else str(e),
+                                   **getattr(e, "fields", {}))
+                return Outcome("unsupported", str(e))
             if external:
                 self.external_sleep = True
                 if self.vision is not None and hasattr(self.vision, "unload"):
@@ -868,17 +893,18 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _sleep_fits(self) -> str | None:
-        """Whether the GPU memory the engine still holds fits in RAM with the margin left; None if so, else why not."""
+    def _sleep_fits(self) -> ValueError | None:
+        """Whether the GPU memory the engine still holds fits in RAM with the margin left; None if so, else why not
+        (a RamShort carrying the numbers)."""
         pid = getattr(getattr(self.engine, "proc", None), "pid", None)
         used = vram.process_mib(pid) if pid else None    # the engine's own memory: what the driver moves to RAM
         if used is None:
             used = self.used_vram_mib()
         avail = available_ram_mib()
         if used is None or avail is None:
-            return None if avail is not None else "RAM unreadable"
+            return None if avail is not None else ValueError("RAM unreadable")
         if avail - used < self.SLEEP_RAM_MARGIN_MIB:
-            return f"RAM: {avail} MiB free, {used} MiB of GPU state to hold and {self.SLEEP_RAM_MARGIN_MIB} MiB to keep"
+            return RamShort(avail, used, self.SLEEP_RAM_MARGIN_MIB)
         return None
 
     def used_vram_mib(self) -> int | None:
@@ -1503,20 +1529,25 @@ class Service:
                 if getattr(self.vision, "in_engine", False) or self._vision_down():
                     self.ensure_loaded()
                 try:
+                    started = time.monotonic()
                     if not videos:
-                        self.embeddings.path, counts = self.vision.encode(datas)
-                        return counts
-                    jobs = [(item["type"], data, None if item["type"] == "image" else
-                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
-                            for item, data in zip(media, datas)]
-                    self.embeddings.path, results = self.vision.encode_media(jobs)
-                    return results
+                        self.embeddings.path, results = self.vision.encode(datas)
+                    else:
+                        jobs = [(item["type"], data, None if item["type"] == "image" else
+                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                                for item, data in zip(media, datas)]
+                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                    ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)
                     raise
         finally:
             with self.images_lock:
                 self.images_waiting -= held
+        tokens = sum(r for r in results if isinstance(r, int))
+        print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+              f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+        return results
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
@@ -2629,10 +2660,10 @@ def done_line(slot: int | None, prompt_total: int, generated: int, finish: str, 
     groups.append("end=" + ("cancelled" if cancelled or finish == "cancel" else finish))
     if hit is not None:
         groups.append(f"hit={hit * 100:.1f}%")
-        if pcie is not None:
-            groups.append(f"pcie={pcie * 100:.1f}%")
-        if ssd:
-            groups.append(f"ssd={ssd * 100:.1f}%")
+    if pcie is not None:
+        groups.append(f"pcie={pcie * 100:.1f}%")
+    if ssd is not None:
+        groups.append(f"ssd={ssd * 100:.1f}%")
     return f"[server] {slot_tag(slot)} done  " + "  ".join(groups)
 
 

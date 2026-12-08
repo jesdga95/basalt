@@ -1,6 +1,7 @@
 #include <vector>
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -335,7 +336,7 @@ bool Gemm::prepare_handle(std::string& err) {
     // long one).  Warm a short and the long sizes a prompt chunk reaches; the long ones when the card has the room.
     const int64_t T16 = 256, N16 = 8192, K16 = 2048, E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
     size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
+    basalt::core::gpu_mem_info(&free_b, &total_b);
     std::vector<int64_t> warm_t = {4096};
     for (const int64_t t : {16384, 32768}) {
         const size_t need = (size_t) t * std::max(HD, E) * 4 + (size_t) t * std::max(K16, E) * 2 + (size_t) std::max(N16 * K16, HD * E) * 2 + (96u << 20);
@@ -432,6 +433,8 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     handle_ = h;
     stream_ = stream;
     external_ = true;
+    // the workspace after the stream: cublasSetStream resets a handle to the default pool, which this model's start
+    // shrinks (ModelAdapter::blas_own_workspaces)
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
@@ -464,7 +467,8 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     handle_ = h;
     stream_ = stream;
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
-    // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
+    // A fixed workspace so the handle never allocates on the way (and graphs could capture it later), set after the
+    // stream (cublasSetStream resets a handle to the default pool, see init_external).
     const size_t ws = 32u << 20;
     if (const cudaError_t e = cudaMalloc(&workspace_, ws); e != cudaSuccess) {
         err = std::string("prefill gemm: workspace of 32 MiB: ") + cudaGetErrorString(e);

@@ -188,7 +188,6 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
     s.host.bytes = [this] { return engram_ ? engram_->ram_bytes() : 0; };
-    s.host_cache_keep = engram_ ? engram_->ram_bytes() : 0;
     return s;
 }
 
@@ -501,6 +500,19 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
                           "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
     }
+    // the Engram table before the context and the tier are sized: under --ple-io ram its RAM is taken and held here,
+    // and its bytes are a part of the start's one pass
+    if (pack_.engram.present) {
+        engram_ = std::make_unique<ngram::PleReader>();
+        const EngramInfo& e = pack_.engram;
+        if (req.ple_io == "ram") {
+            if (!engram_ram_.open(path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, reads, err) ||
+                !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
+                return {model::Status::Error, "hy4flash: " + err};
+        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+            return {model::Status::Error, "hy4flash: " + err};
+        }
+    }
     // the context: refused when its caches would take more than half of what the weights leave; with a split, per card, and
     // the run takes what both cards agree on (--diag-gpu-same puts both parts on one card, which sizes as a single card does)
     {
@@ -532,18 +544,6 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     }
     basalt::log::info("basalt hy4flash", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(), (double) dense / (double) kGiB);
 
-    if (pack_.engram.present) {
-        engram_ = std::make_unique<ngram::PleReader>();
-        const EngramInfo& e = pack_.engram;
-        // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
-        // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
-        if (req.ple_io == "ram") {
-            if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false))
-                return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return {model::Status::Error, "hy4flash: " + err};
-        }
-    }
     // the sessions first, then the expert tier, sized from what they leave and opened by the first session; its reads are
     // queued in the start's plan
     flags_ = req;
@@ -610,14 +610,6 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
     if (dfly_) {   // the drafts' head screen, made from the head the reads placed
         OnDevice here(card_device(head_card()));
         if (!dfly_->pack_screen(nullptr, err)) return {model::Status::Error, "hy4flash: " + err};
-    }
-    if (engram_ && engram_->ram_bytes() > 0) {
-        const auto t0 = std::chrono::steady_clock::now();
-        engram_->lock_ram();
-        basalt::log::info("basalt hy4flash", "Engram table %.2f GiB %s (--ple-io ram) in %.1f s",
-                          (double) engram_->ram_bytes() / (double) kGiB,
-                          engram_->locked() ? "locked in RAM" : "loaded (not locked)",
-                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     return {};
 }
