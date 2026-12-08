@@ -59,6 +59,24 @@ class Qwen4Exp(Arch):
                   "ssm_beta_alpha": (("ssm_beta", v_heads), ("ssm_alpha", v_heads)),
                   "hc_attn_down_inject": (("hc_attn_down", lowrank), ("hc_attn_inject", hc)),
                   "hc_ffn_down_inject": (("hc_ffn_down", lowrank), ("hc_ffn_inject", hc))}
+        # llama.cpp's Qwen4 GGUFs carry the MTP head as trailing layer(s) (`nextn_predict_layers`, counted in
+        # block_count). The engine runs exactly block_count trunk layers and reads its drafter from mtp/* sections,
+        # so the trailing layers are dropped here and the per-layer metadata trimmed to the trunk.
+        nextn = int(kv.get("qwen4exp.nextn_predict_layers", 0) or 0)
+        n_blk = int(kv.get("qwen4exp.block_count", 0) or 0)
+        if nextn and n_blk > nextn:
+            trunk = n_blk - nextn
+            for name in [n for n in model.where if (mm := re.match(r"blk\.(\d+)\.", n)) and int(mm.group(1)) >= trunk]:
+                del model.where[name]
+            for g in model.files:
+                md = g.metadata
+                if "qwen4exp.block_count" in md:
+                    md["qwen4exp.block_count"] = trunk
+                md.pop("qwen4exp.nextn_predict_layers", None)
+                for k, v in list(md.items()):
+                    if k.startswith("qwen4exp.") and isinstance(v, list) and len(v) == n_blk:
+                        md[k] = v[:trunk]
+            print(f"note: dropped the GGUF's {nextn} MTP layer(s) (blk.{trunk}+); block_count {n_blk} -> {trunk}", flush=True)
         where = {}
         for name, (g, t, p) in model.where.items():
             m = re.fullmatch(r"(blk\.\d+\.)(attn_qkv_gate|ssm_beta_alpha|hc_attn_down_inject|hc_ffn_down_inject)\.weight", name)
@@ -79,6 +97,40 @@ class Qwen4Exp(Arch):
                 at += n
         model.where.clear()
         model.where.update(where)
+        self._quantize_bf16_attn_kv(model)
+
+    @staticmethod
+    def _quantize_bf16_attn_kv(model):
+        """The QSA layers' attn_k / attn_v projections are only served natively (quantized, from the `gguf` section);
+        a GGUF that keeps them BF16 (ISTA-DASLab's GSQ-RCO packs) fails at load with "not served natively". They are
+        rounded once to Q8_0 (ggml's reference rounding) into a side file that stands in for their source bytes."""
+        import tempfile
+        import types
+        import numpy as np
+        from model_sections import q8_0
+        names = [n for n, (g, t, p) in model.where.items()
+                 if re.fullmatch(r"blk\.\d+\.attn_[kv]\.weight", n) and t.type_name == "BF16" and int(t.shape[0]) % 32 == 0]
+        if not names:
+            return
+        fd, side = tempfile.mkstemp(prefix="qwen4exp-attn-kv-q8_0-", suffix=".bin")
+        side = Path(side)
+        g_side = types.SimpleNamespace(data_start=0, metadata={}, path=side)
+        at = 0
+        with open(fd, "wb") as out:
+            for n in names:
+                g, t, p = model.where[n]
+                with open(p, "rb") as f:
+                    f.seek(g.data_start + t.offset)
+                    raw = np.frombuffer(f.read(t.expected_bytes()), dtype=np.uint16)
+                vals = (raw.astype(np.uint32) << 16).view(np.float32)
+                data = q8_0(vals)
+                pad = (-at) % 32
+                out.write(b"\0" * pad)
+                at += pad
+                model.where[n] = (g_side, dataclasses.replace(t, type_id=8, type_name="Q8_0", offset=at), side)
+                out.write(data)
+                at += len(data)
+        print(f"note: {len(names)} BF16 attn_k/attn_v tensors rounded to Q8_0 (side file {side})", flush=True)
 
     @staticmethod
     def drop_nextn(model, kv):
