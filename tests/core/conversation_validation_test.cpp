@@ -237,10 +237,252 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     check(unpublished.kv.empty() && unpublished.live.ids.empty(), "failed incremental capture cannot publish a partial image");
 #endif
 }
+
+#if defined(CONVERSATION_TEST_TRANSFERS)
+// The streamed block seam: conversation_kv_block_save draws one block's cells out of the device pools into a slot in
+// the block file's section order, conversation_kv_block_restore writes them back.  Checked against a position ramp so
+// the exact cell range, the buffer order and each layer's slot offset are pinned, not merely a round trip.
+void block_seam_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    const int64_t upto = 12, ib = 4;   // qsa_real_shapes(): page_size 4 cells, idx_block 4 cells
+    const auto ramp = [](int k, int layer, uint64_t pos) { return (uint8_t) (pos + 1 + k * 101 + layer * 37); };
+    Pools qsa(g, 0), draft(g, 0);   // a QSA layer (indexer on) and a draft layer (indexer off)
+    for (int k : {0, 1, 4}) for (size_t j = 0; j < qsa.data[k].size(); ++j) qsa.data[k][j] = ramp(k, 0, j);
+    for (int k : {0, 1}) for (size_t j = 0; j < draft.data[k].size(); ++j) draft.data[k][j] = ramp(k, 1, j);
+    ConversationKvLayer layers[2] = {{&qsa.st, true}, {&draft.st, false}};
+    // The rates the model knows: K and V are 128 B per cell (1 head * 64 dims * 2 B), a pooled row 32 B (idx_dim 8 *
+    // 4 B).  The draft layer's attention has no indexer, so its pooled rate is nil.  Format 0 carries no scales.
+    std::vector<ConversationRate> rates(2);
+    for (auto& r : rates) { r.cell[0] = 128; r.cell[1] = 128; }
+    rates[0].row = 32;
+    const int64_t cell_start = 4, cell_count = 4;   // the second four-cell block
+    const auto unit = [&](int i, int k) -> uint64_t { return k < 4 ? rates[i].cell[k] : rates[i].row; };
+    const auto count = [&](int k) -> uint64_t { return k < 4 ? (uint64_t) cell_count : (uint64_t) (cell_count / ib); };
+    const auto base = [&](int i, int k) -> uint64_t {
+        return unit(i, k) * (uint64_t) (k < 4 ? cell_start : cell_start / ib);
+    };
+    uint64_t slot_bytes = 0;
+    for (int i = 0; i < 2; ++i) for (int k = 0; k < 5; ++k) slot_bytes += unit(i, k) * count(k);
+    std::vector<uint8_t> slot(slot_bytes, 0xCC);
+    std::string error;
+    check(conversation_kv_block_save(slot.data(), layers, 2, g, rates, ib, cell_start, cell_count, upto, error),
+          "streamed block save draws the block's cells");
+    // What the slot must hold: per layer, per buffer, the device ramp over the block's cell range, in section order.
+    std::vector<uint8_t> want;
+    for (int i = 0; i < 2; ++i)
+        for (int k = 0; k < 5; ++k)
+            for (uint64_t m = 0; m < unit(i, k) * count(k); ++m) want.push_back(ramp(k, i, base(i, k) + m));
+    check(want.size() == slot_bytes && std::equal(want.begin(), want.end(), slot.begin()),
+          "the slot holds each buffer's block cells in the file's section order");
+    // Round trip: poison the device over the range, restore from the slot, the ramp comes back byte for byte.
+    Pools* pools[2] = {&qsa, &draft};
+    for (int i = 0; i < 2; ++i)
+        for (int k : {0, 1, 4})
+            for (uint64_t m = 0; m < unit(i, k) * count(k); ++m) (*pools[i]).data[k][base(i, k) + m] ^= 0xFF;
+    check(conversation_kv_block_restore(slot.data(), layers, 2, g, rates, ib, cell_start, cell_count, upto, error),
+          "streamed block restore writes the cells back");
+    bool clean = true;
+    for (int i = 0; i < 2; ++i)
+        for (int k : {0, 1, 4})
+            for (uint64_t m = 0; m < unit(i, k) * count(k); ++m)
+                if ((*pools[i]).data[k][base(i, k) + m] != ramp(k, i, base(i, k) + m)) clean = false;
+    check(clean, "restore returns the poisoned range to its ramp");
+}
+
+// The streamed park's tail: conversation_kv_save_tail copies only the cells past the last whole block into the
+// image's buffers, and those bytes are exactly the tail slice of a whole-image save.  Checked against a position
+// ramp, so the range is pinned - a capture of the wrong cells would carry the wrong bytes, not merely the wrong size.
+void tail_capture_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    const int64_t upto = 12, tail_from = 8;   // page_size 4, idx_block 4 (qsa_real_shapes)
+    const auto ramp = [](int k, uint64_t pos) { return (uint8_t) (pos + 1 + k * 101); };
+    Pools qsa(g, 0);
+    for (int k : {0, 1, 4}) for (size_t j = 0; j < qsa.data[k].size(); ++j) qsa.data[k][j] = ramp(k, j);
+    auto bytes = [](const ConversationBuffer& b) {
+        std::vector<uint8_t> out(b.size());
+        b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t at) { std::memcpy(out.data() + at, p, n); return true; });
+        return out;
+    };
+    std::string error;
+    ConversationKv full, tail;
+    check(conversation_kv_save(full, qsa.st, g, upto, true, error), "whole-image save through the host backend");
+    check(conversation_kv_save_tail(tail, qsa.st, g, tail_from, upto, true, error), "tail capture through the host backend");
+    check(tail.cells == full.cells && tail.pooled_rows == full.pooled_rows && tail.format == full.format &&
+              tail.page_size == full.page_size,
+          "the tail image carries the whole extent's metadata");
+    const auto full_k = bytes(full.k), tail_k = bytes(tail.k);
+    const auto full_v = bytes(full.v), tail_v = bytes(tail.v);
+    const auto full_p = bytes(full.pooled), tail_p = bytes(tail.pooled);
+    const uint64_t k_base = 128 * (uint64_t) tail_from;   // K and V are 128 B per cell
+    check(tail_k.size() == full_k.size() - k_base && std::equal(full_k.begin() + k_base, full_k.end(), tail_k.begin()),
+          "the tail K is the whole image's K past tail_from");
+    check(tail_v.size() == full_v.size() - k_base && std::equal(full_v.begin() + k_base, full_v.end(), tail_v.begin()),
+          "the tail V is the whole image's V past tail_from");
+    const uint64_t p_base = 32 * (uint64_t) (tail_from / 4);   // pooled rows are 32 B; tail_from's row is 8/4 = 2
+    check(tail_p.size() + p_base == full_p.size() && std::equal(full_p.begin() + p_base, full_p.end(), tail_p.begin()),
+          "the tail pooled rows are the whole image's past tail_from's row");
+    check(tail_k[0] == ramp(0, k_base) && tail_p[0] == ramp(4, p_base),
+          "the tail bytes are the device's at the tail's offsets, not at zero");
+    ConversationKv draft;
+    check(conversation_kv_save_tail(draft, qsa.st, g, tail_from, upto, false, error), "tail capture without an indexer");
+    check(draft.pooled.empty() && draft.pooled_rows == 0 && draft.k.size() == tail.k.size(),
+          "the draft tail carries no pooled rows and the same K/V range");
+}
+
+// A layer the block seam cannot read out of a pool - a batch-spec draft's, which its owner keeps in the drafter's K/V
+// store - is captured whole, cut for the tail, and copied from that image block by block.  Both halves are checked
+// against the pool path over the same cells: the same tail bytes and metadata, the same block slot byte for byte, so
+// a batch-spec streamed park writes the files a whole-image park writes (#1559 R7.5).
+void host_image_layer_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    const int64_t upto = 12, ib = 4, tail_from = 8, cell_start = 4, cell_count = 4;
+    const auto ramp = [](int k, uint64_t pos) { return (uint8_t) (pos + 1 + k * 101); };
+    Pools draft(g, 0);   // a draft layer: its attention carries no indexer
+    for (int k : {0, 1}) for (size_t j = 0; j < draft.data[k].size(); ++j) draft.data[k][j] = ramp(k, j);
+    auto bytes = [](const ConversationBuffer& b) {
+        std::vector<uint8_t> out(b.size());
+        b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t at) { std::memcpy(out.data() + at, p, n); return true; });
+        return out;
+    };
+    std::string error;
+    ConversationKv whole;
+    check(conversation_kv_save(whole, draft.st, g, upto, false, error), "the drafter's layer captured whole");
+    check(whole.cells == upto && whole.pooled_rows == 0 && whole.pooled.empty(), "the whole image spans the extent");
+    ConversationKv cut, drawn;
+    check(conversation_kv_tail_from_image(cut, whole, tail_from, error), "the layer's tail cut from the whole image");
+    check(conversation_kv_save_tail(drawn, draft.st, g, tail_from, upto, false, error), "the same tail drawn from the pools");
+    check(cut.cells == drawn.cells && cut.pooled_rows == drawn.pooled_rows && cut.format == drawn.format &&
+              cut.page_size == drawn.page_size && cut.heads == drawn.heads && cut.head_dim == drawn.head_dim &&
+              cut.idx_dim == drawn.idx_dim,
+          "the cut tail carries the same whole-extent metadata");
+    check(bytes(cut.k) == bytes(drawn.k) && bytes(cut.v) == bytes(drawn.v) && bytes(cut.pooled) == bytes(drawn.pooled),
+          "the cut tail holds the pool draw's cells past tail_from");
+    check(!bytes(cut.k).empty() && bytes(cut.k)[0] == ramp(0, 128 * (uint64_t) tail_from),
+          "the cut tail starts at the tail's cells, not at zero");
+    check(!conversation_kv_tail_from_image(cut, whole, upto + 4, error), "a tail start past the extent is refused");
+
+    std::vector<ConversationRate> rates(1);
+    check(conversation_kv_rates(draft.st, g, upto, false, rates[0], error), "the draft layer's rates");
+    ConversationKvLayer from_pool[1] = {{&draft.st, false}};
+    ConversationKvLayer from_image[1] = {{nullptr, false, &whole}};
+    uint64_t slot_bytes = 0;
+    for (int k = 0; k < 5; ++k)
+        slot_bytes += (k < 4 ? rates[0].cell[k] : rates[0].row) * (uint64_t) (k < 4 ? cell_count : cell_count / ib);
+    std::vector<uint8_t> pool_slot(slot_bytes, 0xCC), image_slot(slot_bytes, 0xEE);
+    check(conversation_kv_block_save(pool_slot.data(), from_pool, 1, g, rates, ib, cell_start, cell_count, upto, error),
+          "the block drawn out of the pools");
+    check(conversation_kv_block_save(image_slot.data(), from_image, 1, g, rates, ib, cell_start, cell_count, upto, error),
+          "the same block copied out of the layer's image");
+    check(pool_slot == image_slot && image_slot[0] == ramp(0, 128 * (uint64_t) cell_start),
+          "an image-backed layer's block is the pool layer's block, byte for byte");
+    check(!conversation_kv_block_save(image_slot.data(), from_image, 1, g, rates, ib, upto, cell_count, upto, error),
+          "a block past the layer's extent is refused");
+    check(!conversation_kv_block_restore(image_slot.data(), from_image, 1, g, rates, ib, cell_start, cell_count, upto,
+                                         error),
+          "an image-backed layer is not restored back through the seam");
+}
+
+// The tiling the streamed disk files depend on: every whole block drawn through the seam, laid end to end in the slot's
+// section order, then the captured tail, is the whole-image park's own K, V and pooled bytes - for the layer with an
+// indexer and for the draft layer without one.  block_seam_test pins one block's slot and tail_capture_test one tail's
+// slice; this pins that the blocks and the tail cover the extent with no gap, no repeat and no wrong stride, which is
+// what makes a streamed park write the files a whole-image park writes (#1559).
+void streamed_park_parity_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    const int64_t upto = 14, ib = 4, bs = 4;   // page_size 4: three whole blocks of 4 cells, then a 2-cell tail
+    const int64_t tail_from = (upto / bs) * bs;
+    const auto ramp = [](int k, int layer, uint64_t pos) { return (uint8_t) (pos + 1 + k * 101 + layer * 37); };
+    Pools qsa(g, 0), draft(g, 0);   // one layer whose attention indexes, one that does not
+    for (int k : {0, 1, 4}) for (size_t j = 0; j < qsa.data[k].size(); ++j) qsa.data[k][j] = ramp(k, 0, j);
+    for (int k : {0, 1}) for (size_t j = 0; j < draft.data[k].size(); ++j) draft.data[k][j] = ramp(k, 1, j);
+    ConversationKvLayer layers[2] = {{&qsa.st, true}, {&draft.st, false}};
+    std::vector<ConversationRate> rates(2);
+    for (auto& r : rates) { r.cell[0] = 128; r.cell[1] = 128; }
+    rates[0].row = 32;
+    const auto unit = [&](int i, int k) -> uint64_t { return k < 4 ? rates[i].cell[k] : rates[i].row; };
+    const auto count = [&](int k) -> uint64_t { return k < 4 ? (uint64_t) bs : (uint64_t) (bs / ib); };
+    const auto section = [&](int i, int k) -> uint64_t {   // one buffer's bytes at their place in one block's slot
+        uint64_t at = 0;
+        for (int j = 0; j < i; ++j) for (int b = 0; b < 5; ++b) at += unit(j, b) * count(b);
+        for (int b = 0; b < k; ++b) at += unit(i, b) * count(b);
+        return at;
+    };
+    uint64_t slot_bytes = 0;
+    for (int i = 0; i < 2; ++i) for (int k = 0; k < 5; ++k) slot_bytes += unit(i, k) * count(k);
+    auto bytes = [](const ConversationBuffer& b) {
+        std::vector<uint8_t> out(b.size());
+        b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t at) { std::memcpy(out.data() + at, p, n); return true; });
+        return out;
+    };
+    const auto append = [](std::vector<uint8_t>& into, const std::vector<uint8_t>& from, uint64_t at, uint64_t n) {
+        into.insert(into.end(), from.begin() + (long) at, from.begin() + (long) (at + n));
+    };
+    std::string error;
+    ConversationKv whole[2];
+    check(conversation_kv_save(whole[0], qsa.st, g, upto, true, error), "whole-image park of the layer with an indexer");
+    check(conversation_kv_save(whole[1], draft.st, g, upto, false, error), "whole-image park of the draft layer");
+    std::vector<uint8_t> streamed_k[2], streamed_v[2], streamed_p[2];
+    std::vector<uint8_t> slot(slot_bytes, 0xCC);   // 0xCC: a section the seam leaves unwritten stays visible
+    for (int64_t start = 0; start < tail_from; start += bs) {
+        std::fill(slot.begin(), slot.end(), 0xCC);
+        check(conversation_kv_block_save(slot.data(), layers, 2, g, rates, ib, start, bs, upto, error),
+              "a whole block drawn through the seam");
+        for (int i = 0; i < 2; ++i) {
+            append(streamed_k[i], slot, section(i, 0), unit(i, 0) * count(0));
+            append(streamed_v[i], slot, section(i, 1), unit(i, 1) * count(1));
+            if (rates[i].row) append(streamed_p[i], slot, section(i, 4), unit(i, 4) * count(4));
+        }
+    }
+    ConversationKv tail[2];
+    check(conversation_kv_save_tail(tail[0], qsa.st, g, tail_from, upto, true, error), "the indexing layer's tail");
+    check(conversation_kv_save_tail(tail[1], draft.st, g, tail_from, upto, false, error), "the draft layer's tail");
+    for (int i = 0; i < 2; ++i) {
+        const auto tk = bytes(tail[i].k), tv = bytes(tail[i].v), tp = bytes(tail[i].pooled);
+        streamed_k[i].insert(streamed_k[i].end(), tk.begin(), tk.end());
+        streamed_v[i].insert(streamed_v[i].end(), tv.begin(), tv.end());
+        streamed_p[i].insert(streamed_p[i].end(), tp.begin(), tp.end());
+        const bool idx = i == 0;
+        check(streamed_k[i] == bytes(whole[i].k),
+              idx ? "the blocks and the tail are the whole image's K" : "the draft layer's K tiles the same way");
+        check(streamed_v[i] == bytes(whole[i].v),
+              idx ? "the blocks and the tail are the whole image's V" : "the draft layer's V tiles the same way");
+        check(streamed_p[i] == bytes(whole[i].pooled),
+              idx ? "the pooled rows tile the extent without a repeat or a gap"
+                  : "the draft layer streams no pooled rows at all");
+    }
+}
+#endif
+
+// The rates a streamed park is given are pure geometry: the layout's bytes over its cells and rows.  Checked
+// without CUDA - the layout is arithmetic - so this runs in both the validation and the transfer test.
+void rates_test() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    Pools qsa(g, 0);
+    std::string error;
+    ConversationRate rates;
+    check(conversation_kv_rates(qsa.st, g, 12, true, rates, error), "rates for a layer with an indexer");
+    check(rates.cell[0] == 128 && rates.cell[1] == 128 && rates.cell[2] == 0 && rates.cell[3] == 0 && rates.row == 32,
+          "128 B per K/V cell and 32 B per pooled row for this geometry");
+    check(conversation_kv_rates(qsa.st, g, 12, false, rates, error), "rates for a draft layer");
+    check(rates.cell[0] == 128 && rates.cell[1] == 128 && rates.row == 0,
+          "the draft layer keeps its K/V rates and carries no pooled row");
+}
 }
 
 int main() {
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
+#if defined(CONVERSATION_TEST_TRANSFERS)
+    block_seam_test();
+    tail_capture_test();
+    host_image_layer_test();
+    streamed_park_parity_test();
+#endif
+    rates_test();
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);
 }

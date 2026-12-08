@@ -161,6 +161,434 @@ void remove_dir(const std::string& dir) {
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
     basalt::platform::remove_file(dir);
 }
+
+// one layer's bytes per cell and per pooled row, read off its whole-extent buffers: the rates a streamed park gives
+ConversationRate layer_rate(const ConversationKv& f) {
+    ConversationRate r;
+    r.cell[0] = f.k.size() / (uint64_t) f.cells;
+    r.cell[1] = f.v.size() / (uint64_t) f.cells;
+    r.cell[2] = f.k_scale.size() / (uint64_t) f.cells;
+    r.cell[3] = f.v_scale.size() / (uint64_t) f.cells;
+    r.row = f.pooled_rows > 0 ? f.pooled.size() / (uint64_t) f.pooled_rows : 0;
+    return r;
+}
+
+// Every layer's buffers cut to the cells past the whole blocks: what a streamed park hands the store as its tail.
+void cut_to_tail(SavedConversation& s, const std::vector<ConversationRate>& rates, int64_t tail_from, int64_t ib) {
+    for (size_t i = 0; i < s.kv.size(); ++i) {
+        ConversationBuffer* bufs[5] = {&s.kv[i].k, &s.kv[i].v, &s.kv[i].k_scale, &s.kv[i].v_scale, &s.kv[i].pooled};
+        for (int j = 0; j < 5; ++j) {
+            const uint64_t unit = j < 4 ? rates[i].cell[j] : rates[i].row;
+            const uint64_t base = j < 4 ? unit * (uint64_t) tail_from : unit * (uint64_t) (tail_from / ib);
+            const uint64_t n = bufs[j]->size() > base ? bufs[j]->size() - base : 0;
+            std::vector<uint8_t> tmp(n);
+            CHECK(n == 0 || bufs[j]->read(tmp.data(), base, n));
+            bufs[j]->resize_for_overwrite(n);
+            bufs[j]->visit(0, n, [&](uint8_t* q, size_t c, size_t at) {
+                std::memcpy(q, tmp.data() + at, c);
+                return true;
+            });
+        }
+    }
+}
+
+// The block source a streamed park hands the store: one block's cells, in the section order the file records them.
+StreamBlockSource block_source(const std::vector<ConversationKv>* kv, const std::vector<ConversationRate>& rates,
+                               int64_t ib) {
+    return [kv, rates, ib](int64_t b, uint8_t* dst, uint64_t, std::string& error) -> bool {
+        const int64_t c0 = b * 4096;
+        uint64_t off = 0;
+        for (size_t i = 0; i < kv->size(); ++i) {
+            const ConversationBuffer* bufs[5] = {&(*kv)[i].k, &(*kv)[i].v, &(*kv)[i].k_scale, &(*kv)[i].v_scale,
+                                                 &(*kv)[i].pooled};
+            for (int k = 0; k < 5; ++k) {
+                const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+                const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
+                const uint64_t n = unit * (uint64_t) (k < 4 ? 4096 : 4096 / ib);
+                if (!bufs[k]->read(dst + off, base, n)) { error = "block source read"; return false; }
+                off += n;
+            }
+        }
+        return true;
+    };
+}
+
+// put_streaming writes the same files as put for the same conversation: the block cells drawn one slot at a time
+// through the source, the tail and the small parts in the image, the rates given instead of read off the buffers.
+// Byte-for-byte, so the reader, the dedup keys and the on-disk store see no difference.
+void streamed_parity(const std::string& dir, uint64_t id) {
+    std::vector<int32_t> ids(10000);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
+    const SavedConversation src = image(ids, {2048, 4096, 5000});
+    const int64_t ib = 4;
+    // the rates the whole-image path reads off the buffers, handed to the streamed one instead
+    std::vector<ConversationRate> rates(src.kv.size());
+    for (size_t i = 0; i < src.kv.size(); ++i) rates[i] = layer_rate(src.kv[i]);
+    // the streamed image: the same small parts, every layer's buffers cut to the tail past the whole blocks
+    const int64_t tail_from = (int64_t) (ids.size() / 4096) * 4096;
+    SavedConversation streamed = src;
+    cut_to_tail(streamed, rates, tail_from, ib);
+    // the block source: each block's cells in the section order the file records them, as the GPU side draws them
+    StreamBlockSource source = block_source(&src.kv, rates, ib);
+    const std::string dirA = dir + "-whole", dirB = dir + "-streamed";
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(dirA, id, 1ull << 30, err));
+        SavedConversation copy = src;
+        CHECK(st.put(std::move(copy), 1ull << 30));
+        st.flush();
+        CHECK(st.stats().written == 1);
+    }
+    // What the streamed write puts in the folder: the block cells of every layer - which is exactly the whole image's
+    // K/V payload minus the tails the conversation file itself carries (the buffers' bytes() is RAM capacity, so the
+    // identity is read off their sizes) - plus the streamed image's own parts.
+    auto payload = [](const ConversationKv& f) {
+        return f.k.size() + f.v.size() + f.k_scale.size() + f.v_scale.size() + f.pooled.size();
+    };
+    uint64_t whole_kv = 0, tail_kv = 0;
+    for (size_t i = 0; i < src.kv.size(); ++i) { whole_kv += payload(src.kv[i]); tail_kv += payload(streamed.kv[i]); }
+    const uint64_t block_bytes = conversation_kv_range_bytes(rates, ib, tail_from);
+    CHECK(block_bytes == whole_kv - tail_kv);
+    const uint64_t write_bytes = streamed.bytes() + block_bytes;
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(dirB, id, 1ull << 30, err));
+        CHECK(st.put_streaming(std::move(streamed), rates, source, 1ull << 30, write_bytes));
+        st.flush();
+        CHECK(st.stats().written == 1);
+    }
+    auto read_dir = [](const std::string& d) {
+        std::map<std::string, std::vector<uint8_t>> m;
+        std::vector<basalt::platform::DirFile> files;
+        if (basalt::platform::list_files(d, files))
+            for (const auto& f : files) {
+                std::vector<uint8_t> buf(f.bytes);
+                const int fd = basalt::platform::open_fd_utf8(d + "/" + f.name);
+                if (fd >= 0) {
+                    if (!buf.empty()) basalt::platform::pread_all(fd, buf.data(), buf.size(), 0);
+                    basalt::platform::close_fd(fd);
+                }
+                m[f.name] = std::move(buf);
+            }
+        return m;
+    };
+    const std::map<std::string, std::vector<uint8_t>> a = read_dir(dirA), b = read_dir(dirB);
+    CHECK(a.size() == b.size());
+    for (const auto& [name, bytes] : a) {
+        const auto it = b.find(name);
+        CHECK(it != b.end());
+        if (it != b.end()) CHECK(it->second == bytes);
+    }
+    // read_block returns each block's file exactly as the source drew it: the round trip a streamed restore's
+    // block loop relies on, read back from the very store put_streaming wrote
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(dirB, id, 1ull << 30, err));
+        const auto match = st.best(ids.data(), ids.size(), src.live.imgs, src.cvec);
+        CHECK(match.tokens > 0);
+        const uint64_t slot_bytes = conversation_block_payload_bytes(rates, src.kv, ib);
+        const int64_t nb = tail_from / 4096;
+        CHECK(nb > 0);
+        std::vector<uint8_t> want(slot_bytes), got(slot_bytes);
+        for (int64_t blk = 0; blk < nb; ++blk) {
+            CHECK(source(blk, want.data(), slot_bytes, err));
+            CHECK(st.read_block(match, blk, got.data(), slot_bytes, err));
+            CHECK(want == got);
+        }
+    }
+
+    // load_streaming reads back what put_streaming wrote: the small parts cut at the match, the rates, and each
+    // layer's tail alone.  The prompt is the stored history plus one new token, so the match is the whole
+    // conversation - the aligned continuation a streamed restore is built for, and the only match with a state
+    // at it short of a checkpoint.
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(dirB, id, 1ull << 30, err));
+        std::vector<int32_t> prompt = ids;
+        prompt.push_back(-1);
+        const auto match = st.best(prompt.data(), prompt.size(), src.live.imgs, src.cvec);
+        CHECK(match.tokens == (int64_t) ids.size());
+        SavedConversation out;
+        std::vector<ConversationRate> got_rates;
+        CHECK(st.load_streaming(match, out, got_rates, err));
+        // the rates come back exactly as they were handed to put_streaming
+        CHECK(got_rates.size() == rates.size());
+        for (size_t i = 0; i < rates.size() && i < got_rates.size(); ++i) {
+            CHECK(got_rates[i].row == rates[i].row);
+            for (int b = 0; b < 4; ++b) CHECK(got_rates[i].cell[b] == rates[i].cell[b]);
+        }
+        // the small parts: the whole conversation's ids, the live state, the geometry, the root checkpoint
+        CHECK((int64_t) out.live.ids.size() == match.tokens);
+        CHECK(std::equal(out.live.ids.begin(), out.live.ids.end(), src.live.ids.begin()));
+        CHECK(same_state(out.live, src.live));
+        CHECK(out.geometry == src.geometry && out.layer_lo == src.layer_lo && out.layer_hi == src.layer_hi);
+        CHECK(!out.checkpoints.empty() && out.checkpoints.front().ids.size() == src.checkpoints.front().ids.size() &&
+              same_state(out.checkpoints.front(), src.checkpoints.front()));
+        // the K/V: each layer's tail alone - the bytes of src's buffers past the whole blocks, at the rates'
+        // units, under the full-extent metadata.  (streamed was moved into put_streaming; src is the reference.)
+        CHECK(out.kv.size() == src.kv.size());
+        for (size_t i = 0; i < out.kv.size() && i < src.kv.size(); ++i) {
+            const ConversationKv& got = out.kv[i];
+            const ConversationKv& want = src.kv[i];
+            CHECK(got.format == want.format && got.cells == want.cells && got.heads == want.heads &&
+                  got.head_dim == want.head_dim && got.page_size == want.page_size &&
+                  got.pooled_rows == want.pooled_rows && got.idx_dim == want.idx_dim);
+            const ConversationBuffer* gb[5] = {&got.k, &got.v, &got.k_scale, &got.v_scale, &got.pooled};
+            const ConversationBuffer* wb[5] = {&want.k, &want.v, &want.k_scale, &want.v_scale, &want.pooled};
+            for (int j = 0; j < 5; ++j) {
+                const uint64_t unit = j < 4 ? rates[i].cell[j] : rates[i].row;
+                const uint64_t base = j < 4 ? unit * (uint64_t) tail_from : unit * (uint64_t) (tail_from / ib);
+                const uint64_t n = wb[j]->size() > base ? wb[j]->size() - base : 0;
+                std::vector<uint8_t> a(n), b(n);
+                CHECK(gb[j]->size() == n &&
+                      (n == 0 || (gb[j]->read(a.data(), 0, n) && wb[j]->read(b.data(), base, n) && a == b)));
+            }
+        }
+    }
+    remove_dir(dirA);
+    remove_dir(dirB);
+}
+
+// A buffer's bytes, extended: what was there stays byte for byte, the new cells get fresh ones.  This is how a grown
+// conversation's K/V is built here - the cells below its earlier park are the same bytes, the ones past it are new.
+void grow_buffer(ConversationBuffer& b, size_t extra) {
+    if (extra == 0) return;
+    const size_t n = b.size();
+    std::vector<uint8_t> had(n);
+    CHECK(n == 0 || b.read(had.data(), 0, n));
+    b.resize_for_overwrite(n + extra);
+    b.visit(0, n + extra, [&](uint8_t* q, size_t c, size_t at) {
+        for (size_t i = 0; i < c; ++i) q[i] = at + i < n ? had[at + i] : (uint8_t) rng();
+        return true;
+    });
+}
+
+// Every layer extended to `tokens`: the same bytes per cell and per indexer row, more of both.  The rates coming out
+// unchanged is what lets a grown conversation's older blocks hash to the files its earlier park wrote.
+void grow_kv(std::vector<ConversationKv>& kv, int64_t tokens) {
+    const int64_t cells = (tokens + kPage - 1) / kPage * kPage;
+    const int64_t idx_block = basalt::kernels::qsa_real_shapes().idx_block;
+    for (ConversationKv& f : kv) {
+        const int64_t rows = f.pooled_rows > 0 ? tokens / idx_block + 1 : 0;
+        grow_buffer(f.k, (size_t) (cells * kHeads * kDim) - f.k.size());
+        grow_buffer(f.v, (size_t) (cells * kHeads * kDim) - f.v.size());
+        grow_buffer(f.k_scale, (size_t) (cells * kHeads * 4) - f.k_scale.size());
+        grow_buffer(f.v_scale, (size_t) (cells * kHeads * 4) - f.v_scale.size());
+        if (rows > 0) grow_buffer(f.pooled, (size_t) (rows * kIdx * 4) - f.pooled.size());
+        f.cells = cells;
+        f.pooled_rows = rows;
+    }
+}
+
+// A conversation parked, then grown and parked again: a block file is named by its bytes and the token chain below
+// them, so the second write finds the blocks the first one wrote and references them instead of writing them again,
+// and the image it publishes still reads back block for block - the shared ones included.  A re-park that rewrote the
+// unchanged blocks, or lost their files, shows up here as a folder that grew by more than the one new block, bytes
+// that changed under an old name, or a block that no longer matches what its source draws (#1559: a long conversation
+// re-parks for the cost of the turn that grew it, not of its whole length).
+void grown_repark_reuses_blocks(const std::string& dir, uint64_t id) {
+    const std::string d = dir + "-repark";   // its own folder: the entries other tests wrote here are not its business
+    std::vector<int32_t> ids(10000);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
+    const int64_t ib = 4;
+    const SavedConversation first = image(ids, {2048, 4096, 5000});
+    std::vector<ConversationRate> rates;
+    for (const ConversationKv& f : first.kv) rates.push_back(layer_rate(f));
+
+    ConversationStore st;
+    st.set_row_cells(ib);
+    std::string err;
+    CHECK(st.open(d, id, 1ull << 34, err));
+    {
+        SavedConversation img = first;
+        std::vector<ConversationRate> r = rates;
+        const int64_t tail_from = (int64_t) (ids.size() / 4096) * 4096;   // 8192: two whole blocks below the tail
+        cut_to_tail(img, r, tail_from, ib);
+        const uint64_t charge = img.bytes() + conversation_kv_range_bytes(r, ib, tail_from);
+        CHECK(st.put_streaming(std::move(img), r, block_source(&first.kv, rates, ib), 1ull << 34, charge));
+        st.flush();
+    }
+    CHECK(st.stats().written == 1);
+
+    // the block files the first park left, by name and byte for byte
+    auto block_files = [&]() {
+        std::map<std::string, std::vector<uint8_t>> m;
+        std::vector<basalt::platform::DirFile> files;
+        if (!basalt::platform::list_files(d, files)) return m;
+        for (const auto& f : files) {
+            if (f.name.size() <= 18 || f.name[17] != 'b') continue;   // "<identity 16 hex>-b<key>.bcs"
+            std::vector<uint8_t> buf(f.bytes);
+            const int fd = basalt::platform::open_fd_utf8(d + "/" + f.name);
+            if (fd >= 0) {
+                if (!buf.empty()) basalt::platform::pread_all(fd, buf.data(), buf.size(), 0);
+                basalt::platform::close_fd(fd);
+            }
+            m[f.name] = std::move(buf);
+        }
+        return m;
+    };
+    const std::map<std::string, std::vector<uint8_t>> blocks_before = block_files();
+    CHECK(blocks_before.size() == 2);
+    const uint64_t whole_before = st.stats().whole_bytes, wrote_before = st.stats().written_bytes;
+
+    // the same conversation, 4096 tokens longer: its checkpoints and their states are the first park's, unchanged
+    std::vector<int32_t> more = ids;
+    for (int32_t t = (int32_t) ids.size(); t < 14096; ++t) more.push_back(t * 7 + 3);
+    SavedConversation grown = first;
+    grow_kv(grown.kv, 14096);
+    grown.live = state(more, more.size());
+    std::vector<ConversationRate> grates;
+    for (const ConversationKv& f : grown.kv) grates.push_back(layer_rate(f));
+    for (size_t i = 0; i < rates.size(); ++i) {   // the invariant the reuse rests on
+        CHECK(grates[i].cell[0] == rates[i].cell[0] && grates[i].cell[1] == rates[i].cell[1]);
+        CHECK(grates[i].cell[2] == rates[i].cell[2] && grates[i].cell[3] == rates[i].cell[3]);
+        CHECK(grates[i].row == rates[i].row);
+    }
+    {
+        SavedConversation img = grown;
+        std::vector<ConversationRate> r = grates;
+        const int64_t tail_from = (int64_t) (14096 / 4096) * 4096;   // 12288: three whole blocks below the tail
+        cut_to_tail(img, r, tail_from, ib);
+        const uint64_t charge = img.bytes() + conversation_kv_range_bytes(r, ib, tail_from);
+        CHECK(st.put_streaming(std::move(img), r, block_source(&grown.kv, grates, ib), 1ull << 34, charge));
+        st.flush();
+    }
+    CHECK(st.stats().written == 2);
+
+    const std::map<std::string, std::vector<uint8_t>> blocks_after = block_files();
+    CHECK(blocks_after.size() == blocks_before.size() + 1);   // exactly the one new block's file
+    for (const auto& [name, bytes] : blocks_before) {
+        const auto it = blocks_after.find(name);
+        CHECK(it != blocks_after.end());
+        CHECK(it->second == bytes);   // untouched: the grown park referenced this file, it did not rewrite it
+    }
+    // the free-space floor is charged a conversation's K/V in full, its shared files counted whole; the folder grew
+    // by less than that - the direction that keeps a streamed write's room to land (1f0d8d617)
+    CHECK(st.stats().whole_bytes - whole_before > st.stats().written_bytes - wrote_before);
+
+    // the re-published image reads back whole: every block of the grown conversation, the files shared with the first
+    // park included, against what the grown conversation's own block source draws
+    // the next turn's prompt: the grown conversation and the token it answers with.  A stored conversation is matched
+    // only by a query that runs past it - `best` takes an entry's whole id length, never its last token's - and the
+    // match coming out at the grown length is the re-park having superseded the shorter image as this chain's best
+    std::vector<int32_t> next = more;
+    next.push_back((int32_t) more.size() * 7 + 3);
+    const auto match = st.best(next.data(), next.size(), grown.live.imgs, grown.cvec);
+    CHECK(match.tokens == (int64_t) more.size());
+    const uint64_t slot_bytes = conversation_block_payload_bytes(grates, grown.kv, ib);
+    const StreamBlockSource source = block_source(&grown.kv, grates, ib);
+    std::vector<uint8_t> want(slot_bytes), got(slot_bytes);
+    for (int64_t blk = 0; blk < 14096 / 4096; ++blk) {
+        CHECK(source(blk, want.data(), slot_bytes, err));
+        CHECK(st.read_block(match, blk, got.data(), slot_bytes, err));
+        CHECK(want == got);
+    }
+    st.flush();
+    remove_dir(d);
+}
+
+// A park's K/V head describes the extent the device held when it was captured, and that runs past the
+// conversation's tokens: a session's positions carry the room its next window still needs.  A streamed restore
+// validates the image it streams through the seam against layout() at the MATCH's extent, so load_streaming has
+// to re-derive cells and pooled rows from the match - as the whole-image load has always done - and read each
+// tail section as the prefix of the park's longer one.  Trusting the head is what made every streamed restore of
+// a whole-image park fail with "incompatible K/V geometry".
+void streamed_read_cuts_to_match(const std::string& dir, uint64_t id) {
+    std::vector<int32_t> ids(10000);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 11 + 5);
+    const int64_t ib = 4;
+    const int64_t tail_from = (int64_t) (ids.size() / 4096) * 4096;
+    const int64_t match_cells = ((int64_t) ids.size() + kPage - 1) / kPage * kPage;
+    const int64_t slack = 777;                        // the room the session's next window needed at the park
+    const int64_t park_cells = ((int64_t) ids.size() + slack + kPage - 1) / kPage * kPage;
+
+    SavedConversation whole = image(ids, {2048, 4096, 5000});
+    std::vector<ConversationRate> rates;
+    for (const auto& f : whole.kv) rates.push_back(layer_rate(f));
+    // grow every layer to the park's extent, keeping the prefix: the rates are per unit, so they do not move
+    auto extend = [](ConversationBuffer& b, size_t n, uint8_t tag) {
+        const size_t had_n = b.size();
+        std::vector<uint8_t> had(had_n);
+        CHECK(had_n == 0 || b.read(had.data(), 0, had_n));
+        CHECK(n >= had_n);
+        b.resize_for_overwrite(n);
+        b.visit(0, had_n, [&](uint8_t* p, size_t c, size_t at) { std::memcpy(p, had.data() + at, c); return true; });
+        b.visit(had_n, n - had_n, [&](uint8_t* p, size_t c, size_t) {
+            for (size_t i = 0; i < c; ++i) p[i] = (uint8_t) (tag + i);   // distinct bytes: a wrong offset fails
+            return true;
+        });
+    };
+    for (size_t i = 0; i < whole.kv.size(); ++i) {
+        ConversationKv& f = whole.kv[i];
+        const int64_t park_rows = f.pooled_rows > 0 ? ((int64_t) ids.size() + slack) / ib + 1 : 0;
+        const bool indexed = f.pooled_rows > 0;
+        extend(f.k, (size_t) (park_cells * kHeads * kDim), 7);
+        extend(f.v, (size_t) (park_cells * kHeads * kDim), 11);
+        extend(f.k_scale, (size_t) (park_cells * kHeads * 4), 13);
+        extend(f.v_scale, (size_t) (park_cells * kHeads * 4), 17);
+        if (indexed) extend(f.pooled, (size_t) (park_rows * kIdx * 4), 19);
+        f.cells = park_cells;
+        f.pooled_rows = park_rows;
+    }
+
+    SavedConversation parked = whole;
+    cut_to_tail(parked, rates, tail_from, ib);
+    const std::string d = dir + "-slack";
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(d, id, 1ull << 30, err));
+        CHECK(st.put_streaming(std::move(parked), rates, block_source(&whole.kv, rates, ib), 1ull << 30,
+                               parked.bytes() + conversation_kv_range_bytes(rates, ib, tail_from)));
+        st.flush();
+        CHECK(st.stats().written == 1);
+    }
+    {
+        ConversationStore st;
+        st.set_row_cells(ib);
+        std::string err;
+        CHECK(st.open(d, id, 1ull << 30, err));
+        std::vector<int32_t> prompt = ids;
+        prompt.push_back(-1);
+        const auto m = st.best(prompt.data(), prompt.size(), whole.live.imgs, whole.cvec);
+        CHECK(m.tokens == (int64_t) ids.size());
+        SavedConversation out;
+        std::vector<ConversationRate> got_rates;
+        CHECK(st.load_streaming(m, out, got_rates, err));
+        CHECK(out.kv.size() == whole.kv.size());
+        for (size_t i = 0; i < out.kv.size(); ++i) {
+            const ConversationKv& got = out.kv[i];
+            const bool indexed = whole.kv[i].pooled_rows > 0;
+            const int64_t want_rows = indexed ? (int64_t) ids.size() / ib + 1 : 0;
+            CHECK(got.cells == match_cells);
+            CHECK(got.pooled_rows == want_rows);
+            CHECK(got.page_size == kPage && got.heads == kHeads && got.idx_dim == kIdx);
+            const ConversationBuffer* gb[5] = {&got.k, &got.v, &got.k_scale, &got.v_scale, &got.pooled};
+            const ConversationBuffer* wb[5] = {&whole.kv[i].k, &whole.kv[i].v, &whole.kv[i].k_scale,
+                                               &whole.kv[i].v_scale, &whole.kv[i].pooled};
+            for (int j = 0; j < 5; ++j) {
+                const uint64_t unit = j < 4 ? rates[i].cell[j] : rates[i].row;
+                const uint64_t base = j < 4 ? unit * (uint64_t) tail_from : unit * (uint64_t) (tail_from / ib);
+                const uint64_t units = j < 4 ? (uint64_t) (match_cells - tail_from)
+                                             : (uint64_t) (want_rows - tail_from / ib);
+                const uint64_t n = unit * units;
+                std::vector<uint8_t> a(n), b(n);
+                CHECK(gb[j]->size() == n &&
+                      (n == 0 || (gb[j]->read(a.data(), 0, n) && wb[j]->read(b.data(), base, n) && a == b)));
+            }
+        }
+    }
+    remove_dir(d);
+}
 }  // namespace
 
 // A model with compressed caches: its layers hold rows of `page_size` cells, no scales or pooled rows, and only one
@@ -917,6 +1345,13 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
         remove_dir(dir7);
     }
+
+    // put_streaming reproduces put's files byte for byte (the streamed-park write path)
+    streamed_parity(dir, id);
+    // a streamed read cuts the park's longer K/V extent back to the match (the streamed-restore read path)
+    streamed_read_cuts_to_match(dir, id);
+    // a grown conversation's second park references the block files the first one wrote, and still reads back whole
+    grown_repark_reuses_blocks(dir, id);
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);

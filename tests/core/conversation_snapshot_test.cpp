@@ -289,6 +289,182 @@ void elastic_backing() {
 }
 }
 
+// The bytes one section of a layer's block occupies, and where it sits inside the block: sections run K, V, K scale,
+// V scale, pooled rows, per layer, in the order the block file's section table records.
+uint64_t block_section_bytes(const ConversationRate& r, int section, int64_t row_cells, int64_t block_cells) {
+    return section < 4 ? r.cell[section] * (uint64_t) block_cells
+                       : r.row * (uint64_t) (block_cells / row_cells);
+}
+
+uint64_t block_section_offset(const std::vector<ConversationRate>& rates, int64_t row_cells, int64_t block_cells,
+                              size_t layer, int section) {
+    uint64_t off = 0;
+    for (size_t i = 0; i < layer; ++i)
+        for (int k = 0; k < 5; ++k) off += block_section_bytes(rates[i], k, row_cells, block_cells);
+    for (int k = 0; k < section; ++k) off += block_section_bytes(rates[layer], k, row_cells, block_cells);
+    return off;
+}
+
+// Where the same cells sit in the whole image of that layer: cells are `unit` apart, a pooled row `unit` apart over
+// the rows the extent has.
+uint64_t whole_section_offset(const ConversationRate& r, int section, int64_t row_cells, int64_t cell_start) {
+    return (section < 4 ? r.cell[section] : r.row) * (uint64_t) (section < 4 ? cell_start : cell_start / row_cells);
+}
+
+const ConversationBuffer* section_buffer(const ConversationKv& image, int section) {
+    switch (section) {
+        case 0: return &image.k;
+        case 1: return &image.v;
+        case 2: return &image.k_scale;
+        case 3: return &image.v_scale;
+        default: return &image.pooled;
+    }
+}
+
+bool section_holds(const ConversationBuffer& buf, uint64_t at, const uint8_t* bytes, uint64_t n, const char* label) {
+    if (n == 0) return true;
+    if (at + n > buf.size()) { std::fprintf(stderr, "FAIL: %s (section shorter than its rates)\n", label); return false; }
+    std::vector<uint8_t> got(n);
+    return buf.read(got.data(), at, n) && std::memcmp(got.data(), bytes, n) == 0;
+}
+
+// The park of a restored session against the park it replaces, over the pooled rows the extent actually has: a
+// whole-image park carries one row past those, the spare the next partial indexer row accumulates into, and a
+// streamed park writes only the extent's own rows.
+bool parked_pools_equal(const ConversationKv& from, const ConversationKv& into, uint64_t pooled_bytes) {
+    if (!(from.k == into.k && from.v == into.v && from.k_scale == into.k_scale && from.v_scale == into.v_scale))
+        return false;
+    if (pooled_bytes > from.pooled.size() || pooled_bytes > into.pooled.size()) return false;
+    if (!pooled_bytes) return true;
+    std::vector<uint8_t> got((size_t) pooled_bytes);
+    return from.pooled.read(got.data(), 0, pooled_bytes) &&
+           section_holds(into.pooled, 0, got.data(), pooled_bytes, "pooled rows");
+}
+
+// What a streamed park puts back: a session that never held the cells takes the same blocks and the same tail the
+// park drew, and parks out byte-identical to the whole-image park it replaces.  The save half - blocks and tail
+// tiling an extent into the whole image's buffers - is pinned in conversation_validation_test; this is the mirror,
+// over device pools, where the page spans and the resident refill live.
+void streamed_cell_restore_parity(int fmt, int mode) {
+    const bool index = mode != 2;
+    const int64_t ib = qsa_real_shapes().idx_block;
+    Fixture fa(fmt, mode), fb(fmt, mode);
+    auto& g = fa.g;
+    fa.fill(13);
+    fb.fill(29);
+    cuda_check(cudaDeviceSynchronize());
+
+    for (const auto& bc_upto : {std::pair<int64_t, int64_t>{16, 96}, {16, 20}, {20, 96}, {4, 65}}) {
+        const int64_t bc = bc_upto.first, upto = bc_upto.second;
+        if (upto > fa.state.max_cells || upto < bc || bc % ib) continue;
+        std::string err;
+        ConversationKv whole_a, whole_b;
+        check(conversation_kv_save(whole_a, fa.state, g, upto, index, err), "parked restore: whole park layer 0");
+        check(conversation_kv_save(whole_b, fb.state, g, upto, index, err), "parked restore: whole park layer 1");
+
+        ConversationRate r0{}, r1{};
+        check(conversation_kv_rates(fa.state, g, upto, index, r0, err), "parked restore: rates layer 0");
+        check(conversation_kv_rates(fb.state, g, upto, index, r1, err), "parked restore: rates layer 1");
+        const std::vector<ConversationRate> rates{r0, r1};
+        const std::vector<ConversationKvLayer> layers{{&fa.state, index}, {&fb.state, index}};
+
+        uint64_t block_bytes = 0;
+        for (size_t i = 0; i < rates.size(); ++i)
+            for (int k = 0; k < 5; ++k) block_bytes += block_section_bytes(rates[i], k, ib, bc);
+        // A block's slot is a few tens of KiB at these extents.  Putting a bound on it here is the test's own
+        // precondition - a sum of this size means the rates or the geometry went wrong - and it is the bound the
+        // compiler's object-size analysis needs before it will accept the value-fills of the slots below.
+        if (block_bytes == 0 || block_bytes > (1ull << 24)) {
+            check(false, "a block's slot stays within its fixture");
+            return;
+        }
+
+        const int64_t tail_from = upto / bc * bc;
+        const int64_t n_blocks = tail_from / bc;
+        std::vector<std::vector<uint8_t>> blocks((size_t) n_blocks);
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            blocks[(size_t) b].assign(block_bytes, 0xA5);
+            check(conversation_kv_block_save(blocks[(size_t) b].data(), layers.data(), layers.size(), g, rates, ib,
+                                             b * bc, bc, upto, err),
+                  "parked restore: a block is drawn for the round trip");
+        }
+
+        ConversationKv tail_a, tail_b;
+        if (tail_from < upto) {
+            check(conversation_kv_save_tail(tail_a, fa.state, g, tail_from, upto, index, err), "parked restore: tail 0");
+            check(conversation_kv_save_tail(tail_b, fb.state, g, tail_from, upto, index, err), "parked restore: tail 1");
+        }
+
+        // The seam rejects a range that is not whole, does not reach past the conversation, and does not mix rates
+        // with layers.
+        {
+            std::vector<uint8_t> slot(block_bytes);
+            check(!conversation_kv_block_save(slot.data(), layers.data(), layers.size(), g, rates, ib, 1, bc, upto, err),
+                  "parked restore: an unaligned cell range is refused");
+            check(!conversation_kv_block_save(slot.data(), layers.data(), layers.size(), g, rates, ib, 0, upto + bc,
+                                              upto, err),
+                  "parked restore: a range past the K/V extent is refused");
+            check(!conversation_kv_block_save(slot.data(), layers.data(), layers.size(), g, {r0}, ib, 0, bc, upto, err),
+                  "parked restore: a rate per layer is required");
+        }
+
+        // A layer the seam cannot read from a pool - a batch-spec draft's, captured whole by its owner - contributes a
+        // copy of its own image slice, and is refused on the restore half.
+        {
+            const std::vector<ConversationKvLayer> with_host{{&fa.state, index}, {nullptr, false, &whole_b}};
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                std::vector<uint8_t> slot(block_bytes, 0x5C);
+                check(conversation_kv_block_save(slot.data(), with_host.data(), with_host.size(), g, rates, ib, b * bc,
+                                                 bc, upto, err),
+                      "parked restore: a host-resident layer's block is drawn");
+                for (int k = 0; k < 5; ++k) {
+                    const uint64_t n = block_section_bytes(r1, k, ib, bc);
+                    check(section_holds(*section_buffer(whole_b, k), whole_section_offset(r1, k, ib, b * bc),
+                                        slot.data() + block_section_offset(rates, ib, bc, 1, k), n,
+                                        "parked restore: host-resident slice equals its image"),
+                          "parked restore: host-resident slice equals its image");
+                }
+            }
+            std::vector<uint8_t> slot(block_bytes);
+            check(!conversation_kv_block_restore(slot.data(), with_host.data(), with_host.size(), g, rates, ib, 0, bc,
+                                                 upto, err),
+                  "parked restore: a host-resident layer is not restored through the seam");
+        }
+
+        // The restore half: another session of the same layout, never holding these cells, takes the same blocks and
+        // the same tail, and parks out byte-identical.
+        Fixture da(fmt, mode), db(fmt, mode);
+        da.fill(177);
+        db.fill(211);
+        cuda_check(cudaDeviceSynchronize());
+        const std::vector<ConversationKvLayer> into{{&da.state, index}, {&db.state, index}};
+        for (int64_t b = 0; b < n_blocks; ++b) {
+            std::vector<uint8_t> slot = blocks[(size_t) b];
+            check(conversation_kv_block_restore(slot.data(), into.data(), into.size(), g, rates, ib, b * bc, bc, upto,
+                                                err),
+                  "parked restore: a block is restored");
+        }
+        if (tail_from < upto) {
+            check(conversation_kv_restore_tail(tail_a, da.state, g, tail_from, upto, index, err), "parked restore: tail 0 in");
+            check(conversation_kv_restore_tail(tail_b, db.state, g, tail_from, upto, index, err), "parked restore: tail 1 in");
+        }
+        check(conversation_kv_settle(da.state, g, upto, err), "parked restore: resident refill after the last block");
+        check(conversation_kv_settle(db.state, g, upto, err), "parked restore: resident refill, second layer");
+        cuda_check(cudaDeviceSynchronize());
+        ConversationKv back_a, back_b;
+        check(conversation_kv_save(back_a, da.state, g, upto, index, err), "parked restore: park the restored session");
+        check(conversation_kv_save(back_b, db.state, g, upto, index, err), "parked restore: park it, second layer");
+        // Where the extent fills its last pooled row there is no spare to leave out, and the two parks match in full;
+        // where it does not, the spare is the only byte a streamed park may not carry.
+        const uint64_t rows = (uint64_t) ((upto + ib - 1) / ib);
+        const bool whole_rows = upto % ib != 0;
+        check(whole_rows ? equal(whole_a, back_a) : parked_pools_equal(whole_a, back_a, rows * r0.row),
+              "parked restore: the restored session parks out byte-identical");
+        check(whole_rows ? equal(whole_b, back_b) : parked_pools_equal(whole_b, back_b, rows * r1.row),
+              "parked restore: the restored session parks out byte-identical, second layer");
+    }
+}
+
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
@@ -383,6 +559,7 @@ int main() {
             }
         }
     }
+    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1,2}) streamed_cell_restore_parity(fmt,mode);
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) {

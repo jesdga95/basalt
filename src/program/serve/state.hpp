@@ -16,6 +16,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/trace_recorder.hpp"
+#include "basalt/core/transfer_window.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -175,6 +176,11 @@ public:
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
+    /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
+    /// when none is waiting to ripen, 0 when one is ripe and the park ladder would not take it.  The idle wait stays
+    /// open for a positive wait rather than blocking on the pipe, where nothing parks the conversation until some
+    /// later command happens to arrive (#1559 R7.3).
+    virtual double next_park_due() const { return -1.0; }
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
@@ -313,6 +319,21 @@ public:
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
+    // Page-locked host slots a conversation moves through between the GPU and the disk tier while a streamed restore
+    // runs (TransferWindowPool): built at the first streamed restore, the rates sizing a slot then; the count is
+    // --conversation-cache-window-slots.  A slot the driver refuses to lock stays ordinary memory; the pool is fixed
+    // either way, so admission is deterministic.
+    std::unique_ptr<basalt::core::TransferWindowPool> window_pool;
+    /// Builds the window pool once, a slot sized from the rates (at the first streamed restore).  False when the
+    /// config disables it (zero window slots) or the rates size nothing.
+    bool ensure_window_pool(const std::vector<basalt::core::ConversationRate>& rates,
+                            const std::vector<basalt::core::ConversationKv>& kv);
+    bool window_pool_ready() const { return window_pool && window_pool->enabled(); }
+    // The streamed park/restore tallies the CONV line reports: conversations streamed to disk when the RAM tier
+    // refused them, streamed parks the windowed gate or the disk queue refused (those conversations are dropped, so
+    // they cold-re-prefill on their return), the bytes of small parts and K/V tail those parks carried, and the
+    // restores that read a parked conversation back through the window pool instead of reading it whole.
+    uint64_t stream_parked = 0, stream_drops = 0, stream_park_bytes = 0, stream_restored = 0;
     virtual int64_t disk_min_tokens() const = 0;
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const {
@@ -321,7 +342,13 @@ public:
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
+    // The disk tier's floor: a whole image is staged in host RAM before it is written or read, so it needs its bytes
+    // plus a GiB of staging room above the RAM guard's reserve.
     uint64_t disk_floor{};
+    // What a streamed transfer pays instead: it stages one block slot at a time, so it keeps the reserve and
+    // `--conversation-cache-min-free-mib` but not the staging GiB. It is the floor that decides whether a big
+    // conversation is kept (or read back) at all on a RAM-tight machine.
+    uint64_t stream_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
     int64_t pp_from{};

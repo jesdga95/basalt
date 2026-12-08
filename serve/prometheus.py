@@ -272,6 +272,42 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             b.add("basalt_conversation_parking_refused_total", "counter",
                   "Conversation-cache parkings refused by RAM admission since the engine started.",
                   ml, int(conv["refused"]))
+        if conv.get("streamed") is not None:
+            b.add("basalt_conversation_streamed_total", "counter",
+                  "Conversations streamed to disk when the RAM park tier refused them since the engine started.",
+                  ml, int(conv["streamed"]))
+        if conv.get("drops") is not None:
+            b.add("basalt_conversation_stream_dropped_total", "counter",
+                  "Streamed parks refused by the windowed RAM gate or the disk queue since the engine started; "
+                  "those conversations were dropped and cold-re-prefill on their return.",
+                  ml, int(conv["drops"]))
+        if conv.get("stream_bytes") is not None:
+            b.add("basalt_conversation_streamed_bytes", "counter",
+                  "Bytes of conversation image the streamed parks carried through host RAM since the engine started.",
+                  ml, int(conv["stream_bytes"]))
+        if conv.get("stream_restored") is not None:
+            b.add("basalt_conversation_stream_restored_total", "counter",
+                  "Restores that read a parked conversation back through the transfer-window pool instead of reading "
+                  "it whole, since the engine started.",
+                  ml, int(conv["stream_restored"]))
+        if conv.get("win_slots") is not None:
+            b.add("basalt_transfer_window_slots", "gauge",
+                  "Page-locked transfer-window slots in the pool; 0 until the first streamed restore creates it.",
+                  ml, int(conv["win_slots"]))
+        if conv.get("win_slot_bytes") is not None:
+            b.add("basalt_transfer_window_slot_bytes", "gauge",
+                  "One transfer-window slot's size in bytes: one 4096-cell K/V block.",
+                  ml, int(conv["win_slot_bytes"]))
+        if conv.get("win_acquires") is not None:
+            b.add("basalt_transfer_window_acquires_total", "counter",
+                  "K/V blocks read back through the transfer-window pool on streamed restores since the engine "
+                  "started; multiply by basalt_transfer_window_slot_bytes for the bytes that moved.",
+                  ml, int(conv["win_acquires"]))
+        if conv.get("win_waits") is not None:
+            b.add("basalt_transfer_window_waits_total", "counter",
+                  "Transfer-window acquisitions that found every slot out and blocked since the engine started: "
+                  "how often the transfer pipeline was full.",
+                  ml, int(conv["win_waits"]))
         ct = p.get("conversation_totals")
         if isinstance(ct, dict):
             b.add("basalt_conversation_cache_restores_total", "counter",

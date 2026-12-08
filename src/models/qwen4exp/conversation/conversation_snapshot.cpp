@@ -260,6 +260,145 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     return true;
 }
 
+// The tail of a streamed park: captures only the cells [tail_from, upto) - the K/V past the last whole block - into
+// the image's buffers.  The blocks themselves stream device-to-slot-to-disk; this is the small remainder that rides
+// in the conversation file.  The metadata describes the whole extent, as a whole-image save writes it, so the
+// conversation file's K/V header reads the same whether the image arrived whole or was streamed.
+bool conversation_kv_save_tail(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                               int64_t tail_from, int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
+    if (tail_from < 0 || tail_from > l.cells) {
+        error = "conversation snapshot: tail start past the K/V extent";
+        return false;
+    }
+    image.format = l.format;
+    image.cells = l.cells;
+    image.heads = g.n_head_kv;
+    image.head_dim = g.head_dim;
+    image.page_size = l.page_size;
+    image.pooled_rows = l.pooled_rows;
+    image.idx_dim = g.idx_key_dim;
+    const auto src = pools(st);
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    for (size_t i = 0; i < dst.size(); ++i) {
+        // Where the tail begins in the device's linear space and how much of it there is: K, V and their scales are
+        // `unit` bytes a cell past tail_from; the indexer is `unit` bytes a pooled row past tail_from's row.
+        const uint64_t unit = i == 4 ? (l.pooled_rows > 0 ? sizes[i] / (uint64_t) l.pooled_rows : 0)
+                                     : (l.cells > 0 ? sizes[i] / (uint64_t) l.cells : 0);
+        const uint64_t base = unit * (uint64_t) (i == 4 ? tail_from / ib : tail_from);
+        const uint64_t n = base < sizes[i] ? sizes[i] - base : 0;
+        dst[i]->resize_for_overwrite(n);
+        if (!n) continue;
+        size_t page = 0, stride = 0;
+        page_span(st, l, sizes[i], i, page, stride);
+        if (!dst[i]->visit(0, n, [&](uint8_t* p, size_t got, size_t at) {
+                return paged_transfer(false, src[i], page, stride, p, got, base + at, error);
+            })) return false;
+    }
+    return true;
+}
+
+// The tail of a layer already captured whole: the same `unit` arithmetic save_tail uses, over the image's buffers
+// instead of the pools', so the two agree byte for byte on the cells [tail_from, extent) and on the whole extent's
+// metadata (which is what the store's tail sections and the reader's extent check are cut against).
+bool conversation_kv_tail_from_image(ConversationKv& tail, const ConversationKv& whole, int64_t tail_from,
+                                     std::string& error) {
+    if (tail_from < 0 || tail_from > whole.cells) {
+        error = "conversation snapshot: tail start past the K/V extent";
+        return false;
+    }
+    tail.format = whole.format;
+    tail.cells = whole.cells;
+    tail.heads = whole.heads;
+    tail.head_dim = whole.head_dim;
+    tail.page_size = whole.page_size;
+    tail.pooled_rows = whole.pooled_rows;
+    tail.idx_dim = whole.idx_dim;
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    const std::array<const ConversationBuffer*, 5> src = {&whole.k, &whole.v, &whole.k_scale, &whole.v_scale,
+                                                          &whole.pooled};
+    const std::array<ConversationBuffer*, 5> dst = {&tail.k, &tail.v, &tail.k_scale, &tail.v_scale, &tail.pooled};
+    for (size_t i = 0; i < dst.size(); ++i) {
+        const int64_t rows = i == 4 ? whole.pooled_rows : whole.cells;
+        const size_t total = src[i]->size();
+        const uint64_t unit = rows > 0 ? (uint64_t) total / (uint64_t) rows : 0;
+        const uint64_t base = unit * (uint64_t) (i == 4 ? tail_from / ib : tail_from);
+        const uint64_t n = base < total ? (uint64_t) total - base : 0;
+        dst[i]->resize_for_overwrite(n);
+        if (!n) continue;
+        const ConversationBuffer* from = src[i];
+        if (!dst[i]->visit(0, n, [&](uint8_t* p, size_t got, size_t at) {
+                return from->visit(base + at, got, [&](const uint8_t* q, size_t m, size_t) {
+                    if (m != got) { error = "conversation snapshot: tail run does not line up"; return false; }
+                    std::memcpy(p, q, m);
+                    return true;
+                });
+            })) return false;
+    }
+    return true;
+}
+
+// The restore side's mirror of conversation_kv_save_tail: the tail's buffers - the cells [tail_from, upto), the small
+// remainder that rode in the conversation file - go back into the device's pools.  The blocks themselves the caller
+// streams slot-to-device through conversation_kv_block_restore.  Write-only, like that seam: the metadata describes
+// the whole extent (as save_tail wrote it), so the tail's own payload size is what is validated here, and the
+// resident refill a restored conversation needs is the caller's, once every write - tail and blocks - has landed.
+bool conversation_kv_restore_tail(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                  int64_t tail_from, int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
+    if (tail_from < 0 || tail_from > l.cells) {
+        error = "conversation snapshot: tail start past the K/V extent";
+        return false;
+    }
+    if (image.format != l.format || image.heads != g.n_head_kv || image.head_dim != g.head_dim ||
+        image.page_size != l.page_size || image.pooled_rows != l.pooled_rows || image.idx_dim != g.idx_key_dim) {
+        error = "conversation snapshot: incompatible K/V geometry";
+        return false;
+    }
+    const auto dst = pools(st);
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    for (size_t i = 0; i < dst.size(); ++i) {
+        // save_tail's base reversed: where the tail begins in the device's linear space and how much of it there is.
+        const uint64_t unit = i == 4 ? (l.pooled_rows > 0 ? sizes[i] / (uint64_t) l.pooled_rows : 0)
+                                     : (l.cells > 0 ? sizes[i] / (uint64_t) l.cells : 0);
+        const uint64_t base = unit * (uint64_t) (i == 4 ? tail_from / ib : tail_from);
+        const uint64_t n = base < sizes[i] ? sizes[i] - base : 0;
+        if (src[i]->size() != n) { error = "conversation snapshot: invalid tail payload size"; return false; }
+        if (!n) continue;
+        if (!dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+        size_t page = 0, stride = 0;
+        page_span(st, l, sizes[i], i, page, stride);
+        if (!src[i]->visit(0, n, [&](const uint8_t* p, size_t got, size_t at) {
+                return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), got, base + at, error);
+            })) return false;
+    }
+    return true;
+}
+
+// One K/V layer's bytes per cell and per pooled row - the rates a streamed park's block seam and the store's
+// put_streaming are given.  Pure geometry: the layout's byte counts over its cells and rows, so the slot's sections
+// size exactly as the block file's section table records them.
+bool conversation_kv_rates(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
+                           ConversationRate& rates, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    rates = ConversationRate{};
+    if (l.cells > 0) {
+        const std::array<size_t, 4> sizes = {l.data, l.value_data, l.scales, l.value_scales};
+        for (int k = 0; k < 4; ++k) rates.cell[k] = sizes[k] / (uint64_t) l.cells;
+    }
+    rates.row = l.pooled_rows > 0 ? l.pooled / (uint64_t) l.pooled_rows : 0;
+    return true;
+}
+
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error) {
     Layout l{};
@@ -300,6 +439,11 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
     return false;
 }
 }  // namespace
+
+// The resident refill the streaming seams leave to the caller: settle_resident, exposed for the serve-side hook.
+bool conversation_kv_settle(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    return settle_resident(st, g, upto, error);
+}
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
@@ -395,6 +539,98 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     }
     fingerprint = hash;
     return true;
+}
+
+namespace {
+// The copy a streamed block makes, shared by its two halves: for every K/V layer, each of the five buffers' cells
+// over [cell_start, cell_start + cell_count) move between the device pool and the slot at `off`, in the section
+// order the block file records.  `to_dev` picks the direction.  The rates and row_cells are the ones the
+// conversation was put with, so the slot's layout is the file's section table exactly.
+bool stream_kv_block(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers, const ModelGeometry& g,
+                     const std::vector<ConversationRate>& rates, int64_t row_cells, int64_t cell_start,
+                     int64_t cell_count, int64_t upto, bool to_dev, std::string& error) {
+    if (n_layers != rates.size()) { error = "conversation block: a rate per K/V layer is required"; return false; }
+    if (cell_start < 0 || cell_count <= 0) { error = "conversation block: invalid cell range"; return false; }
+    const int64_t ib = row_cells > 0 ? row_cells : 1;
+    if (cell_start % ib || cell_count % ib) {
+        error = "conversation block: the cell range does not align to pooled rows";
+        return false;
+    }
+    uint64_t off = 0;
+    for (size_t i = 0; i < n_layers; ++i) {
+        if (layers[i].image) {
+            // A host-resident layer (a batch-spec draft's, which its owner captured whole out of the drafter's K/V
+            // store): its buffers already hold the cells in this file's order, so its block slice is a copy.  The
+            // rates are the same ones the whole-image save of those bytes gives, so the slot lays out identically.
+            if (to_dev) { error = "conversation block: a host-resident layer is not restored through the seam"; return false; }
+            const ConversationKv& img = *layers[i].image;
+            if (cell_start + cell_count > img.cells) {
+                error = "conversation block: the cell range runs past the K/V extent";
+                return false;
+            }
+            const std::array<const ConversationBuffer*, 5> bufs = {&img.k, &img.v, &img.k_scale, &img.v_scale,
+                                                                   &img.pooled};
+            for (int k = 0; k < 5; ++k) {
+                const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+                const uint64_t count = k < 4 ? (uint64_t) cell_count : (uint64_t) (cell_count / ib);
+                const uint64_t n = unit * count;
+                const uint64_t at = unit * (uint64_t) (k < 4 ? cell_start : cell_start / ib);
+                if (n) {
+                    if (at + n > bufs[k]->size()) {
+                        error = "conversation block: the layer's image is shorter than its rates";
+                        return false;
+                    }
+                    const ConversationBuffer* from = bufs[k];
+                    if (!from->visit(at, n, [&](const uint8_t* p, size_t m, size_t o) {
+                            std::memcpy(slot + off + (o - at), p, m);
+                            return true;
+                        })) return false;
+                }
+                off += n;
+            }
+            continue;
+        }
+        const QsaState& st = *layers[i].state;
+        Layout l{};
+        if (!layout(st, g, upto, layers[i].index, l, error)) return false;
+        if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
+        if (cell_start + cell_count > l.cells) {
+            error = "conversation block: the cell range runs past the K/V extent";
+            return false;
+        }
+        const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+        const auto pool = pools(st);
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+            const uint64_t count = k < 4 ? (uint64_t) cell_count : (uint64_t) (cell_count / ib);
+            const uint64_t n = unit * count;
+            if (n) {
+                // Where the range starts in the device's linear space: a cell's bytes sit `unit` apart, a pooled row's
+                // `unit` apart over the block's first row.  paged_transfer maps that position to the page it lives on.
+                const uint64_t at = unit * (uint64_t) (k < 4 ? cell_start : cell_start / ib);
+                size_t page = 0, stride = 0;
+                page_span(st, l, sizes[k], (size_t) k, page, stride);
+                if (!paged_transfer(to_dev, pool[k], page, stride, slot + off, n, at, error)) return false;
+            }
+            off += n;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool conversation_kv_block_save(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers,
+                                const ModelGeometry& g, const std::vector<ConversationRate>& rates,
+                                int64_t row_cells, int64_t cell_start, int64_t cell_count, int64_t upto,
+                                std::string& error) {
+    return stream_kv_block(slot, layers, n_layers, g, rates, row_cells, cell_start, cell_count, upto, false, error);
+}
+
+bool conversation_kv_block_restore(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers,
+                                   const ModelGeometry& g, const std::vector<ConversationRate>& rates,
+                                   int64_t row_cells, int64_t cell_start, int64_t cell_count, int64_t upto,
+                                   std::string& error) {
+    return stream_kv_block(slot, layers, n_layers, g, rates, row_cells, cell_start, cell_count, upto, true, error);
 }
 
 } // namespace basalt::core

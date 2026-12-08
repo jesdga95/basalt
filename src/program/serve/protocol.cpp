@@ -104,9 +104,25 @@ void last_look_dump(const char* why) {
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
     report_park_pool();
+    basalt::protocol::ConversationStream stream;
+    stream.streamed = stream_parked;
+    stream.drops = stream_drops;
+    stream.stream_bytes = stream_park_bytes;
+    stream.restored = stream_restored;
+    if (window_pool) {
+        const auto w = window_pool->stats();
+        stream.win_slots = window_pool->count();
+        stream.win_slot_bytes = window_pool->slot_bytes();
+        stream.win_acquires = w.acquires;
+        stream.win_waits = w.waits;
+    }
+    // The streamed figures ride along once there is a pool or anything has streamed: a box that never touched the
+    // paths keeps the short line its server already parses.
+    const bool reported = window_pool || stream_parked || stream_drops || stream_restored;
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
-                                                                    conversations->evictions(), parking_refusals.total(),
-                                                                    restored, restored_ms));
+                                                                   conversations->evictions(), parking_refusals.total(),
+                                                                   restored, restored_ms,
+                                                                   reported ? &stream : nullptr));
 }
 
 bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {

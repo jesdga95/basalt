@@ -191,12 +191,13 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
 | `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below). |
 | `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
-| `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |
+| `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. A streamed park or read is admitted above this or [`ram-reserve-mib`](#engine), whichever is larger, rather than the disk tier's floor a whole image pays. [memory floors](../running.md#memory-floors) |
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-disk-queue-mib` | engine | MiB | 4096 | Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-disk-min-tokens` | engine | tokens | the model's floor (8192 for most) | Store on disk only conversations of at least this many tokens; RAM parking is unchanged. |
+| `conversation-cache-window-slots` | engine | integer | 2 | Page-locked host slots the streamed restore reads one 4096-cell K/V block into between the disk tier and the GPU; a block that finds every slot out waits, which is the backpressure. A streamed park carries one slot-sized buffer of its own in the writer; a batched serve with a store-backed drafter holds that drafter's one K/V layer whole too, which the same gate pays for. `0` turns streaming off: parked conversations are written and read whole. |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
 
 Each idle batch slot keeps its own conversation in RAM outside the `conversation-cache-mib` budget, one image per slot (and up to `conversation-cache-slots` images when the RAM is there), so a host sizing the cache needs the budget plus those images. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.

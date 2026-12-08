@@ -21,6 +21,31 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& state, const Mo
                           int64_t upto, bool include_index, std::string& error,
                           int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr,
                           ConversationSegmentPool* pool = nullptr);
+// The tail of a streamed park: captures only the cells [tail_from, upto) - the K/V past the last whole block - into
+// the image's buffers; the blocks themselves stream device-to-slot-to-disk.  The metadata describes the whole extent.
+bool conversation_kv_save_tail(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                               int64_t tail_from, int64_t upto, bool include_index, std::string& error);
+// The same tail taken from an image already in hand rather than out of a device state: the buffers' cells
+// [tail_from, extent) and the whole extent's metadata, byte for byte what save_tail of that state writes.  A layer
+// whose cells the seam cannot read from a pool - a batch-spec draft's, kept in the drafter's store - is captured
+// whole by its owner and cut here.
+bool conversation_kv_tail_from_image(ConversationKv& tail, const ConversationKv& whole, int64_t tail_from,
+                                     std::string& error);
+// The restore side's mirror: writes the cells [tail_from, upto) - the small remainder that rode in the conversation
+// file - back into the device from the image's buffers; the caller streams the blocks themselves slot-to-device.
+// Write-only, like the block seam: the resident refill a restored conversation needs is the caller's, once every
+// write - tail and blocks - has landed.
+bool conversation_kv_restore_tail(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                                  int64_t tail_from, int64_t upto, bool include_index, std::string& error);
+// One K/V layer's bytes per cell and per pooled row - the rates a streamed park's block seam and the store's
+// put_streaming are given.  Pure geometry: the layout's byte counts over its cells and rows.
+bool conversation_kv_rates(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
+                           ConversationRate& rates, std::string& error);
+// The resident refill a streamed restore needs once every write - its tail and every block - has landed: the
+// authoritative pools back the resident copies before any attention reads.  The streaming seams are write-only, so
+// the caller runs this after the last block.  `upto` is the restored conversation's length.
+bool conversation_kv_settle(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
+
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
@@ -28,6 +53,32 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& state
                               int64_t upto, bool include_index, std::string& error);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
+
+// One K/V layer of a parked conversation for a streamed block: its device state and whether its attention carries an
+// indexer - the QSA layers do, the draft layer's does not, so its image holds no pooled rows.  A layer whose cells do
+// not sit in a pool the seam can read - a batch-spec draft's, which lives in the drafter's own K/V store - carries
+// `image` (the whole layer, buffers in this file's order) and no state: its block is a copy, not a transfer.
+struct ConversationKvLayer {
+    const QsaState* state = nullptr;
+    bool index = false;
+    const ConversationKv* image = nullptr;
+};
+
+// The D2H half of a streamed park: fills `slot` with the cells [cell_start, cell_start + cell_count) of every layer -
+// K, V, their scales and the pooled rows, per layer in the order the block file's section table records - drawn with
+// the same `rates` and `row_cells` the conversation is put with, so the slot lays out exactly as the file reads it.
+// `upto` is the conversation's whole cell count.  The caller has synchronized the device; the store reads the slot
+// after this returns.
+bool conversation_kv_block_save(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers,
+                                const ModelGeometry& g, const std::vector<ConversationRate>& rates,
+                                int64_t row_cells, int64_t cell_start, int64_t cell_count, int64_t upto,
+                                std::string& error);
+// The H2D half: writes those cells back from `slot`, the mirror of conversation_kv_block_save.  Residency is settled
+// by the caller once after the last block, not per block.
+bool conversation_kv_block_restore(uint8_t* slot, const ConversationKvLayer* layers, size_t n_layers,
+                                   const ModelGeometry& g, const std::vector<ConversationRate>& rates,
+                                   int64_t row_cells, int64_t cell_start, int64_t cell_count, int64_t upto,
+                                   std::string& error);
 // The K/V up to `upto` of `from` into `to` (the same layout) without a host copy: what a save of `from` and a
 // restore of it into `to` leave there.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto,

@@ -252,17 +252,30 @@ public:
                 if (disk.put(std::move(s), disk_queue_cap())) ++written;
             }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
-        const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
+        const auto spill = [&](int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-            if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
-            if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
-            if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
+            if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops: both shapes write the whole set
+            // The copy of a conversation this pass asks the disk tier to hold goes in one of two shapes: the whole
+            // image, or - when the host will not keep its floor under a snapshot of that size, or the model will not
+            // hand its state over whole - the same conversation streamed through one block slot (#1559 R7.2).  Until
+            // the second shape existed the refusal was the end of the story: this warm-standby write, and the exit
+            // write below it, were the only copies a live conversation ever got, so a refused one had nothing to
+            // come back to but a cold re-prefill of its whole length.  The writer's RAM queue is asked per shape: a
+            // whole image asks for its own bytes, a stream only for its small parts, its tail and one block slot, so
+            // one conversation's queue refusal is the other's admission and must not decide for it.
+            const std::string subject = "conversation " + std::to_string(b) + " going to the disk tier";
+            if (!disk.takes(snapshot, disk_queue_cap()) ||
+                !admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) {
+                if (stream_copy_to_disk(b, ids, imgs, cks, cvec, positions, subject)) ++written;
+                return;
+            }
             basalt::core::SavedConversation image;
             std::string se;
             if (!capture(image, ids, imgs, cks, cvec, se)) {
                 basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
+                if (stream_copy_to_disk(b, ids, imgs, cks, cvec, positions, subject)) ++written;
                 return;
             }
             if (disk.put(std::move(image), disk_queue_cap())) ++written;
@@ -271,13 +284,13 @@ public:
         const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
         if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
             set_active(0);
-            spill(live, live_imgs, checks, cvec_cached);
+            spill(0, live, live_imgs, checks, cvec_cached);
         }
         for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
             BSlot& sl = bs[(size_t) b];
             if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
             set_active(b);
-            spill(sl.ids, sl.imgs, sl.checks, sl.cvec);
+            spill(b, sl.ids, sl.imgs, sl.checks, sl.cvec);
         }
         set_active(active);
         if (at_exit) disk.flush();
@@ -305,6 +318,99 @@ public:
             idle.emplace_back(solo_idle_busy, -1);
         std::sort(idle.begin(), idle.end());
         return idle;
+    }
+
+    // The outcome of streaming an idle conversation's K/V to the disk tier.
+    enum class StreamPark { streamed, refused, unsupported };
+
+    // Streams one conversation to the disk tier in block-sized pieces: the whole image is never materialised
+    // in host RAM, only its small parts, its tail, and one block slot at a time.  The windowed gate admits it while
+    // that footprint fits the free space above `stream_floor` - the streamed floor, one block slot of staging rather
+    // than the whole image's GiB of it; refused even there, an idle conversation is dropped (a cold re-prefill on its
+    // return) rather than force the engine under its own floor.  `unsupported` when the model cannot stream its
+    // cells, so the conversation stays in VRAM as before.  Nothing of the caller's is taken over - the checkpoints go
+    // in as a copy - because the writers below keep the conversation they have copied.  `subject` names it in the log.
+    StreamPark stream_park_idle(int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                                const std::vector<ConvCheckpoint>& cks, bool cvec, int64_t positions,
+                                const std::string& subject, uint64_t& bytes_out) {
+        bytes_out = 0;
+        basalt::core::SavedConversation image;
+        std::vector<basalt::core::ConversationRate> rates;
+        basalt::core::StreamBlockSource blocks;
+        uint64_t whole_bytes = 0;   // a layer the model had to capture whole, below
+        image.live.ids = ids;
+        image.live.imgs = imgs;
+        state_refused = false;
+        basalt::model::Result r = save_running_now(image.live.state_a, positions);
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve", "%s is not streamed: %s", subject.c_str(), r.message.c_str());
+            return StreamPark::refused;
+        }
+        r = session().save_cells_streaming(image.kv, rates, blocks, positions,
+                                           basalt::core::kConversationBlockCells, whole_bytes);
+        if (!r.ok()) {
+            if (r.status == basalt::model::Status::NotImplemented) return StreamPark::unsupported;
+            basalt::log::warn("basalt serve", "%s is not streamed: %s", subject.c_str(), r.message.c_str());
+            return StreamPark::refused;
+        }
+        image.checkpoints = cks;
+        image.cvec = cvec;
+        if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+            merge_prefix_checkpoints(
+                solo_checks(), image.checkpoints, ids, imgs,
+                [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
+                [](const int32_t* a, size_t n_ids, const int32_t* d) {
+                    return basalt::core::conversation_ids_equal(a, n_ids, d);
+                });
+        }
+        // The windowed gate: the park's host RAM is the small parts and the tail in the image, the one block slot a
+        // block is drawn through, and any layer the model could not draw block by block - a batch-spec draft's, held
+        // whole by the seam above.  Admitted while that fits the free space above the streamed floor.
+        const uint64_t slot = basalt::core::conversation_block_payload_bytes(rates, image.kv, session().disk_row_cells());
+        const uint64_t footprint = image.bytes() + slot + whole_bytes;
+        // What the write puts in the folder: every block file (the cells up to the tail, every layer) plus the
+        // conversation file's own parts.  The RAM gate above is charged the windowed figure; this is the disk figure,
+        // and the counter the report and the log line carry - a streamed park holds one slot in RAM while it writes
+        // the whole K/V, so the two are not the same number.
+        const int64_t block_cells =
+            positions / basalt::core::kConversationBlockCells * basalt::core::kConversationBlockCells;
+        const uint64_t write_bytes =
+            image.bytes() + basalt::core::conversation_kv_range_bytes(rates, session().disk_row_cells(), block_cells);
+        bytes_out = write_bytes;
+        if (!admit_parking(footprint, stream_floor, "stream park", (size_t) positions, footprint)) return StreamPark::refused;
+        if (!disk.put_streaming(std::move(image), std::move(rates), std::move(blocks), disk_queue_cap(), write_bytes)) {
+            basalt::log::warn("basalt serve", "%s was not streamed to disk: the disk queue is over "
+                              "its cap", subject.c_str());
+            return StreamPark::refused;
+        }
+        disk.flush();   // the blocks are on disk before the VRAM they were drawn from is trimmed
+        return StreamPark::streamed;
+    }
+
+    // A conversation the disk tier is asked to hold, streamed in block-sized pieces after the whole-image write found
+    // too little free host RAM for it (#1559 R7.1/R7.2).  Unlike an idle conversation leaving VRAM, this one stays
+    // where it is: the write only copies it, and its block source borrows the live session's cells, so the flush
+    // `stream_park_idle` ends with is what makes the copy safe to keep.  Refused even at the streamed floor, or a
+    // model whose seam declines to stream, leaves the caller's refusal exactly as it was - which is why nothing is
+    // counted in `stream_drops` here: no conversation is given up on that was not already lost.  The bytes land in
+    // the same counters the idle streams report, so the CONV line's `streamed`/`stream_bytes` cover every stream.
+    bool stream_copy_to_disk(int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                             const std::vector<ConvCheckpoint>& cks, bool cvec, int64_t positions,
+                             const std::string& subject) {
+        if (!disk.enabled() || positions < disk_min_floor()) return false;
+        uint64_t stream_bytes = 0;
+        const auto t0 = Clock::now();
+        if (stream_park_idle(b, ids, imgs, cks, cvec, positions, subject, stream_bytes) != StreamPark::streamed)
+            return false;
+        ++stream_parked;
+        stream_park_bytes += stream_bytes;
+        // The one line that says which writer streamed it: the idle paths log their own "left VRAM" line, and without
+        // this a standby or outgoing copy that went in streamed shows up only as a counter, unattributable afterwards.
+        basalt::log::info("basalt serve", "%s went to the disk tier streamed: %.0f MiB through one block slot in %lld ms",
+                          subject.c_str(), (double) stream_bytes / 1048576.0,
+                          (long long) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
+        report_conversations();
+        return true;
     }
 
     // Move an idle elastic-KV session's conversation out of VRAM (to RAM, or disk if already stored) and trim its KV to base.
@@ -336,14 +442,31 @@ public:
         const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
         const bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_floor() &&
                              disk_has(ids, imgs, cks, cvec);
+        bool streamed = false, stream_dropped = false;
+        uint64_t stream_bytes = 0;
         if (!to_ram && !on_disk && keep) {
-            double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
-            const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
-            if (noted != since)
-                basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
-                                  "the %llu MiB floor", who.c_str(), cell_est >> 20, (unsigned long long) (floor >> 20));
-            noted = since;
-            return false;
+            // The RAM tier refused the whole image.  Leaving it in VRAM is what blocks the next prefill (#1559):
+            // when the disk tier can take it, stream it there in block-sized pieces instead -- the whole image
+            // never lands in host RAM, only its small parts, its tail, and one block slot at a time.
+            StreamPark sp = StreamPark::unsupported;
+            if (disk.enabled() && positions >= disk_min_floor())
+                sp = stream_park_idle(b, ids, imgs, cks, cvec, positions, who + "'s idle conversation", stream_bytes);
+            if (sp == StreamPark::streamed) {
+                streamed = true;
+                ++stream_parked;
+                stream_park_bytes += stream_bytes;
+            } else if (sp == StreamPark::refused) {
+                stream_dropped = true;   // the gate or the disk queue refused: free the VRAM, cold re-prefill on return
+                ++stream_drops;
+            } else {
+                double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
+                const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
+                if (noted != since)
+                    basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
+                                      "the %llu MiB floor", who.c_str(), cell_est >> 20, (unsigned long long) (floor >> 20));
+                noted = since;
+                return false;
+            }
         }
 
         size_t bytes = 0;
@@ -392,6 +515,8 @@ public:
         char where[64];
         if (!has_conv) std::snprintf(where, sizeof where, "uncached");
         else if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        else if (streamed) std::snprintf(where, sizeof where, "streamed to disk (%.0f MiB)", (double) stream_bytes / 1048576.0);
+        else if (stream_dropped) std::snprintf(where, sizeof where, "dropped, the streamed park was refused");
         else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");
         else std::snprintf(where, sizeof where, "dropped, below the %d token minimum", o.conversation_cache_min_tokens);
         basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",
@@ -439,6 +564,18 @@ public:
             }
         }
         return false;
+    }
+    // The earliest conversation that could be parked but is not ripe yet: the `kParkAfterBusy` grace still running on
+    // the least-idle candidate.  0 when something is ripe and `park_idle_engine` would not take it (the tiers refused
+    // it, or its KV is no more than its base), which is no reason to keep the idle wait open.
+    double next_park_due() const override {
+        double due = -1.0;
+        for (const auto& it : idle_slots(-1, /*any=*/true)) {
+            const double left = kParkAfterBusy - (busy_now() - it.first);
+            if (left <= 0.0) return 0.0;
+            if (due < 0.0 || left < due) due = left;
+        }
+        return due;
     }
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
@@ -527,7 +664,22 @@ public:
         }
         if (!to_disk && !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
-        if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
+        if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) {
+            // The host gate refused the whole image (R7.1, #1559).  The disk tier can still take the same
+            // conversation through one block slot at a time - the copy that used to end here, refused, was how the
+            // longest conversation in the engine lost its only stored copy and cold re-prefilled its whole length on
+            // its next turn.  Which tier *wanted* the copy is the question, not which tier the RAM tier's own
+            // accounting had room for: `ram_room` only says the image fits the cache's byte budget, and the budget is
+            // nothing like a promise that the host will still hold the floor under a snapshot of that size once the
+            // image is materialised.  A conversation the disk tier does not already hold identically (`disk_wants`)
+            // therefore streams out whether or not `to_disk` was ever set.  The outgoing conversation stays in VRAM
+            // either way, so this is only a copy; a refused stream or a model that cannot stream leaves the refusal
+            // exactly as it read before.
+            if (disk_wants && disk.fits(estimate, disk_queue_cap()))
+                (void) stream_copy_to_disk(0, live, live_imgs, checks, cvec_cached, positions,
+                                           "the conversation being parked");
+            return true;
+        }
         basalt::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {
             if (!state_refused) return false;
@@ -792,10 +944,12 @@ public:
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
     /// Idle conversation `b` (a batch slot, -1: the solo session's) out of VRAM and its cells back to the pool: into the RAM
-    /// tier outside its budget when RAM admits its capture (ConversationCache::put_slot), else kept only where the disk tier
-    /// holds it, else dropped (a running request needs the room more than an idle one). A yield (`yield`: room a request
-    /// can run without - the experts', a read's buffers of its own) drops nothing: a conversation neither tier keeps stays
-    /// in VRAM, as park_idle_slot keeps it, noted for its idle spell (park_refused). True when the conversation left VRAM.
+    /// tier outside its budget when RAM admits its capture (ConversationCache::put_slot), else streamed to the disk tier
+    /// when RAM refuses that capture and no stored copy reaches the conversation (#1559), else kept only where the disk
+    /// tier holds it, else dropped - a running request needs the room more than an idle one. A yield (`yield`: room a
+    /// request can run without - the experts', a read's buffers of its own) drops nothing: a conversation neither tier
+    /// keeps nor streams stays in VRAM, as park_idle_slot keeps it, noted for its idle spell (park_refused). True when
+    /// the conversation left VRAM.
     bool pool_park(int b, bool yield) {
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         const auto t0 = Clock::now();
@@ -837,13 +991,34 @@ public:
             }
         }
         const bool on_disk = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
-        if (yield && keep && !to_ram && !on_disk) {
+        // Neither tier took it: the RAM tier refused the whole capture and no stored copy reaches the conversation.
+        // Streaming it to the disk tier in block-sized pieces is what stops the next prefill from throwing it away -
+        // the whole image never lands in host RAM, and the copy on disk is what its next turn reads back (#1559).
+        // It comes before the yield's hold below on purpose: a stream gives the experts the room they asked for and
+        // keeps the conversation, where holding it in VRAM does neither.
+        bool streamed = false;
+        uint64_t stream_bytes = 0;
+        if (!to_ram && !on_disk && keep && disk.enabled() && tokens >= disk_min_floor())
+            switch (stream_park_idle(b, ids, imgs, cks, cvec, tokens, who + "'s idle conversation", stream_bytes)) {
+            case StreamPark::streamed:
+                streamed = true;
+                ++stream_parked;
+                stream_park_bytes += stream_bytes;
+                break;
+            case StreamPark::refused: ++stream_drops; break;   // counted with park_idle_slot's streamed drops
+            case StreamPark::unsupported: break;
+            }
+        if (yield && keep && !to_ram && !on_disk && !streamed) {
+            // A yield's wish comes back at every window, so a conversation no tier keeps and no stream could take stays
+            // in VRAM rather than be dropped and read again: the room it holds costs the expert cache, the conversation
+            // is worth more than that. Noted for its idle spell (park_refused), so neither the refused capture, the RAM
+            // shed for it, nor a refused stream is attempted again in it.
             set_active(active);
             double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
             const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
             if (noted != since)
                 basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: neither RAM (%zu MiB "
-                                  "above the %llu MiB floor) nor the disk tier keeps it; %s", who.c_str(), (long long) tokens,
+                                  "above the %llu MiB floor) nor the disk tier keeps or streams it; %s", who.c_str(), (long long) tokens,
                                   est >> 20, (unsigned long long) (floor >> 20), sessions_[0]->kv_pool_line().c_str());
             noted = since;
             return false;
@@ -858,11 +1033,12 @@ public:
         if (b == 0 && slot0_solo()) clear_solo_book();
         char where[64];
         if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        else if (streamed) std::snprintf(where, sizeof where, "streamed to disk (%.0f MiB)", (double) stream_bytes / 1048576.0);
         else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
         basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                           (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                           sessions_[0]->kv_pool_line().c_str());
-        if (to_ram) report_conversations();
+        if (to_ram || streamed) report_conversations();
         return true;
     }
     /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
@@ -1320,8 +1496,38 @@ private:
         bool sized = incoming->live.state_a.size() == rt_.running_bytes_at(positions);
         for (const ConvCheckpoint& c : incoming->checkpoints)
             sized = sized && c.state_a.size() == rt_.running_bytes_at((int64_t) c.ids.size());
-        basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
-                                        : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
+        basalt::model::Result r{basalt::model::Status::Error, "its running state has another size"};
+        if (sized) {
+            if (stream_restore) {
+                // The K/V arrives block by block through the window pool: the tail with the seam, each whole block
+                // SSD -> slot -> device, then the resident refill once every write has landed (#1559).
+                std::function<bool(int64_t, uint8_t*, std::string&)> blocks;
+                r = rt_.session().restore_cells_streaming(incoming->kv, stream_rates, positions,
+                                                          basalt::core::kConversationBlockCells, blocks);
+                if (r.ok()) {
+                    const int64_t n_blocks = positions / basalt::core::kConversationBlockCells;
+                    for (int64_t b = 0; b < n_blocks && r.ok(); ++b) {
+                        basalt::core::TransferWindowPool::Slot slot;
+                        if (!rt_.window_pool->acquire(slot)) {
+                            r = basalt::model::Result{basalt::model::Status::Error, "the transfer window pool gave no slot"};
+                            break;
+                        }
+                        std::string be;
+                        const bool ok = rt_.disk.read_block(on_disk, b, slot.data, rt_.window_pool->slot_bytes(), be) &&
+                                        blocks(b, slot.data, be);
+                        rt_.window_pool->release(slot);
+                        if (!ok) {
+                            r = basalt::model::Result{basalt::model::Status::Error,
+                                                      be.empty() ? "streaming a K/V block failed" : be};
+                            break;
+                        }
+                    }
+                }
+                if (r.ok()) r = rt_.session().settle_cells(positions);
+            } else {
+                r = rt_.session().restore_cells(incoming->kv, positions);
+            }
+        }
         if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
         if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
         if (!r.ok()) {
@@ -2039,6 +2245,21 @@ void SessionRuntime::enc_command(const std::string& cmd) {
 }
 
 }  // namespace
+
+bool Runtime::ensure_window_pool(const std::vector<basalt::core::ConversationRate>& rates,
+                                 const std::vector<basalt::core::ConversationKv>& kv) {
+    if (window_pool) return window_pool->enabled();
+    if (o.conversation_cache_window_slots <= 0) return false;
+    const uint64_t slot = basalt::core::conversation_block_payload_bytes(rates, kv, disk.row_cells());
+    if (slot == 0) return false;
+    window_pool = std::make_unique<basalt::core::TransferWindowPool>((size_t) slot,
+                                                                    (size_t) o.conversation_cache_window_slots,
+                                                                    &basalt::core::kCheckpointPin);
+    basalt::log::info("basalt serve", "conversation cache: %zu page-locked transfer windows of %zu MiB for streamed "
+                      "restores (%zu MiB locked)", window_pool->count(), (size_t) (window_pool->slot_bytes() >> 20),
+                      (size_t) (window_pool->locked_bytes() >> 20));
+    return window_pool->enabled();
+}
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {

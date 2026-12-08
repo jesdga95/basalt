@@ -291,6 +291,14 @@ struct ConversationKv {
     }
 };
 
+/// One K/V layer's bytes per cell (k, v and their scales) and per pooled row, as the model knows them.  A streamed
+/// write is given these instead of the cells themselves: the full K/V never lives in host memory.  The store's
+/// streamed write and the model's block seam share it, so both lay a block's slot out the same way.
+struct ConversationRate {
+    uint64_t cell[4] = {0, 0, 0, 0};
+    uint64_t row = 0;
+};
+
 struct ConversationKvReuse {
     std::vector<ConversationKv> kv;
     // Original image extent for validation, and the earliest subsequent rewrite.

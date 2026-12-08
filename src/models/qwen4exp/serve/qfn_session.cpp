@@ -384,6 +384,16 @@ Result QfnSession::save_park_cells(std::vector<basalt::core::ConversationKv>& kv
     return {};
 }
 
+Result QfnSession::save_cells_streaming(std::vector<basalt::core::ConversationKv>& kv,
+                                       std::vector<basalt::core::ConversationRate>& rates,
+                                       std::function<bool(int64_t, uint8_t*, uint64_t, std::string&)>& blocks,
+                                       int64_t positions, int64_t block_cells, uint64_t& whole_bytes) {
+    std::string err;
+    if (!e_.slot_save_cells_streaming(b_, kv, rates, blocks, positions, block_cells, whole_bytes, err))
+        return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
     std::string err;
     if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
@@ -405,6 +415,21 @@ Result QfnSession::copy_cells_from(basalt::model::ModelSession& from, int64_t po
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
     std::string err;
     if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::restore_cells_streaming(const std::vector<basalt::core::ConversationKv>& kv,
+                                           const std::vector<basalt::core::ConversationRate>& rates, int64_t positions,
+                                           int64_t block_cells,
+                                           std::function<bool(int64_t, uint8_t*, std::string&)>& blocks) {
+    std::string err;
+    if (!e_.slot_restore_cells_streaming(b_, kv, rates, positions, block_cells, blocks, err)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::settle_cells(int64_t positions) {
+    std::string err;
+    if (!e_.slot_settle_cells(b_, positions, err)) return {Status::Error, err};
     return {};
 }
 

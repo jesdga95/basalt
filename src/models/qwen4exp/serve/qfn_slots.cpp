@@ -7,6 +7,8 @@
 #include "qfn_session.hpp"
 #include "slot_read.hpp"
 
+#include <memory>
+
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
@@ -298,6 +300,72 @@ bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>
     return true;
 }
 
+bool QfnEngine::slot_save_cells_streaming(int b, std::vector<basalt::core::ConversationKv>& kv,
+                                         std::vector<basalt::core::ConversationRate>& rates,
+                                         std::function<bool(int64_t, uint8_t*, uint64_t, std::string&)>& blocks,
+                                         int64_t positions, int64_t block_cells, uint64_t& whole_bytes,
+                                         std::string& e) {
+    whole_bytes = 0;
+    solo_leave(e);
+    basalt::core::SessionState& u = slot_state(b);
+    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
+        if (e.empty()) e = std::string("streaming cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    const int64_t tail_from = positions / block_cells * block_cells;
+    kv.clear();
+    rates.clear();
+    std::vector<basalt::core::ConversationKvLayer> layers;
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        kv.emplace_back();
+        if (!basalt::core::conversation_kv_save_tail(kv.back(), st, g, tail_from, positions, true, e)) return false;
+        rates.emplace_back();
+        if (!basalt::core::conversation_kv_rates(st, g, positions, true, rates.back(), e)) return false;
+        layers.push_back({&st, true});
+    }
+    std::shared_ptr<basalt::core::ConversationKv> draft;
+    if (draft_cells()) {
+        if (batch_spec) {
+            // A batch-spec draft keeps one K/V store per sequence: only the drafter's working state sits in the pools
+            // the block seam reads, and slot `b`'s draft cells are in its store - its last pages in the ring the
+            // working copy shares, the rest in the store's own pages.  Only MtpDrafter knows that layout, so its
+            // save_store - what the whole-image park of this same conversation already uses - draws the layer whole
+            // (#1559 R7.5): the ring's pages put back, the store's pages overlaid.  The bytes are then exactly those a
+            // whole-image park writes, and its restore copies them from the main store into this slot's, so a streamed
+            // park stays byte-identical to a whole one.  This is the one layer a streamed park holds in host RAM whole
+            // - the drafter's, one of the conversation's qsa_alloc + 1 - so it is reported for the caller's gate; the
+            // layers the seam draws block by block never land in host RAM.
+            draft = std::make_shared<basalt::core::ConversationKv>();
+            if (!mtp.save_store(b, positions, *draft, e)) return false;
+            whole_bytes = draft->bytes();
+            kv.emplace_back();
+            if (!basalt::core::conversation_kv_tail_from_image(kv.back(), *draft, tail_from, e)) return false;
+            rates.emplace_back();
+            if (!basalt::core::conversation_kv_rates(mtp.kv_state(), g, positions, false, rates.back(), e)) return false;
+            layers.push_back({nullptr, false, draft.get()});
+        } else {
+            if (!mtp.snapshot_main(e)) return false;
+            const basalt::core::QsaState& st = mtp.kv_state();
+            kv.emplace_back();
+            if (!basalt::core::conversation_kv_save_tail(kv.back(), st, g, tail_from, positions, false, e)) return false;
+            rates.emplace_back();
+            if (!basalt::core::conversation_kv_rates(st, g, positions, false, rates.back(), e)) return false;
+            layers.push_back({&st, false});
+        }
+    }
+    // the store draws each block through this: every layer's cells device-to-slot, laid out exactly as the rates say
+    // (`draft`, if there is one, outlives this call for exactly as long as the store may still draw a block)
+    const auto geo = g;
+    blocks = [geo, rates, layers, ib, positions, block_cells, draft](int64_t block, uint8_t* dst, uint64_t,
+                                                                     std::string& error) {
+        return basalt::core::conversation_kv_block_save(dst, layers.data(), layers.size(), geo, rates, ib,
+                                                        block * block_cells, block_cells, positions, error);
+    };
+    return true;
+}
+
 bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
     size_t layers = 0;
@@ -356,6 +424,75 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
     }
     if (!cards_idle("copying cells", e)) return false;
     if (df_on) dflash2.forget_before(to, positions);
+    return true;
+}
+
+bool QfnEngine::slot_restore_cells_streaming(int b, const std::vector<basalt::core::ConversationKv>& kv,
+                                             const std::vector<basalt::core::ConversationRate>& rates,
+                                             int64_t positions, int64_t block_cells,
+                                             std::function<bool(int64_t, uint8_t*, std::string&)>& blocks, std::string& e) {
+    solo_leave(e);
+    if (kv.size() != rates.size()) { e = "a rate per K/V layer is required"; return false; }
+    basalt::core::SessionState& u = slot_state(b);
+    if ((int64_t) kv.size() != u.qsa_alloc + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
+    if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
+        e = r.message;
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const int64_t ib = basalt::kernels::qsa_real_shapes().idx_block;
+    const int64_t tail_from = positions / block_cells * block_cells;
+    std::vector<basalt::core::ConversationKvLayer> layers;
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        if (!basalt::core::conversation_kv_restore_tail(kv[(size_t) j], u.qsa_states[u.qsa_ord0 + j], g, tail_from,
+                                                        positions, true, e))
+            return false;
+        layers.push_back({&u.qsa_states[u.qsa_ord0 + j], true});
+    }
+    if (draft_cells()) {   // the draft layer's tail comes in through the main sequence
+        if (!mtp.use_main(e) ||
+            !basalt::core::conversation_kv_restore_tail(kv.back(), mtp.kv_state(), g, tail_from, positions, false, e))
+            return false;
+        layers.push_back({&mtp.kv_state(), false});
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    // serve draws each whole block through this: every layer's cells slot-to-device, laid out exactly as the rates say
+    const auto geo = g;
+    blocks = [geo, rates, layers, ib, positions, block_cells](int64_t block, uint8_t* src, std::string& error) {
+        return basalt::core::conversation_kv_block_restore(src, layers.data(), layers.size(), geo, rates, ib,
+                                                           block * block_cells, block_cells, positions, error);
+    };
+    return true;
+}
+
+bool QfnEngine::slot_settle_cells(int b, int64_t positions, std::string& e) {
+    solo_leave(e);
+    basalt::core::SessionState& u = slot_state(b);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("settling cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    for (int64_t j = 0; j < u.qsa_alloc; ++j)
+        if (!basalt::core::conversation_kv_settle(u.qsa_states[u.qsa_ord0 + j], g, positions, e)) return false;
+    if (draft_cells()) {   // the draft layer's resident refill rides the main sequence
+        if (!mtp.use_main(e) || !basalt::core::conversation_kv_settle(mtp.kv_state(), g, positions, e)) return false;
+        // ...and with one draft store per sequence, what landed in the main sequence belongs to slot `b`.  The whole
+        // image restore makes the same hand right after writing the layer (slot_restore_cells); a streamed restore
+        // writes it block by block and this is the one point after its last block, so the copy lives here.  Left in
+        // the main store, slot `b`'s next turn would draft from the main conversation's K/V - and the main store's own
+        // sequence would have been overwritten by `b`'s.
+        if (batch_spec &&
+            (cudaDeviceSynchronize() != cudaSuccess || !mtp.copy_store(mtp.main_store(), b, positions, e))) {
+            if (e.empty()) e = std::string("settling cells: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
     return true;
 }
 
