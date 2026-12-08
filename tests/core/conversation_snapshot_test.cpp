@@ -354,7 +354,7 @@ void streamed_cell_restore_parity(int fmt, int mode) {
     fb.fill(29);
     cuda_check(cudaDeviceSynchronize());
 
-    for (const std::pair<int64_t, int64_t> bc_upto : {std::pair<int64_t, int64_t>{16, 96}, {16, 20}, {20, 96}, {4, 65}}) {
+    for (const auto& bc_upto : {std::pair<int64_t, int64_t>{16, 96}, {16, 20}, {20, 96}, {4, 65}}) {
         const int64_t bc = bc_upto.first, upto = bc_upto.second;
         if (upto > fa.state.max_cells || upto < bc || bc % ib) continue;
         std::string err;
@@ -371,6 +371,13 @@ void streamed_cell_restore_parity(int fmt, int mode) {
         uint64_t block_bytes = 0;
         for (size_t i = 0; i < rates.size(); ++i)
             for (int k = 0; k < 5; ++k) block_bytes += block_section_bytes(rates[i], k, ib, bc);
+        // A block's slot is a few tens of KiB at these extents.  Putting a bound on it here is the test's own
+        // precondition - a sum of this size means the rates or the geometry went wrong - and it is the bound the
+        // compiler's object-size analysis needs before it will accept the value-fills of the slots below.
+        if (block_bytes == 0 || block_bytes > (1ull << 24)) {
+            check(false, "a block's slot stays within its fixture");
+            return;
+        }
 
         const int64_t tail_from = upto / bc * bc;
         const int64_t n_blocks = tail_from / bc;
