@@ -90,8 +90,8 @@ python3 tools/convert/convert.py --sections-from Qwen4-35B-A3B-Q8_0.basalt --exl
 
 The n-gram table is the checkpoint's `ngram_embedding.safetensors`: 8-bit EXL3 rows of 128 values (`n_embd` 2048 / 16),
 `EXL3R_8`, 19.4 GiB. `--ngram-from-base` keeps BASE's instead: the published pack's IQ4_NL table (10.7 GiB) or the GGUF's
-Q8_0 one (20.3 GiB). KLD 0.0320 with the checkpoint's, 0.0352 with IQ4_NL and 0.0312 with Q8_0; the checkpoint's decodes 2-3%
-slower than either ([precision](../precision/qwen4-35b-a3b.md#exl3-packs)).
+Q8_0 one (20.3 GiB). KLD 0.0316 with the checkpoint's, 0.0360 with IQ4_NL and 0.0321 with Q8_0. All three decode at the same
+speed without drafting; with DFlash 2 the checkpoint's is 1-8% slower ([precision](../precision/qwen4-35b-a3b.md#exl3-packs)).
 
 - Leave `cal_trace.safetensors` (calibration input ids) out of the download: the converter refuses a non-shard file that is
   not a model file.
