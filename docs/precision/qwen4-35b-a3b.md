@@ -110,5 +110,6 @@ over the chunks.
 
 Paired over the same chunks, the IQ4_NL table adds 0.0040 ± 0.0013 KLD with drafting off. Decode without drafting is the same:
 180 and 179 tok/s from a short prompt, 162 and 162 after 126K tokens. With DFlash 2 the Q8_0 table's drafts are accepted more
-often (70% against 66%): 252 against 242 tok/s short, 209 against 205 after 126K. Decode is 800 tokens at temperature 0, two
+often (70% against 66%): 252 against 242 tok/s from a short prompt; after 126K tokens the two are 205-209 tok/s, within
+run-to-run noise. Decode is 800 tokens at temperature 0, two
 runs of each pack in ABBA order on one build, with the same expert placement.
