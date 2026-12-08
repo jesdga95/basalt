@@ -59,13 +59,16 @@ int64_t QfnEngine::cache_floor_slots() {
 // cache's tail down to the floor pay for (kv_fit's test; past it a request is refused).  -1 without an elastic KV.
 int64_t QfnEngine::kv_ceiling() {
     if (kv_floor <= 0) return -1;
-    int64_t spare = std::max<int64_t>(0, read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
+    // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
+    // the tail pays for any cell
+    int64_t spare = read_kv_vram_room(((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
     if (xcache.segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         spare += gran * basalt::program::kv_cache_spare_granules(
                             xcache.mapped_bytes(), gran, cache_floor_slots(),
                             [&](int64_t keep) { return xcache.slots_after_shrink(keep); });
     }
+    spare = std::max<int64_t>(0, spare);
     std::vector<basalt::core::SessionState*> sess = {&ss};
     for (size_t b = 0; !bslot_ss.empty() && b < bslot_ss[0].size(); ++b)
         if (bslot_ss[0][b].get() != &ss) sess.push_back(bslot_ss[0][b].get());
