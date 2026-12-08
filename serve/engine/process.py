@@ -807,6 +807,8 @@ class ProcessEngine:
                         self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
+                    if self.proc.poll() is None:
+                        raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits") from None
                     if i == tries - 1:
                         raise
                     print(f"[server] warning: the engine did not start (try {i + 1} of {tries}), retrying in "
@@ -2317,26 +2319,35 @@ class ProcessEngine:
                         self.proc.wait(timeout=20)
                     except (OSError, subprocess.TimeoutExpired):
                         pass
+        exited = self.proc.poll() is not None
         try:
-            if self.proc.poll() is None:
+            if not exited:
                 try:
                     self.proc.stdin.write("QUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # the engine must see EOF before shutdown
                     self.proc.wait(timeout=self.quit_s)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
-                    self.proc.terminate()
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        # On Windows, TerminateProcess raises PermissionError (WinError 5) when a child is already
+                        # stuck in ExitProcess (STATUS_PROCESS_IS_TERMINATING) or exited concurrently; still wait.
+                        pass
                     self.proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
             try:
                 self.proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits") from None
-        except OSError:
-            pass
+            except (subprocess.TimeoutExpired, OSError):
+                pass
         finally:
-            if self.proc is not None and self.proc.poll() is not None:
+            if self.proc is not None and not exited:
+                exited = self.proc.poll() is not None
+            if exited:
                 if self.pump is not None:
                     self.pump.join(timeout=2)
                 if self.err_pump is not None:
@@ -2353,3 +2364,5 @@ class ProcessEngine:
                     self.proc = None
                     self.ended = True
                 self.progress, self.last, self.conversation, self.conversation_totals = None, {}, {}, None
+        if not exited and self.proc is not None:
+            raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits")

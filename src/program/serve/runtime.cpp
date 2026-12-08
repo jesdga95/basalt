@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <system_error>
 
@@ -551,8 +552,8 @@ void Runtime::trim_check_pool() {
 void Runtime::trace_error_dump() {
     auto& rec = basalt::core::trace::Recorder::get();
     if (!rec.running()) return;   // no recorder, or none left: a dump here would push the useful ones out
-    if (!basalt::core::take_last_look()) return;   // this process's one look: an exit reached after this dump (an
-                                                   // _Exit calling last_look) must not write a second one
+    if (!basalt::core::take_last_look()) return;   // this process's one look: an exit reached after this dump (a
+                                                   // hard_exit calling last_look) must not write a second one
     rec.stop();   // dump_now wants the recorder's thread stopped; its last drain is the rings' last
     std::string path, e;
     if (rec.dump_now("error", path, e)) basalt::log::warn("basalt trace", "error dump %s", path.c_str());
@@ -571,7 +572,7 @@ int Runtime::execute() {
         basalt::log::warn("basalt serve", "--trace-gap-ms without --trace-ring: the gap trigger needs "
                           "--trace-ring and stays off");
     }
-    // every abrupt exit (end_engine, a GPU-left-running _Exit, a CUDA fault) gets its one bounded last look at the
+    // every abrupt exit (end_engine, a GPU-left-running hard_exit, a CUDA fault) gets its one bounded last look at the
     // rings through core::last_look; with no recorder running the dump returns at once
     basalt::core::last_look_fn().store(&last_look_dump);
     if (const int code = init_before_input()) { trace_error_dump(); return code; }
@@ -591,7 +592,8 @@ int Runtime::run_requests() {
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");
                 basalt::core::last_look("error");   // the recorder's last look before the process is gone
                 std::fflush(stdout);
-                std::_Exit(1);
+                std::fflush(basalt::log::stream());
+                basalt::platform::hard_exit(1);
             }
             return 1;
         }
@@ -618,7 +620,8 @@ int Runtime::shutdown() {
         basalt::log::error("basalt serve", "the GPU did not confirm earlier work: ending without the CUDA teardown");
         basalt::core::last_look("error");   // the recorder's last look before the process is gone
         std::fflush(stdout);
-        std::_Exit(1);
+        std::fflush(basalt::log::stream());
+        basalt::platform::hard_exit(1);
     }
     (void) drain_split_pipeline();
     stop_split_pipeline();

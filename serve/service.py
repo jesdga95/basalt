@@ -451,7 +451,7 @@ class Service:
             self.booting = True
             try:
                 self.load()
-            except (EngineDied, GpuBusy):
+            except (EngineDied, EngineStuck, GpuBusy):
                 pass                                    # kept in boot_error by ensure_loaded
             finally:
                 self.booting = False
@@ -473,7 +473,7 @@ class Service:
             self._ensure_loaded()
             if self.on_loaded is not None:
                 self.on_loaded()
-        except (EngineDied, GpuBusy) as e:
+        except (EngineDied, EngineStuck, GpuBusy) as e:
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
             raise

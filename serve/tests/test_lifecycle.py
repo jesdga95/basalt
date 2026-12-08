@@ -89,6 +89,79 @@ class Lifecycle(unittest.TestCase):
         proc.kill.assert_not_called()
         self.assertIsNone(engine.proc)
 
+    def test_close_raises_engine_stuck_when_terminate_and_kill_raise_permission_error(self):
+        # Windows raises PermissionError (WinError 5) when terminating a child stuck in ExitProcess;
+        # close() must still wait, escalate to kill, and raise EngineStuck rather than silently returning.
+        engine = ProcessEngine("missing-executable", [], lazy=True)
+        proc = mock.Mock()
+        proc.stdin, proc.stdout = io.StringIO(), io.StringIO()
+        proc.poll.return_value = None
+        proc.terminate.side_effect = PermissionError(13, "Access is denied")
+        proc.kill.side_effect = PermissionError(13, "Access is denied")
+        proc.wait.side_effect = subprocess.TimeoutExpired("engine", 20)
+        engine.proc = proc
+        with self.assertRaisesRegex(EngineStuck, "still releasing"):
+            engine.close()
+        self.assertIs(engine.proc, proc)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+
+    def test_close_handles_permission_error_when_child_already_exited(self):
+        # Benign exit race: terminate() raises PermissionError because the child exited concurrently,
+        # then wait() completes immediately and poll() reports the exit code.
+        engine = ProcessEngine("missing-executable", [], lazy=True)
+        proc = mock.Mock()
+        proc.stdin, proc.stdout = io.StringIO(), io.StringIO()
+        proc.poll.side_effect = [None, 0]
+        proc.terminate.side_effect = PermissionError(13, "Access is denied")
+        proc.wait.side_effect = [subprocess.TimeoutExpired("engine", 20), 0]
+        engine.proc = proc
+        engine.close()
+        proc.terminate.assert_called_once()
+        proc.kill.assert_not_called()
+        self.assertIsNone(engine.proc)
+
+    def test_restart_refuses_duplicate_spawn_when_close_raises_engine_stuck(self):
+        engine = ProcessEngine("missing-executable", [], lazy=True)
+        proc = mock.Mock()
+        proc.stdin, proc.stdout = io.StringIO(), io.StringIO()
+        proc.poll.return_value = None
+        proc.terminate.side_effect = PermissionError(13, "Access is denied")
+        proc.kill.side_effect = PermissionError(13, "Access is denied")
+        proc.wait.side_effect = subprocess.TimeoutExpired("engine", 20)
+        engine.proc = proc
+        with mock.patch("serve.engine.lifeline.popen") as popen_mock:
+            with self.assertRaisesRegex(EngineStuck, "still releasing"):
+                engine.restart(tries=2)
+            popen_mock.assert_not_called()
+        self.assertFalse(engine.loading)
+        self.assertFalse(engine.starting)
+        self.assertIs(engine.proc, proc)
+
+    def test_close_escalates_to_kill_on_post_terminate_oserror_and_handles_already_exited(self):
+        engine = ProcessEngine("missing-executable", [], lazy=True)
+        proc = mock.Mock()
+        proc.stdin, proc.stdout = io.StringIO(), io.StringIO()
+        proc.poll.side_effect = [None, 0]
+        proc.wait.side_effect = [
+            subprocess.TimeoutExpired("engine", 20),
+            OSError("wait interrupted"),
+            OSError("child already reaped"),
+        ]
+        engine.proc = proc
+        engine.close()
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        self.assertIsNone(engine.proc)
+
+    def test_post_load_returns_503_json_when_restart_raises_engine_stuck(self):
+        def stuck():
+            raise EngineStuck("the engine is still releasing GPU/RAM")
+        self.engine.restart = stuck
+        code, body = self.request("/load", {})
+        self.assertEqual(code, 503)
+        self.assertIn("still releasing", body["error"]["message"])
+
     def test_native_lazy_constructor_does_not_start_a_process(self):
         engine = ProcessEngine("missing-executable", ["--max-context", "16384"], lazy=True)
         self.assertFalse(engine.alive())
