@@ -749,7 +749,7 @@ class Preload(Base):
         t.join(10)
         self.assertEqual(later["A"][0], 200)
         self.assertEqual(self.order(), [("start", "A")])
-        self.assertEqual(self.router.running, 0)
+        self.wait_until(lambda: self.router.running == 0)   # the turn leaves after the reply is written
 
     def test_a_failed_preload_leaves_the_server_up(self):
         self.engines["A"].fail = "boom"
