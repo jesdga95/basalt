@@ -16,9 +16,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import checkpoint as C  # noqa: E402
+import hc8 as H8  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
-from model_file import ModelFile  # noqa: E402
+from model_file import ModelFile, append_section  # noqa: E402
 from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
@@ -888,10 +889,57 @@ class SpliceDraftLayerTest(unittest.TestCase):
         self.convert("--splice", old["one"], "--mtp", "--checkpoint", part, "--out", alone)
         self.assertEqual(alone.read_bytes(), new["one"].read_bytes())
 
+    def test_an_hc8_pack_takes_the_new_draft_layer(self):
+        """A pack whose draft layer is only in mtp/* and hc8 (a --checkpoint build; a --gguf build with --sections-from
+        is the same kind): mtp/dense, mtp/experts and hc8's draft copies change, hc8's main-layer copies keep their bytes."""
+        old, new = self.recipe(self.checkpoint("a", 1)), self.recipe(self.checkpoint("b", 2))
+        a, b = ModelFile(str(old["base"])), ModelFile(str(new["base"]))
+        self.assertIn("hc8", a.names())
+        self.assertNotIn("hc_fp8", a.names())
+        self.assertIn("input_mix_weight", a.read("mtp/dense.index").decode())          # the matrices are in mtp/dense
+        changed = {n for n in a.names() if a.sections[n] != b.sections[n]}
+        self.assertEqual(changed, {"mtp/dense", "mtp/experts", "hc8", "meta"})
+        spliced = self.tmp / "spliced.basalt"
+        self.convert("--splice", old["base"], "--mtp", "--checkpoint", self.tmp / "b" / "ck", "--out", spliced)
+        self.assertEqual(spliced.read_bytes(), new["base"].read_bytes())
+        same = self.tmp / "same.basalt"
+        self.convert("--splice", old["base"], "--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", same)
+        self.assertEqual(same.read_bytes(), old["base"].read_bytes())
+        # a section added with --into (as --drafter adds dflash2) sits past the old meta's zeroed gap; the splice keeps it
+        grown = self.tmp / "grown.basalt"
+        shutil.copyfile(old["base"], grown)
+        (self.tmp / "extra.bin").write_bytes(bytes(range(256)) * 4096)
+        append_section(str(grown), "extra", str(self.tmp / "extra.bin"), a.read("meta"), str(self.tmp / "undo"))
+        g = ModelFile(str(grown))
+        self.assertGreater(g.section("extra")[0], g.section("hc8")[0] + g.section("hc8")[1] + (2 << 20))   # there is a gap
+        back = self.tmp / "back.basalt"
+        self.convert("--splice", grown, "--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", back)
+        self.assertEqual(back.read_bytes(), grown.read_bytes())
+        moved = self.tmp / "moved.basalt"
+        self.convert("--splice", grown, "--mtp", "--checkpoint", self.tmp / "b" / "ck", "--out", moved)
+        mv = ModelFile(str(moved))
+        self.assertEqual({n: mv.sections[n] for n in ("extra", "dense", "experts")}, {n: g.sections[n] for n in ("extra", "dense", "experts")})
+        self.assertEqual(mv.read("mtp/experts"), b.read("mtp/experts"))
+        # hc8 made from other main-layer matrices than the pack's dense section holds is refused
+        bad = self.tmp / "bad.basalt"
+        shutil.copyfile(old["base"], bad)
+        b8 = a.read("hc8")
+        n = H8.HEADER.unpack_from(b8, 0)[2]
+        main = next(e for e in (H8.ENTRY.unpack_from(b8, H8.HEADER.size + i * H8.ENTRY.size) for i in range(n))
+                    if not e[0].startswith(b"mtp."))
+        with open(bad, "r+b") as f:                     # one code of a main-layer copy
+            f.seek(a.section("hc8")[0] + main[5])
+            byte = f.read(1)
+            f.seek(-1, 1)
+            f.write(bytes([byte[0] ^ 1]))
+        err = self.convert("--splice", bad, "--mtp", "--checkpoint", self.tmp / "b" / "ck", "--out", self.tmp / "x.basalt",
+                           ok=False)
+        self.assertIn("hc8's copy of blk.", err)
+
     def test_refusals(self):
         old = self.recipe(self.checkpoint("a", 1))
         out = self.tmp / "out.basalt"
-        for step in ("base", "i8", "head"):          # the draft layer's matrices or rows are still in other sections
+        for step in ("i8", "head"):          # the draft layer's matrices or rows are still in other sections
             err = self.convert("--splice", old[step], "--mtp", "--checkpoint", self.tmp / "a" / "ck", "--out", out, ok=False)
             self.assertIn("--one-copy pack", err, step)
         err = self.convert("--splice", old["one"], "--mtp", "--checkpoint", self.checkpoint("w", 1, wide=True), "--out", out,

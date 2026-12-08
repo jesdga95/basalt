@@ -46,7 +46,11 @@ block-scaled tensor cores; such a pack runs on one GPU (a peer card or a layer s
 `--splice PACK --mtp --checkpoint DIR --out NEW.basalt` converts the draft layer of a `--one-copy` pack again from DIR's `mtp.*`
 tensors, for a checkpoint revision that changes only its MTP weights: `mtp/dense`, `mtp/experts` and the draft layer's matrices in
 `hc_fp8` are written as the five steps write them, `meta.sources` follows DIR's shards, and every other section is copied byte for
-byte. DIR needs only `config.json` and the shards that hold `mtp.*` tensors; their shapes must be the pack's.
+byte. DIR needs only `config.json` and the shards that hold `mtp.*` tensors; their shapes must be the pack's. A pack whose draft
+layer is only in `mtp/*` and `hc8` (step 1's pack, or a [Q8_0 pack](#qwen4-35b-a3b-exl3-pack) converted from a GGUF with
+`--sections-from` an older pack that kept its MTP layer) takes the same splice: `mtp/dense` and `mtp/experts` are written again,
+`hc8`'s copies of the draft layer's matrices are made from the new `mtp/dense` while its other copies must keep their bytes, and a
+pack from a GGUF names DIR's shards in `meta.mtp.checkpoint`.
 For a new conversion, `meta.mtp.source_sha256` hashes the source tensor bytes and names, in the same format as a fetched
 MTP manifest. Older checkpoint builds recorded a digest of the tensor layout.
 
@@ -134,4 +138,17 @@ The published pack as BASE gives its IQ4_NL n-gram table (10.7 GiB, a 39.0 GiB p
 - The drafter is BASE's `dflash2`, with `mtp/draft_vocab`. `hc_fp8`, `dense_i8` and `head_i8` are the published pack's own
   roundings of its weights and are not copied. The published pack is `--one-copy`, so without `hc_fp8` its MTP layer cannot run:
   it is left out with a note (by `--exl3`, or by `--sections-from` in the GGUF route), and the pack drafts with DFlash 2 only,
-  so a layer split runs without a drafter ([drafting](../models/qwen4-35b-a3b.md#drafting)).
+  so a layer split runs without a drafter ([drafting](../models/qwen4-35b-a3b.md#drafting)). `--mtp-checkpoint DIR` in the
+  GGUF route's `--gguf` command converts the MTP layer from Qwen's checkpoint instead; DIR needs only `config.json` and the
+  three shards that hold `mtp.*` tensors (about 9.75 GB):
+
+  ```sh
+  hf download Qwen/Qwen4-35B-A3B config.json model-00031-of-00033.safetensors model-00032-of-00033.safetensors \
+      model-00033-of-00033.safetensors --local-dir mtp
+  python3 tools/convert/convert.py --gguf gguf/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --compat-bf16 \
+      --sections-from Qwen4-35B-A3B-NVFP4.basalt --mtp-checkpoint mtp --name "Qwen4-35B-A3B Q8_0" --out Qwen4-35B-A3B-Q8_0.basalt
+  ```
+
+  The Q8_0 pack then has both drafters and the draft vocabulary. RTX 5090 at 575 W, `--kv int8 --ple-io ram`, `basalt-bench -t
+  conv,struct,prose -r 2`, decode tok/s (conversation / structured output / prose): `--drafter mtp` 469 / 875 / 426, DFlash 2
+  419 / 876 / 368.

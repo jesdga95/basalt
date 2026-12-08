@@ -209,5 +209,31 @@ class MtpLostTest(unittest.TestCase):
             self.assertEqual(convert.mtp_lost_matrices(m, meta), [])
 
 
+class MtpSourcesTest(unittest.TestCase):
+    """--splice --mtp records where the new draft layer comes from."""
+    SHARDS = [{"path": "model-00031-of-00033.safetensors", "size": 5, "fingerprint_sha256_first_last_64mib_and_size": "f"}]
+
+    def test_a_gguf_pack_names_the_checkpoint_in_meta_mtp(self):
+        # the DFlash 2 drafter attached with --drafter --into adds its model.safetensors to meta.sources
+        meta = {"sources": [{"path": "Q8_0-00001-of-00002.gguf"}, {"path": "Q8_0-00002-of-00002.gguf"}, {"path": "model.safetensors"}],
+                "mtp": {"from": "checkpoint mtp.*"},
+                "sections_from": {"path": "NVFP4.basalt", "copied": ["mtp/dense", "mtp/dense.index", "mtp/experts", "vision/mmproj"]}}
+        convert.mtp_sources(meta, self.SHARDS, Path("p.basalt"))
+        self.assertEqual(meta["mtp"]["checkpoint"], self.SHARDS)
+        self.assertEqual(meta["sections_from"]["copied"], ["vision/mmproj"])
+        self.assertEqual([r["path"] for r in meta["sources"]], ["Q8_0-00001-of-00002.gguf", "Q8_0-00002-of-00002.gguf", "model.safetensors"])
+
+    def test_a_checkpoint_pack_updates_its_sources(self):
+        meta = {"sources": [{"path": "model-00031-of-00033.safetensors", "size": 4}], "mtp": {"from": "checkpoint mtp.*"}}
+        convert.mtp_sources(meta, self.SHARDS, Path("p.basalt"))
+        self.assertEqual(meta["sources"], self.SHARDS)
+        self.assertNotIn("checkpoint", meta["mtp"])
+
+    def test_a_checkpoint_pack_of_other_shards_is_refused(self):
+        meta = {"sources": [{"path": "model-00001-of-00002.safetensors"}], "mtp": {"from": "checkpoint mtp.*"}}
+        with self.assertRaises(SystemExit):
+            convert.mtp_sources(meta, self.SHARDS, Path("p.basalt"))
+
+
 if __name__ == "__main__":
     unittest.main()
