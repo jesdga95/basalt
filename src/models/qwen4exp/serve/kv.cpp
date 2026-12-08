@@ -479,10 +479,11 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
     for (int shrink_pass = 0;; ++shrink_pass) {
         add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         if (add <= 0) break;
+        const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
         auto fail_room = [&] {
             const int64_t left_now = std::max<int64_t>(0, room);
             kv_short = true;
-            e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use (" +
+            e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use" + card + " (" +
                 std::to_string(left_now >> 20) + " MiB left above the reserve and the window graphs' room)";
             return false;
         };
@@ -643,9 +644,10 @@ bool QfnEngine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e
     const int64_t add = (int64_t) bytes;
     if (add <= room || !xc.segmented()) return true;
     // a slot's own allocation waits beside slots that keep every expert resident, as its KV grow does (kv_fit)
+    const std::string card = !stages.empty() ? " on CUDA" + std::to_string(sd.idx > 0 ? sd.dev : home_dev()) : std::string();   // a split names the card
     if (const int others = self != nullptr ? resident_peers_side(sd, *self) : 0; others > 0) {
         kv_short = true;
-        e = std::string(what) + ": +" + std::to_string(add >> 20) + " MiB would take experts out of VRAM beside " +
+        e = std::string(what) + ": +" + std::to_string(add >> 20) + " MiB would take experts out of VRAM" + card + " beside " +
             std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";
         return false;
     }
@@ -655,7 +657,7 @@ bool QfnEngine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
     const int64_t keep = std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
     if (xc.slots_after_shrink(keep) < cache_floor_slots_side(sd)) {
-        e = std::string(what) + " would take the expert cache below the slots the next prompt chunk needs";
+        e = std::string(what) + " would take the expert cache" + card + " below the slots the next prompt chunk needs";
         kv_short = true;
         return false;
     }
