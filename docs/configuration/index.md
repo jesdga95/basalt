@@ -195,6 +195,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-eviction` | engine | `lru` or `value` | `lru` | Which parked conversation leaves the RAM cache first under pressure: the oldest, or the one whose reuse saves the least prompt reading per MiB kept. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
+| `conversation-cache-disk-queue-mib` | engine | MiB | 4096 | Most RAM the conversations on their way to the disk hold at one time; a conversation larger than this is not stored. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-disk-min-tokens` | engine | tokens | the model's floor (8192 for most) | Store on disk only conversations of at least this many tokens; RAM parking is unchanged. |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
 
@@ -205,6 +206,7 @@ Each idle batch slot keeps its own conversation in RAM outside the `conversation
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `vision` | entry | `off`, `dynamic`, `cpu`, GPU number | `off` | Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
+| `vision-exe` | entry | path | none | The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary. |
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |
@@ -214,8 +216,9 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Control vectors
 
-A GGUF control vector added to the residual stream. A request switches it with `experimental_speed_projection`. A split
-or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
+its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
+A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |

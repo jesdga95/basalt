@@ -28,6 +28,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -158,8 +159,49 @@ public:
         rope_off_[(size_t) id] = offset;
     }
     bool use_main(std::string& err) { return use_store(n_stores_, err); }
-    /// Cells [0, cells) of sequence `from` into sequence `to`.
-    bool copy_store(int from, int to, int64_t cells, std::string& err);
+    /// Cells [0, cells) of sequence `from` into sequence `to`.  `held`: `from` may have run past `cells` (another slot
+    /// decoding on): only the pages it still keeps are copied, and the copy is refused when they miss the draft window
+    /// at `cells` (store_span).
+    bool copy_store(int from, int to, int64_t cells, std::string& err, bool held = false);
+    /// Host-only check of the source's draft window, including the rows copy_store would flush.
+    bool can_copy_store(int from, int64_t cells) const;
+    /// The pages copy_store takes from a sequence that holds its own cells from `low` on (held_from): from `first` up
+    /// to the page of `cells`, `keep` pages at most, not below the page of `low`.  `ok` is false when the window of
+    /// `window` cells (and the 64 a draft reads past it) before `cells` starts below `low`; with no window (`window`
+    /// <= 0) when any cell is not held.
+    struct StoreSpan { int64_t first = 0; bool ok = true; };
+    static StoreSpan store_span(int64_t cells, int64_t low, int64_t ps, int64_t window, int64_t keep) {
+        StoreSpan s;
+        s.first = std::max<int64_t>(0, (cells + ps - 1) / ps - keep);
+        if (window <= 0) {   // no window: drafts read every cell, so every one below `cells` must be held
+            s.ok = low <= 0;
+            return s;
+        }
+        s.ok = std::max<int64_t>(0, cells - window - 64) >= low;
+        s.first = std::max(s.first, low / ps);
+        return s;
+    }
+    /// The first cell a sequence holds as its own after a write of cells [lo, hi), when it held them from `low`
+    /// before.  A write below `low` makes its cells the sequence's again from `lo`; a buffer of `ring` pages that cannot
+    /// hold the sequence's `pages` keeps only the last `ring` pages written, so it never holds a cell below them.  A
+    /// rolled-back end does not lower it: the pages the ring gave away stay gone until they are written again.
+    static int64_t held_from(int64_t low, int64_t lo, int64_t hi, int64_t ring, int64_t pages, int64_t ps) {
+        if (hi <= lo) return low;
+        low = std::min(low, lo);
+        if (ring > 0 && ring < pages) low = std::max(low, ((hi + ps - 1) / ps - ring) * ps);
+        return low;
+    }
+    /// The first cell an image of a sequence holds as written: the sequence's own, and from a store not in the working
+    /// state, not below the store's last `ring` pages up to `n1`
+    static int64_t image_held_from(int64_t low, bool from_store, int64_t n1, int64_t ring, int64_t ps) {
+        return from_store ? std::max(low, std::max<int64_t>(0, n1 - ring) * ps) : low;
+    }
+    /// The first cell a sequence restored from an image's cells [0, cells) holds: the image's, or none below `cells`
+    /// when the image does not know it
+    static int64_t restored_held_from(int64_t held, int64_t cells) { return held >= 0 ? held : cells; }
+    /// The main sequence's cells [0, cells) came in from a conversation image whose pages hold its own cells from
+    /// `held` on (ConversationKv::held_from).
+    void restored_main(int64_t cells, int64_t held);
     /// Cells [0, cells) of sequence `id` as a conversation image of the working state's layout (the pages its store
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.
@@ -321,6 +363,7 @@ private:
     std::vector<int64_t> store_cells_;   ///< set_stores: the slots' contexts
     std::vector<int64_t> store_pages_;   ///< pages each sequence can reach (the main store: all of st_'s)
     std::vector<int64_t> store_ring_;    ///< pages each store's buffer keeps: the sequence's last ones, page p at p % ring
+    std::vector<int64_t> store_lo_;      ///< per sequence: the first cell its pages hold as written (held_from)
     /// cells below a sequence's end that a turn may roll back to and still find its draft window in the store
     static constexpr int64_t kStoreRollback = 16384;
     /// pages [a, b) of one sequence's K/V into another's; `*_work`: that side is the working state (all pages in place,
@@ -345,7 +388,9 @@ private:
     std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
     std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens
     std::vector<int64_t> pend_cell0_;              ///< the first one's cell
-    void note_cells(int64_t lo, int64_t hi);
+    /// Cells [lo, hi) of the current sequence changed in the working state; `wrote` false: they only go back to its
+    /// store, nothing new was written there
+    void note_cells(int64_t lo, int64_t hi, bool wrote = true);
     bool prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,

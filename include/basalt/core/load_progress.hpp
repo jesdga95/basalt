@@ -16,12 +16,13 @@
 //                                              the weights line prints, and once with done == total when its last
 //                                              byte lands, whichever stage the pass is in
 //   basalt load: ngram <done> <total>          the n-gram table locked in RAM: a phase of its own, outside the total
-//   basalt load: kv [slot|draft ]<target> <bytes> <tokens> <max_bytes>
-//                                              the session state (KV and recurrent state) allocated on a device
-//                                              (`cuda<N>`) for <tokens> of context; an allocation, not a load.
+//   basalt load: kv [slot|draft ]<target> <bytes> <tokens>
+//                                              the session state (KV and recurrent state) backed on a device
+//                                              (`cuda<N>`) for a context of <tokens>; an allocation, not a load.
 //                                              No kind: the solo session; `slot`: one batch slot's session; `draft`:
-//                                              the draft layer's K/V.  <bytes> is what is backed now, <max_bytes> what
-//                                              the state takes at <tokens> (larger only when the K/V is elastic).
+//                                              the draft layer's K/V.  A state that grows with its conversations backs
+//                                              less than its context takes: how far it grows is the session's INFO
+//                                              word at READY (core::kv_room_word).
 //
 // A start plans everything first and places it in one pass (place_start in loader.hpp): the total is what that pass
 // places, announced once before its first byte, and never changes.  The loader counts every item it places; the one
@@ -146,14 +147,12 @@ public:
             }
         print_weights_locked();
     }
-    /// Reports the session state allocated on a device (not part of the weights).
-    /// `kind` is "" (the solo session), "slot" or "draft".  `max_bytes` 0: the state is fully backed.
-    static void kv(const std::string& target, uint64_t bytes, int64_t tokens, const char* kind = "",
-                   uint64_t max_bytes = 0) {
+    /// Reports the session state backed on a device (not part of the weights) for a context of `tokens`.
+    /// `kind` is "" (the solo session), "slot" or "draft".
+    static void kv(const std::string& target, uint64_t bytes, int64_t tokens, const char* kind = "") {
         std::lock_guard<std::mutex> lk(weights_mu());
-        basalt::log::info("basalt load", "kv %s%s%s %llu %lld %llu", kind, kind[0] ? " " : "", target.c_str(),
-                     (unsigned long long) bytes, (long long) tokens,
-                     (unsigned long long) (max_bytes > bytes ? max_bytes : bytes));
+        basalt::log::info("basalt load", "kv %s%s%s %llu %lld", kind, kind[0] ? " " : "", target.c_str(),
+                     (unsigned long long) bytes, (long long) tokens);
     }
     /// The target of a device ordinal: "cuda<N>".
     static std::string cuda(int device) { return "cuda" + std::to_string(device); }

@@ -84,6 +84,8 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// The Q6_K output head's 2-bit verify proxy on head_card(), packed in attach(); null when unavailable.
+    const void* head_vproxy() const { return head_vproxy_; }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out, std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
@@ -152,6 +154,8 @@ public:
     uint64_t context_bytes() const;
     /// Device bytes of card `card`'s compressed caches of a full context (its kv-source layers only).
     uint64_t context_bytes(int card) const;
+    /// Device bytes the caches of a full context take beyond what the load reported for a new sequence.
+    uint64_t context_room() const { return context_room_; }
     /// Positions a new sequence keeps backed of `backed` (prefill_plan.hpp's keep_positions with this model's caches).
     int64_t keep_positions(int64_t backed) const;
     /// ... of card `card`'s caches.
@@ -184,6 +188,8 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    void* head_vproxy_ = nullptr;             ///< Q6_K output head's 2-bit proxy on head_card() (q6k_vhead)
+    int head_vproxy_dev_ = 0;
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
@@ -210,6 +216,7 @@ private:
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable VisionBlas vision_blas_;
     int64_t ctx_ = 0;
+    uint64_t context_room_ = 0;
     static int64_t ctxp_default();
     int embd_fd_ = -1;
     int experts_fd_ = -1;

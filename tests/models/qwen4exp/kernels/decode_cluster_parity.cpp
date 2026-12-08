@@ -8,8 +8,8 @@
 //
 // Inputs: random scores like a real indexer's, and adversarial ones - all equal, a few distinct values (ties at the
 // threshold across the CTAs of a cluster), NaN, +-inf, -0.0 against +0.0, denormals, monotone rows, all NaN; contexts
-// from below the selection width (the identity) to 262,144 cells, every tail weight (n_kv mod 4), 1-16 queries; and
-// one CUDA graph that captures both cluster launches, replayed with new inputs.
+// from below the selection width (the identity) to the kernel's reach (65,535 blocks a CTA), every tail weight
+// (n_kv mod 4), 1-16 queries; and one CUDA graph that captures both cluster launches, replayed with new inputs.
 //
 //   decode_cluster_parity --selftest     parity (exit 0 = identical everywhere); skipped (exit 0) without cluster support
 //   decode_cluster_parity --bench        per-call times, old vs new, at 32K / 128K / 262K
@@ -394,11 +394,14 @@ int main(int argc, char** argv) {
     if (do_bench) return bench();
     int fails = 0, cases = 0;
     // contexts: below the width (identity), at it, just past it, odd tails, the register kernel's range, past it
-    // (block_topk_kernel), up to 262,144; capacities: tight (the speed runs) and 262,144 (a long --max-context)
+    // (block_topk_kernel), up to the kernel's reach; capacities: tight (the speed runs), 262,144 and 1,048,576 (a long
+    // --max-context) and the reach itself
+    constexpr int64_t kReach = (int64_t) 8 * 65535 * 4 - 8;   // max_blocks = capacity / 4 + 2 = 8 x 65,535
     const int64_t ctxs[] = {7, 2050, 2051, 2052, 2053, 2054, 2055, 3001, 9000, 32768, 32769, 65538, 100003,
-                            131072, 135170, 135171, 200001, 262142, 262143, 262144};
+                            131072, 135170, 135171, 200001, 262142, 262143, 262144, 524289, 800003, 1048574,
+                            1048575, 1048576, kReach - 273, kReach - 272};
     for (const int64_t ctx : ctxs) {
-        for (const int64_t capacity : {ctx + 272, (int64_t) 262144 + 272}) {
+        for (const int64_t capacity : {ctx + 272, (int64_t) 262144 + 272, (int64_t) 1048576 + 272, kReach}) {
             if (capacity < ctx) continue;
             for (int p = 0; p < kPatterns; ++p) {
                 const int nq = (p % 3 == 0) ? 1 : (p % 3 == 1 ? 5 : 16);

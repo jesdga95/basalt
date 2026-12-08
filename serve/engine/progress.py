@@ -99,7 +99,8 @@ class LoadBars:
         self.t0 = None
         self.drawn = 0                                 # lines of bars on screen
         self.shown: list[str] = []                     # the rows on screen
-        self.kv: list[tuple[str, int, int, str, int]] = []  # (target, bytes, tokens, kind, max bytes): allocated only
+        self.kv: list[tuple[str, int, int, str]] = []       # (target, bytes, tokens, kind): backed, not loaded
+        self.kv_room: dict[str, tuple[int, int]] = {}       # target: (more bytes, tokens), where the state grows
 
     def key(self, target: str) -> str:
         """The device's name as a key in a console line (no spaces): `cuda<N>` as nvidia-smi numbers it."""
@@ -344,26 +345,34 @@ class LoadBars:
             self.out.write(text + "\n")
             self._draw()
 
-    def set_kv(self, target: str, nbytes: int, tokens: int, kind: str = "", max_bytes: int = 0) -> None:
-        self.kv.append((target, nbytes, tokens, kind, max(max_bytes, nbytes)))
+    def set_kv(self, target: str, nbytes: int, tokens: int, kind: str = "") -> None:
+        self.kv.append((target, nbytes, tokens, kind))
+
+    def set_kv_room(self, target: str, nbytes: int, tokens: int) -> None:
+        """The engine's word at READY for a state that grows: the VRAM it can still take on the device, and the tokens its
+        sessions hold together then."""
+        self.kv_room[target] = (nbytes, tokens)
 
     def kv_lines(self) -> list[str]:
-        """One line per device: all the session state allocated there (solo, batch slots, draft K/V).  An elastic
-        state reads `backed now/most it can take`."""
+        """One line per device: all the session state backed there (solo, batch slots, draft K/V).  A state that grows
+        with its conversations reads `backed now/its ceiling` (the most the device backs of it before a request is
+        refused: what is backed and the room the engine states) and `ceiling=` the tokens its sessions hold together
+        then."""
         out = []
-        for target in dict.fromkeys(x[0] for x in self.kv):
+        for target in dict.fromkeys([x[0] for x in self.kv] + list(self.kv_room)):
             mine = [x for x in self.kv if x[0] == target]
             total = sum(x[1] for x in mine)
-            peak = sum(x[4] for x in mine)
             solo = [x[2] for x in mine if x[3] == ""]
             slots = [x[2] for x in mine if x[3] == "slot"]
             draft = sum(x[1] for x in mine if x[3] == "draft")
             name = self.key(target)
-            if peak > total:
+            if target in self.kv_room:
+                more, tokens = self.kv_room[target]
                 tags = ["elastic"]
                 if slots:
                     tags.append((f"solo={solo[0]} " if solo else "") + f"slots={len(slots)}")
-                out.append(tagged("kv", f"{total / 2**30:.1f}/{peak / 2**30:.1f}GiB {name} {' '.join(tags)}"))
+                tags.append(f"ceiling={tokens}")
+                out.append(tagged("kv", f"{total / 2**30:.1f}/{(total + more) / 2**30:.1f}GiB {name} {' '.join(tags)}"))
                 continue
             head = f"{total / 2**30:.1f}GiB {name}"
             if not slots and not draft:
@@ -415,6 +424,7 @@ class LoadBars:
             for line in self.kv_lines():
                 self.out.write(line + "\n")
             self.kv.clear()
+            self.kv_room.clear()
             self.rows.clear()
             self.shares.clear()
             self.out.flush()
@@ -444,16 +454,15 @@ def load_progress(line: str):
 
 
 def load_kv(line: str):
-    """(target, bytes, tokens, kind, max bytes) from an engine
-    `basalt load: kv [slot|draft ]<target> <bytes> <tokens> [<max_bytes>]` line (kind "" for the solo session; the max
-    is the bytes when the line has none), else None."""
+    """(target, bytes, tokens, kind) from an engine `basalt load: kv [slot|draft ]<target> <bytes> <tokens>` line (kind ""
+    for the solo session), else None."""
     parts = line.split()
     if parts[:3] != ["basalt", "load:", "kv"]:
         return None
     rest = parts[3:]
     kind = rest.pop(0) if rest and rest[0] in ("slot", "draft") else ""
-    if len(rest) in (3, 4) and all(x.isdigit() for x in rest[1:]):
-        return rest[0], int(rest[1]), int(rest[2]), kind, int(rest[3]) if len(rest) == 4 else int(rest[1])
+    if len(rest) == 3 and all(x.isdigit() for x in rest[1:]):
+        return rest[0], int(rest[1]), int(rest[2]), kind
     return None
 
 
@@ -532,9 +541,10 @@ def start_errors(log: str | None, offset: int) -> list[str]:
 
 
 def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=20.0, out=None, gpus=None,
-                  on_progress=None) -> None:
+                  on_progress=None, kv_rooms=None) -> None:
     """Show load progress and warnings from the engine log, with a heartbeat while idle. `on_progress(dict)` gets
-    LoadBars.progress() after each batch of log lines."""
+    LoadBars.progress() after each batch of log lines. `kv_rooms`: the (target, bytes, tokens) the engine's INFO facts
+    gave for a session state that grows, which the caller fills before it sets `done`."""
     global _active
     bars = _active = LoadBars(out, gpus)
     t0 = last = time.time()
@@ -577,6 +587,8 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
             on_progress(bars.progress())
         bars.refresh()
         if stop:
+            for room in kv_rooms or ():
+                bars.set_kv_room(*room)
             bars.finish()
             if _active is bars:
                 _active = None

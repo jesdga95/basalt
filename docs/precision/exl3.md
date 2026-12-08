@@ -1,7 +1,8 @@
 # EXL3 packs
 
-Flash-Next packs built with `convert.py --exl3` run routed experts in EXL3 form. Guide: [Flash-Next](../models/qwen38-flash-next.md).
-Conversion: [Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack).
+Packs built with `convert.py --exl3` run routed experts in EXL3 form. Guides: [Flash-Next](../models/qwen38-flash-next.md), [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md).
+Conversion: [Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next-exl3-pack),
+[Qwen4-35B-A3B EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack). The measurements below are Flash-Next's.
 Method: [wikitext KLD](quality.md#wikitext-kld); the [quality suite](quality-suite.md) has no Flash-Next reference yet.
 
 Test setup: RTX 5080 16 GB (PCIe 4.0 x16) at 396 W, Ryzen 9 5900X, 62 GB of system RAM, one card, default flags. Each number names its pack.
@@ -48,7 +49,8 @@ A checkpoint's `ngram_embedding.safetensors` holds the table as EXL3 ring rows: 
 (`per_layer_token_embd.head_bias`). The converter copies the rows byte for byte after checking the file's byte ranges, its
 row count and its hash constants against the base pack; the table may end in padding rows past the last head's
 vocabulary, which take the last head's bias and which no hash reaches. `meta.exl3.n_gram_table` records which table the
-pack has, and the conversion prints it.
+pack has, and the conversion prints it. A table of another row width is refused; `--ngram-from-base` takes the base pack's
+instead.
 
 The CPU decodes a row as the mul1 codebook value at the step's state, times the scale, plus the head's bias, in fp32.
 Rows are read like any other table type.

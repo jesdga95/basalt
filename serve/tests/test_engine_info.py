@@ -1,9 +1,10 @@
 """INFO lines: the engine's facts before READY, and the ones it updates later (the elastic KV ceiling), wherever they
-come between the reply lines."""
+come between the reply lines; the room of a growing session state, which the start's kv line prints."""
 from __future__ import annotations
 
 import contextlib
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,15 @@ for raw in sys.stdin:
         print("DONE 2 3 1.0 1.0 length 0 0 0", flush=True)
         print("INFO elastic_kv_ceiling=48896", flush=True)
     elif raw.startswith("QUIT"):
+        break
+'''
+
+ROOM = r'''
+import sys
+print("INFO engine=fake context=4096 kv_room=cuda0:2147483648:150000", flush=True)
+print("READY 4096 stop", flush=True)
+for raw in sys.stdin:
+    if raw.startswith("QUIT"):
         break
 '''
 
@@ -56,6 +66,19 @@ class EngineInfo(unittest.TestCase):
             self.assertEqual(engine.info["engine"], "fake")                      # the other facts stay
             engine.close()
             self.assertNotIn("elastic_kv_ceiling", log.read_text(encoding="utf-8"))   # a protocol line, not a log line
+
+    def test_the_kv_room_said_before_ready_is_the_ceiling_of_the_starts_kv_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            script, log = Path(d) / "fake_engine.py", Path(d) / "engine.log"
+            script.write_text(ROOM, encoding="utf-8")
+            real = subprocess.Popen
+            console = io.StringIO()
+            with contextlib.redirect_stdout(console), mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": ""}), \
+                    mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+                engine = ProcessEngine("basalt", [], log=str(log))
+                self.addCleanup(engine.close)
+            engine.close()
+            self.assertIn("[server] kv       0.0/2.0GiB cuda0 elastic ceiling=150000", console.getvalue().splitlines())
 
 
 if __name__ == "__main__":

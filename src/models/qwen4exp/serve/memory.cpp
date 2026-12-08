@@ -101,6 +101,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
         return false;
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
+    if (!finish_loan_return(true, e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;
@@ -205,9 +206,12 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
     }
     relend();
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    basalt::log::info("basalt serve", "VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
+    // a SLEEP asks for all the cache can give: the reserve it passes for that is no figure to print
+    const std::string asked = for_sleep && !bare ? std::string("VRAM given back for the sleep")
+                                                 : "VRAM " + std::to_string(reserve) + " MiB kept free";
+    basalt::log::info("basalt serve", "%s: the expert cache %lld -> %lld of %lld slots "
                          "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s",
-                 reserve, (long long) before, (long long) xcache.slots(), (long long) xcache.full_slots(),
+                 asked.c_str(), (long long) before, (long long) xcache.slots(), (long long) xcache.full_slots(),
                  (double) xcache.mapped_bytes() / 1073741824.0, (double) xcache.full_bytes() / 1073741824.0,
                  (long long) (free_b >> 20), (long long) o.prefill_chunk,
                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), note.c_str());

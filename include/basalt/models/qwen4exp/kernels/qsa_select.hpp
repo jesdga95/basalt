@@ -71,7 +71,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                                                                                                       ///< Omit it for captured graphs whose context can grow after capture.
 /// The same ids on a thread-block cluster of 8 CTAs per query (needs thread-block clusters). qsa_block_topk takes it for calls
 /// of up to 16 queries. False (nothing launched) where it cannot run: a device without
-/// thread-block clusters, or a capacity whose keys do not fit one cluster's shared memory. Capturable.
+/// thread-block clusters, or a capacity of more than 65,535 blocks a CTA (16-bit counts between the CTAs). Capturable.
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                             const QsaShapes& s, int32_t* ids, void* stream);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and

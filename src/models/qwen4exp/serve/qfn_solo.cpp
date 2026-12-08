@@ -24,18 +24,25 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     make_view(rviews[(size_t) b], b);
     basalt::core::SessionState* view = &rviews[(size_t) b];
     // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
-    // recently used slot's set, pointed at it); a set takes device memory: with the elastic KV it comes out of the expert
-    // cache, as a batch window's does
+    // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
+    // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
+    // room (cache_size), so that set only has to leave the driver's floor free; a further set is captured only on a card
+    // with room to spare beyond the reserve (what loads after the start takes from it)
     if (!ver.has_solo_set(view)) {
         constexpr int kSoloSets = 4;
-        constexpr uint64_t kSoloGraphBytes = 48ull << 20;
+        constexpr int64_t kSoloSpareBytes = 208ll << 20;
         const int sets = ver.solo_set_count();
         bool fresh = sets < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            fresh = (kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
-                    graph_room(kSoloGraphBytes, e);
+            const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20 : ((int64_t) o.vram_reserve_mib << 20) + kSoloSpareBytes;
+            fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
+            if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
+                solo_short_noted_ = true;
+                e = "no room for their graphs (" + std::to_string(fb >> 20) + " MiB of VRAM free, they take " +
+                    std::to_string(kSoloGraphBytes >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
+            }
         }
         if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
             if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
@@ -89,6 +96,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     } else if (solo_bound_ != &ss && solo_bound_ != &rviews[(size_t) b]) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
+    if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Error, e};
     basalt::kernels::SamplerParams sp;
     sp.greedy = true;
     if (r.sampling != nullptr) sp = *r.sampling;
@@ -143,6 +151,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
+    if (loan_return_.state.active()) ++loan_return_.windows;
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;

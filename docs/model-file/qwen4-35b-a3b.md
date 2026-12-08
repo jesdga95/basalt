@@ -36,6 +36,11 @@ checkpoint again with the converter's current rule: the table keeps its place in
 other section is copied byte for byte. `--ple-q q8_0` the same way builds the pack with its table as Q8_0 rows (about 10 GB larger,
 20.3 GiB of RAM with `--ple-io ram`); the other tensors of `gguf` keep their bytes and move with the larger table.
 
+`--splice PACK --mtp --checkpoint DIR --out NEW.basalt` converts the draft layer of a `--one-copy` pack again from DIR's `mtp.*`
+tensors, for a checkpoint revision that changes only its MTP weights: `mtp/dense`, `mtp/experts` and the draft layer's matrices in
+`hc_fp8` are written as the five steps write them, `meta.sources` follows DIR's shards, and every other section is copied byte for
+byte. DIR needs only `config.json` and the shards that hold `mtp.*` tensors; their shapes must be the pack's.
+
 ## Sections
 
 - `experts`, `experts.layout`: 256 routed experts per layer, NVFP4 blobs ending in an FP32 tail `{s_gate, s_up, s_down, 0}`. The
@@ -60,3 +65,34 @@ from `hc8` int8 copies, the head from the GGUF `output.weight`, the dense projec
 once at load and never by window size.
 
 How each stage rounds and what it costs in quality: [precision](../precision/qwen4-35b-a3b.md).
+
+## Qwen4-35B-A3B EXL3 pack
+
+From an ExLlamaV3 checkpoint ([Qwen4-35B-A3B-exl3](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3), one branch per bitrate),
+as the [Flash-Next EXL3 pack](qwen38-flash-next.md#flash-next-exl3-pack) is; the tokenizer, drafter, vision and n-gram table come
+from BASE. BASE is a Q8_0 pack converted from a GGUF ([Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)):
+the published pack keeps its dense projections only as `dense_i8`, which `--exl3` cannot take its tensor list from.
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "Q8_0/*" --local-dir gguf
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 6.08bpw_h6_ng8 --local-dir exl3-608 --exclude "cal_trace.*"
+
+# 1. BASE: the GGUF's weights with the published pack's DFlash 2 drafter and vision
+python3 tools/convert/convert.py --gguf gguf/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --compat-bf16 \
+    --sections-from Qwen4-35B-A3B-NVFP4.basalt --name "Qwen4-35B-A3B Q8_0" --out Qwen4-35B-A3B-Q8_0.basalt
+
+# 2. the EXL3 pack
+python3 tools/convert/convert.py --sections-from Qwen4-35B-A3B-Q8_0.basalt --exl3 exl3-608 --ngram-from-base \
+    --out Qwen4-35B-A3B-EXL3-6.08.basalt
+```
+
+- The checkpoint's `ngram_embedding.safetensors` has rows of 128 values (`n_embd` 2048 / 16); the engine's EXL3 n-gram rows
+  (`180 + K`) are 160, so `--ngram-from-base` keeps BASE's table.
+- Leave `cal_trace.safetensors` (calibration input ids) out of the download: the converter refuses a non-shard file that is
+  not a model file.
+- The GGUF names the unused ids 248077 and up `[PADn]` where the published pack has `<|reserved_token_n|>`; `--sections-from`
+  takes them as the same vocabulary. The GGUF has no `bos_token_id`, which `--exl3` accepts because neither side adds a BOS.
+- The drafter is BASE's `dflash2`, with `mtp/draft_vocab`. The published pack is `--one-copy`, so its MTP layer's
+  hyper-connection matrices exist only in `hc_fp8`, which `--sections-from` does not copy; step 1 prints a note and leaves the
+  MTP layer out. The pack drafts with DFlash 2 only, so a layer split runs without a drafter
+  ([drafting](../models/qwen4-35b-a3b.md#drafting)).

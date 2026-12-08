@@ -15,6 +15,7 @@
 #include <set>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -263,11 +264,26 @@ struct ConversationCheckpoint {
     }
 };
 
+// A shared root alone is not a continuation of the outgoing turn.
+inline bool conversation_keeps_latest_turn(const std::vector<ConversationCheckpoint>& checkpoints, int64_t kept) {
+    int64_t root = 0, turn = 0;
+    for (const auto& c : checkpoints) {
+        const int64_t pos = (int64_t) c.ids.size();
+        if (pos > kept) return false;
+        if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, pos);
+        if (c.source == ConversationCheckpoint::kTurnEnd) turn = std::max(turn, pos);
+    }
+    return turn > root;
+}
+
 // Identity-layout K/V pages and completed indexer rows. For streamed layers the
 // source is the authoritative host pool, NOT the replaceable VRAM slots.
 struct ConversationKv {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
+    /// A draft layer whose pages may hold another sequence's cells below some cell: the first cell they hold as
+    /// written (-1: not known; such an image proves no draft window)
+    int64_t held_from = -1;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
@@ -403,6 +419,25 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     return (int64_t) n;
 }
 
+// The returning request must still follow the shared turn, not just the shared system prompt.
+inline bool untiered_shares_turn(const std::vector<ConversationCheckpoint>& outgoing,
+                                 const std::vector<ConversationCheckpoint>& incoming,
+                                 const std::vector<int32_t>& prompt, const std::vector<ConversationImageKey>& images,
+                                 int64_t restored) {
+    int64_t root = 0;
+    for (const auto* chain : {&outgoing, &incoming})
+        for (const auto& c : *chain)
+            if (c.source == ConversationCheckpoint::kRoot) root = std::max(root, (int64_t) c.ids.size());
+    for (const auto& c : incoming) {
+        const int64_t pos = (int64_t) c.ids.size();
+        if (c.source != ConversationCheckpoint::kTurnEnd || pos <= root || pos > restored ||
+            !conversation_prefix(c, prompt, images)) continue;
+        for (const auto& old : outgoing)
+            if (old.source == ConversationCheckpoint::kTurnEnd && old.ids == c.ids && old.imgs == c.imgs) return true;
+    }
+    return false;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -478,6 +513,35 @@ public:
         return best;
     }
 
+    /// Index of a budgeted park that can restore the outgoing conversation and its checkpoints.
+    /// A longer image needs a checkpoint at the exact live boundary; matching a slice of its tokens is not enough.
+    std::optional<size_t> covers_park(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                                     const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+        if (ids.empty()) return std::nullopt;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& e = entries_[i];
+            if (e.from_slot || e.cvec != cvec || e.live.ids.size() < ids.size()) continue;
+            const auto live_key = [&](const ConversationCheckpoint& c) { return c.ids == ids && c.imgs == images; };
+            if (!live_key(e.live) && !std::any_of(e.checkpoints.begin(), e.checkpoints.end(), live_key)) continue;
+            if (std::all_of(checkpoints.begin(), checkpoints.end(), [&](const ConversationCheckpoint& wanted) {
+                    return std::any_of(e.checkpoints.begin(), e.checkpoints.end(), [&](const ConversationCheckpoint& c) {
+                        return c.source == wanted.source && c.ids == wanted.ids && c.imgs == wanted.imgs;
+                    });
+                })) return i;
+        }
+        return std::nullopt;
+    }
+
+    /// Re-park the image found by covers_park without copying its payload or losing its hits.
+    size_t refresh_park(size_t index, const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
+                        const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+        const auto at = entries_.begin() + (std::ptrdiff_t) index;
+        std::rotate(at, at + 1, entries_.end());
+        auto& newest = entries_.back();
+        newest.parked_at = newest.last_hit = conversation_monotonic_ns();
+        return drop_superseded(ids, images, checkpoints, cvec, /*keep_newest=*/true);
+    }
+
     /// `m` reaches its entry through a checkpoint the entry holds a deeper one than: the prompt shares the
     /// conversation's start (a system prompt) and leaves it before its last turn boundary, so it is another
     /// conversation by the rule drop_superseded keeps one by.  A request copies that checkpoint out and the entry
@@ -494,6 +558,14 @@ public:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         forget(out);
         return out;
+    }
+
+    // Release the old one-slot park before allocating its replacement.
+    bool drop_untiered_park() {
+        if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
+        (void) take(0);
+        ++evictions_;
+        return true;
     }
 
     // Reserve before allocating a snapshot. held is an incoming image removed
@@ -565,9 +637,9 @@ public:
     // checkpoints older than that one.  A subagent's successive turns parked one such copy each, and make_room's
     // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
-    // shares the system prompt's root with it), is kept.  Returns how many were dropped.
+    // shares the system prompt's root with it), is kept. keep_newest preserves the image being re-parked.
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, bool keep_newest = false) {
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -575,7 +647,7 @@ public:
             return false;
         };
         size_t dropped = 0;
-        for (size_t i = 0; i < entries_.size();) {
+        for (size_t i = 0; i + size_t(keep_newest) < entries_.size();) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
