@@ -61,8 +61,13 @@ bool Verifier::dm_init(std::string& err) {
     // grouped kernels take on one card stays off here. 640-wide layers still join, as they do on a peer.
     const bool split = lb_ != 0 || layer_end != g.n_layers;
     const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
+    // One card's whole model that starts with every expert in VRAM runs the zero-doorbell graph and takes the tail once
+    // some leave (refresh_ar), so its tail is built here all the same.  A stage of a layer split or beside a peer card
+    // keeps the host-planned doorbell graph for those windows (beside a peer the tail brings the head and mixer splits
+    // with it), and a forced zero-doorbell graph never leaves.
+    const bool leaves = !peers && !split && !ar_forced_;
     if (!lay.native) why = "the experts are not a native pack";
-    else if (all_resident_) { why = "every expert is resident"; fine = true; }
+    else if (all_resident_ && !leaves) { why = "every expert is resident"; fine = true; }
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
@@ -71,6 +76,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     if (why != nullptr) {
         if (fine) basalt::log::info("basalt verify", "the device-planned MoE tail is not needed: %s", why);
+        else if (all_resident_ && lay.native) basalt::log::info("basalt verify", "the device-planned MoE tail is off: %s (every expert is resident)", why);
         else basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
         if (route_tail_skip_ > 0) basalt::log::info("basalt verify", "route-tail-skip is off: it needs the device-planned MoE tail");
         if (route_prior_ > 0.0f) basalt::log::info("basalt verify", "route-prior is off: it needs the device-planned MoE tail");
@@ -235,7 +241,8 @@ bool Verifier::dm_init(std::string& err) {
         for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
         served += ")";
     }
-    basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
+    basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
+                 all_resident_ ? ", for the windows with experts out of VRAM" : "");
     if (d->warm != nullptr)
         basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
     return true;
