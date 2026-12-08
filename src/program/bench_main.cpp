@@ -130,6 +130,7 @@ public:
         std::string name;
         double power_limit_w = -1, power_max_w = -1;
         double power_enforced_w = -1;   // the limit the driver applies now (the management limit when it cannot say)
+        double effective_power_limit_w() const { return power_limit_w > 0 ? power_limit_w : power_enforced_w; }
         double vram_gib = -1;
         int sm_mhz = -1, mem_mhz = -1;
         int pcie_gen = -1, pcie_width = -1;   // the link's maximum generation and its current width: the generation drops at idle, the width does not, and the
@@ -1407,6 +1408,20 @@ int main(int argc, char** argv) {
     // ---- report
     const std::string model = arg_value(args, "--model");
 
+    // First finite positive value on the first line of an nvidia-smi CSV reply (e.g. "[N/A], 250.00" -> 250.0).
+    auto first_positive_csv = [](const std::string& csv) -> double {
+        const size_t nl = csv.find_first_of("\r\n");
+        const std::string line = nl == std::string::npos ? csv : csv.substr(0, nl);
+        for (const std::string& field : split(line, ',')) {
+            char* end = nullptr;
+            const double v = std::strtod(field.c_str(), &end);
+            if (end == field.c_str()) continue;
+            while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+            if (*end == '\0' && std::isfinite(v) && v > 0) return v;
+        }
+        return -1;
+    };
+
     // the power limit of the primary GPU (the first card the engine reports, by PCI bus id): as set now, or the label the caller gave
     std::string primary_bus;
     if (info.count("gpus")) primary_bus = info["gpus"].substr(0, info["gpus"].find(','));
@@ -1416,18 +1431,20 @@ int main(int argc, char** argv) {
     if (!o.power_label.empty()) {
         power = o.power_label;
         if (all_digits(power)) power += " W";
-    } else if (have_primary && primary.power_limit_w > 0) {
-        power = fmt("%.0f W", primary.power_limit_w);
-    } else if (primary_bus.empty() && !gpus_start.empty() && gpus_start[0].power_limit_w > 0) {
-        power = fmt("%.0f W", gpus_start[0].power_limit_w);
+    } else if (have_primary && primary.effective_power_limit_w() > 0) {
+        power = fmt("%.0f W", primary.effective_power_limit_w());
+    } else if (primary_bus.empty() && !gpus_start.empty() && gpus_start[0].effective_power_limit_w() > 0) {
+        power = fmt("%.0f W", gpus_start[0].effective_power_limit_w());
     } else if (const auto smi = basalt::platform::capture_output(
-                   {"nvidia-smi", "-i", primary_bus.empty() ? "0" : primary_bus, "--query-gpu=power.limit", "--format=csv,noheader,nounits"}, false);
-               smi && std::atof(smi->c_str()) > 0) {
-        power = fmt("%.0f W", std::atof(smi->c_str()));
+                   {"nvidia-smi", "-i", primary_bus.empty() ? "0" : primary_bus,
+                    "--query-gpu=power.limit,enforced.power.limit", "--format=csv,noheader,nounits"}, false);
+               smi) {
+        if (const double w = first_positive_csv(*smi); w > 0) power = fmt("%.0f W", w);
     }
-    // an integrated GPU has no power limit NVML reads (the system's is not the GPU's): no warning, the table says unknown
+    // an integrated GPU has no power limit NVML reads (the system's is not the GPU's): no warning, the table says unknown.
+    // Under --community a discrete GPU cannot use --power-label; the community-row check below reports any unread limit.
     const bool primary_integrated = have_primary && primary.vram_gib <= 0;
-    if (power == "unknown" && !primary_integrated)
+    if (power == "unknown" && !primary_integrated && !o.community)
         basalt::log::warn("basalt-bench", "the power limit could not be read; pass --power-label W");
 
     // one table row per test: values over the repetitions
@@ -1666,7 +1683,7 @@ int main(int argc, char** argv) {
         for (const auto& g : gpus_start) {
             j.begin_obj();
             j.key("name"); j.str(g.name);
-            j.key("power_limit_w"); j.num(g.power_limit_w);
+            j.key("power_limit_w"); j.num(g.effective_power_limit_w());
             j.key("power_max_w"); j.num(g.power_max_w);
             j.key("sm_mhz"); j.integer(g.sm_mhz);
             j.key("mem_mhz"); j.integer(g.mem_mhz);
