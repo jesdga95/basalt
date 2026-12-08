@@ -519,39 +519,46 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         if (rt_.multi_gpu && rt_.mtp_on && !rt_.stages.empty()) {
             static constexpr int64_t kBounceRows = 2048;   // a multiple of the prefill group (kVerifySegMaxT at most)
             static_assert(kBounceRows % basalt::kernels::kVerifySegMaxT == 0, "a block holds whole prefill groups");
-            if (!rt_.mtp.use_main(ce)) return false;   // first_needed() is the main store's
-            const int64_t HCN = (int64_t) rt_.g.hc * rt_.g.n_embd;
-            const int64_t G = rt_.mtp.prefill_group();
-            const int64_t r0 = basalt::core::split_bounce_first_row(rt_.mtp.first_needed(), p0, T, G);
-            if (r0 > 0 && !rt_.mtp.prefill(R_rows_in, nxt.data(), r0, p0, ce)) return false;   // never dereferenced, as on main
-            const int64_t blk = kBounceRows / G * G;
-            const size_t cap = (size_t) (kBounceRows * HCN) * sizeof(float);
-            if (cap > rt_.rows_host_bytes_) {
-                if (rt_.rows_host_ != nullptr) cudaFreeHost(rt_.rows_host_);
-                rt_.rows_host_ = nullptr;
-                rt_.rows_host_bytes_ = 0;
-                if (cudaHostAlloc(&rt_.rows_host_, cap, cudaHostAllocPortable) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    ce = "mtp prefill: pinned memory for the relayed rows refused";
-                    return false;
-                }
-                rt_.rows_host_bytes_ = cap;
-            }
-            // one bounce buffer serves every block: reusing rows_host_ relies on prefill_cur's cudaStreamSynchronize(cs_),
-            // which ends each block's prefill before the next block's copy writes the buffer
-            for (int64_t off = r0; off < T; off += blk) {
-                const int64_t n = std::min<int64_t>(blk, T - off);
-                const size_t nbytes = (size_t) (n * HCN) * sizeof(float);
-                {
-                    const basalt::core::OnDevice on(rt_.stages.back()->dev);
-                    if (cudaMemcpy(rt_.rows_host_, R_rows_in + (size_t) (off * HCN), nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                        (void) cudaGetLastError();
-                        ce = "mtp prefill: copying the rows off the last stage failed";
-                        return false;
+            // the bounced prefill runs the drafter's prefill graphs too: the base table, as below
+            const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
+                [&](int32_t off) { rt_.vis_table_shift(off); },
+                [&] {
+                    if (!rt_.mtp.use_main(ce)) return false;   // first_needed() is the main store's
+                    const int64_t HCN = (int64_t) rt_.g.hc * rt_.g.n_embd;
+                    const int64_t G = rt_.mtp.prefill_group();
+                    const int64_t r0 = basalt::core::split_bounce_first_row(rt_.mtp.first_needed(), p0, T, G);
+                    if (r0 > 0 && !rt_.mtp.prefill(R_rows_in, nxt.data(), r0, p0, ce)) return false;   // never dereferenced, as on main
+                    const int64_t blk = kBounceRows / G * G;
+                    const size_t cap = (size_t) (kBounceRows * HCN) * sizeof(float);
+                    if (cap > rt_.rows_host_bytes_) {
+                        if (rt_.rows_host_ != nullptr) cudaFreeHost(rt_.rows_host_);
+                        rt_.rows_host_ = nullptr;
+                        rt_.rows_host_bytes_ = 0;
+                        if (cudaHostAlloc(&rt_.rows_host_, cap, cudaHostAllocPortable) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            ce = "mtp prefill: pinned memory for the relayed rows refused";
+                            return false;
+                        }
+                        rt_.rows_host_bytes_ = cap;
                     }
-                }
-                if (!rt_.mtp.prefill(static_cast<const float*>(rt_.rows_host_), nxt.data() + off, n, p0 + off, ce)) return false;
-            }
+                    // one bounce buffer serves every block: reusing rows_host_ relies on prefill_cur's cudaStreamSynchronize(cs_),
+                    // which ends each block's prefill before the next block's copy writes the buffer
+                    for (int64_t off = r0; off < T; off += blk) {
+                        const int64_t n = std::min<int64_t>(blk, T - off);
+                        const size_t nbytes = (size_t) (n * HCN) * sizeof(float);
+                        {
+                            const basalt::core::OnDevice on(rt_.stages.back()->dev);
+                            if (cudaMemcpy(rt_.rows_host_, R_rows_in + (size_t) (off * HCN), nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                ce = "mtp prefill: copying the rows off the last stage failed";
+                                return false;
+                            }
+                        }
+                        if (!rt_.mtp.prefill(static_cast<const float*>(rt_.rows_host_), nxt.data() + off, n, p0 + off, ce)) return false;
+                    }
+                    return true;
+                });
+            if (!ok) return false;
             bounced = true;
         }
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
