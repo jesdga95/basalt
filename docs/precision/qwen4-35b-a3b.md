@@ -15,6 +15,13 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   that row is rescored, and its probability is the softmax over the rescored rows' exact scores and the other rows'
   approximate ones, so the drafts and the chain's stopping point can change. The target verifies every draft, so the
   output is unchanged.
+- **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
+  passes sized to the prompt workspace; a smaller chunk takes the drafter's own decode pass. Where MMQ is built and fits,
+  the batched pass's input branches and K/V projections use the drafter's Q8_0 matrices through MMQ, where the drafter's
+  own decode uses mmvq, so the cells are close to the decode's, not bitwise equal. The attention hyper-connection read uses the
+  pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
+  width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
+  every draft, so the output is unchanged.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
