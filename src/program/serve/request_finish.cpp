@@ -192,6 +192,7 @@ Flow Request::complete() {
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
+                            sl.script_guard = script_guard;
             // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
             // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
             select_slot_checkpoints(runtime_.checks, runtime_.live,

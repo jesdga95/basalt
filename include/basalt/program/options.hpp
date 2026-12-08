@@ -75,6 +75,10 @@ struct CommonOptions {
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.
     bool grammar = false;
+    /// --script-filter auto|ban-cjk|off: suppress cross-lingual CJK/Hangul token leakage in non-CJK replies.
+    /// auto (default): -10.0 penalty when the prompt has no CJK/Kana/Hangul; ban-cjk: hard -inf ban; off: disabled.
+    enum class ScriptFilter : uint8_t { auto_mode = 0, ban_cjk = 1, off = 2 };
+    ScriptFilter script_filter = ScriptFilter::auto_mode;
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
     bool more_samplers = false;
