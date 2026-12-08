@@ -50,6 +50,10 @@ bool Verifier::WindowRecorder::run() {
         if (!v_.batch_rec_ && v_.next_ != nullptr && v_.next_->m_flag_ != nullptr) signal_flag(v_.next_->m_flag_ + 12, 1, cs);
         return true;
     }
+    // the layers are done, so are a solo window's taps: the drafter's commit of its rows may start beside the head
+    // (df_taps_event; beside the layers it would slow their full-GPU kernels by as much as it saves)
+    if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty())
+        cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
     return head();
 }
 

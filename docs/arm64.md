@@ -8,12 +8,12 @@ capability. x86-64 with 12.0 is the default and is described in [platforms](plat
 
 Each release carries a `linux-arm64` archive built for 12.1 ([release archives](platforms.md#release-archives)); to build from source:
 
-Needs CUDA 13, GCC 13+ and CMake 3.24+, as on x86.
+Needs CUDA 13, GCC 13+, CMake 3.24+ and Ninja, as on x86.
 
 ```sh
 export CUDACXX=/usr/local/cuda/bin/nvcc
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all
-cmake --build build -j
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=all
+cmake --build build
 ctest --test-dir build -L cpu -LE avx512 -j 8 --output-on-failure
 ```
 

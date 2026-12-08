@@ -8,6 +8,7 @@
 // null (the call then synchronises).
 #pragma once
 
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/window_segs.hpp"
 
 #include <cstddef>
@@ -16,7 +17,9 @@
 namespace basalt::models::gemma4 {
 
 constexpr int kRows = 16;          ///< rows of a decode window (one conversation's or a batch's): the products' columns
-constexpr int kBatchRows = 64;     ///< rows of a batch window of a dense pack's slots (a pack with experts keeps kRows)
+constexpr int kBatchRows = 64;     ///< the widest batch window (a pack with experts keeps kRows without the KV pool or with experts off the card)
+/// Rows of the batch windows of `sessions` sessions (model::batch_window_rows): up to kBatchRows when `wide`, else kRows.
+constexpr int window_rows(int sessions, bool wide) { return model::batch_window_rows(sessions, kRows, wide ? kBatchRows : kRows); }
 constexpr int kMaxHeads = 32;      ///< query heads a layer may have
 constexpr int kMaxGroup = 16;      ///< query heads per key/value head
 

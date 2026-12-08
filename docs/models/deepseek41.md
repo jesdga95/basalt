@@ -143,7 +143,7 @@ Measured on the UD-IQ1_M pack, 400 W + 180 W, 121 GiB of RAM, `--pool-workers 8`
 ## Parallel slots
 
 Slots share one decode stream through the shared batch driver ([batching](../architecture/batching.md)), as on every model: a round
-runs the busy slots' windows as one batch of up to 64 rows, each slot's window at most 8. The attention's projections (window latent,
+runs the busy slots' windows as one batch of 8 rows a slot up to 64 (sized for `--max-running` at start), each slot's window at most 8. The attention's projections (window latent,
 query path, grouped output) run once over every row, each slot's ring, compressor, indexer and sparse attention on its own
 conversation; the routed experts of the batch are one lookup, each distinct expert computed once over the rows that routed to it.
 The lossy routing flags route a batch's rows as they route a solo window. Each slot drafts as a single stream does, from the
@@ -151,7 +151,7 @@ drafter's window rows of its own conversation, and the engine keeps drafts only 
 millisecond (`measured_rounds`): a wide window's cost is its missed experts' bytes, so drafts rarely pay once many slots run. The
 slots share one drafter.
 
-Up to 64 slots run at once with no setting, on one card or two alike (`--max-running` caps them). A slot costs nothing idle: its
+One request runs at a time unless `--max-running N` asks for up to 64 slots, on one card or two alike. A slot costs nothing idle: its
 rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
 compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between

@@ -147,51 +147,6 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
     rank_out = rank;
 }
 
-// The staged share (a card without peers): of the layer's distinct CPU misses (an entry of kind -1 that is its expert's
-// first such entry), the last stage_k[m] in routing order whose blob has a host-RAM address go to kind 1 with every
-// entry of theirs (m: the layer's distinct CPU misses).  Every thread of the block calls it; q is kDmCap words of
-// block scratch.  The ring's kinds and the staged copy (dm_stage_kernel) make the same split from the same ids and
-// residency.
-__device__ void dm_stage_split(const DmRouteArgs& a, const int32_t* s_ids, int32_t* s_kind, int n, int tid, int32_t* q) {
-    if (a.stage_src == nullptr) return;
-    const bool in = tid < n;
-    const int32_t e = in ? s_ids[tid] : -1;
-    const bool miss = in && s_kind[tid] < 0 && e >= 0 && e < a.n_expert;
-    bool first = miss;
-    for (int j = 0; first && j < tid; ++j)
-        if (s_ids[j] == e && s_kind[j] < 0) first = false;
-    if (tid < kDmCap) q[tid] = first;
-    __syncthreads();
-    int m = 0;
-    for (int j = 0; j < n; ++j) m += q[j];
-    const int k = a.stage_k[m];
-    if (k <= 0) {
-        __syncthreads();
-        return;
-    }
-    bool el = first && a.stage_src[e] != 0ull;
-    for (int j = 0; el && j < n; ++j)   // a group holds one entry per token
-        if (j != tid && s_ids[j] == e && j / a.k == tid / a.k) el = false;
-    __syncthreads();
-    if (tid < kDmCap) q[tid] = el;
-    __syncthreads();
-    bool st = false;
-    if (el) {
-        int after = 0;
-        for (int j = tid + 1; j < n; ++j) after += q[j];
-        st = after < k;
-    }
-    __syncthreads();
-    if (tid < kDmCap) q[tid] = st;
-    __syncthreads();
-    bool staged = false;
-    for (int j = 0; miss && j < n; ++j)
-        if (q[j] && s_ids[j] == e) staged = true;
-    __syncthreads();
-    if (staged) s_kind[tid] = 1;
-    __syncthreads();
-}
-
 // The tier of expert e from CUDA0's and the peer's residency rows res0 / res1 (global or shared memory; res1 null: no
 // peer) and the further peers' rows: CUDA0, the peer, a further peer (3 + q) or the CPU pool (-1).
 __device__ __forceinline__ int dm_tier_rows(const DmRouteArgs& a, const int32_t* res0, const int32_t* res1, int32_t e) {
@@ -272,7 +227,6 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
         if (pe && rank >= a.peer_cap) r_kind[tid] = -1;
         __syncthreads();
     }
-    dm_stage_split(a, r_ids, r_kind, n, tid, r_pf);
     if (tid < n) {
         if (r_kind[tid] < 0) atomicAdd(&r_cnt[0], 1);
         else if (r_kind[tid] == 2) atomicAdd(&r_cnt[1], 1);
@@ -805,8 +759,45 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                                              const NativeExpertLayout& L, int rb, float* s_out, int tid, int ROWS,
                                              unsigned long long blob) {
     const int nb = (int) (L.n_ff / Fmt<TD>::qk);
-    (void) nb;
+    const int hb = (int) (L.n_ff / 32);   // q8_1 blocks of one entry in s_hq (dm_swiglu_q8's stride)
     [[maybe_unused]] const float sc = expert_out_scale<TD>(blob, L, 2);
+    if (L.n_ff != 640) {   // other widths: native_down_multi_kernel's warp-a-row body, 8 rows a pass, R / 8 passes
+        constexpr int R = dm_down_rows<TD>();
+        const int warp = tid >> 5, lane = tid & 31;
+#pragma unroll
+        for (int ps = 0; ps < R / 8; ++ps) {
+            const int rl = ps * 8 + warp, r = rb * R + rl;
+            if (r >= L.n_embd) break;
+            const uint8_t* wr = rows + (size_t) rl * L.d_row;
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
+                if (n == 1) {
+                    const int off1[1] = { b };
+                    float s1[1];
+                    row_dot_multi<TD, 1, true>(wr, s_hq, off1, 1, nb, lane, s1);
+                    tail_scale<TD>(s1, sc);
+                    if (lane == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = { b, b + hb };
+                    float s2[2];
+                    row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
+                    tail_scale<TD>(s2, sc);
+                    if (lane < 2) s_out[(e - e0 + lane) * ROWS + rl] = s2[lane];
+                } else {
+                    int off[GRP_NC];
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
+                    float s[GRP_NC];
+                    row_dot_multi<TD, GRP_NC>(wr, s_hq, off, n, nb, lane, s);
+                    tail_scale<TD>(s, sc);
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && lane == c) s_out[(e - e0 + c) * ROWS + rl] = s[c];
+                }
+            }
+        }
+        return;
+    }
     if constexpr (kDown40<TD>) {   // K = 40 calls per row: 8 lanes a row
         const int rl = tid >> 3, r = rb * 32 + rl, t = tid & 7;
         if (r >= L.n_embd) return;
@@ -988,10 +979,21 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
 // counted in done[g] when finished, then down items (group, kDmSpan rows) the same way, a group's first down item
 // on a block waiting until done[g] holds all of its gate/up items.  A block never waits during its gate/up items, so
 // with a co-resident grid every wait ends.  The rows are native_expert_grouped's, bit for bit.
-template<int TG, int TD, bool Q2 = false, int TU = TG>
-__device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* gate,
-                           float* up, float* out, unsigned int* done, int b, int nb, bool gu2 = false,
-                           const DmWatch* watch = nullptr) {
+// The two phases are functions of their own: the gate/up items depend on the gate/up formats alone and the down
+// items on the down format alone, so a kernel that serves every format pair (dm_experts_any) holds one body a
+// gate/up format and one a down format, not one a pair.
+
+// What the gate/up phase hands the down phase: the groups, and the gate/up items a group has (what done[g] counts
+// up to).
+struct DmGuItems {
+    int ng, nrb;
+};
+
+// dm_experts_gu: the block's gate/up items.
+template<int TG, bool Q2 = false, int TU = TG>
+__device__ __forceinline__ DmGuItems dm_experts_gu(DmShared& sm, const block_q8_1* __restrict__ xq,
+                                                   const NativeExpertLayout& L, float* gate, float* up,
+                                                   unsigned int* done, int b, int nb, bool gu2) {
     const int tid = threadIdx.x;
     if (tid == 0) sm.stop = 0;
     constexpr bool SG = kStageIqGrid<TG>;
@@ -1025,6 +1027,16 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
         __syncthreads();
         if (tid == 0) atomicAdd(done + g, 1u);
     }
+    return {ng, nrb};
+}
+
+// dm_experts_down: the block's down items, each group's after its gate/up items are counted in done[g].
+template<int TD>
+__device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpertLayout& L, float* gate, float* up,
+                                                float* out, unsigned int* done, int b, int nb, DmGuItems gu,
+                                                const DmWatch* watch) {
+    const int tid = threadIdx.x;
+    const int ng = gu.ng, nrb = gu.nrb;
     constexpr int R = dm_down_rows<TD>(), SUB = kDmSpan / R;
     const int nsp = (int) ((L.n_embd + kDmSpan - 1) / kDmSpan);
     int g_staged = -1;
@@ -1062,36 +1074,74 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     }
 }
 
+template<int TG, int TD, bool Q2 = false, int TU = TG>
+__device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* gate,
+                           float* up, float* out, unsigned int* done, int b, int nb, bool gu2 = false,
+                           const DmWatch* watch = nullptr) {
+    const DmGuItems gu = dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+    dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch);
+}
+
 #define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8)
+#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(14) X(13)
 #define DM_PAIRS(X) \
     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
-    X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8)   // IQ3_S / IQ4_XS gate/up, Q8_0 down
+    X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
+    X(12, 14) X(13, 14) X(14, 14) X(12, 13) X(23, 13)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 
+// Whether the layer's formats are a combination the kernels are built for (DM_PAIRS, DM_MIX).
+__device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
+    if (L.up_type != L.gu_type) {
+        switch ((L.gu_type * 100 + L.up_type) * 100 + L.d_type) {
+#define DM_MIX_CASE(TG, TU, TD) case (TG * 100 + TU) * 100 + TD:
+            DM_MIX(DM_MIX_CASE)
+#undef DM_MIX_CASE
+                return true;
+            default: return false;
+        }
+    }
+    switch (L.gu_type * 100 + L.d_type) {
+#define DM_CASE(TG, TD) case TG * 100 + TD:
+        DM_PAIRS(DM_CASE)
+#undef DM_CASE
+            return true;
+        default: return false;
+    }
+}
+
+// dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
+// then the down phase of its down format.
 template<bool Q2 = false>
 __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                                const DmWatch* watch = nullptr) {
+    if (!dm_formats_built(L)) return;
+    DmGuItems gu{};
     if (L.up_type != L.gu_type) {
-        switch ((L.gu_type * 100 + L.up_type) * 100 + L.d_type) {
-#define DM_MIX_CASE(TG, TU, TD) \
-            case (TG * 100 + TU) * 100 + TD: dm_experts<TG, TD, Q2, TU>(sm, xq, L, gate, up, out, done, b, nb, gu2, watch); break;
-            DM_MIX(DM_MIX_CASE)
-#undef DM_MIX_CASE
+        switch (L.gu_type * 100 + L.up_type) {
+#define DM_MIX_GU(TG, TU, TD) \
+            case TG * 100 + TU: gu = dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+            DM_MIX(DM_MIX_GU)
+#undef DM_MIX_GU
             default: break;
         }
-        return;
+    } else {
+        switch (L.gu_type) {
+#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu<TG, Q2>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+            DM_GU_FMTS(DM_GU_CASE)
+#undef DM_GU_CASE
+            default: break;
+        }
     }
-    switch (L.gu_type * 100 + L.d_type) {
-#define DM_CASE(TG, TD) \
-        case TG * 100 + TD: dm_experts<TG, TD, Q2>(sm, xq, L, gate, up, out, done, b, nb, gu2, watch); break;
-        DM_PAIRS(DM_CASE)
-#undef DM_CASE
+    switch (L.d_type) {
+#define DM_D_CASE(TD) case TD: dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch); break;
+        DM_D_FMTS(DM_D_CASE)
+#undef DM_D_CASE
         default: break;
     }
 }

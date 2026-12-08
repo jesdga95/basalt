@@ -1,10 +1,16 @@
+#include <vector>
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 
 #include <cublasLt.h>
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -16,7 +22,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <tuple>
@@ -41,30 +49,163 @@ void note(cublasStatus_t s, const char* what) {
 }
 
 
+
+// ---------------------------------------------------------------- thin products
+// Y[T, N] = X[T, K] . W[N, K]^T for N <= kThinMaxN (a GDN gate pair, a router, a one-row gate): one kernel of our own
+// instead of cuBLAS, whose first launch of each shape's kernel costs milliseconds of host heuristics and a lazy module
+// load inside the first prompt.  A block takes 64 tokens x 32 rows of W over the whole K in steps of 64 (cp.async, three
+// stages), each warp 16 tokens x 32 rows on m16n8k16 (FP32 accumulate); W rows past N and tokens past T read zeros.
+// The sum order depends on nothing but K, so every card gives the same bits.
+constexpr int TH_BM = 64, TH_BN = 32, TH_BK = 64, TH_ST = 3;
+constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
+__device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
+__device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void th_ldsm4(uint32_t (&r)[4], const void* smem) {
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(sa));
+}
+template <bool F16>
+__device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    if constexpr (F16)
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                     "{%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    else
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                     "{%0,%1,%2,%3};\n"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// up to three weight matrices over the same X in one launch: segment s covers x-tiles [tile0[s], tile0[s + 1])
+struct ThinSegs {
+    const uint16_t* W[3];
+    float* Y[3];
+    int N[3], tile0[4];
+    int64_t ldy[3];
+    int n;
+};
+template <bool F16>
+__global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg,
+                                                   int T, int K, float beta) {
+    int seg = 0;
+    while (seg + 1 < sg.n && (int) blockIdx.x >= sg.tile0[seg + 1]) ++seg;
+    const uint16_t* __restrict__ W = sg.W[seg];
+    float* __restrict__ Y = sg.Y[seg];
+    const int N = sg.N[seg];
+    const int64_t ldy = sg.ldy[seg];
+    extern __shared__ __align__(16) uint16_t th_smem[];
+    uint16_t* As = th_smem;
+    uint16_t* Bs = th_smem + TH_ST * TH_BM * TH_BK;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int64_t t0 = (int64_t) blockIdx.y * TH_BM;
+    const int n0 = ((int) blockIdx.x - sg.tile0[seg]) * TH_BN, KT = K / TH_BK;
+    auto load = [&](int st, int kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            const bool ok = t0 + row < T;
+            th_cp16(As + st * TH_BM * TH_BK + th_at(row, ch), X + (ok ? (t0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int id = tid + i * 128, row = id >> 3, ch = id & 7;
+            const bool ok = n0 + row < N;
+            th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float acc[4][4] = {};
+#pragma unroll
+    for (int s = 0; s < TH_ST - 1; ++s) {
+        if (s < KT) load(s, s);
+        else asm volatile("cp.async.commit_group;\n" ::);
+    }
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(TH_ST - 2));
+        __syncthreads();
+        if (kt + TH_ST - 1 < KT) load((kt + TH_ST - 1) % TH_ST, kt + TH_ST - 1);
+        else asm volatile("cp.async.commit_group;\n" ::);
+        const uint16_t* a_s = As + (kt % TH_ST) * TH_BM * TH_BK;
+        const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
+#pragma unroll
+        for (int kk = 0; kk < TH_BK / 16; ++kk) {
+            uint32_t a[4], b[2][4];
+            th_ldsm4(a, a_s + th_at(warp * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+#pragma unroll
+            for (int nb = 0; nb < 2; ++nb)
+                th_ldsm4(b[nb], b_s + th_at(nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) th_mma<F16>(acc[nt], a, b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
+        }
+    }
+    const int g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int rh = 0; rh < 2; ++rh) {
+        const int64_t t = t0 + warp * 16 + rh * 8 + g;
+        if (t >= T) continue;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int n = n0 + nt * 8 + 2 * q + e;
+                if (n >= N) continue;
+                float* y = Y + t * ldy + n;
+                *y = beta != 0.0f ? *y + acc[nt][rh * 2 + e] : acc[nt][rh * 2 + e];
+            }
+    }
+}
+constexpr int64_t kThinMaxN = 256;
+// the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
+bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
+    return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
+           (beta == 0.0f || beta == 1.0f);
+}
+void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s);
+void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+          float beta, cudaStream_t s) {
+    ThinSegs sg{};
+    sg.n = 1; sg.W[0] = W; sg.Y[0] = Y; sg.N[0] = (int) N; sg.ldy[0] = ldy; sg.tile0[0] = 0;
+    thin_launch(f16, X, sg, T, K, beta, s);
+}
+void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s) {
+    int tiles = 0;
+    for (int i = 0; i < sg.n; ++i) { sg.tile0[i] = tiles; tiles += (sg.N[i] + TH_BN - 1) / TH_BN; }
+    sg.tile0[sg.n] = tiles;
+    const dim3 grid((unsigned) tiles, (unsigned) ((T + TH_BM - 1) / TH_BM));
+    if (f16) thin_kernel<true><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
+    else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
 cublasHandle_t g_prepared[16] = {};
 
 // A token's output must not depend on how many rows share its launch (#132).  cuBLAS picks the kernel, its tiles and
 // its K split from the whole problem shape, T included, so the same token row got different bits from a 37-row chunk
 // than from a 512-row one.  One algorithm is therefore chosen per weight shape (types, N, K, ldy) at the width a full
-// window is read with, and every width of that shape runs it through cublasLt.  The algorithm is the heuristic's best
-// at that width with split-K 1, so the K reduction stays one pass, when that one is valid at every probed width.
-// Otherwise it is the first, in the heuristic's order at the pin width and then at the other probed widths, that is
-// valid at every probed width and reduces in a fixed order: split-K 1, or a fixed K split whose parts are summed by a
-// separate reduction (COMPUTE_TYPE or OUTPUT_TYPE scheme), never in place.  A narrow product (a few outputs over a long
-// K) has no fast split-K 1 kernel, and a fixed split does not depend on T.  The order is fixed, so every run of a build
-// on a card picks the same algorithm.  A shape with no such algorithm takes cublasGemmEx at every width instead:
+// window is read with, with split-K 1 so the K reduction stays one pass, and every width of that shape runs it through
+// cublasLt.  A shape whose algorithm is not valid at every probed width takes cublasGemmEx at every width instead:
 // never one width the pinned algorithm and another the heuristic.  A width the probe did not cover can still reject the
-// algorithm at run time (a split's workspace grows with T); a chunk wider than every probed width then runs as slices of
-// the widest, and only a width that still fails falls back to cublasGemmEx, saying so once per shape, because its bits
-// can then differ from a pinned width's.  The plan is shared by every stage's Gemm, so a peer prompt stage that
+// algorithm at run time; that width alone falls back to cublasGemmEx and says so once per shape, because its bits can
+// then differ from a pinned width's.  The plan is shared by every stage's Gemm, so a peer prompt stage that
 // --diag-main-card-bits asks to match the main card runs it too, at every width.
 constexpr int64_t PIN_T = 512;
 const int64_t PIN_PROBE[] = {1, 7, 37, 64, 128, 300, 511, PIN_T, 700, 1024, 2048, 4096};
 
 struct Pinned {
     bool tried = false;
-    bool ok = false;                  // an algorithm valid at every probed width, reducing in a fixed order
+    bool ok = false;                  // an algorithm valid at every probed width, split-K 1
     size_t need_ws = 0;               // the workspace that algorithm asks for
     cublasLtMatmulDesc_t op = nullptr;
     cublasLtMatrixLayout_t a = nullptr;   // W: K x N
@@ -93,86 +234,46 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
               cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatrixLayoutCreate(&p.a, dt, (uint64_t) K, (uint64_t) N, K) == CUBLAS_STATUS_SUCCESS;
+    cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
-    ok = ok && cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+    ok = ok && cublasLtMatrixLayoutCreate(&b, dt, (uint64_t) K, (uint64_t) PIN_T, K) == CUBLAS_STATUS_SUCCESS &&
+         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) PIN_T, ldy) == CUBLAS_STATUS_SUCCESS &&
+         cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws) ==
              CUBLAS_STATUS_SUCCESS;
-    // (X, Y) layouts of every probed width, the pin width first
-    constexpr size_t kWidthsMax = sizeof(PIN_PROBE) / sizeof(PIN_PROBE[0]);
-    int64_t widths[kWidthsMax] = {};
-    size_t nw = 0;
-    widths[nw++] = PIN_T;
-    for (int64_t t : PIN_PROBE)
-        if (t != PIN_T) widths[nw++] = t;
-    cublasLtMatrixLayout_t lay_x[kWidthsMax] = {}, lay_y[kWidthsMax] = {};
-    for (size_t w = 0; ok && w < nw; w++)
-        ok = cublasLtMatrixLayoutCreate(&lay_x[w], dt, (uint64_t) K, (uint64_t) widths[w], K) == CUBLAS_STATUS_SUCCESS &&
-             cublasLtMatrixLayoutCreate(&lay_y[w], CUDA_R_32F, (uint64_t) N, (uint64_t) widths[w], ldy) ==
-                 CUBLAS_STATUS_SUCCESS;
-    // Candidates in order: the pin width's in its ranking, then the other widths' that it did not offer.
-    constexpr size_t kCandMax = kWidthsMax * 32;
-    cublasLtMatmulHeuristicResult_t cand[kCandMax]{};
-    size_t ncand = 0;
-    int best_one_pass = -1;                 // the pin width's best split-K 1 candidate
-    for (size_t w = 0; ok && w < nw; w++) {
-        cublasLtMatmulHeuristicResult_t rs[32]{};
-        int got = 0;
-        if (cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, lay_x[w], lay_y[w], lay_y[w], pref, 32, rs,
-                                           &got) != CUBLAS_STATUS_SUCCESS)
-            continue;
-        for (int i = 0; i < got; i++) {
-            int sp = 0;
-            uint32_t scheme = CUBLASLT_REDUCTION_SCHEME_NONE;
-            size_t ret = 0;
-            if (rs[i].state != CUBLAS_STATUS_SUCCESS || rs[i].workspaceSize > ws ||
-                cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sp, sizeof sp, &ret) !=
-                    CUBLAS_STATUS_SUCCESS ||
-                cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &scheme,
-                                                     sizeof scheme, &ret) != CUBLAS_STATUS_SUCCESS)
-                continue;
-            if (sp != 1 && scheme != CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE && scheme != CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE)
-                continue;
-            bool seen = false;
-            for (size_t j = 0; j < ncand && !seen; j++)
-                seen = std::memcmp(&cand[j].algo, &rs[i].algo, sizeof cand[j].algo) == 0;
-            if (seen) continue;
-            if (w == 0 && sp == 1 && best_one_pass < 0) best_one_pass = (int) ncand;
-            cand[ncand++] = rs[i];
-        }
-    }
-    // valid at every probed width, with the workspace the widest asks for
-    const auto valid_everywhere = [&](const cublasLtMatmulHeuristicResult_t& r, size_t& need) {
-        need = r.workspaceSize;
-        for (size_t w = 0; w < nw; w++) {
-            cublasLtMatmulHeuristicResult_t chk{};
-            if (cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, lay_x[w], lay_y[w], lay_y[w], &r.algo, &chk) !=
-                    CUBLAS_STATUS_SUCCESS ||
-                chk.workspaceSize > ws)
-                return false;
-            need = std::max(need, chk.workspaceSize);
-        }
-        return true;
-    };
+    cublasLtMatmulHeuristicResult_t rs[16]{};
+    int got = 0;
     bool found = false;
-    size_t need = 0;
-    if (ok && best_one_pass >= 0 && valid_everywhere(cand[(size_t) best_one_pass], need)) {
-        p.algo = cand[(size_t) best_one_pass].algo;
-        p.need_ws = need;
-        found = true;
-    }
-    for (size_t i = 0; ok && !found && i < ncand; i++) {
-        if (valid_everywhere(cand[i], need)) {
-            p.algo = cand[i].algo;
-            p.need_ws = need;
+    if (ok) ok = cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, 16, rs, &got) == CUBLAS_STATUS_SUCCESS;
+    for (int i = 0; ok && i < got && !found; i++) {    // the best that keeps the K reduction in one pass
+        int sp = 0;
+        size_t ret = 0;
+        if (rs[i].state == CUBLAS_STATUS_SUCCESS && rs[i].workspaceSize <= ws &&
+            cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sp, sizeof sp, &ret) ==
+                CUBLAS_STATUS_SUCCESS &&
+            sp == 1) {
+            p.algo = rs[i].algo;
+            p.need_ws = rs[i].workspaceSize;
             found = true;
         }
     }
     if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
-    for (size_t w = 0; w < nw; w++) {
-        if (lay_x[w] != nullptr) cublasLtMatrixLayoutDestroy(lay_x[w]);
-        if (lay_y[w] != nullptr) cublasLtMatrixLayoutDestroy(lay_y[w]);
+    if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+    if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+    ok = ok && found;                       // no split-K 1 candidate: every width takes cublasGemmEx
+    for (int64_t t : PIN_PROBE) {           // the same algorithm has to be valid at every width
+        if (!ok) break;
+        cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
+        if (cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) != CUBLAS_STATUS_SUCCESS ||
+            cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) != CUBLAS_STATUS_SUCCESS) {
+            ok = false;
+        } else {
+            cublasLtMatmulHeuristicResult_t chk{};
+            ok = cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, bt, ct, ct, &p.algo, &chk) == CUBLAS_STATUS_SUCCESS;
+        }
+        if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
+        if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
     }
-    ok = ok && found;                       // no fixed-order algorithm valid at every width: every width takes cublasGemmEx
     p.ok = ok;
     if (!ok)
         basalt::log::warn("basalt", "prefill gemm: no one algorithm for a %lld x %lld product at every window width: "
@@ -220,7 +321,90 @@ bool Gemm::prepare_handle(std::string& err) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
         return false;
     }
+    // The prompt path's kernel files, and cuBLAS's products at the prompt's shapes, now, on zeroed memory of its own:
+    // each loads its kernels on the first launch (milliseconds to tens of milliseconds each, cuBLAS's heuristics too),
+    // which would otherwise stall the first prompt.  The thin products (N <= 256) are our own kernel; cuBLAS keeps the
+    // FP16 native projections and the PLE block's key and value products (BF16, at the chunk sizes of the list below).
+    warm_prompt_kernels();
+    {
+        cudaFuncAttributes fa;
+        (void) cudaFuncGetAttributes(&fa, thin_kernel<false>);
+        (void) cudaGetLastError();
+    }
+    // The PLE products run over sub-batches of a long chunk (up to the whole chunk), and cuBLAS picks a different kernel
+    // for a long M than for a short one: each distinct kernel loads on its first launch (about ten milliseconds the first
+    // long one).  Warm a short and the long sizes a prompt chunk reaches; the long ones when the card has the room.
+    const int64_t T16 = 256, N16 = 8192, K16 = 2048, E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    std::vector<int64_t> warm_t = {4096};
+    for (const int64_t t : {16384, 32768}) {
+        const size_t need = (size_t) t * std::max(HD, E) * 4 + (size_t) t * std::max(K16, E) * 2 + (size_t) std::max(N16 * K16, HD * E) * 2 + (96u << 20);
+        if (free_b > need + (4ull << 30)) warm_t.push_back(t);   // leave the card's other users their room
+    }
+    const int64_t kWarmMax = warm_t.back();
+    const size_t wb = (size_t) std::max(N16 * K16, HD * E) * 2, xb = (size_t) kWarmMax * std::max(K16, E) * 2,
+                 yb = (size_t) kWarmMax * std::max(N16, HD) * 4, wsb = 32u << 20;
+    uint8_t* tmp = nullptr;
+    if (cudaMalloc((void**) &tmp, wb + xb + yb + wsb) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;   // no room for the warm-up: the first prompt pays the loads
+    }
+    cublasHandle_t h = g_prepared[dev];
+    void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
+    float* Y = (float*) (tmp + wb + xb);
+    const float alpha = 1.0f, beta = 0.0f;
+    cudaMemset(tmp, 0, wb + xb);
+    note(cublasSetWorkspace(h, ws, wsb), "cublasSetWorkspace");
+    note(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N16, (int) T16, (int) K16, &alpha, W, CUDA_R_16F, (int) K16, X,
+                      CUDA_R_16F, (int) K16, &beta, Y, CUDA_R_32F, (int) N16, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+         "cublasGemmEx f16 warm-up");
+    for (const int64_t wt : warm_t)
+        for (const int64_t n : {HD, E})
+            note(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) wt, (int) E, &alpha, W, CUDA_R_16BF, (int) E, X,
+                              CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                 "cublasGemmEx bf16 warm-up");
+    cudaDeviceSynchronize();
+    note(cublasSetWorkspace(h, nullptr, 0), "cublasSetWorkspace");
+    cudaFree(tmp);
     return true;
+}
+
+void Gemm::warm_ple_products(int64_t rows) {
+    static std::mutex mu;
+    static std::set<std::pair<int, int64_t>> done;
+    static std::vector<std::future<void>> pending;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (rows <= 0) return;
+    const int64_t E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
+    std::lock_guard<std::mutex> lk(mu);
+    if (!done.insert({dev, rows}).second) return;
+    pending.push_back(std::async(std::launch::async, [dev, rows, E, HD] {
+        cudaSetDevice(dev);
+        cublasHandle_t h = nullptr;
+        cudaStream_t st = nullptr;
+        uint8_t* tmp = nullptr;
+        const size_t wb = (size_t) std::max(HD, E) * E * 2, xb = (size_t) rows * E * 2, yb = (size_t) rows * std::max(HD, E) * 4,
+                     wsb = 32u << 20;   // the prompt path's cuBLAS workspace (GEMM_WS)
+        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMalloc((void**) &tmp, wb + xb + yb + wsb) == cudaSuccess) {
+            void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
+            float* Y = (float*) (tmp + wb + xb);
+            const float alpha = 1.0f, beta = 0.0f;
+            cudaMemsetAsync(tmp, 0, wb + xb, st);
+            cublasSetStream(h, st);
+            cublasSetWorkspace(h, ws, wsb);
+            for (const int64_t n : {HD, E})
+                cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) rows, (int) E, &alpha, W, CUDA_R_16BF, (int) E, X,
+                             CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            cudaStreamSynchronize(st);
+        }
+        if (h != nullptr) cublasDestroy(h);
+        if (st != nullptr) cudaStreamDestroy(st);
+        if (tmp != nullptr) cudaFree(tmp);
+        (void) cudaGetLastError();
+    }));
 }
 
 Gemm::~Gemm() {
@@ -311,36 +495,24 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
+    if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
+        thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+        return;
+    }
     const float alpha = 1.0f;
     if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
         // unless the diagnostic asks it to read with the main card's bits, as before.
         Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
         if (p.ok && p.need_ws <= ws_bytes_) {
-            // a split-K algorithm's workspace grows with T: a width past the probed ones can ask for more than there is
-            const auto fits = [&](int64_t t) {
-                const auto bc = pinned_layouts(p, type, N, K, t, ldy);
-                cublasLtMatmulHeuristicResult_t chk{};
-                return bc.first != nullptr &&
-                       cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo,
-                                               &chk) == CUBLAS_STATUS_SUCCESS &&
-                       chk.workspaceSize <= ws_bytes_;
-            };
-            const auto run = [&](int64_t t0, int64_t t) {
-                const auto bc = pinned_layouts(p, type, N, K, t, ldy);
-                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X + t0 * K, bc.first, &beta, Y + t0 * ldy,
-                                  bc.second, Y + t0 * ldy, bc.second, &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
+            const auto bc = pinned_layouts(p, type, N, K, T, ldy);
+            cublasLtMatmulHeuristicResult_t chk{};
+            if (bc.first != nullptr &&
+                cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo, &chk) ==
+                    CUBLAS_STATUS_SUCCESS) {
+                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
+                                  &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
                    "cublasLtMatmul");
-            };
-            if (fits(T)) {
-                run(0, T);
-                return;
-            }
-            // A row's output does not depend on the launch's width, so a chunk the algorithm rejects runs as slices of
-            // the widest probed width; every slice width is checked before the first launch (beta reads Y).
-            const int64_t S = PIN_PROBE[std::size(PIN_PROBE) - 1];
-            if (T > S && fits(S) && (T % S == 0 || fits(T % S))) {
-                for (int64_t t0 = 0; t0 < T; t0 += S) run(t0, std::min(S, T - t0));
                 return;
             }
             warn_width_fallback(p, T, N, K);
@@ -351,6 +523,32 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
                     (cudaDataType_t) type, (int) K, X, (cudaDataType_t) type, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
        what);
+}
+
+void Gemm::i8_multi(const uint16_t* X, int x_type, int64_t T, int64_t K, const I8Out* outs, int n, prefill::i8::Epilogue epi) {
+    if (T <= 0 || n <= 0) return;
+    if (prefill::i8::plane_bytes(T, K) > i8_act_bytes_) {
+        basalt::log::error("basalt", "prefill i8: %lld x %lld activations past the bound plane", (long long) T, (long long) K);
+        std::exit(1);
+    }
+    if (X != nullptr)
+        prefill::i8::quantize(X, x_type == 1 ? prefill::i8::In::F16 : prefill::i8::In::BF16, T, K, K, i8_act_, stream_);
+    prefill::i8::Segment seg[prefill::i8::kMaxSegments];
+    for (int i = 0; i < n; ++i)
+        seg[i] = {outs[i].codes, outs[i].N, outs[i].Y, outs[i].ldy > 0 ? outs[i].ldy : outs[i].N, (const float*) outs[i].scales};
+    // the dequantization scratch is free between products: a split-K product's int32 sums
+    prefill::i8::gemm_segmented(seg, n, K, i8_act_, T, epi, stream_, scratch_, (size_t) scratch_elems_ * sizeof(uint16_t));
+}
+
+void Gemm::bind_i8(void* plane, size_t bytes) {
+    i8_act_ = plane;
+    i8_act_bytes_ = bytes;
+}
+
+void Gemm::i8(const uint16_t* X, int x_type, const void* codes, const void* scales, float* Y, int64_t T, int64_t N, int64_t K,
+              int64_t ldy, float beta) {
+    const I8Out o{codes, scales, N, Y, ldy};
+    i8_multi(X, x_type, T, K, &o, 1, beta != 0.0f ? prefill::i8::Epilogue::Add : prefill::i8::Epilogue::Store);
 }
 
 void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
@@ -375,6 +573,30 @@ void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int
         return;
     }
     bf16(X, W, Y, T, N, K, ldy);
+}
+
+void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, int64_t K) {
+    bool one_launch = n >= 1 && n <= 3;
+    for (int i = 0; one_launch && i < n; ++i) {
+        basalt::kernels::Hc8View v;
+        one_launch = !(basalt::kernels::hc8_view(segs[i].W, v) && v.owned) && thin_fits(X, segs[i].W, segs[i].N, K, 0.0f);
+    }
+    if (!one_launch) {
+        for (int i = 0; i < n; ++i) bf16_w(X, segs[i].W, segs[i].Y, T, segs[i].N, K, segs[i].ldy);
+        return;
+    }
+    ThinSegs sg{};
+    sg.n = n;
+    for (int i = 0; i < n; ++i) {
+        sg.W[i] = segs[i].W; sg.Y[i] = segs[i].Y; sg.N[i] = (int) segs[i].N;
+        sg.ldy[i] = segs[i].ldy > 0 ? segs[i].ldy : segs[i].N;
+    }
+    thin_launch(false, X, sg, T, K, 0.0f, (cudaStream_t) stream_);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "prefill gemm: thin products: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 const uint16_t* Gemm::bf16_rows(const uint16_t* W, int64_t N, int64_t K) {
@@ -408,6 +630,62 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     basalt::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+}
+
+namespace {
+__global__ void narrow_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t rows, int64_t width,
+                                   int64_t ldy) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const int64_t r = i / width, c = i % width;
+    dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
+}
+__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float f = __uint_as_float((uint32_t) in[i] << 16);
+    out[i] = __half_as_ushort(__float2half_rn(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f)));
+}
+__global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
+                                       uint16_t* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = __uint_as_float((uint32_t) g[i] << 16), b = __uint_as_float((uint32_t) u[i] << 16);
+    const float h = a / (1.0f + __expf(-a)) * b;
+    out[i] = __half_as_ushort(__float2half_rn(isnan(h) ? h : fminf(fmaxf(h, -65504.0f), 65504.0f)));
+}
+unsigned blocks_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
+}  // namespace
+
+void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
+    // chunk against them, as many at a time as the FP32 buffer holds
+    const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
+    if (rows <= 0 || scratch_ == nullptr || nat_ == nullptr || nat_elems_ < rows) {
+        basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld x %lld", (long long) N, (long long) K);
+        std::exit(1);
+    }
+    for (int64_t r0 = 0; r0 < N; r0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, N - r0);
+        basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        const int64_t tb = nat_elems_ / n;
+        for (int64_t t0 = 0; t0 < T; t0 += tb) {
+            const int64_t m = std::min<int64_t>(tb, T - t0);
+            f16(X + t0 * K, scratch_, nat_, m, n, K, n);
+            narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
+        }
+    }
+}
+
+void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream) {
+    if (n > 0) bf16_to_f16_kernel<<<blocks_of(n), 256, 0, (cudaStream_t) stream>>>(in, out, n);
+}
+
+void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream) {
+    if (rows > 0) swiglu_pair_f16_kernel<<<blocks_of(rows * width), 256, 0, (cudaStream_t) stream>>>(g, u, out, rows * width);
 }
 
 }  // namespace basalt::prefill

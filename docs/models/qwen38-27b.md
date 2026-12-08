@@ -61,9 +61,9 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs): 108 to 122 tok/s at
   131K and 70 to 86 at 250K with `--kv int8`, 107 to 116 at 131K with `--kv fp16`; `--spec 0` at 250K, 44 to 51. The tokens are
   identical.
-- **Slots:** served on one card or with a peer, up to 64 requests run at once with no setting: a slot's cells and recurrent state come
-  from the KV pool while it holds a conversation, beside one conversation of the whole context ([running](../running.md#concurrent-requests);
-  `--max-running` caps them). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
+- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64; served on one card or with a peer, a slot's
+  cells and recurrent state come from the KV pool while it holds a conversation, beside one conversation of the whole context,
+  and the window scratch is sized for N slots ([running](../running.md#concurrent-requests)). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
 - **Cards:** one card by default; a second Blackwell card is `gpu-mode peer` (it reads long prompts) or `split` (it holds the
   later layers). `split` also runs on three to eight cards ([cards](#cards)).
 

@@ -2,6 +2,7 @@
 // BF16 token embeddings to host RAM, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
 #include "models/ernie55/model.hpp"
 
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
@@ -500,7 +501,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                     if (card_of(l) == c) (g.is_dsa(l) ? dsa : hca) += 1;
                 size_t free_b = 0, total_b = 0;
                 core::OnDevice here(card_device(c));
-                cudaMemGetInfo(&free_b, &total_b);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
                 const ctxp::Plan p = ctxp::plan_context(
                     want, g.context_length, free_b / n_sessions, hca, dsa, hca_ratio,
                     g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_, (int) n_sessions);
@@ -511,7 +512,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             ctx_ = least;
         } else {
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            basalt::core::gpu_mem_info(&free_b, &total_b);
             const int n_sessions = std::max(req.sessions, 1);
             const ctxp::Plan p = ctxp::plan_context(
                 req.max_context > 0 ? req.max_context : kDefaultContext, g.context_length,
@@ -527,6 +528,11 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                       cache_fp8() ? "fp8" : "fp16", g.num_hca_layers(), g.num_dsa_layers());
 
     flags_ = req;
+    {
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 0, 0);
+        program::log_vram_reserve("basalt ernie55", reserve);
+        flags_.vram_reserve_mib = reserve.mib;
+    }
     path_ = path;
     gpus_ = req.gpus;
     planning_ = &reads;

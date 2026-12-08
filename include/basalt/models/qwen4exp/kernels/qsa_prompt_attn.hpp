@@ -40,4 +40,27 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
                            void* stream);
 
+/// Query-tile block-union attention (16 query heads over 2 KV heads, INT8 or FP16 KV; adapted from NInfer's
+/// block_union, qsa_prompt_union.cu): eight adjacent queries of the call share one CTA per KV head that walks the union
+/// of their selections once. `q_full` non-null: the gated FP16 output into out16 (as qsa_prompt_attn_gated);
+/// null: FP32 rows into attn. `scratch` holds the unions (qsa_prompt_union_scratch_bytes). A query's bits depend on
+/// the other queries of its tile (call index / 8). A tile whose union is too wide takes split-D per query.
+/// `q_codes` non-null (gated only): the epilogue also writes the rows' int8 image for an i8_gemm product
+/// (prefill/i8_rows.cuh: codes [n_q][n_head * 256], scales [n_q]), the bits of i8::quantize over out16.
+/// False (nothing usable launched) for another geometry or KV form.
+uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q);
+bool qsa_prompt_attn_union(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, const float* q_full, uint16_t* out16,
+                           int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
+                           float* q_scales = nullptr);
+
+/// The same with BF16 query rows and q_full (the gate halves), gated: out16 and the int8 rows as above; the union scratch
+/// holds the tiles (qsa_prompt_union_scratch_bytes).
+bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                int64_t cap, const QsaShapes& s, const uint16_t* q_full, uint16_t* out16, int64_t n_q,
+                                void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
+                                float* q_scales = nullptr);
+
+/// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
+void qsa_prompt_union_warm();
 }  // namespace basalt::kernels

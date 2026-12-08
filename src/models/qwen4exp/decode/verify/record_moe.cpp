@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include <exception>
 #include <string>
 
@@ -129,18 +130,25 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
                                   gx, v_.hit_scratch_, parts_out, cs);
         }
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
-            cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
-            PdlScope pst(false);
-            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, gx,
-                                  v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
-        }
         stamp(l, 20);
         stamp(l, 21);
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
+            const auto& f = lay.fmt[(size_t) l];
+            basalt::kernels::moe::Experts ex;
+            ex.n_expert = (int) g.n_expert;
+            ex.hidden = (int) f.n_embd;
+            ex.ff = (int) f.n_ff;
+            const basalt::kernels::moe::TilePlan tp{p_ptr, p_start, p_counts, p_dst, p_tok, n * (int) K};
+            uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+            PdlScope ps(pdl);   // after the plan's kernel; gate/up and down wait for their inputs (moe_tile.cu)
+            basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
+            basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
+        } else {
+            grouped(p_ptr, p_start, p_counts, 0, parts_out);
+        }
         stamp(l, 20);
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
@@ -202,6 +210,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
+        // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
+        // wide window keeps the kernel, whose work the read would repeat per token
+        comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
@@ -214,6 +226,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     }
     stamp(l, 24);
     return layer_tail(l);
+}
+
+void Verifier::WindowRecorder::flush_comb() {
+    comb_def = false;
+    basalt::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
 }
 
 // the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied

@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <deque>
 #include <numeric>
 #include <random>
 
@@ -664,6 +665,50 @@ void bench() {
     bench_line("kv_window T=4", bench_us([&] { kv_window(raw.p, nw.p, cpos.p, 4, 1e-20f, dfreq.p, out.p, ring.p, CacheFormat::Fp8, nullptr); }, 500), 4.0 * kLatent * 12);
 }
 
+void test_kv_window_batch(Verdict& v) {
+    constexpr int kSegs = 8;
+    const int nr[kSegs] = {1, 6, 3, 8, 2, 5, 4, 7};
+    int row0[kSegs], R = 0;
+    for (int i = 0; i < kSegs; ++i) { row0[i] = R; R += nr[i]; }
+    const size_t rb = win_row_bytes(g_fmt);
+    const auto raw = randn((size_t) R * kLatent, 301, 1.f);
+    const auto nw = randn(kLatent, 302, 1.f);
+    std::vector<float> freq(kRopeDim / 2);
+    for (int i = 0; i < kRopeDim / 2; ++i) freq[i] = std::pow(10000.0f, -2.0f * (float) i / (float) kRopeDim);
+    std::vector<int32_t> qpos(R);
+    std::deque<Dev<int32_t>> seg_pos;
+    std::deque<Dev<uint8_t>> ring_ref, ring_bat;
+    for (int i = 0; i < kSegs; ++i) {
+        std::vector<int32_t> sp(nr[i]);
+        for (int t = 0; t < nr[i]; ++t) {
+            sp[t] = 40 + i * 19 + t;
+            qpos[row0[i] + t] = sp[t];
+        }
+        seg_pos.emplace_back(sp);
+        ring_ref.emplace_back((size_t) kWindowSlots * rb);
+        ring_bat.emplace_back((size_t) kWindowSlots * rb);
+        cudaMemset(ring_ref.back().p, 0, (size_t) kWindowSlots * rb);
+        cudaMemset(ring_bat.back().p, 0, (size_t) kWindowSlots * rb);
+    }
+    Dev<float> draw(raw), dnw(nw), dfreq(freq);
+    Dev<int32_t> dqpos(qpos);
+    KvWindowBatch kb;
+    for (int i = 0; i < kSegs; ++i) {
+        kv_window(draw.p + (size_t) row0[i] * kLatent, dnw.p, seg_pos[i].p, nr[i], 1e-20f, dfreq.p, nullptr, ring_ref[i].p, g_fmt, nullptr);
+        kb.ring[i] = ring_bat[i].p;
+        for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+    }
+    kv_window_batch(draw.p, dnw.p, dqpos.p, R, 1e-20f, dfreq.p, kb, g_fmt, nullptr);
+    cudaDeviceSynchronize();
+    bool ok = true;
+    for (int i = 0; i < kSegs; ++i) {
+        const auto a = ring_ref[i].down(), b = ring_bat[i].down();
+        if (std::memcmp(a.data(), b.data(), a.size()) != 0) ok = false;
+    }
+    std::printf("[%s] kv_window_batch 8 segs R=%d: %s\n", g_fmt == CacheFormat::Fp8 ? "fp8" : "fp16", R, ok ? "bitwise" : "DIFF");
+    v.expect(ok, "kv_window_batch bitwise parity");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -671,6 +716,7 @@ int main(int argc, char** argv) {
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
         g_fmt = f;
         test_kv_window(v);
+        test_kv_window_batch(v);
         test_compress(v);
         test_indexer(v);
     }
