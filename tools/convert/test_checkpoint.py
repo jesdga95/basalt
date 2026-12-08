@@ -763,6 +763,20 @@ class PleNvfp4Test(unittest.TestCase):
             self.assertEqual(ple.paths, [d / "model-00001-of-00001.safetensors"])
             self.assertEqual(ple.conversion["src_type"], "F8_E4M3")
 
+    def test_fp8_table_scale_may_be_a_scalar(self):
+        """One scale value as shape [1] or as a 0-d scalar []; more than one value is refused."""
+        for shape, ok in (((), True), ((2,), False)):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                n = int(np.prod(shape))
+                small_checkpoint(d, {self.STEM + "weight_scale": ("F32", shape, np.full(n, 0.005126953125, np.float32).tobytes()),
+                                     self.STEM + "shard_0.weight": ("F8_E4M3", (2, S.PLE_DIM), bytes(2 * S.PLE_DIM))})
+                if ok:
+                    self.assertIsInstance(C.ple_table(C.Checkpoint(d), S.PLE_DIM), S.PleFp8)
+                else:
+                    with self.assertRaisesRegex(S.ConvertError, "not one BF16 or F32 value"):
+                        C.ple_table(C.Checkpoint(d), S.PLE_DIM)
+
 
 if __name__ == "__main__":
     unittest.main()
