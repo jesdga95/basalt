@@ -35,9 +35,17 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |
 | `--trace-gap-ms MS` | serve | A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute. |
-| `--decode-timing` | serve | One line per request on where decode time went. |
+| `--decode-timing` | serve | Qwen4: decode windows, host phases and adaptive swap bytes. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
-| `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `"reproducible": true` under `engine`. |
+| `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `"reproducible": true` under `engine`. |
+
+On the Qwen4 request decode loop, `--decode-timing` prints `basalt decode timing` and `basalt decode host`.
+The first summarizes verify, commit/emit and drafting; the second breaks out host phases at the loop's timing
+marks. The `profile read` and `draft prof read` marks do little without `--profile`. Adaptive copy-worker
+time overlaps the loop. Swap MiB count submitted expert copies into devices that run layers (including
+promotions from peers) and evictions back to RAM, not refills of the peer cache. Batch slot reports use
+shared verify timings and the engine's adaptive totals while the slot was active. These may include
+other slots' work and must not be summed across slots.
 
 ## Dumps and speculation tests
 
@@ -48,7 +56,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--spec-oracle FILE` | CLI | With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test. |
 | `--prefill-until P` | CLI | Batch the first P prompt positions; run the rest teacher-forced. |
 | `--spec-corrupt N` | CLI | Replace every Nth draft with a wrong token, to test rejection. |
-| `--diag-batch-check` | CLI | With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone against the same windows batched, bitwise ([batched decoding](../architecture/batching.md)). |
+| `--diag-batch-check` | CLI | With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise ([batched decoding](../architecture/batching.md)). |
 | `--diag-gpu-check` | CLI | With `--tokens-file`, `--max-new N` and two or more cards: the prompt and N greedy steps, each step's logits recorded (`--diag-gpu-trace FILE`) or compared with a reference run's (`--diag-gpu-ref FILE`, which feeds the reference's picks so every step sees the same context): bitwise steps, greedy identity, KLD (mean and worst step), top-1 ([several GPUs](../architecture/multi-gpu.md)). |
 | `--diag-gpu-cut L` | CLI, serve | With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model. |
 | `--diag-gpu-same` | serve | Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference. |

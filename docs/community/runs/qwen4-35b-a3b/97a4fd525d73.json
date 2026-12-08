@@ -1,0 +1,36 @@
+{
+  "submitter": "asya",
+  "date": "2026-12-08",
+  "commit": "2d54d31f75",
+  "engine_version": "0.7.1",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.4
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 7 5800X3D, 8 cores",
+  "ram_gbps": 39.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 9223.5,
+  "prefill_64k_tps": 11849.3,
+  "decode_tps": 390.9,
+  "decode_conv_tps": 224.8,
+  "decode_struct_tps": 525.0,
+  "decode_prose_tps": 199.2,
+  "accept_conv_pct": 64.0,
+  "accept_struct_pct": 94.2,
+  "accept_prose_pct": 60.3,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

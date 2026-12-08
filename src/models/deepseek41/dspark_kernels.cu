@@ -2,6 +2,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "../../kernels/cuda/philox.cuh"
 
 #include <cuda_fp16.h>
@@ -14,7 +15,8 @@ namespace basalt::models::deepseek41 {
 namespace {
 
 constexpr int kRowsPerBlock = 8;        // one warp per output row
-constexpr int kRowGroups = 4;           // rows per warp in the expert kernels, which share one staged activation row
+constexpr int kRowGroups = 4;           // rows per warp in k_down (32 output rows per block)
+constexpr int kGateUpRowGroups = 8;     // rows per warp in k_gate_up (32 output rows = one q8_1 block per block)
 constexpr int kLatentW = 512;
 constexpr int kRopeW = 64;
 constexpr int kMarkovRank = 256;
@@ -108,22 +110,24 @@ __device__ __forceinline__ float row_dot(const uint32_t (&w)[ITERS][5], const XB
     return warp_sum(acc);
 }
 
-// Grid (n_ff / (4 * kRowGroups), pairs): the block's 8 warps are 4 rows x (gate, up), kRowGroups times over the
-// activation row it staged once; the next group's weights load while this one's dots run.
+// Grid (n_ff / 32, pairs): the block's 8 warps are 4 rows x (gate, up), kGateUpRowGroups (8) times over the activation
+// row it staged once; the next group's weights load while this one's dots run, and warp 0 quantizes the 32 outputs
+// directly into one q8_1 block.
 template <int ITERS>
 __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict__ gw,
                                                  const unsigned char* __restrict__ uw, int n_in, int n_ff,
                                                  const Q81* __restrict__ x, const int32_t* __restrict__ ids, int k,
-                                                 float clamp, const int32_t* __restrict__ live, float* __restrict__ h) {
+                                                 float clamp, const int32_t* __restrict__ live,
+                                                 kernels::Q81Fm* __restrict__ h_q8) {
     extern __shared__ __align__(16) unsigned char smem[];
-    __shared__ float res[kRowGroups][8];
+    __shared__ float res[kGateUpRowGroups][8];
     const int nb = n_in / kMxfp4BlockElems;
     const size_t row_bytes = (size_t) nb * kMxfp4BlockBytes;
     XBlock* xs = reinterpret_cast<XBlock*>(smem);
     const int pair = blockIdx.y, t = pair / k, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (live && t >= *live) return;   // a row nothing reads
     const int e = ids[pair];
-    const int r0 = blockIdx.x * kRowGroups * (kRowsPerBlock / 2);
+    const int r0 = blockIdx.x * kGateUpRowGroups * (kRowsPerBlock / 2);
     const unsigned char* w0 = ((warp & 1) ? uw : gw) + ((size_t) e * n_ff + r0 + (warp >> 1)) * row_bytes;
     const size_t step = (size_t) (kRowsPerBlock / 2) * row_bytes;   // the warp's row of the next group
     uint32_t w[2][ITERS][5];
@@ -131,17 +135,18 @@ __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict
     stage_q8(x + (size_t) t * nb, nb, xs);
     __syncthreads();
 #pragma unroll
-    for (int q = 0; q < kRowGroups; ++q) {
-        if (q + 1 < kRowGroups) row_load<ITERS>(w0 + (q + 1) * step, nb, lane, w[(q + 1) & 1]);
+    for (int q = 0; q < kGateUpRowGroups; ++q) {
+        if (q + 1 < kGateUpRowGroups) row_load<ITERS>(w0 + (q + 1) * step, nb, lane, w[(q + 1) & 1]);
         const float v = row_dot<ITERS>(w[q & 1], xs, nb, lane);
         if (lane == 0) res[q][warp] = v;
     }
     __syncthreads();
-    if (threadIdx.x < kRowGroups * (kRowsPerBlock / 2)) {
+    if (threadIdx.x < kGateUpRowGroups * (kRowsPerBlock / 2)) {
         const int q = threadIdx.x / (kRowsPerBlock / 2), i = threadIdx.x % (kRowsPerBlock / 2);
         const float g = fminf(res[q][2 * i], clamp);
         const float u = fminf(fmaxf(res[q][2 * i + 1], -clamp), clamp);
-        h[(size_t) pair * n_ff + r0 + threadIdx.x] = g / (1.f + __expf(-g)) * u;
+        const float hi = g / (1.f + __expf(-g)) * u;
+        kernels::q8_1_store_fm(hi, h_q8, (size_t) pair * (size_t) (n_ff / 32) + (size_t) blockIdx.x, threadIdx.x);
     }
 }
 
@@ -272,14 +277,16 @@ void check(const char* what) {
 }  // namespace
 
 void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1, const int32_t* ids,
-                        int n_tokens, int k, float clamp, const int32_t* live_rows, float* h, void* stream) {
+                        int n_tokens, int k, float clamp, const int32_t* live_rows, void* h_q8_1, void* stream) {
     const size_t smem = (size_t) (n_in / kMxfp4BlockElems) * sizeof(XBlock);
-    if (n_in % kMxfp4BlockElems || n_in > 6144 || n_ff % (kRowGroups * kRowsPerBlock / 2)) throw std::invalid_argument("dspark_moe_gate_up: shape");
-    const dim3 grid(n_ff / (kRowGroups * kRowsPerBlock / 2), n_tokens * k);
+    if (n_in % kMxfp4BlockElems || n_in > 6144 || n_ff % (kGateUpRowGroups * (kRowsPerBlock / 2)))
+        throw std::invalid_argument("dspark_moe_gate_up: shape");
+    const dim3 grid(n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2)), n_tokens * k);
     const int iters = (n_in / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_gate_up<3> : iters <= 5 ? k_gate_up<5> : k_gate_up<6>;
     kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) gate_w, (const unsigned char*) up_w, n_in,
-                                                    n_ff, (const Q81*) x_q8_1, ids, k, clamp, live_rows, h);
+                                                    n_ff, (const Q81*) x_q8_1, ids, k, clamp, live_rows,
+                                                    static_cast<kernels::Q81Fm*>(h_q8_1));
     check("dspark_moe_gate_up");
 }
 

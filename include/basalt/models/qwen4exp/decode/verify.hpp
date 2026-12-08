@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include "basalt/core/decode_host_timing.hpp"
 #include <functional>
 #include <cstdio>
 
@@ -76,6 +77,7 @@ struct DecodeGaps {
     double hms[32] = {};
     std::chrono::steady_clock::time_point hlast{};
     void mark(int i) {
+        DecodeHostTiming::mark(i);
         if (!host_on) return;
         const auto n = std::chrono::steady_clock::now();
         if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
@@ -111,6 +113,8 @@ DecodeEvents& decode_events();
 
 class Verifier {
 public:
+    static constexpr uint64_t kBatchGraphBytes = 28ull << 20;   ///< room budget for one row count's window and commit graphs
+    uint64_t batch_graph_charge() const;
     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
     /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
@@ -130,6 +134,8 @@ public:
     /// the next layer's CPU experts (its router on this layer's FFN input) and read the likeliest into their caches.
     /// Before init; only with the device-planned MoE tail.
     void set_cpu_warm(basalt::kernels::cpu::ExpertPool* pool, ExpertSource* src) { warm_pool_ = pool; warm_src_ = src; }
+    /// Stops the warm-up batch if one is live.
+    void stop_cpu_warm() { if (warm_pool_ != nullptr) warm_pool_->idle_stop(); }
     /// Opt-in routing changes, each of which changes the output; before init, and only with the device-planned MoE
     /// tail (otherwise init switches them off).  Route tail skip: see `kernels::route_tail_skip` (0 = off).
     void set_route_tail_skip(int rank) { route_tail_skip_ = rank; }
@@ -162,6 +168,12 @@ public:
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
+    // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
+    // Solo uses the device MoE at every valid width; segmented windows also have a device row limit.
+    bool loan_cpu_misses(int segmented_rows = 0) const {
+        return dm_ != nullptr && !ar_on() && route_prior_ <= 0 && route_tail_skip_ <= 0 &&
+               (segmented_rows == 0 || (batch_dm_ && segmented_rows <= dm_rows_));
+    }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
     /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
     bool capture_batch_rows(int R, std::string& err) {

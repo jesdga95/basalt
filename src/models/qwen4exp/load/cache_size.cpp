@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "context.hpp"
+#include <chrono>
+#include <thread>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -103,6 +105,10 @@ int cache_size(Context& context) {
         // a server allocates its verify windows after the cache is sized: they come out of the reserve too, so the
         // free VRAM after loading is the reserve itself
         int64_t late_b = o.serve ? (kWindowMib << 20) : 0;
+        // the first slot's solo window graphs are captured at the start too (QfnEngine::warm_solo_graphs).  A cache with
+        // the elastic KV's tail gives them room then (QfnEngine::graph_room); any other cannot shrink, so it is sized to
+        // leave their room
+        if (o.serve && slot0_is_solo && kv_floor <= 0) late_b += (int64_t) serve::kSoloGraphBytes;
         // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent
         // layers, the router and expert tables) grow with the rows, and are allocated after the cache like the solo ones
         constexpr int64_t kWindowRowMib = 6;
@@ -387,6 +393,14 @@ int cache_size(Context& context) {
             size_t free_b = 0, total_b = 0;
             basalt::core::gpu_mem_info(&free_b, &total_b);
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
+            // Give free-memory accounting time to settle before giving back resident expert slots.
+            for (int settle = 0; settle < 3 && (int64_t) free_b < want - (64ll << 20); ++settle) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                size_t fb2 = 0, tb2 = 0;
+                basalt::core::gpu_mem_info(&fb2, &tb2);
+                if (fb2 > free_b) free_b = fb2;
+                else if (settle > 0) break;
+            }
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (the free figure read before the allocation can run high), later ones a quarter
@@ -397,6 +411,8 @@ int cache_size(Context& context) {
             basalt::log::warn("basalt generate", "only %lld MiB free once the slots are written (reserve %d MiB); "
                                  "shrinking the expert cache", (long long) (free_b >> 20), o.vram_reserve_mib);
             xcache.close();
+            cudaDeviceSynchronize();
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
             if (!shrink_to(keep_bytes)) break;
         }
         if (failed > 0 && o.expert_cache > 0)

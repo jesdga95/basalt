@@ -281,6 +281,90 @@ int run_prompt_parts_test() {
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
     }
+    {
+        // another slot's start of a prompt: a decoding slot's turn checkpoint, the cells below it unchanged
+        struct FakeSlot {
+            bool active = false, cached = false, cvec = true;
+            std::vector<int32_t> ids, imgs;
+            std::vector<FakeCk> checks;
+        };
+        const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        const auto starts = [&](const std::vector<int32_t>& ids, const std::vector<int32_t>& imgs) {
+            return imgs.empty() && ids.size() <= prompt.size() && std::equal(ids.begin(), ids.end(), prompt.begin());
+        };
+        const auto eligible = [&](int, const auto& ids, const auto& imgs) { return starts(ids, imgs); };
+        std::vector<FakeSlot> slots(3);
+        slots[0].active = true;   // decodes on past its turn checkpoint
+        slots[0].ids = {1, 2, 3, 4, 5, 6, 9, 9, 9};
+        slots[0].checks = {{{1, 2}, {}}, {{1, 2, 3, 4, 5, 6}, {}}, {{1, 2, 3, 9}, {}}};
+        auto s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
+        check(s.slot == 0 && s.tokens == 6 && s.at == &slots[0].checks[1],
+              "a decoding slot's turn checkpoint starts a request in another slot; another branch's does not");
+        check(basalt::program::serve::slot_start(slots, 0, true, 0, false, eligible).slot == -1, "the request's own slot is no source");
+        check(basalt::program::serve::slot_start(slots, 1, false, 0, false, eligible).slot == -1, "another control vector setting: none");
+        check(basalt::program::serve::slot_start(slots, 1, true, 6, false, eligible).slot == -1, "nothing longer than the start already held");
+        check(basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible).at == &slots[0].checks[1],
+              "a decoding slot's live end is never a source");
+        const auto reject_deep = [&](int slot, const auto& ids, const auto& imgs) {
+            return (slot != 0 || ids.size() < 6) && starts(ids, imgs);
+        };
+        const auto short_start = basalt::program::serve::slot_start(slots, 1, true, 0, false, reject_deep);
+        check(short_start.slot == 0 && short_start.at == &slots[0].checks[0],
+              "a refused checkpoint leaves the slot's shorter eligible checkpoint");
+        check(basalt::program::serve::slot_start(slots, 1, true, 2, false, reject_deep).slot == -1,
+              "a refused checkpoint leaves the already held resume point");
+        slots[0].active = false;
+        check(basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible).slot == -1, "a slot that neither decodes nor keeps its conversation: none");
+        slots[2].cached = true;   // idle, its whole conversation a start of the prompt
+        slots[2].ids = {1, 2, 3, 4, 5, 6, 7};
+        slots[2].checks = {{{1, 2, 3, 4}, {}}};
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
+        check(s.slot == 2 && s.tokens == 4 && s.at == &slots[2].checks[0], "without live ends an idle slot gives its checkpoint");
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible);
+        check(s.slot == 2 && s.tokens == 7 && s.at == nullptr, "with live ends an idle slot gives its whole conversation");
+        slots[0].active = true;
+        slots[2].checks = {{{1, 2, 3, 4, 5, 6}, {}}};
+        s = basalt::program::serve::slot_start(slots, 1, true, 0, false, eligible);
+        check(s.slot == 0 && s.at == &slots[0].checks[1], "two slots with the same start: the first one");
+        check(basalt::program::serve::slot_start(slots, 1, true, 0, false, reject_deep).at == &slots[2].checks[0],
+              "the second slot wins an equal match refused by the first slot");
+        // a request in slot 1 whose only match is in the solo chain (slot 0's conversation): the longest past the floor
+        const std::vector<FakeCk> solo = {{{1, 2}, {}}, {{1, 2, 3, 4, 5}, {}}, {{1, 2, 3, 9, 9, 9}, {}}, {{1, 2, 3, 4, 5}, {}}};
+        check(basalt::program::serve::chain_start(solo, 0, starts) == &solo[1],
+              "the solo chain: its longest checkpoint on the prompt's path, the first of equals");
+        check(basalt::program::serve::chain_start(solo, 5, starts) == nullptr, "the solo chain: nothing past a longer start");
+        check(basalt::program::serve::chain_start(solo, 2, starts) == &solo[1], "the solo chain past a slot's shorter start");
+        // the chain a start comes from, where the restore looks up the source's root: the slot's own chain, or the solo
+        // chain when that holds the longest start (slot 0's own chain is not the solo chain)
+        using basalt::program::serve::chain_or_slot;
+        using basalt::program::serve::slot_root_checkpoint;
+        check(s.chain == &slots[0].checks, "a slot's start carries that slot's chain");
+        const std::vector<FakeCk> solo_root = {{{1, 2}, {}}, {{1, 2, 3, 4, 5, 6, 7}, {}}};
+        const auto t = chain_or_slot(s, 0, solo_root, 0, eligible);
+        check(t.slot == 0 && t.tokens == 7 && t.at == &solo_root[1] && t.chain == &solo_root,
+              "a longer start in the solo chain: that checkpoint and the solo chain");
+        const auto u = chain_or_slot(s, 0, solo, 0, eligible);
+        check(u.at == &slots[0].checks[1] && u.chain == &slots[0].checks,
+              "a shorter start in the solo chain: the slot's start");
+        const auto refused_solo = chain_or_slot(short_start, 0, solo_root, 0, reject_deep);
+        check(refused_solo.at == short_start.at && refused_solo.chain == short_start.chain,
+              "a refused longer start in the solo chain leaves the eligible slot start");
+        const auto below = [](const std::vector<int32_t>& imgs, int64_t pos) {
+            std::vector<int32_t> out;
+            for (int32_t x : imgs)
+                if (x < pos) out.push_back(x);
+            return out;
+        };
+        const auto same = [](const int32_t* a, size_t n_ids, const int32_t* b) { return std::equal(a, a + n_ids, b); };
+        const std::vector<int32_t> no_imgs;
+        check(slot_root_checkpoint(*t.chain, t.at, t.at->ids, no_imgs, below, same) == 0,
+              "from the solo chain: the root comes from the solo chain");
+        const std::vector<FakeCk> slot0_own;   // slot 0's own chain while the solo session holds its conversation
+        check(slot_root_checkpoint(slot0_own, t.at, t.at->ids, no_imgs, below, same) == slot0_own.size(),
+              "slot 0's own chain gives no root for a solo-chain start");
+        check(slot_root_checkpoint(*s.chain, s.at, s.at->ids, no_imgs, below, same) == 0,
+              "from another slot: the root comes from that slot's chain");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

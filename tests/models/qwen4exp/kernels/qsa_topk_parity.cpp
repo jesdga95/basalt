@@ -179,9 +179,9 @@ int main(int argc, char** argv) {
         // {context, capacity}: both sides of the register kernel's reach (33,792 blocks = 135,168 cells), short
         // contexts under a long capacity (fewer blocks than the kernel's threads; a prompt batch below the dispatch's
         // 4,608 blocks), and the long contexts themselves
-        const int64_t cases[][2] = {{9000, 9000},    {135160, 135160}, {135176, 135176}, {2100, 262144},
-                                    {9000, 262144},  {32768, 262144},  {262144, 262144}, {300001, 524288},
-                                    {524288, 524288}};
+        const int64_t cases[][2] = {{9000, 9000},    {135160, 135160}, {135176, 135176},  {2100, 262144},
+                                    {9000, 262144},  {32768, 262144},  {262144, 262144},  {300001, 524288},
+                                    {524288, 524288}, {9000, 1048576}, {800003, 1048576}, {1048576, 1048576}};
         bool ok = true;
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call

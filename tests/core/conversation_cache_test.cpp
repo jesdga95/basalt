@@ -275,6 +275,124 @@ int run_conversation_cache_test() {
         check(!lone.shares_start_only(lone.best(b_prompt, {}, true)), "a root-only image is taken as before");
     }
     {
+        const std::vector<int32_t> live = {1, 2, 3};
+        const std::vector<ConversationImageKey> images = {{1, 42}};
+        ConversationCheckpoint root;
+        root.source = ConversationCheckpoint::kRoot;
+        root.ids = {1, 2};
+        root.imgs = images;
+        const std::vector<ConversationCheckpoint> chain = {root};
+        check(!conversation_keeps_latest_turn(chain, (int64_t) root.ids.size()),
+              "a root-only resume must still park the outgoing conversation");
+        ConversationCheckpoint turn;
+        turn.ids = live;
+        check(!conversation_keeps_latest_turn({root, turn}, (int64_t) root.ids.size()),
+              "sharing the root does not keep the latest turn");
+        check(conversation_keeps_latest_turn({root, turn}, (int64_t) turn.ids.size()),
+              "continuing the latest turn skips a park");
+        check(!conversation_keeps_latest_turn({}, 0), "without a kept turn the outgoing conversation can be displaced");
+        ConversationCache cache(1 << 20, 4);
+        SavedConversation exact = image({1, 2, 3});
+        exact.live.imgs = images;
+        exact.checkpoints = chain;
+        check(cache.put(std::move(exact)), "park an image with a root checkpoint");
+        check(cache.covers_park(live, images, chain, true) == size_t{0}, "the index of an unchanged live state and chain");
+        check(!cache.covers_park({1, 2, 3, 4}, images, chain, true), "a grown live state needs a capture");
+        check(!cache.covers_park({1, 2, 9}, images, chain, true), "a shared root is not the live state");
+        check(!cache.covers_park(live, {{1, 43}}, chain, true), "different image content needs a capture");
+        check(!cache.covers_park(live, images, chain, false), "different steering needs a capture");
+        ConversationCheckpoint earlier;
+        earlier.ids = {1};
+        check(!cache.covers_park(live, images, {root, earlier}, true), "a missing checkpoint still needs a capture");
+        const auto match = cache.best(std::vector<int32_t>{1, 2, 3, 8}, images, true);
+        check(match.tokens == 3 && match.live && cache.size() == 1 && cache.superseded() == 0,
+              "the lookup leaves the original image available for restore");
+        (void) cache.take(match.index);
+        check(!cache.covers_park(live, images, chain, true), "an image already taken from RAM cannot cover a park");
+
+        SavedConversation longer = image({1, 2, 3, 4, 5});
+        longer.live.imgs = images;
+        longer.checkpoints = chain;
+        check(cache.put(std::move(longer)), "park a longer image without the live checkpoint");
+        check(!cache.covers_park(live, images, chain, true), "a raw prefix of the longer image cannot restore its state");
+        longer = cache.take(0);
+        ConversationCheckpoint boundary;
+        boundary.ids = live;
+        boundary.imgs = images;
+        longer.checkpoints.push_back(std::move(boundary));
+        check(cache.put(std::move(longer)), "park a longer image with the live checkpoint");
+        check(cache.covers_park(live, images, chain, true) == size_t{0}, "the longer image restores the exact live boundary");
+        const auto shorter = cache.best(std::vector<int32_t>{1, 2, 3, 8}, images, true);
+        check(shorter.tokens == 3 && !shorter.live, "a turn that branches at the live boundary finds the checkpoint");
+
+        ConversationCache slots(1 << 20, 4);
+        exact = image({1, 2, 3});
+        exact.live.imgs = images;
+        exact.checkpoints = chain;
+        slots.put_slot(std::move(exact), 4);
+        check(!slots.covers_park(live, images, chain, true), "an idle slot image cannot cover a budgeted park");
+    }
+    {
+        ConversationCheckpoint older_turn, latest_turn;
+        older_turn.ids = {1, 2};
+        latest_turn.ids = {1, 2, 3};
+        SavedConversation covering = image({1, 2, 3, 4});
+        covering.checkpoints = {older_turn, latest_turn};
+        SavedConversation superseded = image({1, 2, 8});
+        superseded.checkpoints = {older_turn};
+        const std::vector<int32_t> other_prompt = {5, 6, 7, 8};
+        const std::vector<int32_t> next_prompt = {1, 2, 3, 4, 9};
+        ConversationCache skipped(1 << 20, 3), captured(1 << 20, 3);
+        for (auto* cache : {&skipped, &captured}) {
+            check(cache->put(SavedConversation(covering)), "park the covering image first");
+            check(cache->put(image({5, 6, 7})), "park an unrelated image next");
+            check(cache->put(SavedConversation(superseded)), "park a shorter copy that does not cover the live state");
+        }
+        const auto cover = skipped.covers_park(covering.live.ids, {}, covering.checkpoints, true);
+        check(cover == size_t{0}, "coverage finds the older exact image");
+        skipped.note_hit(*cover);
+        const uint64_t before = conversation_monotonic_ns();
+        uint64_t refresh_start = conversation_monotonic_ns();
+        while (refresh_start == before) refresh_start = conversation_monotonic_ns();
+        check(skipped.refresh_park(*cover, covering.live.ids, {}, covering.checkpoints, true) == 1,
+              "a skipped capture drops other superseded copies");
+        const uint64_t refresh_end = conversation_monotonic_ns();
+        check(captured.put(SavedConversation(covering)), "recapturing the same conversation");
+        for (auto* cache : {&skipped, &captured}) {
+            check(cache->size() == 2 && cache->best(next_prompt, {}, true).index == 1,
+                  "both paths leave the retained conversation at the back");
+            check(cache->put(image({9, 9, 9})) && cache->make_room(0),
+                  "make budgeted room after filling the last slot");
+            check(cache->best(other_prompt, {}, true).tokens == 0 && cache->best(next_prompt, {}, true).tokens == 4,
+                  "both paths evict the unrelated older park, not the covering one");
+        }
+        const auto fresh = skipped.take(skipped.best(next_prompt, {}, true).index);
+        check(fresh.parked_at >= refresh_start && fresh.parked_at <= refresh_end &&
+              fresh.last_hit == fresh.parked_at && fresh.hits == 1, "a skipped capture refreshes both stamps and keeps hits");
+    }
+    {
+        ConversationCheckpoint root, shared, side, main;
+        root.source = ConversationCheckpoint::kRoot;
+        root.ids = {1, 2};
+        shared.ids = {1, 2, 3, 4};
+        shared.imgs = {{2, 42}};
+        side.ids = {1, 2, 3, 4, 9};
+        main.ids = {1, 2, 3, 4, 8};
+        side.imgs = main.imgs = shared.imgs;
+        const std::vector<ConversationCheckpoint> outgoing{root, shared, side}, incoming{root, shared, main};
+        const std::vector<int32_t> returning{1, 2, 3, 4, 8, 7};
+        check(untiered_shares_turn(outgoing, incoming, returning, shared.imgs, 5),
+              "an exact shared turn before the restored boundary skips the side branch's park");
+        check(!untiered_shares_turn({root, side}, incoming, returning, shared.imgs, 5),
+              "sharing only the root still parks the displaced conversation");
+        check(!untiered_shares_turn(outgoing, incoming, returning, shared.imgs, 2),
+              "a restore cutting back to the root does not keep the shared turn");
+        check(!untiered_shares_turn(outgoing, incoming, {1, 2, 3, 5, 8, 7}, shared.imgs, 5),
+              "equal-length tokens on a different path do not skip parking");
+        check(!untiered_shares_turn(outgoing, incoming, returning, {{2, 43}}, 5),
+              "different pictures do not skip parking");
+    }
+    {
         ConversationCache disabled(0,4), no_slots(1024,0);
         check(!disabled.enabled() && !no_slots.enabled(), "both disable switches");
         check(!disabled.put(image({1,2,3})) && !no_slots.put(image({1,2,3})), "disabled cache stores nothing");
@@ -295,6 +413,24 @@ int run_conversation_cache_test() {
         check(!off.put(std::move(taken)) && off.size() == 1, "a cache without a budget still parks nothing else");
         check(off.clear() > 0 && off.slot_size() == 0 && off.slot_bytes() == 0 && off.size() == 0,
               "a clear drops the idle slots' conversations too");
+    }
+    {   // one slot, no budget: a side request displaces the conversation, the next turn takes it back, the side one waits
+        ConversationCache off(0, 4);
+        const std::vector<int32_t> next{1, 2, 3, 4, 5};
+        off.put_slot(image({1, 2, 3}), 1);   // the side request {9, 8} arrives: the conversation leaves the session
+        const auto m = off.best(next, {}, true);
+        check(m.tokens == 3 && m.live, "the next turn finds the displaced conversation");
+        auto back = off.take(m.index);
+        off.put_slot(image({9, 8}), 1);   // the side request's own state leaves as the conversation comes back
+        check(back.live.ids == std::vector<int32_t>({1, 2, 3}) && off.slot_size() == 1 &&
+              off.best(std::vector<int32_t>{9, 8, 7}, {}, true).tokens == 2, "one image at a time, the newest kept");
+        off.put_slot(std::move(back), 1);
+        check(off.slot_size() == 1 && off.best(next, {}, true).tokens == 3 &&
+              off.best(std::vector<int32_t>{9, 8, 7}, {}, true).tokens == 0, "a second park replaces the first");
+        const size_t evictions = off.evictions();
+        check(off.drop_untiered_park() && off.size() == 0 && off.slot_size() == 0 && off.bytes() == 0 &&
+              off.slot_bytes() == 0 && off.evictions() == evictions + 1, "release the previous park before a new capture");
+        check(!off.drop_untiered_park() && off.evictions() == evictions + 1, "no previous park to drop twice");
     }
     {   // beside a budget: the idle slots' conversations neither count against it nor leave for it
         const size_t one = image({1, 2, 3}).bytes();

@@ -21,6 +21,7 @@ struct Fns {
     CUresult (CUDAAPI* map)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
     CUresult (CUDAAPI* unmap)(CUdeviceptr, size_t) = nullptr;
     CUresult (CUDAAPI* set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+    CUresult (CUDAAPI* error_name)(CUresult, const char**) = nullptr;   // optional: only the warnings use it
     bool ok = false;
 };
 
@@ -48,9 +49,17 @@ const Fns& fns() {
                entry("cuMemAddressFree", x.address_free) && entry("cuMemCreate", x.create) &&
                entry("cuMemRelease", x.release) && entry("cuMemMap", x.map) && entry("cuMemUnmap", x.unmap) &&
                entry("cuMemSetAccess", x.set_access);
+        (void) entry("cuGetErrorName", x.error_name);
         return x;
     }();
     return v;
+}
+
+/// The driver's name for `r` (CUDA_ERROR_OUT_OF_MEMORY), or "unknown" when the driver gives none.
+const char* error_name(CUresult r) {
+    const char* s = nullptr;
+    const Fns& v = fns();
+    return v.error_name && v.error_name(r, &s) == CUDA_SUCCESS && s ? s : "unknown";
 }
 
 int current_device() {
@@ -120,8 +129,8 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
     size_t n = (bytes + g - 1) / g * g;
     CUdeviceptr p = 0;
     const auto refused = [&](const char* op, CUresult error, uint64_t off) {
-        basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed (driver code %d)",
-                          op, off / 1073741824.0, n / 1073741824.0, dev, (int) error);
+        basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
+                          op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
     };
     CUresult error = v.reserve(&p, n, 0, 0, 0);
     if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
@@ -186,7 +195,10 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
         return 0;
     }
-    if (v.map(p, (size_t) bytes, 0, h, 0) != CUDA_SUCCESS) {
+    if (const CUresult r = v.map(p, (size_t) bytes, 0, h, 0); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "cuMemMap failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
         v.release(h);
         return 0;
     }
@@ -194,7 +206,10 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = dev;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (v.set_access(p, (size_t) bytes, &access, 1) != CUDA_SUCCESS) {
+    if (const CUresult r = v.set_access(p, (size_t) bytes, &access, 1); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
         v.unmap(p, (size_t) bytes);
         v.release(h);
         return 0;
@@ -207,13 +222,14 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;
     const CUresult ru = v.unmap(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
     if (ru != CUDA_SUCCESS) {
-        basalt::log::warn("basalt memory", "cuMemUnmap failed (%d) for %llu B", (int) ru, (unsigned long long) bytes);
+        basalt::log::warn("basalt memory", "cuMemUnmap failed: %s (%d) for %llu B", error_name(ru), (int) ru,
+                          (unsigned long long) bytes);
         return false;
     }
     const CUresult rr = v.release((CUmemGenericAllocationHandle) handle);
     if (rr != CUDA_SUCCESS) {
-        basalt::log::warn("basalt memory", "cuMemRelease failed (%d) after unmapping %llu B", (int) rr,
-                          (unsigned long long) bytes);
+        basalt::log::warn("basalt memory", "cuMemRelease failed: %s (%d) after unmapping %llu B", error_name(rr),
+                          (int) rr, (unsigned long long) bytes);
     }
     return true;
 }

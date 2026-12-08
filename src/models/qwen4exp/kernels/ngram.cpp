@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
@@ -15,8 +16,12 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#ifdef BASALT_PLE_CAPTURE_SEAM
+#include <chrono>
+#endif
 #include <condition_variable>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -359,7 +364,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open_ram(gguf_path, table_offset, n_rows, err, impl_->rb, /*lock=*/true)) {
+        if (!impl_->reader.open_ram(gguf_path, table_offset, n_rows, err, impl_->rb, /*lock=*/true,
+                                    {core::hold_ram, core::release_ram})) {
             close();
             return false;
         }
@@ -441,6 +447,7 @@ void PleTable::close() {
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
+bool PleTable::ram_staged() const { return impl_->reader.ram_staged(); }
 const char* PleTable::format() const {
     return impl_->fmt == PleFormat::EXL3 ? ggml_type_name((uint32_t) (PLE_EXL3_TYPE_BASE + impl_->exl3_k))
          : impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
@@ -454,6 +461,7 @@ bool PleTable::host_view(PleHostView& v) const {
     if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
     static const Mul1BySum cb;
     v.data = impl_->data;
+    v.device = impl_->locked ? core::held_ram_device(impl_->data) : nullptr;
     v.n_rows = impl_->n_rows;
     v.row_bytes = impl_->rb;
     v.hd = impl_->hd;
@@ -529,48 +537,86 @@ bool PleTable::collect(float* out2560, std::string& err) {
 namespace {
 // A few persistent helper threads that split a batch gather's rows (the rows are independent pure reads and decodes,
 // so any split gives the same bytes).  The caller works too and waits on a counter; the threads sleep between calls.
+//
+// Every gather owns its claim state (a GatherJob): run() publishes it under mu and waits on ITS counters, and a
+// helper copies the job pointer under mu and claims on that job's own counters.  A helper descheduled between
+// waking and its first claim therefore claims the exhausted job of the generation it woke for - every one of its
+// chunks is taken - and returns to the park without touching that gather's context, a stack local of the caller
+// that is already dead.  No counter is shared between generations, so there is nothing to reset and no captured
+// generation can outlive its gather.
+struct GatherJob {
+    void (*fn)(const void*, size_t) = nullptr;
+    const void* ctx = nullptr;
+    size_t n = 0;
+    std::atomic<size_t> next{0}, done{0};
+};
+
 struct GatherPool {
     static constexpr int kHelpers = 3;
     std::mutex mu;
     std::condition_variable cv;
     uint64_t gen = 0;
-    const void* fn_ctx = nullptr;
-    void (*fn)(const void*, size_t) = nullptr;
-    size_t n_chunks = 0;
-    std::atomic<size_t> next{0}, done{0};
+    std::shared_ptr<GatherJob> cur;
+    // Keeps one gather's run() body away from another's for throughput (the helpers stay on a single split);
+    // correctness does not rest on it - concurrent gathers are safe by construction above.
     std::mutex call_mu;
+#ifdef BASALT_PLE_CAPTURE_SEAM
+    // Test seam: a helper sleeps this long after capturing a generation and before its first claim, widening
+    // the window in which a capture can overlap the next gather (0 = off).
+    static inline std::atomic<double> capture_delay_us{0};
+#endif
     GatherPool() {
         for (int i = 0; i < kHelpers; ++i)
             std::thread([this] {
                 uint64_t seen = 0;
                 for (;;) {
-                    void (*f)(const void*, size_t);
-                    const void* ctx;
-                    size_t n;
+                    std::shared_ptr<GatherJob> job;
                     {
                         std::unique_lock<std::mutex> lk(mu);
                         cv.wait(lk, [&] { return gen != seen; });
                         seen = gen;
-                        f = fn; ctx = fn_ctx; n = n_chunks;
+                        job = cur;
                     }
-                    for (size_t c; (c = next.fetch_add(1)) < n;) { f(ctx, c); done.fetch_add(1); }
+#ifdef BASALT_PLE_CAPTURE_SEAM
+                    const double delay = capture_delay_us.load();
+                    if (delay > 0) std::this_thread::sleep_for(std::chrono::duration<double, std::micro>(delay));
+#endif
+                    for (size_t c; (c = job->next.fetch_add(1)) < job->n;) {
+                        job->fn(job->ctx, c);
+                        // The job's shared_ptr copy keeps it alive across this notify: the caller may have
+                        // returned already.
+                        if (job->done.fetch_add(1) + 1 == job->n) job->done.notify_one();
+                    }
                 }
             }).detach();
     }
     void run(void (*f)(const void*, size_t), const void* ctx, size_t n) {
         std::lock_guard<std::mutex> call(call_mu);
-        next = 0; done = 0;
+        auto job = std::make_shared<GatherJob>();
+        job->fn = f;
+        job->ctx = ctx;
+        job->n = n;
         {
             std::lock_guard<std::mutex> lk(mu);
-            fn = f; fn_ctx = ctx; n_chunks = n; ++gen;
+            cur = job;
+            ++gen;
         }
         cv.notify_all();
-        for (size_t c; (c = next.fetch_add(1)) < n;) { f(ctx, c); done.fetch_add(1); }
-        while (done.load() < n) std::this_thread::yield();
+        for (size_t c; (c = job->next.fetch_add(1)) < n;) {
+            f(ctx, c);
+            if (job->done.fetch_add(1) + 1 == n) job->done.notify_one();
+        }
+        // The caller worked chunks too; the wait parks on the completion counter (C++20 atomic wait) rather
+        // than spinning, so a descheduled helper costs the caller nothing and no timer granularity is tuned.
+        for (size_t d; (d = job->done.load()) < n;) job->done.wait(d);
     }
 };
 GatherPool& gather_pool() { static GatherPool* p = new GatherPool; return *p; }
 }  // namespace
+
+#ifdef BASALT_PLE_CAPTURE_SEAM
+void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.store(us); }
+#endif
 
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
