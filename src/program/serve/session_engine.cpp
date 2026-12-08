@@ -179,13 +179,11 @@ public:
         std::lock_guard<std::mutex> lk(in_mu);
         return prompt_window_queue(in_lines, bs);
     }
-    /// The windows beside a prompt read go on whatever waits behind the read (the next request's command is taken once
-    /// the read is done either way); the stops at the front of the queue apply first.
-    bool beside_window_ready() {
+    /// A window during a prompt read, beside a chunk or between two (prompt_read_queue).
+    bool read_window_ready() {
         if (halted() || !batch_on()) return false;
         std::lock_guard<std::mutex> lk(in_mu);
-        prompt_window_queue(in_lines, bs);
-        return true;
+        return prompt_read_queue(in_lines, bs);
     }
     bool next_batch_window() override;
     bool swap_out(int b);
@@ -1797,6 +1795,7 @@ Flow SessionRequest::read_to(int64_t to) {
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
+    const bool one_part = to - at < rt_.session().prefill_between_min_rows();
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
@@ -1874,7 +1873,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 at, text_end,
                 admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle, runtime_.o.prompt_cache),
                 rt_.batch_running(), rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
-                rt_.session().prefill_beside_rows());
+                rt_.session().prefill_beside_rows(), one_part);
             const int grid = gs.grid;
             const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
@@ -1933,7 +1932,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
-                    if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
+                    if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
@@ -2003,7 +2002,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
-        if (!failed && rt_.batch_running() && rt_.beside_window_ready()) {
+        if (!failed && rt_.read_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&

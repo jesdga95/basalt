@@ -11,6 +11,7 @@ namespace {
 using basalt::models::qwen4exp::serve::Swap;
 using basalt::models::qwen4exp::serve::SwapRankInput;
 using basalt::models::qwen4exp::serve::SwapRanker;
+using basalt::models::qwen4exp::serve::SwapRankSnapshot;
 
 constexpr int kLayers = 40, kExperts = 256;   // Qwen4-35B-A3B
 
@@ -147,6 +148,35 @@ struct Comparison {
     }
 };
 
+// A snapshot matches the tables it took and nothing else: one changed bit in any of them, or a size, breaks it.
+bool snapshot_checks(const Fixture& f) {
+    SwapRankSnapshot snap;
+    if (snap.matches(f.input())) {
+        std::printf("tier rank snapshot: an empty snapshot matched\n");
+        return false;
+    }
+    snap.take(f.input());
+    if (!snap.matches(f.input())) {
+        std::printf("tier rank snapshot: the tables it took do not match\n");
+        return false;
+    }
+    const auto differs = [&](const char* what, auto change) {
+        Fixture g = f;
+        change(g);
+        if (!snap.matches(g.input())) return true;
+        std::printf("tier rank snapshot: a changed %s matched\n", what);
+        return false;
+    };
+    const size_t k = f.usage.size() / 2;
+    return differs("usage sign", [&](Fixture& g) { g.usage[k] = -g.usage[k]; }) &&
+           differs("usage bit", [&](Fixture& g) { g.usage[k] = std::nextafter(g.usage[k], 1e30f); }) &&
+           differs("residency", [&](Fixture& g) { g.res[k] = g.res[k] < 0 ? 0 : -1; }) &&
+           differs("profile rank", [&](Fixture& g) { ++g.profile[k]; }) &&
+           differs("peer table", [&](Fixture& g) { g.peer.assign(g.usage.size(), -1); }) &&
+           differs("protected table", [&](Fixture& g) { g.protected_experts.assign(g.usage.size(), 0); }) &&
+           differs("geometry", [&](Fixture& g) { g.layers = 1; g.experts = (int) g.usage.size(); });
+}
+
 void randomize(Fixture& f, std::mt19937& rng, unsigned kind, unsigned resident_percent, bool with_peer) {
     if (with_peer) f.peer.resize(f.res.size(), -1);
     for (size_t i = 0; i < f.usage.size(); ++i) {
@@ -249,6 +279,7 @@ int main() {
             bench_tables.push_back(std::move(f));
         }
     }
+    if (!snapshot_checks(bench_tables.front())) return 1;
     benchmark(bench_tables);
     std::printf("tier rank: %d ordered parity comparisons passed\n", compare.comparisons);
     return 0;

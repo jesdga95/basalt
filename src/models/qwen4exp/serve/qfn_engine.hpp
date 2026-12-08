@@ -309,6 +309,11 @@ private:
     std::vector<int32_t> prof_rank{};
     SwapRanker swap_ranker_;
     std::vector<Swap> ranked_swaps_;
+    // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
+    SwapRankSnapshot ahead_in_;
+    std::vector<Swap> ahead_swaps_;
+    bool ahead_ready_{}, ahead_across_{}, ahead_sat_{};
+    size_t ahead_base_{}, ahead_cap_{}, ahead_satn_{};
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
@@ -437,6 +442,8 @@ private:
     int64_t ba_rounds{};
     int64_t ba_swaps_l{};
     int64_t ba_rounds_l{};
+    int64_t ba_ahead{};     // the batch rounds that took the ranking made during the drafts
+    int64_t ba_ahead_l{};
     int64_t ba_h_l{};
     int64_t ba_m_l{};
     int64_t ba_noplace{};   // the batch rounds' swaps deferred for want of a free RAM place
@@ -474,7 +481,10 @@ private:
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
-    bool rank_swaps(bool across, size_t base, size_t cap, size_t saturation);
+    SwapRankInput rank_input();
+    bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
+                    std::vector<Swap>& swaps);
+    void rank_ahead();
     bool adapt();
     void xq_settle();
     bool xq_round();
@@ -610,6 +620,8 @@ private:
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self = nullptr);
     bool read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e);
+    bool read_pause(std::string& e);   // between two chunks: the loan back and the slot's view let go, the read still open
+    bool read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);

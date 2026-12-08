@@ -123,7 +123,8 @@ bool Verifier::dm_init(std::string& err) {
              basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
     if (ok)
         ok = cudaMalloc((void**) &d->ptab0, (size_t) LE * 8) == cudaSuccess &&
-             cudaMemset(d->ptab0, 0, (size_t) LE * 8) == cudaSuccess;
+             cudaMemset(d->ptab0, 0, (size_t) LE * 8) == cudaSuccess &&
+             basalt::kernels::dec_moe_table_load(cs_);   // dm_sync's table puts on the window's stream
     if (ok && diagnostics().wait_stats)
         ok = cudaMalloc((void**) &d->wstat, kDmStatWords * 8) == cudaSuccess &&
              cudaMemset(d->wstat, 0, kDmStatWords * 8) == cudaSuccess;

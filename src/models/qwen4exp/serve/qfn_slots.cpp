@@ -593,8 +593,20 @@ bool QfnEngine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_to
     reading_.erase(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
     if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
+    return read_release(hist, true, e);
+}
+
+// Between two chunks of a read with other slots' windows between them: the chunk's loan goes back and the prompt path lets go
+// of the slot's view, as at the read's end, but the read stays open: the next chunk's slot_read takes the view again, the
+// drafters keep the prompt they learned at its first part, and the read keeps its buffers of its own for that chunk.
+bool QfnEngine::read_pause(std::string& e) {
+    sp.set_ple_warm(nullptr, 0, 0, 0);
+    return read_release({}, false, e);
+}
+
+bool QfnEngine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
     QfnRead rd(*this, nullptr, nullptr, 0);
-    const bool ok = rd.finish(hist, e);
+    const bool ok = rd.finish(hist, e, release_own);
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);

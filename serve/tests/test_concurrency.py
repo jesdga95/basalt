@@ -315,6 +315,26 @@ class Admission(unittest.TestCase):
         q.leave(a)
         self.assertTrue(q.may_go(b))
 
+    def test_only_eligible_waiters_hold_the_line(self):
+        q = AdmissionQueue()
+        pinned = q.join("A")
+        ordinary = q.join()
+        same_session = q.join("A")
+        other_session = q.join("B")
+        busy = {"A"}
+
+        self.assertFalse(q.may_go(pinned, busy))
+        self.assertTrue(q.may_go(ordinary, busy))
+        self.assertFalse(q.may_go(other_session, busy), "the oldest eligible request still goes first")
+        q.leave(ordinary)
+        self.assertTrue(q.may_go(other_session, busy))
+        self.assertEqual(len(q), 3, "blocked requests stay in the line")
+        self.assertTrue(q.may_go(pinned, set()), "the freed pin retains its original position")
+        self.assertFalse(q.may_go(same_session, set()))
+        self.assertFalse(q.may_go(other_session, set()))
+        q.leave(pinned)
+        self.assertTrue(q.may_go(same_session, set()))
+
     def test_no_overtaking(self):
         q = AdmissionQueue()
         head = q.join()

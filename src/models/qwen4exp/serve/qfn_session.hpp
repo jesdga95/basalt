@@ -3,11 +3,13 @@
 #pragma once
 
 #include "qfn_engine.hpp"
+#include <limits>
 
 namespace basalt::models::qwen4exp::serve {
 
 class QfnSession final : public basalt::model::BatchSession {
 public:
+    static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
     QfnSession(QfnEngine& e, int b) : e_(e), b_(b) {}
     int slot() const { return b_; }
 
@@ -15,7 +17,10 @@ public:
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
-    int prefill_window_rows() const override { return 0; }
+    int prefill_window_rows() const override;
+    int prefill_alone_rows() const override { return 0; }   // alone, a read stays one part (its own chunks)
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
+    int64_t prefill_between_min_rows() const override { return 2 * kBetweenRows; }
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;

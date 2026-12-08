@@ -1556,11 +1556,25 @@ class CheckpointMtp:
         self.dense_bytes = 0
 
     def source_sha256(self) -> str:
-        h = hashlib.sha256()
-        for n in sorted(k for k in self.ck.t if k.startswith("mtp.")):
-            p, off, dt, shape, nb = self.ck.t[n]
-            h.update(f"{n} {dt} {shape} {p.name} {off} {nb}\n".encode())
-        return h.hexdigest()
+        """Hash the raw MTP tensors with the same digest format as the fetched manifest."""
+        digests = {}
+        for name, (path, offset, _, _, size) in self.ck.t.items():
+            if not name.startswith("mtp."):
+                continue
+            if offset < 0 or size < 0:
+                raise S.ConvertError(f"{path.name}: invalid byte range for draft tensor {name}")
+            digest = hashlib.sha256()
+            with path.open("rb") as f:
+                f.seek(offset)
+                remaining = size
+                while remaining:
+                    chunk = f.read(min(1 << 24, remaining))
+                    if not chunk:
+                        raise S.ConvertError(f"{path.name}: short read of draft tensor {name}")
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+            digests[name] = digest.hexdigest()
+        return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
 
     def _bf16(self, name) -> np.ndarray:
         """A tensor's values as BF16 bits (uint16), shaped."""

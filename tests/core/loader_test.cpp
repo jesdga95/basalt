@@ -853,7 +853,7 @@ void cards_first(const TestFile& f) {
         unsigned long long a = 0, b = 0;
         char into[32] = {};
         if (l.rfind("basalt load: share ", 0) == 0) shares.push_back(l.substr(19));
-        else if (l == "basalt load: stages cuda0 ram") seq.push_back("stages");
+        else if (l == "basalt load: stages cuda0, ram") seq.push_back("stages");
         else if (std::sscanf(l.c_str(), "basalt load: into %31s", into) == 1) seq.push_back(into);
         else if (std::sscanf(l.c_str(), "basalt load: weights %llu %llu", &a, &b) == 2) seq.push_back(std::to_string(a));
     }
