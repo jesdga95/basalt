@@ -16,18 +16,29 @@ class ConversationPrefault {
 
 public:
     explicit ConversationPrefault(size_t base) : base_(base), target_(base) {}
-    ~ConversationPrefault() { close(); }
+    explicit ConversationPrefault(std::vector<size_t> sizes,
+                                 std::shared_ptr<std::atomic<size_t>> reservation = {})
+        : base_(0), target_(sizes.size()), sizes_(std::move(sizes)), reservation_(std::move(reservation)) {
+        for (size_t n : sizes_) limit_bytes_ += n;
+        reserved_ = limit_bytes_;
+        if (reservation_) reservation_->fetch_add(reserved_);
+    }
+    ~ConversationPrefault() {
+        close();
+        if (reservation_) reservation_->fetch_sub(reserved_);
+    }
 
     void grow_to(size_t target) {
         if (target > target_.load()) target_.store(target);
     }
     size_t target() const { return target_.load(); }
-    size_t filled_bytes() const { return made_ * ConversationBuffer::segment_bytes; } // producer only
+    size_t filled_bytes() const { return made_bytes_; } // producer only
 
     // Called only by the worker. Admission includes this segment before any page is touched.
     template<class Admit>
     bool fill_one(Admit admit) {
-        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        const size_t segment = sizes_.empty() || made_ >= sizes_.size()
+            ? ConversationBuffer::segment_bytes : sizes_[made_];
         try {
             if (!open() || base_ + made_ >= target() || !admit(segment) || !open()) return false;
             auto entry = std::make_unique<Ready>();
@@ -44,6 +55,7 @@ public:
                 node->next = head;
             } while (!ready_.compare_exchange_weak(head, node));
             ++made_;
+            made_bytes_ += segment;
             return true;
         } catch (const std::bad_alloc&) {
             return false;
@@ -59,8 +71,13 @@ public:
         while (head && head != &closed_) {
             std::unique_ptr<Ready> entry(head);
             head = entry->next;
-            released += ConversationBuffer::segment_bytes;
-            if (destination) destination->recycle(entry->buffer, target() * ConversationBuffer::segment_bytes);
+            released += entry->buffer.size();
+            if (destination) destination->recycle(entry->buffer, sizes_.empty()
+                ? target() * ConversationBuffer::segment_bytes : limit_bytes_, !sizes_.empty());
+        }
+        if (reservation_) {
+            reserved_ -= released;
+            reservation_->fetch_sub(released);
         }
         return released;
     }
@@ -82,7 +99,11 @@ private:
 
     const size_t base_;
     std::atomic<size_t> target_;
-    size_t made_ = 0;
+    const std::vector<size_t> sizes_;
+    const std::shared_ptr<std::atomic<size_t>> reservation_;
+    size_t reserved_ = 0;
+    size_t limit_bytes_ = 0;
+    size_t made_ = 0, made_bytes_ = 0;
     Ready closed_;
     std::atomic<Ready*> ready_{nullptr};
 };

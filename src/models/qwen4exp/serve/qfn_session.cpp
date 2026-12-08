@@ -377,6 +377,12 @@ size_t QfnSession::park_cells_bytes(int64_t positions, size_t& full_segments) co
     return e_.slot_cells_bytes(b_, positions, &full_segments);
 }
 
+std::vector<size_t> QfnSession::park_prefault_sizes(int64_t positions) const {
+    std::vector<size_t> sizes;
+    (void) e_.slot_cells_bytes(b_, positions, nullptr, &sizes);
+    return sizes;
+}
+
 Result QfnSession::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                   basalt::core::ConversationSegmentPool* pool) {
     std::string err;

@@ -327,12 +327,18 @@ public:
 
         const bool has_conv = b >= 0 ? (bs[(size_t) b].cached && !ids.empty()) : !ids.empty();
         const int64_t positions = has_conv ? (int64_t) ids.size() : 0;
+        const size_t warm_credit = has_conv ? park_warm_credit(positions, active_slot()) : 0;
         const size_t cell_est = has_conv ? (session().running_bytes() + session().cells_bytes(positions) +
                                 ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey)) : 0;
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
                                          disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
         const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
-        const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
+        bool to_ram = keep && conversations->enabled() && capture_admit(
+            cell_est - std::min(cell_est, warm_credit) + park_prefault_inflight_bytes(), floor);
+        if (keep && conversations->enabled() && !to_ram) {
+            shed_park_pool();
+            to_ram = capture_admit_shedding(cell_est + park_prefault_inflight_bytes(), floor);
+        }
         const bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_floor() &&
                              disk_has(ids, imgs, cks, cvec);
         if (!to_ram && !on_disk && keep) {
@@ -471,6 +477,16 @@ public:
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr) {
         const int64_t positions = (int64_t) ids.size();
+        const bool warm = o.conversation_cache_prefault_mib > 0 && pool == nullptr;
+        if (warm) {
+            finish_park_prefault(true);
+            pool = &conversations->segment_pool();
+        }
+        struct ClearWarm {
+            basalt::core::ConversationSegmentPool* pool;
+            ~ClearWarm() { if (pool) pool->clear(false); }
+        } clear_warm{warm ? pool : nullptr};
+        const size_t warm_before = warm ? pool->bytes() : 0;
         image.live.ids = ids;
         image.live.imgs = imgs;
         state_refused = false;
@@ -479,6 +495,10 @@ public:
         if (r.ok()) r = pool ? session().save_park_cells(image.kv, positions, pool) : session().save_cells(image.kv, positions);
         if (!r.ok() && r.status == basalt::model::Status::NotImplemented) state_refused = true;
         if (!r.ok()) { e = r.message; return false; }
+        if (warm) {
+            const size_t reused = warm_before - pool->bytes();
+            basalt::log::info("basalt serve", "park KV: reused %zu KiB warm allocations", reused >> 10);
+        }
         image.checkpoints = cks;
         image.cvec = cvec;
         return true;
@@ -510,13 +530,23 @@ public:
         bool to_disk = !ram_on;
         if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
+        size_t warm_credit = park_warm_credit(positions, active_slot());
         size_t estimate = session().running_bytes() + session().cells_bytes(positions) +
                           live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
         for (const ConvCheckpoint& c : checks) estimate += c.bytes();
-        const bool ram_room = !to_disk && conversations->make_room(estimate, held);
+        size_t warm_extra = o.conversation_cache_prefault_mib > 0
+            ? conversations->prefault_bytes() - warm_credit : 0;
+        // Discard the optional reserve before it could displace a useful park.
+        if (warm_extra && estimate > conversations->prefault_room() + warm_credit) {
+            shed_park_pool();
+            warm_credit = 0;
+        }
+        const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
         if (!to_disk && !ram_room && disk_wants) to_disk = true;
-        if (to_disk && !disk.fits(estimate, disk_queue_cap())) return true;   // no copy off the card that the writer drops
-        if (to_disk && !disk.takes(estimate, disk_queue_cap())) {
+        const size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
+            ? conversations->segment_pool().bytes() - warm_credit : 0);
+        if (to_disk && !disk.fits(disk_estimate, disk_queue_cap())) return true;   // no copy off the card that the writer drops
+        if (to_disk && !disk.takes(disk_estimate, disk_queue_cap())) {
             basalt::log::warn("basalt serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
                               "not written to disk: %llu MiB still wait for the writer, whose queue holds %lld MiB "
                               "(--conversation-cache-disk-queue-mib)", live.size(), (unsigned long long) (estimate >> 20),
@@ -526,7 +556,12 @@ public:
         }
         if (!to_disk && !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
-        if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
+        if (capture_admit(estimate - std::min(estimate, warm_credit) + park_prefault_inflight_bytes(), floor)) {
+            parking_admitted();
+        } else {
+            shed_park_pool();
+            if (!admit_parking(estimate + park_prefault_inflight_bytes(), floor, "parking", live.size(), estimate)) return true;
+        }
         basalt::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {
             if (!state_refused) return false;
@@ -811,7 +846,12 @@ public:
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                          basalt::platform::ram_reserve()});
         const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
-        bool to_ram = keep && capture_admit_shedding(est, floor);
+        const size_t warm_credit = park_warm_credit(tokens, active_slot());
+        bool to_ram = keep && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
+        if (keep && !to_ram) {
+            shed_park_pool();
+            to_ram = capture_admit_shedding(est + park_prefault_inflight_bytes(), floor);
+        }
         size_t bytes = 0;
         if (to_ram) {
             basalt::core::SavedConversation image;
@@ -1253,7 +1293,7 @@ public:
     }
     void mark_after_window() {}
     void mark_loop_end() {
-        if (ppl == nullptr && !batch_first) rt_.prefault_during_decode((int64_t) consumed.size());
+        if (ppl == nullptr && !batch_first) rt_.prefault_during_decode((int64_t) consumed.size(), rt_.active_slot());
     }
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
@@ -1634,6 +1674,7 @@ Flow SessionRequest::prepare_image() {
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
+    if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before the parked read.
     if (at == read_from && resumed_partial && rt_.session().prefill_yieldable()) {
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },

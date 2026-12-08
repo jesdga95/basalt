@@ -13,7 +13,7 @@ namespace basalt::core {
 // Caller synchronizes the device before saving, and after restoring all layers.
 // include_index is false for the draft layer (its attention has no indexer).
 size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
-                             size_t* full_segments = nullptr);
+                             size_t* full_segments = nullptr, std::vector<size_t>* segments = nullptr);
 // A nonzero unchanged_tokens is valid only for storage retained from an image
 // actually restored into this session, bounded by every subsequent rewrite.
 // Equal token IDs alone do not establish that its K/V bytes are unchanged.
