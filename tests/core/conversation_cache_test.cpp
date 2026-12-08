@@ -296,6 +296,34 @@ int run_conversation_cache_test() {
         check(cache.best(a, {{1,123},{3,45}}, true).tokens == 3, "image after cached prefix does not invalidate");
     }
     {
+        // Two equally sized image spans have identical pad ids, but distinct position/content keys.
+        auto s = image({1, 2, 2, 3, 2, 2, 4, 5});
+        s.live.imgs = {{1, 123}, {4, 456}};
+        ConversationCheckpoint before, after;
+        before.ids = {1, 2, 2, 3};
+        before.imgs = {{1, 123}};
+        before.state_a.resize(64, 11);
+        after.ids = {1, 2, 2, 3, 2, 2};
+        after.imgs = s.live.imgs;
+        after.state_a.resize(64, 22);
+        s.checkpoints = {before, after};
+        ConversationCache cache(4096, 4);
+        check(cache.put(std::move(s)), "park a multi-image conversation with both media boundaries");
+        const std::vector<int32_t> prompt = {1, 2, 2, 3, 2, 2, 8, 9};
+        check(cache.best(prompt, {{1, 123}, {4, 789}}, true).tokens == 4,
+              "changing only the final image restores before it without accepting its old pad tokens");
+        check(cache.best(prompt, {{1, 123}, {4, 456}}, true).tokens == 6,
+              "editing the question with unchanged images still restores after the final image");
+        check(cache.best(prompt, {{1, 456}, {4, 123}}, true).tokens == 0,
+              "swapping equally sized images never reuses their previous positions");
+        check(cache.best(prompt, {{1, 789}, {4, 456}}, true).tokens == 0,
+              "changing an earlier image invalidates the media prefix");
+        const auto m = cache.best(prompt, {{1, 123}, {4, 789}}, true);
+        auto restored = cache.take(m.index);
+        check(restored.checkpoints[0].state_a[0] == 11 && restored.checkpoints[1].state_a[0] == 22,
+              "each media boundary retains its own running state for rollback");
+    }
+    {
         const size_t one = image({1,2,3}).bytes();
         ConversationCache cache(one*2, 8);
         cache.put(image({1,2,3})); cache.put(image({9,8,7}));

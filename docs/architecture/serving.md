@@ -28,6 +28,14 @@ The protocol text and error paths are shared contracts with the Python server an
 change preserves those contracts and is checked against a frozen engine with fixed expert placement, including batch
 slots, cancellation and conversation restoration.
 
+A prompt with multiple media blocks also checkpoints immediately before the final block, alongside the existing
+checkpoint after it. Changing that block can resume from the earlier boundary; changing only the following question
+can resume from the later one. Image keys include both content and token position. The checkpoint uses the model's
+ordinary running-state save/restore, while positional KV cells below it remain unchanged.
+A batch slot may retain this one extra media boundary through turn rotation. It shares the existing checkpoint pool
+and count limit; neither reservation grows. Pool pressure can evict it, and restoration then uses a shorter valid prefix.
+Text-only slot retention is unchanged. An image block is never split by either boundary.
+
 `ModelSession::prefill_yieldable()` opts an adapter into cooperative prompt reads. `PrefillRequest::yield`
 asks for a return before another chunk is queued. The adapter fills its committed token count only after all queued
 work, running state and draft context have landed and shared prompt workspaces have been returned. A cancellation's
