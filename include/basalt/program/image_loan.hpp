@@ -60,8 +60,9 @@ struct KvCeiling {
 
 /// The elastic KV's ceiling when each session in turn backs what it can of `spare` bytes, on the 256-cell grid and up
 /// to its context.  `backed[i]`: the cells session i backs now (negative: it is not elastic and holds its whole
-/// context); `max_cells[i]`: its context; `grow(i, cells)`: the bytes session i would add to back `cells`.
+/// context); `max_cells[i]`: its context; `grow(i, cells)`: the bytes session i would add to back `cells`.  `cap`
+/// (negative: none) is the most cells the sessions may hold together; a non-elastic session counts against it too.
 KvCeiling kv_ceiling(const std::vector<int64_t>& backed, const std::vector<int64_t>& max_cells, int64_t spare,
-                     const std::function<int64_t(size_t, int64_t)>& grow);
+                     const std::function<int64_t(size_t, int64_t)>& grow, int64_t cap = -1);
 
 }  // namespace basalt::program

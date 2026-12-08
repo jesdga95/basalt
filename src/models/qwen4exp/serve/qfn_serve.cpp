@@ -176,13 +176,22 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
 }
 
 // The elastic KV's ceiling with everything loaded, warmed and reserved: the start states it once, as the log line and as
-// the word the INFO facts carry at READY (its cells, and the VRAM the sessions' state can still take on the card).
+// the word the INFO facts carry at READY (its cells, and the VRAM the sessions' state can still take on the card).  On a
+// layer split there is one word per card: the same cells, and the bytes that card's sessions take to hold them.
 void QfnEngine::state_kv_ceiling() {
     const basalt::program::KvCeiling c = kv_ceiling_fit();
     if (c.cells < 0) return;
     const int n = std::max(o.batch, 1);
-    basalt::core::log_elastic_kv_ceiling(c.cells, n, (int64_t) n * o.max_context, cache_floor_slots());
-    kv_room_info = basalt::core::kv_room_word(basalt::core::LoadProgress::cuda(0), (uint64_t) c.grow_bytes, c.cells);
+    int64_t floor = 0;
+    for (int k = 0; k <= (int) stages.size(); ++k) floor += cache_floor_slots_side(kv_side(k));
+    basalt::core::log_elastic_kv_ceiling(c.cells, n, (int64_t) n * o.max_context, floor, !stages.empty());
+    kv_room_info.clear();
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        if (k > 0) kv_room_info += " ";
+        const int dev = k == 0 ? 0 : stages[(size_t) k - 1]->dev;
+        kv_room_info += basalt::core::kv_room_word(basalt::core::LoadProgress::cuda(dev),
+                                                   (uint64_t) kv_ceiling_side(kv_side(k), c.cells).grow_bytes, c.cells);
+    }
 }
 
 // A layer split: each stage's card gets its own plan, sampled on that card as CUDA0's is below.
