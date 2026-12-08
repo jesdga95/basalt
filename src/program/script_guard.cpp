@@ -10,11 +10,13 @@ namespace basalt::program {
 
 namespace {
 
-bool is_cjk_ideograph(uint32_t cp) {
-    return (cp >= 0x4E00u && cp <= 0x9FFFu) ||
-           (cp >= 0x3400u && cp <= 0x4DBFu) ||
-           (cp >= 0xF900u && cp <= 0xFAFFu) ||
-           (cp >= 0x20000u && cp <= 0x2EBEFu);
+bool is_cjk(uint32_t cp) {
+    return (cp >= 0x4E00u && cp <= 0x9FFFu) ||   // CJK Unified Ideographs
+           (cp >= 0x3400u && cp <= 0x4DBFu) ||   // CJK Extension A
+           (cp >= 0xF900u && cp <= 0xFAFFu) ||   // CJK Compatibility Ideographs
+           (cp >= 0x20000u && cp <= 0x2EBEFu) || // CJK Extensions B-F
+           (cp >= 0x3000u && cp <= 0x303Fu) ||   // CJK Symbols and Punctuation
+           (cp >= 0xFF01u && cp <= 0xFF60u);     // Fullwidth ASCII / Punctuation
 }
 
 bool is_hangul(uint32_t cp) {
@@ -49,8 +51,20 @@ constexpr float kAutoPenalty = -10.0f;
 uint8_t classify_utf8_scripts(std::string_view text) {
     uint8_t mask = 0;
     for (size_t i = 0; i < text.size();) {
+        const size_t start = i;
+        const uint8_t lead = (uint8_t) text[start];
         const uint32_t cp = json::next_cp(text, i);
-        if (is_cjk_ideograph(cp)) mask |= kScriptCJK;
+        // Incomplete UTF-8 3-byte lead byte split across BPE tokens: 0xE4..0xE9 is strictly U+4000..U+9FFF (CJK),
+        // 0xEA..0xED is U+A000..U+D7FF (Hangul/Yi). Valid 3-byte sequences advance `i` by 3.
+        if (lead >= 0xE4u && lead <= 0xE9u && (i - start) < 3) {
+            mask |= kScriptCJK;
+            continue;
+        }
+        if (lead >= 0xEAu && lead <= 0xEDu && (i - start) < 3) {
+            mask |= kScriptHangul;
+            continue;
+        }
+        if (is_cjk(cp)) mask |= kScriptCJK;
         else if (is_hangul(cp)) mask |= kScriptHangul;
         else if (is_kana(cp)) mask |= kScriptKana;
         else if (is_cyrillic(cp)) mask |= kScriptCyrillic;
@@ -92,26 +106,28 @@ uint8_t ScriptVocab::prompt_scripts(const int64_t* ids, size_t n) const {
     return mask;
 }
 
-const std::vector<float>& ScriptVocab::bias(uint8_t banned_mask, bool hard_ban) const {
+std::shared_ptr<const std::vector<float>> ScriptVocab::bias(uint8_t banned_mask, bool hard_ban) const {
     const uint16_t key = (uint16_t) banned_mask | (hard_ban ? 0x100u : 0u);
     std::lock_guard<std::mutex> lock(mu_);
     auto it = bias_cache_.find(key);
     if (it != bias_cache_.end()) return it->second;
-    std::vector<float> dst(scripts_.size(), 0.0f);
+    if (bias_cache_.size() >= kMaxCachedBiases) bias_cache_.clear();
+    auto dst = std::make_shared<std::vector<float>>(scripts_.size(), 0.0f);
     const float val = hard_ban ? -std::numeric_limits<float>::infinity() : kAutoPenalty;
     for (size_t i = 0; i < scripts_.size(); ++i) {
-        if ((scripts_[i] & banned_mask) != 0) dst[i] = val;
+        if ((scripts_[i] & banned_mask) != 0) (*dst)[i] = val;
     }
-    return bias_cache_.emplace(key, std::move(dst)).first->second;
+    bias_cache_.emplace(key, dst);
+    return dst;
 }
 
 void ScriptVocab::combined_bias(const std::vector<float>& req_bias, uint8_t banned_mask, bool hard_ban,
                                 std::vector<float>& out) const {
-    const std::vector<float>& sb = bias(banned_mask, hard_ban);
+    const auto sb = bias(banned_mask, hard_ban);
     out = req_bias;
-    if (out.size() < sb.size()) out.resize(sb.size(), 0.0f);
-    for (size_t i = 0; i < sb.size(); ++i) {
-        if (sb[i] != 0.0f) out[i] += sb[i];
+    if (out.size() < sb->size()) out.resize(sb->size(), 0.0f);
+    for (size_t i = 0; i < sb->size(); ++i) {
+        if ((*sb)[i] != 0.0f) out[i] += (*sb)[i];
     }
 }
 
@@ -119,8 +135,7 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
     on = false;
     hard_ban = false;
     banned_mask = 0;
-    streak_script = 0;
-    streak_count = 0;
+    streak.fill(0);
     if (mode == CommonOptions::ScriptFilter::off || sv == nullptr || sv->empty()) return;
     if (mode == CommonOptions::ScriptFilter::ban_cjk) {
         on = true;

@@ -150,12 +150,14 @@ Flow Request::decode_loop(B& b) {
             }
         }
         if (gguard != nullptr && gguard->on() && ppl == nullptr) {
+            std::shared_ptr<const std::vector<float>> g_sb;
             std::vector<float> g_user_bias;
             const std::vector<float>* g_bias_ptr = &req_bias;
             if (script_guard.on && runtime_.script_vocab) {
-                if (req_bias.empty())
-                    g_bias_ptr = &runtime_.script_vocab->bias(script_guard.banned_mask, script_guard.hard_ban);
-                else {
+                if (req_bias.empty()) {
+                    g_sb = runtime_.script_vocab->bias(script_guard.banned_mask, script_guard.hard_ban);
+                    g_bias_ptr = g_sb.get();
+                } else {
                     runtime_.script_vocab->combined_bias(req_bias, script_guard.banned_mask, script_guard.hard_ban,
                                                          g_user_bias);
                     g_bias_ptr = &g_user_bias;
