@@ -96,6 +96,16 @@ class Migration(unittest.TestCase):
         missing = (ENTRY_OPTIONS | MODEL_OPTIONS) - migrate.MODEL_OPTIONS
         self.assertEqual(missing, set())
 
+    def test_migrates_media_cache_as_a_model_option(self):
+        for enabled in (False, True):
+            for section in ("server", "engine"):
+                old = {"server": {"model": "m.basalt"}, "engine": {}}
+                old[section]["media-cache"] = enabled
+                new = migrate.migrated(old)
+                self.assertEqual(new["models"][0]["media-cache"], enabled)
+                self.assertNotIn("media-cache", new.get("server", {}))
+                self.assertNotIn("media-cache", new.get("engine", {}))
+
     def test_migrates_gpu_reasoning_and_video_keys(self):
         old = {
             "server": {

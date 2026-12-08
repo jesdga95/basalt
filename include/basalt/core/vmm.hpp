@@ -22,7 +22,7 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
 void free_host(uint8_t* ptr, uint64_t mapped);
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
 uint8_t* reserve(uint64_t bytes);
-void release_range(uint8_t* va, uint64_t bytes);
+bool release_range(uint8_t* va, uint64_t bytes);
 /// Backs `[va, va + bytes)` with a new physical allocation on the current device, readable and writable by it.
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the
 /// memory and nothing was allocated or mapped; any other failure may leave the range in an unknown state.
@@ -36,7 +36,7 @@ unsigned long long create(uint64_t bytes);
 /// Maps the first `bytes` of `handle` at `va`, readable and writable by the current device.
 bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// Unmaps `[va, va + bytes)` without releasing any handle (the mapping's reference goes with it).
-void unmap_only(uint8_t* va, uint64_t bytes);
-void release(unsigned long long handle);
+bool unmap_only(uint8_t* va, uint64_t bytes);
+bool release(unsigned long long handle);
 
 }  // namespace basalt::core::vmm

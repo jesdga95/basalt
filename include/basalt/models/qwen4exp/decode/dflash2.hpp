@@ -218,6 +218,10 @@ private:
     int64_t n_base_ = 0, n_rows_ = 0;   ///< listed tokens, and the positions the head scores (a multiple of 128)
     Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
     std::mutex ctx_mu_;
+    std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
+                                        ///< windows) and the prompt-read thread both RMW it for the same session, and a
+                                        ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
+                                        ///< projected (an OOB ring write)
     int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
     cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
     bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released

@@ -61,16 +61,52 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
+/// The exact edge of the final projected media block, using the same pad run as prefill.
+template <class ImageKey, class Token>
+int64_t media_end_boundary(const std::vector<ImageKey>& imgs, const std::vector<Token>& ids,
+                           int64_t image_pad, int64_t video_pad) {
+    if (imgs.empty()) return -1;
+    int64_t end = imgs.back().start;
+    if (end < 0 || end >= (int64_t) ids.size()) return -1;
+    const int64_t start = end;
+    while (end < (int64_t) ids.size() &&
+           (ids[(size_t) end] == image_pad || (video_pad >= 0 && ids[(size_t) end] == video_pad))) ++end;
+    return end > start ? end : -1;
+}
+
+/// Keep the unchanged pictures before the final media block. Image identity includes its position; a cut at
+/// its start excludes that block from the checkpoint's image keys and never splits its rows.
+template <class ImageKey>
+int64_t media_prefix_boundary(const std::vector<ImageKey>& imgs, int64_t floor, int64_t below) {
+    if (imgs.size() < 2) return -1;
+    const int64_t at = imgs.back().start;
+    return at > floor && at < below ? at : -1;
+}
+
+/// The oldest non-root checkpoint, leaving retained media boundaries in place while turn ends rotate.
+template <class Checkpoint>
+size_t slot_checkpoint_victim(const std::vector<Checkpoint>& checks, int64_t media_a = -1, int64_t media_b = -1) {
+    size_t root = 0;
+    for (size_t i = 1; i < checks.size(); ++i)
+        if (checks[i].ids.size() < checks[root].ids.size()) root = i;
+    size_t oldest = checks.size();
+    for (size_t i = 0; i < checks.size(); ++i)
+        if (i != root && (int64_t) checks[i].ids.size() != media_a && (int64_t) checks[i].ids.size() != media_b &&
+            (oldest == checks.size() || checks[i].ids.size() < checks[oldest].ids.size())) oldest = i;
+    return oldest;
+}
+
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
 /// which other requests may share) and its longest ones, conv_cache::kSlotCheckpoints in all (its next turn, and the
 /// turn before it, where the next turn resumes when a side request ran in between).  Includes a checkpoint whose length
 /// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
 /// before any decode step runs.  `out` takes them shortest first, as a chain holds them (conv_cache.hpp); the others
-/// stay in `checks`, in their order.  Moved, not copied: a checkpoint is the model's whole running state, and the
+/// stay in `checks`, in their order. Optional media boundaries share the existing pool budget.
+/// Moved, not copied: a checkpoint is the model's whole running state, and the
 /// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
-                             std::vector<Checkpoint>& out) {
+                             std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1) {
     std::vector<size_t> on;   // the checkpoints on live's path
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
@@ -83,6 +119,12 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     constexpr size_t most = basalt::program::conv_cache::kSlotCheckpoints;
     std::vector<size_t> keep{on.front()};   // the root, then the longest ones
     for (size_t k = on.size() > most ? on.size() - (most - 1) : 1; k < on.size(); ++k) keep.push_back(on[k]);
+    // Optional media anchors share the existing checkpoint pool; pressure may evict them as usual.
+    for (const size_t i : on)
+        if (((int64_t) checks[i].ids.size() == media_a || (int64_t) checks[i].ids.size() == media_b) &&
+            std::find(keep.begin(), keep.end(), i) == keep.end())
+            keep.push_back(i);
+    std::sort(keep.begin(), keep.end(), [&](size_t a, size_t b) { return checks[a].ids.size() < checks[b].ids.size(); });
     for (const size_t i : keep) out.push_back(std::move(checks[i]));
     std::sort(keep.begin(), keep.end());
     for (auto i = keep.rbegin(); i != keep.rend(); ++i)   // the later ones first: the earlier stay put

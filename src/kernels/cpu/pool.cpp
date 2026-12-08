@@ -690,6 +690,12 @@ int ExpertPool::set_active_workers(int k) {
 
 void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     if (n_ == 1 || fn == nullptr) return;
+    // The gate, because `mode_` is plain and a worker reads it after claiming: a native batch's producer holds the
+    // gate until its last job is done, so with the gate taken here the `mode_ = 7` write below can never race a
+    // worker's successful claim of a NATIVE index (which would then be dispatched through idle_fn_ as a worker
+    // index).  The previous batch's claims are dead when the gate is taken - its finish waited `done == n` before
+    // releasing - and `idle_stop` below kills a live idle batch the same way before the write.
+    batch_gate_.acquire();
     idle_stop();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
@@ -699,6 +705,7 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     njobs_ = act;
     begin_batch(act);   // the host does not drain it
     idle_live_ = true;
+    batch_gate_.release();
 }
 
 void ExpertPool::idle_stop() {
@@ -765,6 +772,11 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_gu_parts_ = (std::min)(fused_gu_parts_, gu_blks);
         // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
         fused_d_parts_ = d_blks;
+    }
+    if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
+        const int cap = (std::max)(2, 0xffff / nb);
+        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, cap / 2));
+        fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, cap - fused_gu_parts_));
     }
     if (any_exl3) {
         if ((int) exl3_buf_.size() < nb) {

@@ -3,6 +3,7 @@
 
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
 #include "../load/engine_local.hpp"
@@ -29,6 +30,15 @@ namespace serve {
 inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
 /// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).
 inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
+/// The device memory the draft layer's graphs take (MtpDrafter::prewarm: each draft-head tier's, every window width).
+inline constexpr uint64_t kDraftGraphBytes = 56ull << 20;
+/// The device memory the CUDA runtime itself takes while the windows are set up: their streams and events, the kernel
+/// modules their first launches load, the host buffers mapped for them, and the allocator's rounding of each buffer.
+inline constexpr uint64_t kStartRuntimeBytes = 32ull << 20;
+/// The device memory the first prompt read leaves allocated (the prompt path's MMQ scratch and its streams).
+inline constexpr uint64_t kPromptLateBytes = 16ull << 20;
+/// The penalty history's entries: a window of the widest penalty span for every row of the widest verify window.
+inline constexpr size_t kHistSlots = (size_t) basalt::program::serve::Runtime::kPenaltyWindowCap * (size_t) basalt::kernels::kVerifyMaxT;
 
 // All engine objects belong to startup and outlive run(). Callbacks borrow the same objects.
 struct Context {

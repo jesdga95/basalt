@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
+#include <utility>
+
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
@@ -27,7 +29,7 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
     // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
     // room (cache_size), so that set only has to leave the driver's floor free; a further set is captured only on a card
-    // with room to spare beyond the reserve (what loads after the start takes from it)
+    // with room to spare beyond the reserve and beyond what the plan left for the first requests' own allocations
     if (!ver.has_solo_set(view)) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
@@ -36,7 +38,8 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20 : ((int64_t) o.vram_reserve_mib << 20) + kSoloSpareBytes;
+            const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
+                                           : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
@@ -110,9 +113,10 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
-    if (bslot_ss.empty()) {   // a start without slots has no round to run these
+    const bool rounded = std::exchange(round_ran_, false);
+    if (bslot_ss.empty()) {   // a start without slots has no batch round to run these: a window no round came before runs its own
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
-        if (!round_begin(1, e)) return {Status::Error, e};
+        if (!rounded && !round_begin(1, e)) return {Status::Error, e};
     } else if (solo_bound_ != &ss && solo_bound_ != &rviews[(size_t) b]) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
@@ -249,6 +253,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
         flushed = ver.commit_flush(ce);
         if (hook != nullptr) (*hook)();
+        rank_ahead();   // the host waits on the drafts from here
     });
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);

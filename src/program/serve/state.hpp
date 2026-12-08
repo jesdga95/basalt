@@ -25,6 +25,7 @@
 #include "basalt/platform/system.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/grammar/guard.hpp"
+#include "basalt/program/script_guard.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/program/tokenizer.hpp"
@@ -101,6 +102,7 @@ public:
     int run_requests();
     int shutdown();
     int init_protocol();
+    void note_free_vram();
     int announce();
     // ---- start and end
     virtual int init_before_input() = 0;
@@ -132,7 +134,9 @@ public:
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
     size_t park_prefault_segments(int64_t positions);
-    void prefault_during_decode(int64_t positions);
+    void prefault_during_decode(int64_t positions, int slot = 0);
+    void prefault_during_prefill(int64_t positions, int slot);
+    size_t park_warm_credit(int64_t positions, int slot);
     void prefault_during_idle();
     // Signal the worker to stop before prompt reads and parks, without waiting for it.
     void finish_park_prefault(bool keep);
@@ -243,6 +247,7 @@ public:
     std::string& err;
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
+    std::shared_ptr<const basalt::program::ScriptVocab> script_vocab;
     // ---- the conversation cache (see ConvCheckpoint).  `live` is what the session holds right now: the tokens it
     // has consumed, so a request that starts with exactly them continues without any copy.  `checks` are the saved
     // points; every one of them is a prefix of `live` (the loop drops the rest), so they form a chain - the radix
@@ -298,14 +303,15 @@ public:
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
     std::thread park_prefault_worker_;
     std::atomic<uint64_t> park_prefault_wake_{0};
-    std::atomic<bool> park_prefault_stop_{false}, park_prefault_inflight_{false}, park_prefault_disabled_{false};
+    std::atomic<bool> park_prefault_stop_{false}, park_prefault_disabled_{false};
+    std::atomic<size_t> park_prefault_inflight_{0};
     int64_t park_prefault_pos_ = -1;
     size_t park_pool_reported_segments_ = 0;
     std::optional<uint64_t> park_shed_drop_;
     bool park_prefault_idle_ = false;
     bool park_pool_active() const;
     bool check_park_pool_ram();
-    void set_park_prefault_target(int64_t positions, bool exact);
+    void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);
     void wake_park_prefault();
     void run_park_prefault();
     basalt::core::RefusalEpisodes parking_refusals;
@@ -420,6 +426,8 @@ public:
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<basalt::program::grammar::Guard> guard;
+        basalt::program::ScriptGuard script_guard{};
+        std::vector<float> bias;
         int lp_top = -1;   ///< the request's logprobs=K: a BP line ahead of the BT line for every kept pick (-1: off)
         // the drafter's side of the slot: the drafts its session left for the slot's next window and their chances, its
         // prompt-lookup history and last proposal

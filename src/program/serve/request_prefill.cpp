@@ -70,11 +70,13 @@ Flow Request::read_prompt() {
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
     // ends where the question begins.
     media_at = -1;
+    media_prefix_at = -1;
     if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
         auto is_pad = [&](int64_t id) { return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id); };
         int64_t end = runtime_.req_imgs.back().start;
         while (end < n && is_pad(ids[(size_t) end])) ++end;
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
+        media_prefix_at = media_prefix_boundary(runtime_.req_imgs, std::max(resume, root_at), last);
         // exactly where the picture's rows end: a model that reads a picture as one block of rows can stop a read only
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
@@ -86,7 +88,7 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
+    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled

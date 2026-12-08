@@ -115,6 +115,12 @@ __device__ __forceinline__ int64_t row_hi(const Range& r, int t) {
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
     return r.window > 0 ? max(r.min_pos, row_pos0(r) + (r.block ? 0 : t) - r.window + 1) : 0;
 }
+// Chunk base a launch's splits start from: the host-baked base, or - for a captured sliding window (`pos_dev`) - row
+// 0's window start derived on the device, matching the direct launch's chunk-to-split map, merge order, and bits.
+__device__ __forceinline__ int64_t row_base_from(const Range& r, int64_t p0) {
+    if (!r.pos_dev || r.window <= 0) return (int64_t) r.base;
+    return max(r.min_pos, p0 - r.window + 1) / CHUNK;
+}
 
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
 // saw no cell of it ({max kNeg, sum 0, zeros}: every term they add is an exact zero), so the merge stops at the last
@@ -129,7 +135,8 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const int k = seg_of(row0, seg_n(segs), row), t = row - row0[k];
     const Range r = seg_range(segs, k);
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
-    const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
+    const int64_t base = row_base_from(r, row_pos0(r));
+    const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - base;   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
     float m = kNeg;
     for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
@@ -340,13 +347,13 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     Word pk[NI], pv[NI];
     uint16_t psk[NI], psv[NI];
     unsigned pmask = 0;
-    const auto fetch = [&](int64_t c0, int64_t hi_max) {
+    const auto fetch = [&](int64_t c0, int64_t hi_max, int to = CHUNK) {   // the cells [0, to) of the chunk
         const int64_t cell0 = c0 % r.cap;
         pmask = 0;
 #pragma unroll
         for (int j = 0; j < NI; ++j) {
             const int idx = tid + j * 128, cell = idx / (HD / 8), d8 = (idx - cell * (HD / 8)) * 8;
-            if (c0 + cell < hi_max) {
+            if (cell < to && c0 + cell < hi_max) {
                 int64_t ce = cell0 + cell;
                 if (ce >= r.cap) ce -= r.cap;
                 const bool far_kv = kv_far(fr, ce);
@@ -423,16 +430,53 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
         for (int i = 0; i < 16; ++i) tile_hi[j] = max(tile_hi[j], rhi[16 * j + i]);
         hi_max = max(hi_max, tile_hi[j]);
     }
-    const int64_t first_c0 = (int64_t) (r.base + blockIdx.x) * CHUNK;
-    if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
+    const int64_t base = row_base_from(r, own);
+    const int64_t first_c0 = (base + blockIdx.x) * CHUNK;
+    if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
-    if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
+    // An fp16 cache in device memory stages the first chunk and the queries with every load of a thread in flight at
+    // once. The int8 and nvfp4 instances and a cache split into host memory keep the one-at-a-time staging: their chunk
+    // loop is bound by how its reads are issued, and the code around it changes how the compiler schedules them.
+    const bool burst = !I8 && !F4 && fr.at == INT64_MAX;
+    if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) {
+        if (q8.k8v5 || !burst) {
+            load_kv(first_c0, hi_max, 0, pre);
+        } else {   // every load in flight at once; the cells from `pre` on are staged again after the wait
+            fetch(first_c0, hi_max, pre);
+            commit();
+        }
+    }
     pdl_wait();
-    for (int idx = tid; idx < R * HD; idx += 128) {
-        const int i = idx / HD, d = idx - i * HD, m = m0 + i;
-        const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
-        qs[i][decode_smem_col<kDyn>(i, d)] = __float2half_rn(v);
+    // the float4 query loads need a 16-byte aligned base (the rows' offsets are whole multiples of 4 floats)
+    if (!burst || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
+        for (int idx = tid; idx < R * HD; idx += 128) {
+            const int i = idx / HD, d = idx - i * HD, m = m0 + i;
+            const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
+            qs[i][decode_smem_col<kDyn>(i, d)] = __float2half_rn(v);
+        }
+    } else {   // the queries: every load of a thread issued before its first store
+        constexpr int NQ4 = R * HD / 4 / 128;
+        static_assert(NQ4 * 128 * 4 == R * HD, "decode attention: the query tile in float4 per thread");
+        float4 qv[NQ4];
+#pragma unroll
+        for (int j = 0; j < NQ4; ++j) {
+            const int idx = tid + j * 128, i = idx / (HD / 4), d = (idx - i * (HD / 4)) * 4, m = m0 + i;
+            qv[j] = m < M ? *reinterpret_cast<const float4*>(q + ((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int j = 0; j < NQ4; ++j) {
+            const int idx = tid + j * 128, i = idx / (HD / 4), d = (idx - i * (HD / 4)) * 4, m = m0 + i;
+            const float4 v = m < M ? make_float4(qv[j].x * scale, qv[j].y * scale, qv[j].z * scale, qv[j].w * scale)
+                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const __half2 lo = __halves2half2(__float2half_rn(v.x), __float2half_rn(v.y));
+            const __half2 hi = __halves2half2(__float2half_rn(v.z), __float2half_rn(v.w));
+            uint2 u;
+            u.x = *reinterpret_cast<const unsigned*>(&lo);
+            u.y = *reinterpret_cast<const unsigned*>(&hi);
+            *reinterpret_cast<uint2*>(&qs[i][decode_smem_col<kDyn>(i, d)]) = u;   // the swizzle moves whole groups of 8
+        }
     }
     [[maybe_unused]] float acc[NTL == 2 ? 1 : NTL][NTL == 2 ? 1 : NT][4];
     if constexpr (NTL != 2) {
@@ -447,14 +491,14 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
         for (int n = 0; n < HD / 16; ++n) acc2[n][0] = acc2[n][1] = acc2[n][2] = acc2[n][3] = 0.0f;
     }
     for (int chunk = blockIdx.x; chunk < n_chunks; chunk += gx) {
-        const int64_t c0 = (int64_t) (r.base + chunk) * CHUNK;
+        const int64_t c0 = (base + chunk) * CHUNK;
         if (c0 >= hi_max) break;   // past every row's cells
         if (staged) commit();
         else load_kv(c0, hi_max, chunk == (int) blockIdx.x ? pre : 0, CHUNK);   // the first chunk's earlier cells are in
         staged = false;
         __syncthreads();
         if (!q8.k8v5 && chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
-            const int64_t c02 = (int64_t) (r.base + chunk + gx) * CHUNK;
+            const int64_t c02 = (base + chunk + gx) * CHUNK;
             if (c02 < hi_max) {
                 fetch(c02, hi_max);
                 staged = true;
@@ -675,7 +719,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     }
 }
 
-template <int HD, bool I8, bool F4>
+template <int HD, bool I8, bool F4, class SegView = DecSegs>
 bool ensure_decode_dyn_smem(size_t smem) {
     if (smem == 0) return true;
     static std::atomic<int> state[64];   // 0 = unknown, 1 = ok, -1 = unsupported (per specialization and device)
@@ -695,7 +739,7 @@ bool ensure_decode_dyn_smem(size_t smem) {
         state[dev].store(-1, std::memory_order_release);
         return false;
     }
-    const cudaError_t err = cudaFuncSetAttribute(decode_mma_kernel<HD, I8, F4, 2, DecSegs>,
+    const cudaError_t err = cudaFuncSetAttribute(decode_mma_kernel<HD, I8, F4, 2, SegView>,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     if (err == cudaSuccess) {
         state[dev].store(1, std::memory_order_release);
@@ -1704,11 +1748,26 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
 }
 
+int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4) {
+    // Two-tile CTAs pay extra per-CTA work, so only switch when NTL=2 cuts total batch tiles by more than a quarter
+    // (4 * tiles2 < 3 * tiles1: always true for a single wide segment, while keeping narrow-dominated mixed batches on NTL=1).
+    if (tiles1 < 1 || tiles2 < 1 || 4 * tiles2 >= 3 * tiles1 || max_cells < 1) return 1;
+    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    const int gx = decode_splits(n_chunks);
+    if (n_chunks < 4 * gx) return 1;
+    constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
+    bool ok = false;
+    if (i8 && f4) ok = ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
+    else if (i8) ok = ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2);
+    else ok = ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+    return ok ? 2 : 1;
+}
+
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q, uint16_t* gated16) {
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl) {
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
-        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1) {
+        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2)) {
         basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
@@ -1718,12 +1777,29 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     const DevDecSegs segs{meta, kv, kv_stride, max_cells};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
+    constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
+    if (ntl == 2) {
+        const bool ok = (i8 && f4) ? ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2)
+                        : i8       ? ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2)
+                                   : ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+        if (!ok) {
+            basalt::log::error("basalt", "gqa_decode_attn_segs_dev: NTL=2 dynamic shared-memory opt-in failed");
+            std::exit(1);
+        }
+    }
+    const size_t dyn_smem = ntl == 2 ? smem2 : 0;
     const auto run = [&](auto kernel) {
-        launch_pdl(kernel, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        launch_pdl(kernel, grid, dim3(128), dyn_smem, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
-    if (i8 && f4) run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
-    else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
-    else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
+    if (ntl == 2) {
+        if (i8 && f4) run(decode_mma_kernel<256, true, true, 2, DevDecSegs>);
+        else if (i8) run(decode_mma_kernel<256, true, false, 2, DevDecSegs>);
+        else run(decode_mma_kernel<256, false, false, 2, DevDecSegs>);
+    } else {
+        if (i8 && f4) run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
+        else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
+        else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
+    }
     check("gqa decode attention dev");
     launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
                (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
@@ -1789,6 +1865,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         r.causal = g.causal ? 1 : 0;
         r.block = g.block && !g.causal ? 1 : 0;
         r.pos_dev = g.pos_dev;
+        // pos_dev: kernels derive the chunk base on-device from row 0's window start; the baked 0 is a placeholder.
         const int64_t lo = g.pos_dev ? 0 : std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
         r.base = (int) (lo / CHUNK);
         const int used = g.pos_dev ? n_chunks : (int) ((g.hi + CHUNK - 1) / CHUNK) - r.base;
@@ -1806,9 +1883,12 @@ void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_
 
 void gqa_warmup() {
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
-    (void) ensure_decode_dyn_smem<256, false, false>(smem2);
-    (void) ensure_decode_dyn_smem<256, true, false>(smem2);
-    (void) ensure_decode_dyn_smem<256, true, true>(smem2);
+    (void) ensure_decode_dyn_smem<256, false, false, DecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, false, DecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, true, DecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, false, false, DevDecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, false, DevDecSegs>(smem2);
+    (void) ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
 }
 
 size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {

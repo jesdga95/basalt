@@ -23,8 +23,7 @@
 namespace basalt::kernels {
 
 bool dense_tc_supported(int ggml_type, int n_in) noexcept;
-/// The same for this call's shape and weights: IQ3_S only where each 16-row tile takes a block
-/// of its own (dense_tc.cu's one-tile path).
+/// The same for this call's shape and weights (non-null, 4-byte aligned weights, n_out >= 1).
 bool dense_tc_supported(int ggml_type, int n_in, int n_out, const void* weights) noexcept;
 
 void dense_tc(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
@@ -38,7 +37,7 @@ enum class DenseTcLayout { none, one, tile, split2, split1 };
 DenseTcLayout dense_tc_layout(int ggml_type, int n_in, int n_out, const void* weights) noexcept;
 
 /// Two projections of one input in one launch (whole 16-row tiles, the first matrix's then the second's; types as
-/// above plus IQ3_S): each output is bitwise the same for every ncols and column.
+/// above): each output is bitwise the same for every ncols and column.
 bool dense_tc_pair_supported(int type0, int type1, int n_in) noexcept;
 void dense_tc_pair(int type0, const void* w0, float* y0, int n_out0, int type1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream);

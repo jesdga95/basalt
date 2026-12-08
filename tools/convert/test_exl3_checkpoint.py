@@ -1,6 +1,7 @@
 """Tests for exl3_checkpoint.py on a small synthetic EXL3 checkpoint.
 
     python3 -m unittest discover -s tools/convert -p 'test_exl3_checkpoint.py'"""
+import base64
 import contextlib
 import io
 import json
@@ -299,6 +300,27 @@ class VocabularyTest(unittest.TestCase):
             self.tokenizer(d)
             E.check_vocabulary(d, {**kv, "tokenizer.ggml.tokens": kv["tokenizer.ggml.tokens"] + ["[PAD5]"]})
             self.refused("assigns token", {**kv, "tokenizer.ggml.tokens": kv["tokenizer.ggml.tokens"] + ["[PAD9]"]})
+        # or `<|reserved_token_n|>`, as a pack built from tiktoken.model names them
+        tokens = kv["tokenizer.ggml.tokens"][:4]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.tokenizer(d)
+            E.check_vocabulary(d, {**kv, "tokenizer.ggml.tokens": tokens + ["<|reserved_token_4|>"]})
+        self.refused("assigns token '<|reserved_token_5|>' to id 4", {**kv, "tokenizer.ggml.tokens": tokens + ["<|reserved_token_5|>"]})
+
+    def test_a_base_may_have_the_merges_of_the_checkpoints_tiktoken_model(self):
+        # tiktoken_tokenizer.merges lists every split of an entry, merges.txt one: abc is a + bc and ab + c
+        ranks = [bytes([b]) for b in range(256)] + [b"ab", b"bc", b"abc"]
+        model = "".join(f"{base64.b64encode(t).decode()} {r}\n" for r, t in enumerate(ranks))
+        every = {**self.KV, "tokenizer.ggml.merges": ["a b", "b c", "a bc", "ab c"]}
+        files = {"merges.txt": "a b\nb c\nab c\n", "tiktoken.model": model}
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self.tokenizer(d, **files)
+            E.check_vocabulary(d, every)
+            E.check_vocabulary(d, {**self.KV, "tokenizer.ggml.merges": ["a b", "b c", "ab c"]})   # merges.txt's own
+        self.refused("merges", {**self.KV, "tokenizer.ggml.merges": ["a b", "b c", "ab c", "a bc"]}, **files)   # neither
+        self.refused("merges", every, **{"merges.txt": files["merges.txt"]})   # no tiktoken.model
 
     def test_merges_must_match_when_either_side_has_them(self):
         kv = self.KV
@@ -643,10 +665,12 @@ class FakeDensePool:
         return [b"D" * 50]
 
     def index_text(self):
-        return b"index"
+        return b"# dense index v3\n"
 
 
 BASE_ROW_BYTES = 170   # a Q8_0 row of 160 values
+MTP_MIX = "attn_hyper_connection.input_mix_weight_down.weight"   # an MTP layer's hyper-connection matrix
+MTP_NORM = "attn_hyper_connection.hc_norm.weight"
 NG_ENTRY = {"type": "Q8_0", "type_id": 8, "shape": [160, NG_ROWS], "bytes": NG_ROWS * BASE_ROW_BYTES}
 
 
@@ -665,8 +689,12 @@ class FromExl3Test(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def base(self, name="base.basalt", table=None, bias=None, extra=None, gguf_kv=None):
-        """A BASE pack with the fake dense tensors, a table (bytes, tensor entry) and, if given, a head bias."""
+    def base(self, name="base.basalt", table=None, bias=None, extra=None, gguf_kv=None, hc_fp8=False, one_copy=False,
+             mtp_index=(), index=None):
+        """A BASE pack with the fake dense tensors, a table (bytes, tensor entry) and, if given, a head bias. `hc_fp8` adds
+        dense_i8, head_i8 and hc_fp8 (blk.0.attn_norm.weight and the MTP layer's matrix) and an MTP layer whose
+        mtp/dense.index names `mtp_index`; `one_copy` makes it a --one-copy pack, its fake dense tensors only in a
+        dense.index row (token_embd.weight) or hc_fp8. `index` is more dense.index rows, name -> the shape they give."""
         table = table or (self.rng.integers(0, 256, NG_ROWS * BASE_ROW_BYTES, dtype=np.uint8).tobytes(), NG_ENTRY)
         parts = [bytes([i.fill]) * i.nbytes for i in DENSE.values()]
         names = list(DENSE)
@@ -681,11 +709,23 @@ class FromExl3Test(unittest.TestCase):
         w.add_bytes("experts.layout", b"# experts (n_expert 3)\nlayer 0\nlayer 1\n")
         w.add_bytes("tokenizer", b"tokens")
         w.add_bytes("dense", b"Y" * 10)
-        w.add_bytes("dense.index", b"i")
+        rows = {**({"token_embd.weight": DENSE["token_embd.weight"].ne} if one_copy else {}), **(index or {})}
+        w.add_bytes("dense.index", ("# dense index v3\n" + "".join(f"{n} 0 0 0 0 0 0 {ne[0]} {ne[1]} 8 0 32" + " 0" * 7 + "\n"
+                                                                    for n, ne in rows.items())).encode())
         offs = dict(zip(names, w.add_parts("gguf", parts, TENSOR_ALIGN)))
         w.add_bytes("hc8", b"h")
+        extra_meta = {}
+        if hc_fp8 or one_copy:
+            for n, b in (("dense_i8", b"8"), ("head_i8", b"H"), ("hc_fp8", b"F"), ("mtp/dense", b"M"), ("mtp/experts", b"X"),
+                         ("mtp/draft_vocab", b"V")):
+                w.add_bytes(n, b)
+            w.add_bytes("mtp/dense.index", "".join(f"{n} bf16 1 8 0 16\n" for n in mtp_index).encode())
+            norm = DENSE["blk.0.attn_norm.weight"].ne
+            extra_meta = {"dense_i8": {"tensors": {}}, "head_i8": {"in": 32}, "mtp": {"from": "checkpoint mtp.*"},
+                          "hc_fp8": {"tensors": {"blk.0.attn_norm.weight": {"rows": norm[1], "cols": norm[0]},
+                                                 "mtp." + MTP_MIX: {"rows": 2, "cols": 4}}}}
         tensors = {n: {"type": i.type_name, "type_id": i.type_id, "shape": i.ne, "bytes": i.nbytes, "offset": offs[n]}
-                   for n, i in DENSE.items()}
+                   for n, i in DENSE.items() if not one_copy}
         tensors[E.NGRAM_NAME] = {**table[1], "offset": offs[E.NGRAM_NAME]}
         if bias is not None:
             tensors[E.NGRAM_BIAS_NAME] = {"type": "F16", "type_id": 1, "shape": [160, 16], "bytes": len(bias),
@@ -693,7 +733,7 @@ class FromExl3Test(unittest.TestCase):
         if extra:   # a tensor the checkpoint has no counterpart of
             tensors[extra] = tensors[E.NGRAM_NAME]
         kv = {**NG_KV, "m.embedding_length": 256, "m.expert_feed_forward_length": 128, **(gguf_kv or {})}
-        w.add_bytes("meta", json.dumps({"format": 2, "name": "base", "gguf_kv": kv, "tensors": tensors}).encode())
+        w.add_bytes("meta", json.dumps({"format": 2, "name": "base", "gguf_kv": kv, "tensors": tensors, **extra_meta}).encode())
         w.close()
         return path
 
@@ -791,6 +831,47 @@ class FromExl3Test(unittest.TestCase):
             self.convert(base)
         self.assertIn("row 5 has a non-finite scale", str(cm.exception))
         self.assertEqual(sorted(p.name for p in self.t.iterdir() if p.name.startswith("out")), [])
+
+    def test_a_one_copy_base_gives_shapes_from_its_index_and_hc_fp8_and_none_of_its_other_forms(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        base = self.base(one_copy=True, mtp_index=[MTP_NORM])   # the MTP layer's matrix only in hc_fp8
+        out, log = self.convert(base)
+        self.assertIn(convert.mtp_lost_note("base.basalt"), log)
+        meta, tensor = self.read(out)
+        self.assertEqual(list(meta["tensors"]), list(DENSE) + [E.NGRAM_BIAS_NAME, E.NGRAM_NAME])
+        for n, i in DENSE.items():
+            self.assertEqual(tensor(n), bytes([i.fill]) * i.nbytes)
+        gone = {"dense_i8", "head_i8", "hc_fp8", "mtp/dense", "mtp/dense.index", "mtp/experts"}
+        self.assertEqual(sorted(ModelFile(str(out)).names()), sorted(n for n in ModelFile(str(base)).names() if n not in gone))
+        self.assertEqual(ModelFile(str(out)).read("mtp/draft_vocab"), b"V")
+        self.assertIsNone(meta["mtp"])
+        self.assertFalse({"dense_i8", "head_i8", "hc_fp8"} & set(meta))
+        self.assertNotIn("dense_i8", meta["exl3"]["sections_from"]["copied"])
+
+    def test_an_hc_fp8_base_keeps_its_mtp_layer_and_not_its_other_forms(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        base = self.base(hc_fp8=True, mtp_index=[MTP_NORM, MTP_MIX])   # --hc-fp8 without --one-copy: the layer's own copies
+        out, log = self.convert(base)
+        self.assertNotIn(convert.mtp_lost_note("base.basalt"), log)
+        self.assertEqual(sorted(ModelFile(str(out)).names()),
+                         sorted(n for n in ModelFile(str(base)).names() if n not in ("dense_i8", "head_i8", "hc_fp8")))
+        meta = self.read(out)[0]
+        self.assertEqual(meta["mtp"], {"from": "checkpoint mtp.*"})
+        self.assertFalse({"dense_i8", "head_i8", "hc_fp8"} & set(meta))
+
+    def test_a_one_copy_base_whose_index_gives_another_shape_or_tensor_is_refused(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        with self.assertRaises(SystemExit) as cm:
+            self.convert(self.base(one_copy=True, index={"token_embd.weight": [32, 5]}))
+        self.assertIn("token_embd.weight: the checkpoint's is [32, 4], ", str(cm.exception))
+        self.assertIn("'s [32, 5]", str(cm.exception))
+        with self.assertRaises(SystemExit) as cm:
+            self.convert(self.base(one_copy=True, index={"blk.9.extra.weight": [4, 2]}))
+        self.assertIn("has tensors the checkpoint does not: blk.9.extra.weight", str(cm.exception))
+
+    def test_a_tensor_in_meta_keeps_its_shape_over_its_index_row(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        self.convert(self.base(index={"token_embd.weight": [128, 0]}))   # a row flattens the shape: meta.tensors' is [32, 4]
 
     def test_a_base_with_other_tensors_is_still_refused(self):
         make_ngram(self.ck / E.NGRAM_FILE, k=3)

@@ -678,10 +678,12 @@ uint64_t Dflash2Drafter::ring_set_bytes() const {
 }
 
 void Dflash2Drafter::forget_before(int sess, int64_t pos) {
+    std::lock_guard<std::mutex> guard(from_mu_);
     if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max<int64_t>(pos, 0);
 }
 
 void Dflash2Drafter::skip_prompt_gap(int sess, int64_t tail) {
+    std::lock_guard<std::mutex> guard(from_mu_);
     if (sess >= 0 && (size_t) sess < from_.size() && from_[(size_t) sess] > 0)
         from_[(size_t) sess] = std::max(from_[(size_t) sess], tail);
 }
@@ -723,7 +725,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         return false;
     }
     if (!has_rings(sess)) { err = "dflash2: a commit for a session without its rings"; return false; }
-    from_[(size_t) sess] = std::min(from_[(size_t) sess], pos);
+    { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
@@ -786,8 +788,11 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         T = std::max(T, row0[i] + n[i]);
     }
     if (T == 0) return true;
-    for (int i = 0; i < count; ++i)
-        if (n[i] > 0) from_[(size_t) sess[i]] = std::min(from_[(size_t) sess[i]], pos[i]);
+    {
+        std::lock_guard<std::mutex> guard(from_mu_);
+        for (int i = 0; i < count; ++i)
+            if (n[i] > 0) from_[(size_t) sess[i]] = std::min(from_[(size_t) sess[i]], pos[i]);
+    }
     Lane& ln = lane_[0];
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     if (ln.at + T > (int64_t) kStages * ln.rows) ln.at = 0;
@@ -893,7 +898,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.window = c_.window;
         gs.cap = cap_;
         gs.causal = c_.causal;
-        gs.min_pos = std::min(from_[(size_t) sess], pos);
+        { std::lock_guard<std::mutex> guard(from_mu_); gs.min_pos = std::min(from_[(size_t) sess], pos); }
         // one segment: every split of the context the plain layout gives (a batch draft's many segments take the wide one)
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, nullptr, s, false,
                                       static_cast<uint16_t*>(act_));
@@ -1044,7 +1049,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             g.window = c_.window;
             g.cap = cap_;
             g.causal = c_.causal;
-            g.min_pos = std::min(from_[(size_t) sess[i]], pos[i]);
+            { std::lock_guard<std::mutex> guard(from_mu_); g.min_pos = std::min(from_[(size_t) sess[i]], pos[i]); }
         }
         kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
                                       c_.head_dim, false, cap_);
