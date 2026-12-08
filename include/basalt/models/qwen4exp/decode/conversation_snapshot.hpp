@@ -12,15 +12,17 @@ namespace basalt::core {
 
 // Caller synchronizes the device before saving, and after restoring all layers.
 // include_index is false for the draft layer (its attention has no indexer).
-size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index);
+size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
+                             size_t* full_segments = nullptr);
 // A nonzero unchanged_tokens is valid only for storage retained from an image
 // actually restored into this session, bounded by every subsequent rewrite.
 // Equal token IDs alone do not establish that its K/V bytes are unchanged.
 bool conversation_kv_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error,
-                          int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr);
+                          int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr,
+                          ConversationSegmentPool* pool = nullptr, bool compact_growth = false);
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                                   int64_t upto, bool include_index, size_t& bytes, std::string& error);
+                                   int64_t upto, bool include_index, size_t& bytes, std::string& error, bool compact_growth = false);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                               int64_t upto, bool include_index, std::string& error);
@@ -57,6 +59,9 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& checkpoint, con
 /// The bytes of one checkpoint of this session's carve: what its host parts add up to, and the size of the device buffer
 /// a deferred save snapshots into.
 size_t conversation_checkpoint_bytes(const SessionState& session, const ModelGeometry& g);
+/// A server's running state carries a head before these parts: the PLE hash's last tokens and the pictures it names.
+inline constexpr int kRunningMaxImages = 4096;
+inline constexpr size_t kRunningHeadBytes = 3 * sizeof(int32_t) + (size_t) kRunningMaxImages * 4 * sizeof(int32_t);
 /// The same save with the host copy off the caller's critical path (basalt/core/checkpoint_transfer.hpp): the checkpoint's
 /// bytes are valid only once the deferral has finished.  Without a deferral buffer it is a plain save.
 bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, ConversationCheckpoint& checkpoint,

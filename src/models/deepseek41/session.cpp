@@ -5,6 +5,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
@@ -12,6 +14,7 @@
 #include "basalt/ggml/ggml.h"
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -47,6 +50,7 @@ namespace basalt::models::deepseek41 {
 namespace {
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
+constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
 
 #define DS_CUDA(call)                                                                                   \
     do {                                                                                                \
@@ -66,7 +70,7 @@ struct WindowRows {
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
           *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
     int32_t *ids = nullptr, *am_dev = nullptr;
-    void *am_ws = nullptr, *q8 = nullptr;
+    void *am_ws = nullptr, *q8 = nullptr, *vhead_scratch = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
     // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
@@ -249,12 +253,14 @@ public:
         // the session's own rows that live with its conversation, in the card's region of it: the logits on the head card,
         // the drafter's feature rows on every card whose target layers tap them
         const uint64_t logits_b = card == head_ ? ((uint64_t) g_.n_vocab * W * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
+        const uint64_t head_q8_b = card == head_ ? ((uint64_t) kernels::native_q8_1_bytes((int) n, W) + 255) & ~(uint64_t) 255 : 0;
         const uint64_t dfeat_b = drafter_ ? (uint64_t) drafter_->feature_floats() * kDsparkWindow * sizeof(float) : 0;
-        op_[card] = make_kernel_ops(m_, err, card, logits_b + dfeat_b);
+        op_[card] = make_kernel_ops(m_, err, card, logits_b + head_q8_b + dfeat_b);
         ops_ = op_[card].get();
         if (!ops_) return false;
         if (logits_b) logits_ = (float*) ops_->fixed_extra();
-        if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b);
+        if (head_q8_b) head_q8_ = (uint8_t*) ops_->fixed_extra() + logits_b;
+        if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b + head_q8_b);
         const EngramInfo& en = m_.pack().engram;
         const size_t cols = (size_t) en.hash.n_cols() * 256;
         // the card's window rows, made by the first session on it
@@ -275,6 +281,10 @@ public:
                 uint8_t* ws = nullptr;
                 ok = ok && w->buf(ws, argmax_workspace_bytes()) && cudaMemset(ws, 0, argmax_workspace_bytes()) == cudaSuccess;
                 w->am_ws = ws;
+                uint8_t* vhs = nullptr;
+                ok = ok && w->buf(vhs, kernels::q6k_vhead_scratch_bytes()) &&
+                     cudaMemset(vhs, 0, kernels::q6k_vhead_scratch_bytes()) == cudaSuccess;
+                w->vhead_scratch = vhs;
             }
             for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
                 float* kv = nullptr;
@@ -316,6 +326,7 @@ public:
             lp_buf_ = wr.lp_buf;
             am_dev_ = wr.am_dev;
             am_ws_ = wr.am_ws;
+            vhead_scratch_ = wr.vhead_scratch;
         }
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {
             float* d = nullptr;
@@ -354,9 +365,8 @@ public:
         drafter_ = m_.shared_drafter().lock();
         if (!drafter_) {
             // the ranking that says which experts each stage keeps ships beside the expert profiles
-            const std::string ranking = m_.tiers().profile_dir.empty() ? std::string()
-                : m_.tiers().profile_dir + "/deepseek41-" + std::to_string(g_.n_layers) + "x" + std::to_string(g_.n_expert) + "-dspark.prof";
-            drafter_ = DsparkDrafter::create(m_, drafter_dev_, ranking, m_.tiers().draft_experts, m_.sessions(), err);
+            drafter_ = DsparkDrafter::create(m_, drafter_dev_, dspark_ranking_path(m_.tiers().profile_dir), m_.tiers().draft_experts,
+                                             m_.sessions(), err);
             if (!drafter_) return false;
             m_.shared_drafter() = drafter_;
             basalt::log::info("basalt deepseek41", "drafter on GPU %d: %.2f GiB, %s, windows of at most %d tokens (--spec 0: off)", drafter_dev_,
@@ -399,9 +409,7 @@ public:
         const int cap = std::min(max_window() - 1, kDsparkBlock);
         if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
         DsparkDrawMeta dm{};
-        const bool narrow = has_sampling_ &&
-                            kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
-        const bool use_drawn = narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
+        const bool use_drawn = has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
         if (use_drawn) {
             dm.pos = pos;
             dm.seed = sampling_.seed;
@@ -425,17 +433,75 @@ public:
         return {};
     }
 
-    // The sessions share one drafter, which runs one block at a time: each session's block runs and is read in turn, and
-    // its draft_end takes the drafts it holds.
+    // All sessions share the model's drafter: flush every slot's features, overlap each slot's window commit and row-0
+    // prefetch, and run the drafter in batched GPU passes. Each session's draft_end returns the drafts stored in held_.
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override {
+        if (count <= 0) return {};
         if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
+        std::vector<Session*> ss((size_t) count);
+        DsparkDrafter* d0 = nullptr;
         for (int i = 0; i < count; ++i) {
             Session* s = dynamic_cast<Session*>(peers[i]);
             if (s == nullptr) return {model::Status::Error, "deepseek41: a draft batch of sessions of another model"};
-            if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
-            std::string err;
-            if (!s->drafter_->draft_end(s->held_, err)) return {model::Status::Error, err};
-            s->holding_ = true;
+            if (!s->drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+            if (i == 0) d0 = s->drafter_.get();
+            ss[(size_t) i] = s;
+        }
+        bool shared_drafter = d0 != nullptr;
+        for (int i = 1; i < count && shared_drafter; ++i) shared_drafter = ss[(size_t) i]->drafter_.get() == d0;
+        if (!shared_drafter) {
+            for (int i = 0; i < count; ++i) {
+                if (model::Result r = ss[(size_t) i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
+                std::string err;
+                if (!ss[(size_t) i]->drafter_->draft_end(ss[(size_t) i]->held_, err)) return {model::Status::Error, err};
+                ss[(size_t) i]->holding_ = true;
+            }
+            return {};
+        }
+        std::vector<DsparkBatchItem> items((size_t) count);
+        std::vector<DsparkDrawMeta> dms((size_t) count);
+        std::vector<DsparkDraft> drafts((size_t) count);
+        std::string err;
+        for (int i = 0; i < count; ++i) {
+            Session* s = ss[(size_t) i];
+            s->holding_ = false;
+            s->last_drawn_.drawn = false;
+            const int cap = std::min(s->max_window() - 1, kDsparkBlock);
+            if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
+            const bool use_drawn =
+                s->has_sampling_ && !s->sampling_.greedy && s->sampling_.temperature > 0.0f && s->sampling_.draw_drafts;
+            if (use_drawn) {
+                DsparkDrawMeta& dm = dms[(size_t) i];
+                dm.pos = pos[i];
+                dm.seed = s->sampling_.seed;
+                dm.top_k = s->sampling_.top_k;
+                dm.min_keep = s->sampling_.min_keep;
+                dm.temperature = s->sampling_.temperature;
+                dm.top_p = s->sampling_.top_p;
+                dm.min_p = s->sampling_.min_p;
+            }
+            if (!s->flush_features(pos[i], err)) return {model::Status::Error, err};
+            DsparkBatchItem& it = items[(size_t) i];
+            it.window = s->dwin_;
+            it.anchor = anchors[i];
+            it.pos = pos[i];
+            it.n_out = std::clamp(n[i], 1, cap);
+            it.draw = use_drawn ? &dms[(size_t) i] : nullptr;
+        }
+        for (int i = 0; i < count; ++i) {
+            Session* s = ss[(size_t) i];
+            const int c_end = s->split_ && s->split_pipe_overlap_ ? 1 : s->nc_;
+            for (int c = 0; c < c_end; ++c) {
+                ToCard there(*s, c);
+                s->op_[(size_t) c]->commit_window(pos[i], s->stream_);
+                s->op_[(size_t) c]->end_window();
+            }
+            s->prepare_row0(anchors[i], pos[i]);
+        }
+        if (!d0->draft_batch(items.data(), count, drafts.data(), err)) return {model::Status::Error, err};
+        for (int i = 0; i < count; ++i) {
+            ss[(size_t) i]->held_ = drafts[(size_t) i];
+            ss[(size_t) i]->holding_ = true;
         }
         return {};
     }
@@ -516,9 +582,10 @@ public:
             // a read closed between chunks for the windows opens again as it was planned
             const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
             reopen_plan_ = 0;
-            // a final short tail (< kStepTailTokens) after a yield boundary runs decode windows on the whole tier
+            // a final short tail after a yield boundary runs decode windows on the whole tier
             // instead of lending the tier and reopening a wide prompt workspace just for a handful of tokens
-            if (!prefill_ && !r.more && r.n_tokens < kStepTailTokens && plan_tokens >= kLendTierTokens) {
+            const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
+            if (!prefill_ && !r.more && r.n_tokens < step_tail && plan_tokens >= kLendTierTokens) {
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
                 if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                     in_prompt_ = false;
@@ -533,9 +600,9 @@ public:
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
-                    // a long context's caches left no room: a short prompt/tail (< kStepTailTokens) runs decode windows
+                    // a long context's caches left no room: a short prompt/tail runs decode windows
                     // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                    if (r.n_tokens < kStepTailTokens) {
+                    if (r.n_tokens < step_tail) {
                         if (short_prompt_) {
                             short_prompt_ = false;
                             if (!r.more) in_prompt_ = false;
@@ -745,9 +812,12 @@ public:
             spill.bytes += t->spill().bytes;
             any = true;
         }
-        return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
-                         " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
-                   : kv;
+        // the caches grow with the conversation: a whole context's bytes beyond what the load reported
+        const std::string room = m_.context_room() > 0
+            ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
+        return (any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
+                          " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
+                    : kv) + room;
     }
 
     size_t cells_bytes(int64_t positions) const override {
@@ -817,13 +887,16 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         ToCard hc(*this, head_);   // the logits and draws live with the head card
         const cudaStream_t st = stream_;
+        ensure_exact_head(st);
         std::string e;
-        if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, e};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, e};
+        if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, e};
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         sp.n_drawn = 0;
         sp.drafts = nullptr;
@@ -843,6 +916,7 @@ public:
         if (n <= 0 || row0 < 0 || row0 + n > kMaxWindow) return {model::Status::Error, "row_logprobs: rows out of range"};
         ToCard hc(*this, head_);   // the head rows stand with the head card
         const cudaStream_t st = stream_;
+        ensure_exact_head(st);
         float* d_out = lp_buf_ + kernels::row_logprobs_scratch_floats(kMaxWindow, (int) g_.n_vocab);
         int32_t* d_picks = reinterpret_cast<int32_t*>(d_out + (size_t) kMaxWindow * kernels::kLogprobStride);
         if (cudaMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, st) != cudaSuccess)
@@ -857,6 +931,7 @@ public:
     model::Result copy_logits(int row, float* out) override {
         ToCard hc(*this, head_);
         const cudaStream_t st = stream_;
+        ensure_exact_head(st);
         cudaStreamSynchronize(st);
         if (basalt::core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "the head logits copy failed"};
@@ -1166,9 +1241,20 @@ protected:
             feat_pos0_ = r.pos;
             feat_n_ = r.n_tokens;
         }
-        if (h == 0) return;
+        if (h == 0) {
+            head_screened_ = false;
+            head_screened_t_ = 0;
+            return;
+        }
         const float* src = lead->blogits_ + (size_t) (sg.row0 + sg.rows - h) * V;
         cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+        head_screened_ = lead->batch_head_screened_;
+        head_screened_t_ = h;
+        if (head_screened_) {
+            const size_t xrow = kernels::native_q8_1_bytes(g_.n_embd, 1);
+            const uint8_t* qsrc = (const uint8_t*) lead->q8_ + (size_t) (sg.row0 + sg.rows - h) * xrow;
+            cudaMemcpyAsync(head_q8_, qsrc, (size_t) h * xrow, cudaMemcpyDeviceToDevice, v.stream);
+        }
         if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) (r.n_tokens > 1 ? h : 1) * V * 4, cudaMemcpyDeviceToHost, v.stream);
     }
     // its draws, as step() draws a window's (every row) or one token's
@@ -1383,12 +1469,14 @@ private:
     void tap_features() {
         if (!drafter_) return;
         prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
+            const int card = m_.card_of(il);
+            if (il == feat_first_on_[(size_t) card] && card == drafter_card_) drafter_->after_staging(st);
             const int slot = drafter_->feature_slot(il);
             if (slot < 0) return;
             tap_rows_ = std::min(T, kDsparkWindow);
             const size_t n = (size_t) g_.n_embd;
             dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
-                           dfeat_on(m_.card_of(il)) + (size_t) slot * n, drafter_->feature_floats(), st);
+                           dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);
         };
         prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
             staged_ = false;
@@ -1399,8 +1487,8 @@ private:
         };
     }
 
-    // The features of the last rows before `upto` (the accepted ones) go to the drafter: every slot read from the
-    // card whose target layer tapped it, into the host rows in the drafter's whole-row layout.
+    // The features of the last rows before `upto` (the accepted ones) go to the drafter: on a single card holding the
+    // drafter, project directly from device memory without a host roundtrip; otherwise read each card's slots to host.
     bool flush_features(int64_t upto, std::string& err) {
         if (!drafter_ || !feat_n_) return true;
         const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
@@ -1411,6 +1499,9 @@ private:
             if (!err.empty()) return false;
         }
         if (!q) return true;
+        if (!split_ && drafter_->device() == cs_[0].dev) {
+            return drafter_->inject_device(dwin_, feat_pos0_, q, dfeat_, stream_, err);
+        }
         const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
         if (!split_) {
             if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
@@ -1456,6 +1547,19 @@ private:
         return true;
     }
 
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        ToCard hc(*this, head_);   // the mask rides the head card's stream into its draw
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (dev == nullptr) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a grammar mask"; return false; }
+            allocs_.push_back(v);
+            dev = (uint32_t*) v;
+        }
+        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
+        return true;
+    }
+
     // How the next pick is drawn: the shared sampler when the request samples, biases or penalizes, else the argmax.
     bool prepare_draw(const model::DecodeRequest& r, std::string& err) {
         history_len_ = 0;
@@ -1486,7 +1590,7 @@ private:
         const bool have_drawn = last_drawn_.drawn && r.tokens != nullptr && last_drawn_.pos == r.pos &&
                                 last_drawn_.anchor == r.tokens[0];
         last_drawn_.drawn = false;   // single-use: never pair an older proposal with a later window
-        if (narrow && r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
+        if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
             sampling_.temperature > 0.0f && sampling_.draw_drafts && have_drawn) {
             const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
             while (drawn_n < lim && last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
@@ -2051,6 +2155,51 @@ private:
         return true;
     }
 
+    bool run_head_logits(const float* normed, void* xq, float* out, int ncols, bool want_exact, void* st) {
+        const DevTensor* head = m_.tensor("output.weight");
+        const int n = g_.n_embd, V = g_.n_vocab;
+        kernels::native_quantize_q8_1(normed, xq, n, ncols, st);
+        const void* vp = m_.head_vproxy();
+        if (!want_exact && vp && vhead_scratch_ && head->type == 14 && kernels::q6k_vhead_supported(n, V, 1)) {
+            const size_t xrow = kernels::native_q8_1_bytes(n, 1);
+            for (int c = 0; c < ncols; c += 8) {
+                const int nc = std::min(8, ncols - c);
+                kernels::q6k_vhead(vp, head->ptr, (const uint8_t*) xq + (size_t) c * xrow, out + (size_t) c * V, n, V,
+                                   nc, vhead_scratch_, st);
+            }
+            return true;
+        }
+        kernels::native_mmvq(head->type, head->ptr, xq, out, n, V, ncols, st);
+        return false;
+    }
+
+    void ensure_exact_head(cudaStream_t st) {
+        if (!head_screened_ || head_screened_t_ <= 0) return;
+        const DevTensor* head = m_.tensor("output.weight");
+        kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, g_.n_embd, g_.n_vocab, head_screened_t_, st);
+        head_screened_ = false;
+    }
+
+    bool needs_exact_head() const {
+        if (bias_on_ || !dump_dir_.empty()) return true;
+        if (!draw_kernel_) return false;
+        if (sampling_.logit_bias != nullptr) return true;
+        if (history_len_ > 0 && sampling_.penalty_last_n > 0 &&
+            (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
+            return true;
+        if (sampling_.greedy || sampling_.temperature <= 0.0f) return false;
+        return kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) > kernels::kSamplerNarrowMax;
+    }
+
+    bool batch_want_exact(const model::BatchView& v) const {
+        if (!dump_dir_.empty()) return true;
+        for (int i = 0; i < v.n; ++i) {
+            if (v.reqs[i].logits != nullptr) return true;
+            if (static_cast<const Session*>(v.ss[i])->needs_exact_head()) return true;
+        }
+        return false;
+    }
+
     // A batch window's layers and head on this session's scratch: every row through the mixes, norms, router, experts and
     // head; each segment's attention through its own session's layer ops (its caches, ring and compressor state, the same
     // calls as its solo window of that many rows), its Engram rows and drafter rows into its own buffers.
@@ -2063,7 +2212,7 @@ private:
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-        dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
+        batch_head_screened_ = run_head_logits(normed_, q8_, blogits_, R, batch_want_exact(v), st);
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         return true;   // the leader stays on the head card, where its take and draw are served from
     }
@@ -2091,7 +2240,7 @@ private:
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-        dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
+        batch_head_screened_ = run_head_logits(normed_, q8_, blogits_, R, batch_want_exact(v), st);
         op_[(size_t) head_]->end_window();
         return true;   // the leader stays on the head card, where its take and draw are served from
     }
@@ -2249,18 +2398,21 @@ private:
         }
         if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;
         if (!want_out && !next && !logits_out) {
+            head_screened_ = false;
+            head_screened_t_ = 0;
             for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
             for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
             return true;
         }
 
-        // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix
+        // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix (two-stage vhead when supported)
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
         dump("hc_out", -1, pos, cur_, n * sizeof(float));
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
-        const DevTensor* head = m_.tensor("output.weight");
-        dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
+        const bool want_exact = logits_out != nullptr || needs_exact_head();
+        head_screened_ = run_head_logits(normed_, head_q8_, logits_, T, want_exact, st);
+        head_screened_t_ = T;
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         if (T > 1) {
             if (draw_kernel_) {
@@ -2501,7 +2653,8 @@ private:
     bool has_sampling_ = false, draw_kernel_ = false, bias_on_ = false;
     int history_len_ = 0;
     float* d_bias_ = nullptr;
-    float* d_mask_ = nullptr;
+    float* d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     DrawnPack* h_drawn_ = nullptr;   // pinned staging for drawn drafts (per session, uploaded to head_ on sample stream)
     DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)
@@ -2540,6 +2693,11 @@ private:
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
     float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
+    void* vhead_scratch_ = nullptr;   // shared on head_ card (WindowRows): two-stage Q6_K head histogram/thresholds
+    void* head_q8_ = nullptr;         // this session's quantized head inputs (head_ card), for lazy exact fallback
+    bool head_screened_ = false;      // logits_ came from q6k_vhead (exact near top, approximate elsewhere)
+    bool batch_head_screened_ = false;
+    int head_screened_t_ = 0;
     std::shared_ptr<WindowRows> rows_[2];   // [card] the window rows every session shares there
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     // per Engram layer: its dequantized rows (mapped host memory) as the host and the kernels see them, the projection's

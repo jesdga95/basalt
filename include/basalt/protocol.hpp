@@ -48,6 +48,13 @@ inline std::string context_no_room_line(long long prompt, long long context) {
            std::to_string(context) + ")\n";
 }
 
+/// `ERR context_kv_room prompt=N: <message>`: the KV pool cannot back the prompt's cells and nothing runs that could
+/// give room back. `why` is the pool's own reason (the model's, e.g. its elastic KV's figures).
+inline std::string context_kv_room_line(long long prompt, const std::string& why) {
+    return "ERR context_kv_room prompt=" + std::to_string(prompt) + ": prompt (" + std::to_string(prompt) +
+           " tokens) exceeds the context the KV pool has room for (" + why + ")\n";
+}
+
 /// `CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X]`: the conversation cache's RAM tier and the
 /// parkings RAM admission refused since startup, after a park, a refusal or (with `restored` >= 0, the tokens a request
 /// got back and the ms it took) a restore.

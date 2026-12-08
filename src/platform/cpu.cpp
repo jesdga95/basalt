@@ -2,6 +2,7 @@
 #include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -240,6 +241,10 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
         affinity.Mask |= KAFFINITY(1) << (cpu % 64);
     }
     return SetThreadGroupAffinity(th.native_handle(), &affinity, nullptr) != 0;
+}
+
+bool lower_thread_priority() {
+    return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) != 0;
 }
 
 int current_cpu() {
@@ -496,6 +501,11 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
     CPU_ZERO(&set);
     for (int c : cpus) CPU_SET(c, &set);
     return pthread_setaffinity_np(th.native_handle(), sizeof set, &set) == 0;
+}
+
+bool lower_thread_priority() {
+    errno = 0;
+    return nice(10) != -1 || errno == 0;
 }
 
 int current_cpu() { return sched_getcpu(); }

@@ -256,7 +256,8 @@ Flow Request::restore() {
     }
     if (from_disk) {
         const uint64_t need = runtime_.disk.load_bytes(on_disk);
-        const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
+        // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk
+        const uint64_t floor = std::max<uint64_t>(runtime_.guard_floor, basalt::platform::ram_reserve());
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
@@ -396,8 +397,11 @@ Flow Request::restore() {
         from_live = in_live;
         if (incoming->from_slot) {
             // Keep the displaced conversation in the sole untiered slot if it was parked successfully.
-            if (!untiered || runtime_.conversations->slot_size() == 0)
-                runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+            if (!untiered || runtime_.conversations->slot_size() == 0) {
+                const size_t recycle_limit = runtime_.conversations->has_recyclable_slot()
+                    ? runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size())) : 0;
+                runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size(), recycle_limit);
+            }
         } else (void) runtime_.conversations->put(std::move(*incoming));
     } else if (incoming) {
         runtime_.live = std::move(incoming->live.ids);
@@ -407,6 +411,9 @@ Flow Request::restore() {
         resume = in_tokens;
         from_live = in_live;
         retain_image();
+        if (incoming->recycle_segments)
+            runtime_.conversations->recycle_slot(std::move(*incoming),
+                runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size())));
     }
     if (incoming) {
         incoming.reset();   // its running state and checkpoints are in the session now
@@ -429,17 +436,30 @@ Flow Request::restore() {
                      return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                  }), runtime_.checks.end());
     runtime_.live_ok = false;   // until this request has finished, the session is in between
-    if (resume == 0) {
-        if (!session_reset()) return Flow::error;
-        runtime_.checks.clear();
-    } else if (!from_live) {
+    if (resume > 0 && !from_live) {
         ConvCheckpoint* c = nullptr;
         for (ConvCheckpoint& k : runtime_.checks) if ((int64_t) k.ids.size() == resume) c = &k;
         if (c != nullptr) c->used = ++runtime_.check_clock;   // mounting through it is the use LRU counts
         if (c == nullptr || !checkpoint_mount(*c)) {
-            std::printf("ERR restoring a conversation checkpoint failed\n");
-            return Flow::error;
+            // Nothing mounts at the resume point: no checkpoint was taken at that extent - which is what a match that
+            // leaves the conversation it matched part-way (a shared-start one, or a client that rewrote its own
+            // history) resumes at - or the pool recycled the checkpoint and its bytes are gone.  The request then
+            // reads its prompt from the start: a cache miss costs a re-read, and treating it as an engine error took
+            // the process down with every other conversation on the box.  request_finish.cpp drops a prefix the same
+            // way when a stopped prompt's checkpoint will not mount.
+            basalt::log::warn("basalt serve", "conversation cache: no running state to mount at %lld tokens (%s); "
+                              "reading the prompt from the start", (long long) resume,
+                              c == nullptr ? "no checkpoint at that extent" : runtime_.err.c_str());
+            runtime_.err.clear();
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            resume = 0;
+            from_live = false;   // the reset below clears the checkpoints with it
         }
+    }
+    if (resume == 0) {
+        if (!session_reset()) return Flow::error;
+        runtime_.checks.clear();
     }
     draft_begin();
     read_from = resume;
