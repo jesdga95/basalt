@@ -99,6 +99,7 @@ void usage() {
                  "  --checkpoint-pool-mib N  --serve: page-locked RAM every slot's checkpoints share, held from the start\n"
                  "                       (default 4096); past it the least recently used checkpoint leaves\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"
+                 "  --conversation-cache-prefault-mib N  --serve: background RAM buffer budget for parking (default 0)\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
                  "  --conversation-cache-min-free-mib N  --serve: physical RAM floor when parking (default 2560)\n"
                  "  --ram-reserve-mib N  RAM left free for the rest of the system (default 2048); the expert tiers leave\n"

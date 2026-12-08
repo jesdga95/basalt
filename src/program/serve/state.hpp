@@ -134,7 +134,9 @@ public:
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
     size_t park_prefault_segments(int64_t positions);
-    void prefault_during_decode(int64_t positions);
+    void prefault_during_decode(int64_t positions, int slot = 0);
+    void prefault_during_prefill(int64_t positions, int slot);
+    size_t park_warm_credit(int64_t positions, int slot);
     void prefault_during_idle();
     // Signal the worker to stop before prompt reads and parks, without waiting for it.
     void finish_park_prefault(bool keep);
@@ -301,14 +303,15 @@ public:
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
     std::thread park_prefault_worker_;
     std::atomic<uint64_t> park_prefault_wake_{0};
-    std::atomic<bool> park_prefault_stop_{false}, park_prefault_inflight_{false}, park_prefault_disabled_{false};
+    std::atomic<bool> park_prefault_stop_{false}, park_prefault_disabled_{false};
+    std::atomic<size_t> park_prefault_inflight_{0};
     int64_t park_prefault_pos_ = -1;
     size_t park_pool_reported_segments_ = 0;
     std::optional<uint64_t> park_shed_drop_;
     bool park_prefault_idle_ = false;
     bool park_pool_active() const;
     bool check_park_pool_ram();
-    void set_park_prefault_target(int64_t positions, bool exact);
+    void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);
     void wake_park_prefault();
     void run_park_prefault();
     basalt::core::RefusalEpisodes parking_refusals;

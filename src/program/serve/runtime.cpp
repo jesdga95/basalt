@@ -39,16 +39,18 @@ void Runtime::run_park_prefault() {
         park_prefault_disabled_.store(true);
         return;
     }
-    const uint64_t floor = untiered_park_floor();
+    const uint64_t floor = std::max(untiered_park_floor(), disk.enabled() ? disk_floor : 0);
     bool logged = false;
     for (;;) {
         const uint64_t wake = park_prefault_wake_.load();
         if (park_prefault_stop_.load()) return;
         if (auto job = park_prefault_job_.load()) {
             for (;;) {
-                park_prefault_inflight_.store(true);
-                const bool filled = job->fill_one([&](size_t bytes) { return capture_admit(bytes, floor); });
-                park_prefault_inflight_.store(false);
+                const bool filled = job->fill_one([&](size_t bytes) {
+                    park_prefault_inflight_.store(bytes);
+                    return capture_admit(bytes, floor);
+                });
+                park_prefault_inflight_.store(0);
                 if (!filled) break;
                 if (!logged && job->full()) {
                     basalt::log::info("basalt serve", "park KV: %zu MiB faulted ahead", job->filled_bytes() >> 20);
@@ -68,9 +70,10 @@ bool Runtime::park_pool_active() const {
 }
 
 void Runtime::finish_park_prefault(bool keep) {
-    park_prefault_pos_ = -1;
+    if (!keep || o.conversation_cache_prefault_mib <= 0) park_prefault_pos_ = -1;
     if (!park_prefault_) return;
     const size_t closed_bytes = park_prefault_->close(keep ? &conversations->segment_pool() : nullptr);
+    park_prefault_job_.store(nullptr);
     park_prefault_.reset();
     if (keep) report_park_pool();
     else if (closed_bytes != 0) basalt::platform::release_free_heap();
@@ -97,7 +100,7 @@ void Runtime::report_park_pool() {
 }
 
 size_t Runtime::park_prefault_inflight_bytes() const {
-    return park_prefault_inflight_.load() ? basalt::core::ConversationBuffer::segment_bytes : 0;
+    return park_prefault_inflight_.load();
 }
 
 bool Runtime::check_park_pool_ram() {
@@ -115,7 +118,50 @@ size_t Runtime::park_prefault_segments(int64_t positions) {
     return target;
 }
 
-void Runtime::set_park_prefault_target(int64_t positions, bool exact) {
+void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) {
+    if (o.conversation_cache_prefault_mib > 0) {
+        if (!conversations || o.prompt_cache <= 0 || park_prefault_disabled_.load() ||
+            positions < o.conversation_cache_min_tokens || positions <= 0) return;
+        // One reserve across all slots. Its complete plan is charged before the producer starts;
+        // the worker never reads mutable cache or slot accounting.
+        if (park_prefault_ || conversations->segment_pool().bytes()) {
+            // A short request keeps a useful larger reserve. A substantially longer
+            // prompt replaces a warmup's plan before its first expensive read starts.
+            if (park_prefault_pos_ >= 0 && positions <= park_prefault_pos_ + 256) return;
+            shed_park_pool();
+        }
+        if (!check_park_pool_ram()) return;
+        const size_t cap = (size_t) o.conversation_cache_prefault_mib << 20;
+        const size_t outstanding = conversations->prefault_bytes();
+        size_t limit = cap - std::min(cap, outstanding);
+        if (conversations->enabled()) limit = std::min(limit, conversations->prefault_room());
+        if (limit == 0) return;
+        auto sizes = slot_session(slot).park_prefault_sizes(positions);
+        for (size_t& n : sizes) n += std::min<size_t>(65536, basalt::core::ConversationBuffer::segment_bytes - n);
+        size_t held = 0;
+        sizes.erase(std::remove_if(sizes.begin(), sizes.end(), [&](size_t n) {
+            if (n > limit - held) return true;
+            held += n;
+            return false;
+        }), sizes.end());
+        if (sizes.empty()) return;
+        try {
+            park_prefault_ = std::make_shared<basalt::core::ConversationPrefault>(std::move(sizes), conversations->prefault_counter());
+            if (!park_prefault_worker_.joinable())
+                park_prefault_worker_ = std::thread([this] { run_park_prefault(); });
+        } catch (const std::bad_alloc&) {
+            finish_park_prefault(false);
+            return;
+        } catch (const std::system_error&) {
+            finish_park_prefault(false);
+            park_prefault_disabled_.store(true);
+            return;
+        }
+        park_prefault_pos_ = positions;
+        park_prefault_job_.store(park_prefault_);
+        wake_park_prefault();
+        return;
+    }
     if (bs.size() != 1 || !conversations || conversations->enabled() || disk.enabled() ||
         o.prompt_cache <= 0 || park_prefault_disabled_.load()) return;
     if (!exact && park_prefault_pos_ >= 0 && positions >= park_prefault_pos_ &&
@@ -151,9 +197,19 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact) {
     wake_park_prefault();
 }
 
-void Runtime::prefault_during_decode(int64_t positions) {
+void Runtime::prefault_during_prefill(int64_t positions, int slot) {
+    if (o.conversation_cache_prefault_mib > 0) set_park_prefault_target(positions, true, slot);
+}
+
+size_t Runtime::park_warm_credit(int64_t positions, int slot) {
+    if (o.conversation_cache_prefault_mib <= 0) return 0;
+    finish_park_prefault(true);
+    return conversations->segment_pool().reusable_bytes(slot_session(slot).park_prefault_sizes(positions));
+}
+
+void Runtime::prefault_during_decode(int64_t positions, int slot) {
     park_prefault_idle_ = true;
-    set_park_prefault_target(positions, false);
+    set_park_prefault_target(positions, false, slot);
 }
 
 void Runtime::prefault_during_idle() {

@@ -380,6 +380,7 @@ public:
         full_segments = 0;
         return cells_bytes(positions);
     }
+    virtual std::vector<size_t> park_prefault_sizes(int64_t) const { return {}; }
     virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
         return save_cells(kv, positions);
     }

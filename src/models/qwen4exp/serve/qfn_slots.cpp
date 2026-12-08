@@ -264,13 +264,14 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
 }
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's
-size_t QfnEngine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments) {
+size_t QfnEngine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments, std::vector<size_t>* segments) {
     size_t n = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::SessionState& u = stage_state(k, b);
         for (int64_t j = 0; j < u.qsa_alloc; ++j)
-            n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true, full_segments);
+            n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true, full_segments, segments);
     }
+    // The draft snapshot is saved afresh without the warm pool: count its bytes, never credit warm segments.
     if (draft_cells()) n += basalt::core::conversation_kv_bytes(mtp.kv_state(), g, positions, false);
     return n;
 }

@@ -724,6 +724,13 @@ bool Runtime::drain_split_pipeline() {
 // slot then finishes as above.  On a 2-card split model that supports stage0/stage1 pipelining, >= 2 active decoding slots
 // split into two balanced microbatches so card 0 (stage 0 + drafting) overlaps card 1 (stage 1) continuously across rounds.
 bool Runtime::batch_round() {
+    if (o.conversation_cache_prefault_mib > 0) {
+        int largest = -1;
+        for (int b = 0; b < (int) bs.size(); ++b)
+            if (bs[(size_t) b].active && !bs[(size_t) b].swapped &&
+                (largest < 0 || bs[(size_t) b].p > bs[(size_t) largest].p)) largest = b;
+        if (largest >= 0) set_park_prefault_target(bs[(size_t) largest].p, false, largest);
+    }
     // the command thread's work between two rounds (decode_gaps.hpp): the span from the last round's end to here;
     // counted here rather than in dispatch(), so the prompt reads' next_batch_window rounds are counted too
     if (round_end_.time_since_epoch().count() != 0)

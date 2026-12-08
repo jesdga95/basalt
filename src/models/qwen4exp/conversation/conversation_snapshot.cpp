@@ -192,7 +192,8 @@ void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size
 } // namespace
 
 static bool capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                          int64_t upto, bool index, size_t& bytes, std::string& error, size_t* full_segments, bool compact_growth = false) {
+                          int64_t upto, bool index, size_t& bytes, std::string& error, size_t* full_segments,
+                          bool compact_growth = false, std::vector<size_t>* segments = nullptr) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
@@ -205,6 +206,13 @@ static bool capture_bytes(const ConversationKv& image, const QsaState& st, const
             return false;
         }
     }
+    if (segments)
+        for (size_t n : sizes)
+            while (n) {
+                const size_t take = std::min(n, ConversationBuffer::segment_bytes);
+                segments->push_back(take);
+                n -= take;
+            }
     if (full_segments)
         for (const size_t n : sizes) *full_segments += n / ConversationBuffer::segment_bytes;
     return true;
@@ -215,10 +223,10 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
     return capture_bytes(image, st, g, upto, index, bytes, error, nullptr, compact_growth);
 }
 
-size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, size_t* full_segments) {
+size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, size_t* full_segments, std::vector<size_t>* segments) {
     size_t bytes = 0;
     std::string error;
-    return capture_bytes({}, st, g, upto, index, bytes, error, full_segments) ? bytes : 0;
+    return capture_bytes({}, st, g, upto, index, bytes, error, full_segments, false, segments) ? bytes : 0;
 }
 
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
