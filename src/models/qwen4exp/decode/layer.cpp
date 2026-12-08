@@ -869,9 +869,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         static bool g_logged_ssd = false;
         if (!g_logged_ssd) {
             g_logged_ssd = true;
-            basalt::log::info("basalt", "KV SSD tier enabled (IoRing=%s, dir=%s, shared_RAM_L2=%lld slots [~%lld MiB across %lld QSA layers], write_ring=%lld blocks/layer)",
-                              tier->counters().using_ioring ? "yes" : "no/iocp",
-                              g_kv_ssd_dir.empty() ? "<temp>" : g_kv_ssd_dir.c_str(),
+#ifdef _WIN32
+            const char* io_backend = tier->counters().using_ioring ? "IoRing" : "IOCP";
+#else
+            const char* io_backend = "POSIX pread";
+#endif
+            basalt::log::info("basalt", "KV SSD tier enabled (backend=%s, dir=%s, shared_RAM_L2=%lld slots [~%lld MiB across %lld QSA layers], write_ring=%lld blocks/layer)",
+                              io_backend,
+                              g_kv_ssd_dir.empty() ? "<default>" : g_kv_ssd_dir.c_str(),
                               (long long) shared_total_slots, (long long) ((shared_total_slots * 4096LL) >> 20),
                               (long long) n_qsa, (long long) ring_blocks);
         }

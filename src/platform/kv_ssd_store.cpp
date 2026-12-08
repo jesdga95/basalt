@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -270,11 +271,23 @@ bool KvSsdStore::open(const std::string& dir, uint64_t block_bytes, uint64_t max
 
     path_ = wide_to_utf8(full);
 #else
-    std::string base = dir.empty() ? "/tmp" : dir;
+    std::string base = dir;
+    if (base.empty()) {
+        const char* env_tmp = std::getenv("TMPDIR");
+        base = (env_tmp != nullptr && env_tmp[0] != '\0') ? env_tmp : "/var/tmp";
+    }
     if (!base.empty() && base.back() != '/') base.push_back('/');
     const uint64_t seq = g_file_seq.fetch_add(1, std::memory_order_relaxed);
     path_ = base + "basalt_kv_" + std::to_string((unsigned long) getpid()) + "_" + std::to_string((unsigned long long) seq) + ".tmp";
-    im->fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int oflags = O_RDWR | O_CREAT | O_TRUNC;
+#ifdef O_DIRECT
+    im->fd = ::open(path_.c_str(), oflags | O_DIRECT, 0600);
+    if (im->fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+        im->fd = ::open(path_.c_str(), oflags, 0600);
+    }
+#else
+    im->fd = ::open(path_.c_str(), oflags, 0600);
+#endif
     if (im->fd < 0) {
         if (err) *err = "kv_ssd_store: open failed (errno " + std::to_string(errno) + ")";
         delete im;

@@ -84,6 +84,23 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                 (p0 + s.page_size - 1) / s.page_size, s, m.cs);
         }
     }
+    if (st.ssd_tier != nullptr && st.host.ring_blocks > 0) {
+        const int64_t first_blk = p0 / s.page_size;
+        const int64_t end_blk = (p0 + T + s.page_size - 1) / s.page_size;
+        if (end_blk - st.ssd_tier->committed_blocks() > st.host.ring_blocks) {
+            if (cudaStreamSynchronize(m.cs) != cudaSuccess ||
+                !core::qsa_ssd_flush_committed(st, p0, /*cache_in_ram=*/false, /*force=*/true)) {
+                err = "prefill: KV SSD tier pre-flush failed";
+                return false;
+            }
+        }
+        if (end_blk - first_blk > st.host.ring_blocks) {
+            err = "prefill: chunk exceeds KV SSD write-ring capacity (" +
+                  std::to_string((long long) (end_blk - first_blk)) + " > " +
+                  std::to_string((long long) st.host.ring_blocks) + " blocks)";
+            return false;
+        }
+    }
     const basalt::kernels::KvHostPools* host_w = &st.host;
     if (m.qsa_bf16) {   // the default int8 / FP16 KV
         kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,

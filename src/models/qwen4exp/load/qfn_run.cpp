@@ -250,8 +250,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // Single-slot uses a 4,096-block (16,384-token, ~165 MiB) write-ring for faster 512K-1M prefill;
         // multi-slot uses 1,024 blocks (4,096-token) to save ~750 MiB of pinned RAM across 6 concurrent slots.
         const bool single_slot = !o.serve || o.max_running == 1;
-        kv_ssd_ring_blocks = single_slot ? 4096 : 1024;
-        const int max_chunk = (int) (kv_ssd_ring_blocks * 4);
+        const int64_t max_chunk_blocks = single_slot ? 4096 : 1024;
+        // +32 blocks headroom absorbs misaligned p0 (mod 4) and up to 16 uncommitted decode tail blocks.
+        kv_ssd_ring_blocks = max_chunk_blocks + 32;
+        const int max_chunk = (int) (max_chunk_blocks * 4);
         if (o.prefill_auto_max > max_chunk) o.prefill_auto_max = max_chunk;
         if (o.prefill_chunk > max_chunk) o.prefill_chunk = max_chunk;
     }
