@@ -50,7 +50,9 @@ reason, and the others serve. The server exits with status 2 only when no model 
 
 A request's `model` is the alias or the file's name on every API. Any other name is a 404, and so is no name at all while several
 models are configured. With one model configured, a request may leave `model` out or send it as null and that model answers.
-`/v1/models` shows `loaded`, `loading`, `unloaded` or `failed`.
+`/v1/models` shows `loaded`, `loading`, `unloaded` or `failed`. A checked model's row also names its context as `context_length`
+(beside `meta.n_ctx`) and the reasoning effort tiers its template takes as `reasoning.supported_efforts`, `none` first, so a client
+can offer them; a row of a model not checked yet carries the config's context alone.
 
 Clients wait through a swap; they do not get a 503 for it. A streamed response sends keep-alive comments every 10 s while it waits.
 
