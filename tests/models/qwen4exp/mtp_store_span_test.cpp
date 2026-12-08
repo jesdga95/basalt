@@ -90,6 +90,14 @@ int main() {
     check(!MtpDrafter::store_span(cells, 64, ps, 0, pages).ok, "no window, a source that lost its first cells: refused");
     // the store that holds every page never loses one
     check(MtpDrafter::held_from(0, 0, cells + 100000, pages, pages, ps) == 0, "a store of every page: held from cell 0");
+    // the bounce's first row: a chunk wholly before the window is skipped whole, one inside it is copied from its start,
+    // and a straddling chunk starts at a whole prefill group, never past the window's first row
+    constexpr int64_t G = 64;
+    check(basalt::core::split_bounce_first_row(1000, 0, 256, G) == 256, "a chunk wholly before the window: r0 = T");
+    check(basalt::core::split_bounce_first_row(100, 1000, 256, G) == 0, "a chunk wholly inside the window: r0 = 0");
+    check(basalt::core::split_bounce_first_row(1000, 1000, 256, G) == 0, "a chunk starting at the window's first row: r0 = 0");
+    const int64_t r = basalt::core::split_bounce_first_row(150, 0, 256, G);
+    check(r == 128 && r % G == 0 && r <= 150, "a straddling chunk: a whole group, never past first_needed - p0");
     std::printf("mtp_store_span_test: %s\n", failures ? "FAIL" : "OK");
     return failures ? 1 : 0;
 }

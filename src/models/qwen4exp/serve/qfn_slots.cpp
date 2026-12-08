@@ -2,6 +2,7 @@
 // reads and the facts the shared server reports.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 #include "qfn_session.hpp"
@@ -206,17 +207,9 @@ std::string QfnEngine::kv_line(int b) {
         const int64_t c = basalt::core::session_kv_cells(stage_state(k, b));
         cells = cells < 0 ? c : std::min(cells, c);
     }
-    char line[200];
-    std::snprintf(line, sizeof line, "elastic KV: slot %d backs %lld cells, the expert cache %lld of %lld slots", b,
-                  (long long) cells, (long long) xcache.slots(), (long long) xcache.full_slots());
-    std::string out = line;
-    for (const auto& st : stages) {
-        char part[80];
-        std::snprintf(part, sizeof part, ", CUDA%d %lld of %lld", st->dev, (long long) st->cache.slots(),
-                      (long long) st->cache.full_slots());
-        out += part;
-    }
-    return out;
+    std::vector<KvLineStage> later;
+    for (const auto& st : stages) later.push_back({st->dev, st->cache.slots(), st->cache.full_slots()});
+    return kv_line_text(cells, b, xcache.slots(), xcache.full_slots(), later);
 }
 
 // ---- the running state and the cells
