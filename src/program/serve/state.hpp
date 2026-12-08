@@ -291,7 +291,8 @@ public:
         return o.conversation_cache_disk_min_tokens >= 0 ? o.conversation_cache_disk_min_tokens : disk_min_tokens();
     }
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
-    static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
+    // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
+    uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
     uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};

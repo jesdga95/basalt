@@ -88,8 +88,9 @@ public:
                 conversations->set_spill(true);
                 const auto st = disk.stats();
                 basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                                  "(%.2f GiB), budget %lld MiB, indexed in %.0f ms", o.conversation_cache_dir.c_str(),
-                                  st.files, (double) st.bytes / 1073741824.0, (long long) o.conversation_cache_disk_mib,
+                                  "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, indexed in "
+                                  "%.0f ms", o.conversation_cache_dir.c_str(), st.files, (double) st.bytes / 1073741824.0,
+                                  (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
             }
         }
@@ -244,15 +245,17 @@ public:
         if (at_exit)
             while (conversations->size() > 0) {
                 basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
-                if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec) && disk.put(std::move(s), kDiskQueueCap)) ++written;
+                if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) continue;
+                disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
+                if (disk.put(std::move(s), disk_queue_cap())) ++written;
             }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
         const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
-            if (!disk.fits(session().running_bytes() + session().cells_bytes(positions))) return;   // no copy the writer drops
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-            if (disk.queued_bytes() + snapshot > kDiskQueueCap) return;   // nor one its queue refuses (as park_current)
+            if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
+            if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
             if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
             basalt::core::SavedConversation image;
             std::string se;
@@ -260,7 +263,7 @@ public:
                 basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
                 return;
             }
-            if (disk.put(std::move(image), kDiskQueueCap)) ++written;
+            if (disk.put(std::move(image), disk_queue_cap())) ++written;
         };
         const int active = active_;
         const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
@@ -368,7 +371,7 @@ public:
                 bytes = image.bytes();
                 conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
                 for (auto& sc : conversations->take_spilled())
-                    if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), kDiskQueueCap);
+                    if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
             } catch (const std::bad_alloc&) {
                 basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM: allocation failed", who.c_str());
                 return false;
@@ -510,8 +513,16 @@ public:
         for (const ConvCheckpoint& c : checks) estimate += c.bytes();
         const bool ram_room = !to_disk && conversations->make_room(estimate, held);
         if (!to_disk && !ram_room && disk_wants) to_disk = true;
-        if (to_disk && !disk.fits(estimate)) return true;   // a full disk: no copy off the card that the writer drops
-        if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) return true;
+        if (to_disk && !disk.fits(estimate, disk_queue_cap())) return true;   // no copy off the card that the writer drops
+        if (to_disk && !disk.takes(estimate, disk_queue_cap())) {
+            basalt::log::warn("basalt serve", "conversation cache: the outgoing conversation of %zu tokens (%llu MiB) is "
+                              "not written to disk: %llu MiB still wait for the writer, whose queue holds %lld MiB "
+                              "(--conversation-cache-disk-queue-mib)", live.size(), (unsigned long long) (estimate >> 20),
+                              (unsigned long long) (disk.queued_bytes() >> 20),
+                              (long long) o.conversation_cache_disk_queue_mib);
+            return true;
+        }
+        if (!to_disk && !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
@@ -523,7 +534,7 @@ public:
             return true;
         }
         if (to_disk) {
-            (void) disk.put(std::move(image), kDiskQueueCap);
+            (void) disk.put(std::move(image), disk_queue_cap());
         } else {
             const size_t bytes = image.bytes();
             if (conversations->put(std::move(image), held))
@@ -533,7 +544,7 @@ public:
         }
         report_conversations();
         for (auto& s : conversations->take_spilled())
-            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
+            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), disk_queue_cap());
         return true;
     }
     // With neither tier on, a one-slot server keeps the outgoing conversation in RAM as pool_park keeps an idle slot's:
@@ -800,7 +811,7 @@ public:
                 bytes = image.bytes();
                 conversations->put_slot(std::move(image), bs.size());
                 for (auto& sc : conversations->take_spilled())
-                    if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), kDiskQueueCap);
+                    if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
             } else {
                 basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
                 to_ram = false;

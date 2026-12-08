@@ -1202,8 +1202,17 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         image.live.state_e = {};
     }
     const uint64_t bytes = image.bytes();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (bytes > queue_cap || queue_bytes_ + writing_bytes_ > queue_cap - bytes) return false;
+    if (!within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;
+    std::unique_lock<std::mutex> lk(mu_);
+    if (const uint64_t queued = queue_bytes_ + writing_bytes_; !conversation_queue_takes(queued, bytes, queue_cap)) {
+        lk.unlock();
+        basalt::log::warn("basalt serve", "conversation cache: a conversation of %zu tokens (%llu MiB) is not written "
+                          "to disk: %llu MiB still wait for the writer, whose queue holds %llu MiB "
+                          "(--conversation-cache-disk-queue-mib)", image.live.ids.size(),
+                          (unsigned long long) (bytes >> 20), (unsigned long long) (queued >> 20),
+                          (unsigned long long) (queue_cap >> 20));
+        return false;
+    }
     auto job = std::make_shared<Job>();
     job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
     job->name = conversation_name(identity_, job->key);
@@ -1364,6 +1373,8 @@ void ConversationStore::writer() {
                 mine->refs = std::move(job->held);
                 mine->job.reset();
                 ++stats_.written;
+                over_said_ = false;
+                queue_said_ = false;
                 stats_.whole_bytes += whole;
             } else {
                 for (size_t i = 0; i < entries_.size(); ++i)
@@ -1575,8 +1586,30 @@ uint64_t ConversationStore::queued_bytes() const {
     return queue_bytes_ + writing_bytes_;
 }
 
-bool ConversationStore::fits(uint64_t bytes) const {
-    if (!open_) return false;
+bool ConversationStore::takes(uint64_t bytes, uint64_t queue_cap) const {
+    return open_ && conversation_queue_takes(queued_bytes(), bytes, queue_cap);
+}
+
+bool ConversationStore::within_budget(uint64_t bytes) const {
+    if (bytes <= budget_) return true;
+    if (!over_said_.exchange(true))
+        basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to disk: the "
+                          "budget is %llu MiB (--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
+                          (unsigned long long) (budget_ >> 20));
+    return false;
+}
+
+bool ConversationStore::within_queue(uint64_t bytes, uint64_t queue_cap) const {
+    if (bytes <= queue_cap) return true;
+    if (!queue_said_.exchange(true))
+        basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to disk: larger "
+                          "than the %llu MiB of RAM a write may hold (--conversation-cache-disk-queue-mib)",
+                          (unsigned long long) (bytes >> 20), (unsigned long long) (queue_cap >> 20));
+    return false;
+}
+
+bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
+    if (!open_ || !within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
     const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
                       bytes <= free_bytes - kSpaceFloor - queued;
