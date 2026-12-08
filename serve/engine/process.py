@@ -1683,21 +1683,23 @@ class ProcessEngine:
                                     # a request not yet entitled to ask for room holds no place in the slot line
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         if ticket is None:
-                                            ticket = self.admission.join()
+                                            ticket = self.admission.join(session if pin_session else None)
                                     elif ticket is not None:
                                         self.admission.leave(ticket)
                                         ticket = None
                                     cur_meets = meets()
                                     slot = self.pick_slot(cur_meets, size(), session, pin_session)
-                                    if (ticket is not None and slot is not None
-                                            and self.admission.may_go(ticket)):
-                                        self.slot_busy[slot] = True
-                                        self.claim_slot(slot, session)
-                                        slot_gen = self.gen
-                                        self.admission.leave(ticket)
-                                        ticket = None
-                                        self.slot_cv.notify_all()
-                                        break
+                                    if ticket is not None and slot is not None:
+                                        busy_sessions = {self.slot_owner[b] for b in self.slot_order
+                                                         if self.slot_busy[b] and b in self.slot_owner}
+                                        if self.admission.may_go(ticket, busy_sessions):
+                                            self.slot_busy[slot] = True
+                                            self.claim_slot(slot, session)
+                                            slot_gen = self.gen
+                                            self.admission.leave(ticket)
+                                            ticket = None
+                                            self.slot_cv.notify_all()
+                                            break
                                     slot = None
                                     if holding:
                                         # never wait for a slot holding the control lines: a read that gave way
