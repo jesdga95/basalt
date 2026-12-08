@@ -346,8 +346,26 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             max_cap = (std::max)(max_cap, cl.cap);
             min_cap = (std::min)(min_cap, cl.cap);
         }
-        if (cl.pkg >= 0 && cl.core >= 0) {
-            const std::pair<long, long> key{cl.pkg, cl.core};
+        // Prefer thread_siblings_list: Arm64 SoCs with per-cluster numbering (e.g. Jetson AGX Thor)
+        // report core_id=0 on every cluster, which would collapse all physical cores into one.
+        std::vector<char> sibs;
+        long phys_key_a = -1, phys_key_b = -1;
+        const std::string sib_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list";
+        if (read_cpu_list(sib_path.c_str(), sibs)) {
+            for (size_t i = 0; i < sibs.size(); ++i) {
+                if (sibs[i]) {
+                    phys_key_a = 0;
+                    phys_key_b = (long) i;
+                    break;
+                }
+            }
+        }
+        if (phys_key_b < 0 && cl.pkg >= 0 && cl.core >= 0) {
+            phys_key_a = cl.pkg;
+            phys_key_b = cl.core;
+        }
+        if (phys_key_b >= 0) {
+            const std::pair<long, long> key{phys_key_a, phys_key_b};
             if (std::find(seen_phys.begin(), seen_phys.end(), key) != seen_phys.end()) {
                 cl.is_sibling = true;
             } else {
