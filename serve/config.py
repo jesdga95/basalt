@@ -466,6 +466,9 @@ def checked_sampling(req: dict) -> None:
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
+    sf_mode = req.get("script_filter")
+    if sf_mode is not None and sf_mode not in ("off", "auto", "ban-cjk"):
+        raise ValueError(f"script_filter: expected 'off', 'auto', or 'ban-cjk', not {sf_mode!r}")
     m = req.get("mirostat")
     if m is not None and _num(m) and m > 0:
         raise ValueError("mirostat: not supported (its state spans the reply, which the speculative windows "

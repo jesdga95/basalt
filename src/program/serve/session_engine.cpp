@@ -111,7 +111,7 @@ public:
             }
             vocab_ = std::move(pv);
         }
-        if (o.script_filter != basalt::program::CommonOptions::ScriptFilter::off) {
+        {
             auto sv = std::make_shared<basalt::program::ScriptVocab>();
             if (vocab_ && vocab_->vocab) {
                 sv->build(*vocab_->vocab);
