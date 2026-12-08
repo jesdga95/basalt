@@ -40,6 +40,8 @@ other section is copied byte for byte. `--ple-q q8_0` the same way builds the pa
 tensors, for a checkpoint revision that changes only its MTP weights: `mtp/dense`, `mtp/experts` and the draft layer's matrices in
 `hc_fp8` are written as the five steps write them, `meta.sources` follows DIR's shards, and every other section is copied byte for
 byte. DIR needs only `config.json` and the shards that hold `mtp.*` tensors; their shapes must be the pack's.
+For a new conversion, `meta.mtp.source_sha256` hashes the source tensor bytes and names, in the same format as a fetched
+MTP manifest. Older checkpoint builds recorded a digest of the tensor layout.
 
 ## Sections
 
