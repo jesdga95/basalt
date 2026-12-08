@@ -224,15 +224,13 @@ public:
         }
         return model_reply(reserve, slots, reply);
     }
-    void sleep_command(bool down, std::string& e) override {
-        std::string reply;
+    void sleep_command(bool down, std::string& e, std::string& reply) override {
         int64_t slots = -1;
         if (const basalt::model::Result r = session().set_low_memory(down, slots); !r.ok()) {
             e = r.message;
             return;
         }
         model_reply(-1, slots, &reply);
-        std::fputs(reply.c_str(), stdout);
     }
     void between_requests(const std::string&) override {}
     Flow run_request() override;
@@ -254,6 +252,7 @@ public:
             const int64_t positions = (int64_t) ids.size();
             if (!disk.fits(session().running_bytes() + session().cells_bytes(positions))) return;   // no copy the writer drops
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
+            if (disk.queued_bytes() + snapshot > kDiskQueueCap) return;   // nor one its queue refuses (as park_current)
             if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
             basalt::core::SavedConversation image;
             std::string se;
@@ -330,7 +329,7 @@ public:
                                          disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
         const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
         const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
-        const bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_tokens() &&
+        const bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_floor() &&
                              disk_has(ids, imgs, cks, cvec);
         if (!to_ram && !on_disk && keep) {
             double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
@@ -483,17 +482,28 @@ public:
     // no room in it.
     bool park_current(size_t held, int64_t kept) override {
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
-        if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
+        if (!live_ok || live.empty()) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
-        int64_t deepest = 0;
-        for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
-        bool to_disk = !conversations->enabled();
-        if (to_disk && !disk_wants) return true;
-        if (!to_disk)
-            if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
+        if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
+        const bool ram_on = conversations->enabled();
+        if (!ram_on && !disk.enabled()) return park_untiered();
+        const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
+        if (ram_on) {
+            const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
+            const size_t dropped = cover
+                ? conversations->refresh_park(*cover, live, live_imgs, checks, cvec_cached)
+                : conversations->drop_superseded(live, live_imgs, checks, cvec_cached);
+            if (dropped)
                 basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                                   "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
+            if (cover) {
+                if (dropped) report_conversations();
+                return true;
+            }
+        }
+        const bool disk_wants = disk.enabled() && !disk_has(live, live_imgs, checks, cvec_cached);
+        bool to_disk = !ram_on;
+        if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
         size_t estimate = session().running_bytes() + session().cells_bytes(positions) +
                           live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
@@ -512,13 +522,66 @@ public:
             err.clear();
             return true;
         }
-        (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
+        if (to_disk) {
+            (void) disk.put(std::move(image), kDiskQueueCap);
+        } else {
+            const size_t bytes = image.bytes();
+            if (conversations->put(std::move(image), held))
+                basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
+                                  live.size(), (double) bytes / 1048576.0,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
         report_conversations();
         for (auto& s : conversations->take_spilled())
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
         return true;
     }
-    bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
+    // With neither tier on, a one-slot server keeps the outgoing conversation in RAM as pool_park keeps an idle slot's:
+    // outside the RAM tier's budget, one at a time, while RAM stays above its floor. The turn after a request on another
+    // prefix then resumes from it instead of reading it again.
+    bool park_untiered() {
+        if (bs.size() != 1) return true;
+        const auto t0 = Clock::now();
+        size_t est = session().running_bytes() + session().cells_bytes((int64_t) live.size()) + live.size() * sizeof(int32_t) +
+                     live_imgs.size() * sizeof(ImgKey);
+        for (const ConvCheckpoint& c : checks) est += c.bytes();
+        const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
+        const bool dropped = conversations->drop_untiered_park();
+        if (dropped) basalt::platform::release_free_heap();
+        if (!capture_admit_shedding(est, floor)) {
+            if (dropped) report_conversations();
+            return true;
+        }
+        basalt::core::SavedConversation image;
+        bool captured = false;
+        try {
+            captured = capture(image, live, live_imgs, checks, cvec_cached, err);
+        } catch (const std::bad_alloc&) {
+            err = "out of memory";
+        }
+        if (!captured) {
+            note_state_refused("parking an untiered conversation", err);
+            err.clear();
+            if (dropped) report_conversations();
+            return true;
+        }
+        const size_t bytes = image.bytes();
+        conversations->put_slot(std::move(image), bs.size());
+        basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
+                          live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        report_conversations();
+        return true;
+    }
+    // a checkpoint of slot `b`: its cells into this session, then its running state; a slot's own end is not copied
+    bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override {
+        if (at == nullptr) { e = "this model's slots copy only a checkpoint"; return false; }
+        ckd_finish();
+        const int64_t pos = (int64_t) at->ids.size();
+        basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
+        if (r.ok()) r = restore_running_from(at->state_a, pos);
+        if (!r.ok()) { e = r.message; return false; }
+        return true;
+    }
     // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override {
         if (b == 0) return true;
@@ -526,6 +589,10 @@ public:
         return false;
     }
     bool slots_share_cells() const override { return false; }
+    bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
+    bool slot_copy_possible(int b, int64_t positions) override {
+        return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
+    }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
 
@@ -921,6 +988,8 @@ public:
             rt_.sfx->sync(ids32.data(), ids32.size());
     }
     void decode_stats_begin() {
+        if (basalt::core::DecodeHostTiming::current != nullptr)
+            adapt0_ = rt_.session().decode_adapt_stats();
         // the request begins: the baseline its expert counts are read against
         counts0_ = rt_.session().expert_counts();
         draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
@@ -1125,9 +1194,15 @@ public:
         return true;
     }
     bool draft_fatal() const { return false; }
-    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point) {
-        if (draft_log_ == nullptr) return;
+    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2) {
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+        if (basalt::core::DecodeHostTiming::current != nullptr) {
+            timing_rows_ += T;
+            timing_verify_ += msd(tw0, tw1);
+            timing_commit_ += msd(tw1, tw2);
+            timing_commit_draft_emit_ += msd(tw1, Clock::now());
+        }
+        if (draft_log_ == nullptr) return;
         std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
         for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
         std::fputc('\n', draft_log_);
@@ -1156,7 +1231,12 @@ public:
 private:
     Flow prepare_image() override;
     Flow admit_room() override;
-    Flow decode() override { return decode_loop(*this); }
+    Flow decode() override {
+        using Host = basalt::core::DecodeHostTiming;
+        const Host::Scope scope(basalt::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
+        return decode_loop(*this);
+    }
+    Flow complete_begin() override;
     Flow make_room() override {
         const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
         runtime_.park_keep = slot_source;
@@ -1196,8 +1276,8 @@ private:
         if (!sl.sfx)
             sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                    (size_t) runtime_.o.max_context + 4096);
-        sl.sfx->sync(runtime_.live.data(), runtime_.live.size());
-        sl.sfx->append(x);
+        const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
+        sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
     }
     Flow restore_image() override {
         const int64_t positions = (int64_t) incoming->live.ids.size();
@@ -1247,6 +1327,10 @@ private:
                                ms > 0.0 ? 1000.0 * (double) (at_pos - resume) / ms : 0.0);
     }
 
+    basalt::core::DecodeHostTiming host_timing_{};
+    basalt::core::DecodeHostTiming::AdaptStats adapt0_{};
+    int64_t timing_rows_{};
+    double timing_verify_{}, timing_commit_{}, timing_commit_draft_emit_{};
     SessionRuntime& rt_;
     std::vector<Block> blocks_;
     std::vector<int32_t> history_;
@@ -1767,6 +1851,30 @@ bool SessionRequest::yield_admission() {
     rt_.session().end_prompt();
     basalt::log::info("basalt serve", "slot %d's read gives way at %lld of %lld tokens", b, (long long) at, (long long) n);
     return true;
+}
+
+Flow SessionRequest::complete_begin() {
+    if (!basalt::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
+    using Host = basalt::core::DecodeHostTiming;
+    const double w = (double) windows;
+    const double emit = host_timing_.ms[Host::kEmit];
+    const double draft = std::max(0.0, timing_commit_draft_emit_ - timing_commit_ - emit);
+    basalt::log::info("basalt decode timing",
+                      "%lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window: verify %.2f, commit/emit %.2f, draft %.2f",
+                      (long long) windows, timing_rows_ / w, produced_n / w, decode_ms / w,
+                      timing_verify_ / w, (timing_commit_ + emit) / w, draft / w);
+    const auto adapt = rt_.session().decode_adapt_stats();
+    std::string phases;
+    for (int i = 0; i < Host::kHostPhases; ++i) {
+        char b[80];
+        std::snprintf(b, sizeof b, "%s%s %.3f", i == 0 ? "" : ", ", Host::names[i], host_timing_.ms[i] / w);
+        phases += b;
+    }
+    basalt::log::info("basalt decode host", "ms/window: %s; adapt thread %.3f; swaps copied %.1f MiB in, %.1f MiB out",
+                      phases.c_str(), (double) (adapt.worker_ns - adapt0_.worker_ns) / (w * 1e6),
+                      (double) (adapt.in_bytes - adapt0_.in_bytes) / 1048576.0,
+                      (double) (adapt.out_bytes - adapt0_.out_bytes) / 1048576.0);
+    return Flow::proceed;
 }
 
 // Positions at..to as decode windows of up to `fw` rows, every row a prompt token: the rows a batch slot reads for the

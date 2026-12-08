@@ -150,12 +150,21 @@ struct PleIoOptions {
     PleConsts consts = ple_artifact_consts();
 };
 
+#ifdef BASALT_PLE_CAPTURE_SEAM
+/// Test seam — set only by tests, never by the engine (off by default): a PLE gather helper sleeps this long
+/// after capturing a generation and before its first chunk claim, widening the window in which a capture can
+/// overlap the next gather.  0 disables it.  The declaration exists only when BASALT_PLE_CAPTURE_SEAM is
+/// defined: the gather-pool test compiles ngram.cpp with it, the shipping build without.
+void ple_gather_set_capture_delay_us(double us);
+#endif
+
 /// The PLE table.  Held by pointer-to-impl so this header does not drag the file reader and the I/O ring into every
 /// translation unit that wants the hash.
 /// What a device gather needs of a table held in host memory (PleTable::host_view): the rows, their format, and an
 /// EXL3 table's codebook by byte sum and head biases, so the GPU decodes exactly what `read_row` returns.
 struct PleHostView {
     const uint8_t* data = nullptr;   ///< row r at data + r * row_bytes
+    const uint8_t* device = nullptr; ///< `data` as a card reads it, when the table's hold registered it with the driver
     uint64_t n_rows = 0;
     uint32_t row_bytes = 0;
     int hd = 0;
@@ -218,6 +227,8 @@ public:
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
     bool locked() const;
+    /// True when the table is staged in an anonymous RAM region (`--ple-io ram`'s backing), locked or not.
+    bool ram_staged() const;
     uint64_t rows() const;
     /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
     int head_dim() const;

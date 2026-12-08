@@ -1427,6 +1427,20 @@ class DataUrls(unittest.TestCase):
 
 
 class WaitingImages(ImageServer):
+    def test_image_activity_reports_counts_without_the_source(self):
+        import io
+        output = io.StringIO()
+        messages = [{"role": "user", "content": [{"type": "image", "source": DATA}]}]
+        with contextlib.redirect_stdout(output):
+            self.svc.prepare(messages, None, {})
+        self.assertRegex(output.getvalue(), r"\[server\] images=1 videos=0 image_tokens=2 vision_mode=cpu media_ms=\d+\.\d")
+        self.assertNotIn(DATA, output.getvalue())
+        self.svc.embeddings.path.unlink(missing_ok=True)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.svc.prepare([{"role": "user", "content": "hello"}], None, {})
+        self.assertNotIn("[server] images=", output.getvalue())
+
     def test_a_slot_only_for_pillow(self):
         from serve.engine import vision
         with mock.patch.object(vision, "_decodes", threading.Semaphore(0)):

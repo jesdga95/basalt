@@ -23,6 +23,8 @@ Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoin
 and scales, and Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), block FP8 experts)
 is dequantized and rounded to NVFP4 once.
 
+EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published: [model file](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack), [precision](../precision/exl3.md).
+
 ## Architecture
 
 40 layers (30 gated delta-net, 10 QSA sparse attention with an indexer), hidden size 2,048, 16 attention heads (2 KV heads of
@@ -106,7 +108,9 @@ python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35
 It reads five target layers, each as the next layer's block input (the hyper-connection read's mixed rows), and drafts a
 causal block of 7 tokens in one pass, its selector picking the path through the target head's top 16 candidates. With
 the pack's draft vocabulary its head scores the list's base tokens and 1,024 context rows (the tokens the list lacks
-that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row. It is
+that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row, and its selector holds the
+listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
+values, so the same drafts). It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
 
 ## Speed

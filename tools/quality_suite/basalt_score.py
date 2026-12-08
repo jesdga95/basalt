@@ -2,7 +2,8 @@
   basalt_score.py --pack FILE.basalt --ref ref.safetensors --out DIR [--smoke] [--top 256] [--engine BIN] [--gpu 0]
 Starts `basalt --serve --ppl-out DIR/rows.txt`, sends one `GEN 1 score=0 score_top=K <ids>` per conversation (the
 whole stream is teacher-forced, so every reference row exists), splits the rows file per conversation by byte offset
-and writes DIR/conv_NNNN.txt. Then: score.py REF --basalt DIR/conv_*.txt [--smoke]."""
+and writes DIR/conv_NNNN.txt. Conversations longer than --max-context are skipped. Then: score.py REF --basalt
+DIR/conv_*.txt [--smoke], which scores the conversations the file names give."""
 import argparse, os, subprocess, sys, time
 from pathlib import Path
 from safetensors.numpy import load_file
