@@ -153,6 +153,11 @@ int64_t qsa_idx_top_k_budget(int64_t pack_top_k) {
     // candidate blocks at 520k, and the needle gate's failures are blocks the FP32 scorer keeps comfortably
     // inside the cut while the coded scorer drops below it.  The budget is the compensation; the storage
     // stays the official unscaled E4M3, and the fp32 path keeps the pack's own value.
+    //
+    // DECODE/VERIFY ONLY: the decode-side shapes fills (qsa_shapes, the verify and drafter helpers,
+    // stage_token) take this; the prompt path keeps the pack's own budget - its fast partitioned select
+    // takes exactly 2,048 cells (qsa_topk_part.cu) and a wider budget would silently fall back to the
+    // generic top-k (the 262144 prefill measured -28% on that fallback).
     return qsa_indexer_fp8() ? 2 * pack_top_k : pack_top_k;
 }
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
@@ -447,7 +452,7 @@ if (!moe_route(tables, g, layer, k, b, x, stream, err, db)) return false;
 namespace {using basalt::kernels::QsaIndexerBuffers;using basalt::kernels::QsaShapes;
 /// The geometry the QSA kernels want, from the one place that defines it.  `ModelGeometry` carries the widths
 /// the LAYOUT needs; `QsaShapes` adds `n_rot`, `idx_block` and `idx_top_k`, which are kernel contracts.
-QsaShapes qsa_shapes(const ModelGeometry& g) {    QsaShapes s = basalt::kernels::qsa_real_shapes();    s.n_head = g.n_head;    s.n_head_kv = g.n_head_kv;    s.head_dim = g.head_dim;    s.idx_n_head = g.idx_q_heads;    s.idx_dim = g.idx_key_dim; s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;    return s;}
+QsaShapes qsa_shapes(const ModelGeometry& g) {    QsaShapes s = basalt::kernels::qsa_real_shapes();    s.n_head = g.n_head;    s.n_head_kv = g.n_head_kv;    s.head_dim = g.head_dim;    s.idx_n_head = g.idx_q_heads;    s.idx_dim = g.idx_key_dim; s.idx_top_k = qsa_idx_top_k_budget(g.idx_top_k); s.idx_block = g.idx_block; s.n_rot = g.n_rot;    return s;}
 uint64_t align_up16(uint64_t n) { return (n + 15) & ~15ull; }
 /// One cursor over an arena, so every region is 16-byte aligned without a list of hand-added offsets.
 struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>    T* take(uint64_t count) {        T* r = (T*) (p + used);        used = align_up16(used + count * sizeof(T));        return r;    }    uint8_t* take_bytes(uint64_t n) {        uint8_t* r = p + used;        used = align_up16(used + n);        return r;    }};

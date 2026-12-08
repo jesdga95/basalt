@@ -361,11 +361,13 @@ bool qsa_kv_rotated();
 /// bit for bit what ran before.
 void qsa_set_indexer_fp8(bool enabled);
 bool qsa_indexer_fp8();
-/// The selection budget this engine runs the QSA indexer with: the pack's `attention.indexer.top_k`,
-/// doubled under `--indexer-fp8`.  The codes' E4M3 rounding moves marginal deep-context block selections
-/// (a few percent of score noise against a ~512-block cut), so the budget - not the storage, which stays
-/// the official unscaled E4M3 - is what compensates; the fp32 path keeps the pack's own value bit for bit.
-/// Every shapes fill and buffer carve takes this, not the geometry's raw field.
+/// The decode/verify selection budget: the pack's `attention.indexer.top_k`, doubled under
+/// `--indexer-fp8`.  The codes' E4M3 rounding moves marginal deep-context block selections (a few percent
+/// of score noise against a ~512-block cut), so the budget - not the storage, which stays the official
+/// unscaled E4M3 - is what compensates; the fp32 path keeps the pack's own value bit for bit.  The
+/// decode-side shapes fills take this (qsa_shapes, the verify and drafter helpers, stage_token); the
+/// geometry's raw field and the prompt path keep the pack's own 2,048 - the prompt's fast partitioned
+/// select takes exactly that (qsa_topk_part.cu) and declines a wider budget onto the generic top-k.
 int64_t qsa_idx_top_k_budget(int64_t pack_top_k);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
 inline int qsa_kv_format(const QsaState& st) {

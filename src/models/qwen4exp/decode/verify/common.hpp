@@ -37,7 +37,7 @@ inline basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
     s.head_dim = g.head_dim;
     s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
-    s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
+    s.idx_top_k = qsa_idx_top_k_budget(g.idx_top_k); s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     return s;
 }
 
