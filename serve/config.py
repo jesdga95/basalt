@@ -642,7 +642,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision-exe", metavar="PATH",
                     help="custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); "
                          "default: basalt-vision beside the engine binary")
-    ap.add_argument("--media-cache", action=argparse.BooleanOptionalAction, default=False,
+    ap.add_argument("--media-cache", action="store_true", default=False,
                     help="reuse in-memory image embeddings with --vision dynamic when the engine supports it")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
