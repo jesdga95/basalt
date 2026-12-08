@@ -61,6 +61,17 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
     return false;
 }
 
+/// The windows during a prompt read, beside a chunk or between two, go on whatever waits behind the read: the next
+/// request's command is taken once the read is done either way, so holding the windows for it stalls the running slots
+/// for the rest of the read. The leading stops apply first; true while a slot runs.
+template <class Slot>
+bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
+    prompt_window_queue(lines, slots);
+    for (const Slot& s : slots)
+        if (s.active) return true;
+    return false;
+}
+
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {

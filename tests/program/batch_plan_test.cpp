@@ -51,6 +51,15 @@ void prompt_windows() {
     slots[0].active = false;
     check(!prompt_window_queue(commands, slots), "no active slot: no window ready");
 
+    using basalt::program::serve::prompt_read_queue;
+    slots = {{true, false}, {false, false}};
+    commands = {"BSTOP 0", "BGEN 1 4 3,4", "BSTOP 0"};
+    check(prompt_read_queue(commands, slots) && slots[0].stop &&
+              commands == std::deque<std::string>{"BGEN 1 4 3,4", "BSTOP 0"},
+          "during a read a queued admission does not hold the running slot's window, and the stop behind it waits");
+    slots[0].active = false;
+    check(!prompt_read_queue(commands, slots) && commands.size() == 2, "during a read with no slot running: no window");
+
     using basalt::program::serve::prompt_decode_windows;
     using namespace std::chrono_literals;
     int windows = 0;
