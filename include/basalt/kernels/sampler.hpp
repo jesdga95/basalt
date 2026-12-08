@@ -63,8 +63,8 @@ struct SamplerParams {
     // Drawn drafts (speculative sampling), device arrays: rows t < n_drawn carry the draft drafts[t] (the token after
     // row t), drawn from the proposal q_p[t][j] over the ids q_ids[t][j], j < q_n.  Such a row keeps its draft with
     // probability min(1, p(d) / q(d)) and otherwise draws from max(p - q, 0) renormalized: its token has the row's
-    // distribution p exactly and is the draft whenever the draft is kept.  The sampled path's narrow lists only (64 or
-    // fewer); the greedy path ignores them.
+    // distribution p exactly and is the draft whenever the draft is kept.  Supported on both narrow and wide lists;
+    // the greedy path ignores them.
     // The request lets its drafter draw drafts for the rows above.  The reply then has the model's distribution, but which
     // tokens come out depends on the windows the draft policy picked, so a request that fixes its seed (a reproducible
     // reply) leaves this off and its drafts are kept only where the row's own draw is the draft.
