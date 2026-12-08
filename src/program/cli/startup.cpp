@@ -186,13 +186,19 @@ namespace {
 // The request stall watchdog arms only at announce (after the load), and a wedged START - the log frozen
 // after the checkpoint pool line, READY never out - holds the GPU, the model and the lock until something
 // outside kills it.  This guard ends such a start the way the request watchdog ends a wedged request:
-// `--stall-seconds` seconds without a log line (and without READY) stops the engine, exit 70, so the
-// server starts it again.  A healthy start logs every fraction of a second to a few seconds (the load's
-// progress lines, the pools, the captures); the one blind spot is the stretch before the engine's first
-// log line (CUDA context init), which gets four times the limit before it is called a stall.
+// a start that logs nothing (and stays short of READY) for the floored deadline stops the engine, exit 70,
+// so the server starts it again.
+//
+// The deadline is floored, never the user's raw value: max(2 x --stall-seconds, 60 s).  A tiny request
+// watchdog value (an aggressive restart loop) must not become a tiny startup deadline, and a healthy
+// start's silent stretches are longer than a request's steps can be slow - a low-end GPU's cold boot, a
+// cold NVMe reading the pack, the expert complement's pin - so startup gets double the user's limit and
+// never less than the request watchdog's own default.  The stretch before the engine's first log line
+// (CUDA context init) gets four times that floored deadline, and the deadline never runs before READY.
 void run_startup_guard(int limit) {
+    const int deadline = limit * 2 > 60 ? limit * 2 : 60;   // max(2 x --stall-seconds, the default 60 s)
     uint64_t last = 0;
-    bool seen = false;   // the engine has logged at least once: the short limit is watching now
+    bool seen = false;   // the engine has logged at least once: the floored deadline is watching now
     int quiet = 0;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -205,14 +211,14 @@ void run_startup_guard(int limit) {
             continue;
         }
         if (!seen) {
-            if (++quiet < 4 * limit) continue;
-            basalt::log::error("basalt serve", "startup produced no log output for %d s (--stall-seconds) - "
-                               "stopping the engine so the server starts it again", limit);
+            if (++quiet < 4 * deadline) continue;
+            basalt::log::error("basalt serve", "startup produced no log output for %d s (--stall-seconds %d) - "
+                               "stopping the engine so the server starts it again", 4 * deadline, limit);
             basalt::core::end_engine(basalt::core::kStallExit);
         }
-        if (++quiet < limit) continue;
-        basalt::log::error("basalt serve", "startup made no log progress for %d s (--stall-seconds) - stopping "
-                           "the engine so the server starts it again", limit);
+        if (++quiet < deadline) continue;
+        basalt::log::error("basalt serve", "startup made no log progress for %d s (--stall-seconds %d) - stopping "
+                           "the engine so the server starts it again", deadline, limit);
         basalt::core::end_engine(basalt::core::kStallExit);
     }
 }
