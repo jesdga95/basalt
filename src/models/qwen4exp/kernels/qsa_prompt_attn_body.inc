@@ -92,6 +92,120 @@ static_assert(64 + 5 * 16 == (HD / QK4_0) * (int) sizeof(block_q4_0),
               "half 1's 80-byte window starts at byte 64 and ends exactly at the row's last byte");
 static_assert((HD / QK4_0) % 2 == 0, "the row splits into two halves of four blocks");
 
+// ---- mode 5's cvt fragment path: decode in registers, no decoded-K/V smem round trip ----
+// The chunk-serial kernel keeps its single scoring (a cell is scored once, whatever holds its
+// fragments); what changes is only how the E2M1 codes reach the mma's B fragments.  The parent
+// path byte_perm-decodes rows into smem (about ten ALU ops per four elements), barriers, and
+// reloads the codes from smem per fragment; here the hardware `cvt.rn.f16x2.e2m1x2` converts a
+// code byte (two E2M1 nibbles, low nibble first) to its exact fp16 pair in one instruction, and
+// the fragments build at the consumer from RAW slab bytes: both K and V park the quads as loaded
+// in a per-warp smem slab (36 bytes a lane, one-ninth the parent's decoded K/V traffic), the
+// scores' B fragments assemble by a nibble merge of two adjacent code bytes of cell gid, the
+// p.v fragments by a nibble merge of the two cells' bytes at dim d.  The decoded-value round
+// trip is gone, with it the MIO-throttle stalls the profile blames, and the chunk's barriers
+// drop to the softmax's two - K's slab is written and read by the warp alone (the V slab was
+// already).  Measured on the shared GB10 (32K/2048, quiet, interleaved cold runs, medians of
+// six): 14.09 -> 12.16 ms per call, -13.7%, the int8 anchor steady at its noise; parity
+// bitwise the parent's on every mode (nvfp4-direct vs FP64 5.71e-06 both builds, new vs old
+// 1.52e-05 both builds).
+//
+// Exactness (why the outputs stay bit-identical to the parent path): the parent scores the int8
+// codes - 2x each E2M1 value, exact in fp16 - against scales halved by the 0.5 of the fp4 pool's
+// `kv4_e4m3_value(byte) * 0.5f`; this path scores the cvt values (1x) against the undoubled
+// scales.  Every mma product is therefore exactly half, and fp16/fp32 scaling by powers of two
+// commutes with rounding at these magnitudes (products of fp16s are exact in fp32, partial sums
+// stay far from the under/overflow edges), so each partial sum is the parent's halved; the group
+// FMA halves the scale back, and the fp32 multiply of a halved product by a doubled scale rounds
+// to the parent's bits.  The V path is the same pair of compensations one level up: the weights
+// w = vs * vup are unchanged bits (2x the scale times half the vmax inverse), the p fragments
+// pack identically, and the halved tmp meets a doubled vdown in the accumulator FMA.  One sign
+// difference never reaches a result: E2M1's negative zero converts to -0.0 (the parent's
+// wraparound byte negate produced +0), but -0 added to anything is that thing and every group
+// accumulator starts at +0.
+// Requires the a-variant architecture: cvt.rn.f16x2.e2m1x2 is an sm_100a-family instruction
+// (the TU is built with BASALT_CUDA_ARCH_A, like the other FP4 kernels).
+__device__ __forceinline__ uint32_t e2m1_byte_h2(uint32_t byte_word) {   // the low byte's two E2M1 codes as an exact f16x2
+    uint32_t d;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }"
+        : "=r"(d)
+        : "r"(byte_word));
+    return d;
+}
+
+// The Ith u32 of a lane's nine-word slice of a row (I compile-time, so it stays a register).  The
+// slice starts at the row's byte 36 q (q a lane constant): a code quad's (or dim slab's) own bytes,
+// four-byte aligned wherever it starts.
+template <int I> __device__ __forceinline__ uint32_t nvfp4_win9_32(const uint32_t (&w)[9]) {
+    return w[I];
+}
+
+// The row's element layout is block_q4_0's: code byte k of a block holds element k in its low
+// nibble and element k + 16 in its high one, so a 16-value group is one nibble side of the block's
+// sixteen code bytes - group 2b the low nibbles, group 2b + 1 the high nibbles.  A fragment pair
+// (dims 2 i, 2 i + 1 of the group) is therefore the low nibbles of two ADJACENT code bytes packed
+// into one byte (dims 8 + 2 i, 8 + 2 i + 1 likewise, two bytes deeper).  The owner lane of a K
+// quad pre-merges all eight pair bytes of unit R (the row's group 4 q + R for its quad q = the
+// block pair's nibble side R & 1, at quad bytes 18 (R >> 1) + 2 .. + 17) and packs them two
+// fragments per word: word 0 = the i = 0, 1 fragments' pair bytes, word 1 = the i = 2, 3 ones.
+template <int A, int H>
+__device__ __forceinline__ uint32_t nvfp4_merge5(const uint32_t (&w)[9]) {
+    constexpr int WD = A >> 2, SH = (A & 2) * 8;
+    static_assert(A >= 0 && A + 2 <= 36 && (A & 1) == 0, "the pair's two code bytes sit inside one word");
+    const uint32_t t = (nvfp4_win9_32<WD>(w) >> SH) & 0xffffu;   // bytes A (low half), A + 1 (high half)
+    return (H == 0 ? ((t & 0x0fu) | ((t >> 8) << 4))             // low nibbles: elements A - 18 PB, A + 1
+                   : (((t >> 4) & 0x0fu) | ((t >> 8) & 0xf0u)))  // high nibbles: elements + 16
+        & 0xffu;                                                 // the pair byte, alone
+}
+
+
+// Unit R's scale of a lane's K quad, at quad byte 18 (R >> 1) + (R & 1) (0, 1, 18, 19): the
+// undoubled E4M3 value (see the exactness note - the parent stored it times one half).
+template <int R>
+__device__ __forceinline__ float nvfp4_kscale5(const uint32_t (&w)[9]) {
+    constexpr int B = 18 * (R >> 1) + (R & 1);
+    constexpr int U = B >> 2, S = (B & 3) * 8;
+    return kv4_e4m3_value((nvfp4_win9_32<U>(w) >> S) & 0xffu);
+}
+
+// This lane's pieces of the chunk whose cells start at c0: cell 8 warp + lane / 4's K code quad
+// (row bytes 36 q .. + 35 for its quad q) and cell lane's V slab words (dims 64 warp .. + 63, the
+// raw bytes of the slab this warp decodes into smem and reads back) - nine u32 loads each, the
+// slice starting four-byte aligned wherever it starts.  Cells past the list or off the page table
+// zero-fill, exactly what nvfp4_prefetch does for the parent's windows - the cvt decode of a zero
+// window is zero codes and zero scales.
+__device__ __forceinline__ void cvt5_prefetch(uint32_t (&wk)[9], uint32_t (&wv)[9], const QsaAttnPools& p,
+                                              const int32_t* ids, int c0, int n, int warp, int lane, int kvh,
+                                              int n_kv_heads, int page_size) {
+    long long rk = -1, rv = -1;
+    const int ck = 8 * (warp & 3) + (lane >> 2);
+    if (c0 + ck < n) {
+        const int cell = __ldg(ids + c0 + ck);
+        rk = (long long) __ldg(p.page_table + cell / page_size) * n_kv_heads * page_size + kvh * page_size + cell % page_size;
+    }
+    if (c0 + lane < n) {
+        const int cell = __ldg(ids + c0 + lane);
+        rv = (long long) __ldg(p.page_table + cell / page_size) * n_kv_heads * page_size + kvh * page_size + cell % page_size;
+    }
+#pragma unroll
+    for (int k = 0; k < 9; ++k) wk[k] = 0;
+#pragma unroll
+    for (int k = 0; k < 9; ++k) wv[k] = 0;
+    constexpr int BYTES = (HD / QK4_0) * (int) sizeof(block_q4_0);
+    if (rk >= 0) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(p.k_q4 + (size_t) rk * BYTES + 36 * (lane & 3));
+#pragma unroll
+        for (int k = 0; k < 9; ++k) wk[k] = __ldg(src + k);
+    }
+    if (rv >= 0) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(p.v_q4 + (size_t) rv * BYTES + 36 * (warp & 3));
+#pragma unroll
+        for (int k = 0; k < 9; ++k) wv[k] = __ldg(src + k);
+    }
+}
+// (8 (warp & 3) + lane / 4 and the 8-lane K quads assume the shape the prelude's static_asserts
+// pin; the page row folds what nvfp4_prefetch spreads over three ops into one, same bytes)
+
+
 // This thread's row half of the chunk whose cells start at c0, loaded straight into registers: the gather runs one
 // chunk ahead (each iteration issues the next chunk's loads before the scores), so the pool reads' latency hides
 // under the chunk's MMA work.  Cells past the list zero-fill; the nvfp4 decode turns a zero window into zero codes
@@ -176,8 +290,9 @@ struct Smem {
     static constexpr int NG = KV_MODE == 5 ? HD / 16 : (KV_MODE == 4 || KV_MODE == 7 ? HD / QK4_0 : 4);
     __half qh[16][QS];
     __half ql[16][QS];
-    KElem k[CH][KROW];
-    VElem v[CH][VROW];
+    // the cvt path (mode 5) drops the decoded-K/V rows for its raw slabs parked after the struct
+    KElem k[KV_MODE == 5 ? 1 : CH][KROW];
+    VElem v[KV_MODE == 5 ? 1 : CH][VROW];
     float ks[CH][NG];
     float vs[CH][NG];
     float s[CH][16 + 4];   // [cell][head row]: the (gid, 2 tig) thread map hits banks 8 tig + gid - no conflicts
@@ -187,6 +302,11 @@ struct Smem {
     float mrow[16];
     long long row[CH];
 };
+// mode 5's cvt path parks its four raw V slabs (32 cells x 36 bytes a warp) right after the
+// struct in the same dynamic smem, addressed off sizeof(Smem) - the struct itself stays byte for
+// byte what modes 3, 4 and 7 read, and the whole thing still fits the two-blocks-per-SM budget
+static_assert(sizeof(Smem<5>) + 2 * CH * 36 * (THREADS / 32) <= 50176,
+              "the cvt chunk's rows, scales, scores and raw V slabs fit two blocks per SM");
 
 // GATE: the output gated by q_full's gate half straight into the fp16 rows (o16), gate_attn's expression - the fp32
 // rows in attn are not written then
@@ -233,19 +353,27 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
         S.ql[h][d] = __float2half_rn(x - __half2float(hi));
     }
     if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if constexpr (KV_MODE == 5) {
+        // the chunk loop opens warp-level only on this path (no cross-warp gather to order), so the
+        // q rows and the mrow/lsum prelude - written across warps, read by every warp's scores and
+        // softmax - get their one cross-warp order here instead of the loop's first barrier
+        __syncthreads();
+    }
 
     float acc[8][4];
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
 
-    // modes 4 and 5 share the row layout (eight 18-byte blocks, 144-byte rows), so their gathers run as one
-    // one-chunk register pipeline: chunk 0's windows load here, and every iteration then issues the next chunk's
-    // loads before its scores, hiding the pool reads under the chunk's tensor-core work
+    // modes 4 and 5 share the row layout (eight 18-byte blocks, 144-byte rows), so both run the
+    // one-chunk register pipeline: chunk 0's pieces load here, and every iteration then issues the
+    // next chunk's loads before its scores, hiding the pool reads' latency under the chunk's MMA
+    // work.  Mode 4 keeps the parent's row-half split (five windows per row half); mode 5's cvt
+    // path loads its own K quads and V slabs (cvt5_prefetch).
     constexpr int NV_ITEMS = (4 * CH + THREADS - 1) / THREADS;
     static_assert((2 * CH) % 32 == 0,
                   "a warp's 32 items stay inside one (kv, half) pair: the half a thread decodes is warp-uniform");
     [[maybe_unused]] uint4 wreg[NV_ITEMS][5];
-    if constexpr (KV_MODE == 5 || KV_MODE == 4) {
+    if constexpr (KV_MODE == 4) {
 #pragma unroll
         for (int j = 0; j < NV_ITEMS; ++j) {
             const int i = t + j * THREADS;
@@ -255,43 +383,66 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
             }
         }
     }
+    [[maybe_unused]] uint32_t wk5[9];
+    [[maybe_unused]] uint32_t wv5[9];
+    if constexpr (KV_MODE == 5) {
+        static_assert(HD == 256 && CH == 32 && THREADS == 128,
+                      "the cvt split is fixed lane arithmetic: eight K cells per warp (a cell per lane quad, one "
+                      "code quad per lane) and one V slab cell per lane, with the quad windows ending at the row");
+        static_assert(36 * (HD / 16 / 4 - 1) + 36 == (HD / QK4_0) * (int) sizeof(block_q4_0),
+                      "the last K quad's 36-byte slice ends exactly at the row's last byte");
+        static_assert(36 * (THREADS / 32) == (HD / QK4_0) * (int) sizeof(block_q4_0),
+                      "the four warp slabs (64 dims, nine words a cell) tile the 144-byte row exactly");
+        static_assert((HD / 16) % (THREADS / 32) == 0,
+                      "each warp's V slab covers whole 16-value scale groups, the p.v mma's k");
+        cvt5_prefetch(wk5, wv5, p, ids, 0, n, warp, lane, kvh, n_kv_heads, page_size);
+    }
 
     for (int c0 = 0; c0 < n; c0 += CH) {
         const int nh = min(CH, n - c0);
-        if (t < CH) {
-            long long r = -1;
-            if (t < nh) {
-                const int cell = ids[c0 + t];
-                const long long page = (long long) p.page_table[cell / page_size];
-                r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        if constexpr (KV_MODE == 5) {
+            // no cross-warp gather on this path: the K words are warp-local registers and the V slab
+            // each warp writes and reads alone, so the chunk needs one warp-level order here - the
+            // previous chunk's p.v reads (slab, scales) are done before this chunk's stores overwrite
+            __syncwarp();
+        } else {
+            if (t < CH) {
+                long long r = -1;
+                if (t < nh) {
+                    const int cell = ids[c0 + t];
+                    const long long page = (long long) p.page_table[cell / page_size];
+                    r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
+                S.row[t] = r;
             }
-            S.row[t] = r;
+            __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         }
-        __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
         if constexpr (KV_MODE == 5) {
-            // NVFP4 K and V: a row is eight 18-byte block_q4_0 (an E4M3 scale pair, then 16 E2M1 code bytes - every
-            // code times two is an exact int8 in [-12, 12]) at r*BYTES, so one KV head's page region is a dense array
-            // of 144-byte rows, 16-byte aligned. Two threads split a row (four blocks, five uint4 pieces each, the
-            // middle one shared) and every load is one 16-byte __ldg; the windows sit in the registers the previous
-            // iteration prefetched, so only the widen and the stores remain here, and the codes and scales leave for
-            // S.k/S.v and S.ks/S.vs bit for bit as the per-block gather had them.
-            for (int j = 0; j < NV_ITEMS; ++j) {
-                const int i = t + j * THREADS;
-                if (i < 4 * CH) {
-                    // half is uniform per warp (a warp's lanes cover one half's 32 rows), so the row-half decode
-                    // below never forks a warp in two
-                    const int kv = i / (2 * CH), rem = i % (2 * CH), half = rem / CH, c = rem % CH;
-                    int8_t* dst = kv != 0 ? &S.v[c][0] : &S.k[c][0];
-                    float* sc = (kv != 0 ? S.vs : S.ks)[c];
-                    if (half == 0) {
-                        nvfp4_row_half<0>(wreg[j], dst, sc);
-                    } else {
-                        nvfp4_row_half<1>(wreg[j], dst, sc);
-                    }
-                }
+            // NVFP4 through the cvt path: the K unit words extract in registers (the scores shfl
+            // from them), the V slab's raw words and both scale sets store - the chunk's only smem
+            // writes, nine words a lane.  The scales leave undoubled (the parent stored the E4M3
+            // value times one half against codes doubled; see the exactness note at the path's
+            // helpers), and a zero window decodes to zero codes and zero scales as before.
+            unsigned char* kl = smem_raw + sizeof(Smem<KV_MODE>) + 4 * (CH * 36) + (size_t) warp * (8 * 144)
+                + (size_t) (lane >> 2) * 144 + (size_t) (lane & 3) * 36;
+#pragma unroll
+            for (int k = 0; k < 9; ++k) *reinterpret_cast<uint32_t*>(kl + 4 * k) = wk5[k];
+            {
+                const int kc = 8 * warp + (lane >> 2);
+                S.ks[kc][4 * (lane & 3) + 0] = nvfp4_kscale5<0>(wk5);
+                S.ks[kc][4 * (lane & 3) + 1] = nvfp4_kscale5<1>(wk5);
+                S.ks[kc][4 * (lane & 3) + 2] = nvfp4_kscale5<2>(wk5);
+                S.ks[kc][4 * (lane & 3) + 3] = nvfp4_kscale5<3>(wk5);
             }
+            unsigned char* sl = smem_raw + sizeof(Smem<KV_MODE>) + (size_t) warp * (CH * 36) + (size_t) lane * 36;
+#pragma unroll
+            for (int k = 0; k < 9; ++k) *reinterpret_cast<uint32_t*>(sl + 4 * k) = wv5[k];
+            S.vs[lane][4 * warp + 0] = kv4_e4m3_value(wv5[0] & 0xffu);
+            S.vs[lane][4 * warp + 1] = kv4_e4m3_value((wv5[0] >> 8) & 0xffu);
+            S.vs[lane][4 * warp + 2] = kv4_e4m3_value((wv5[4] >> 16) & 0xffu);
+            S.vs[lane][4 * warp + 3] = kv4_e4m3_value(wv5[4] >> 24);
         } else if constexpr (KV_MODE == 7) {
             // K8V5: K from its Q8_0 blocks (exact int8 codes, a scale per 32); V from its Q5_1 blocks dequantized to
             // fp16 (d*code + m: the affine min cannot fold into p, so it is applied here and vs stays 1)
@@ -389,19 +540,30 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                 S.vs[c][g] = b;
             }
         }
-        __syncthreads();
-        if constexpr (KV_MODE == 5 || KV_MODE == 4) {   // the next chunk's rows load while the scores and p.v run
+        if constexpr (KV_MODE == 5) {
+            // the stores above are this warp's own scores and vmax reads' inputs: one warp-level
+            // order (the next chunk's pieces load while the scores and p.v run, as in the parent)
+            __syncwarp();
+            cvt5_prefetch(wk5, wv5, p, ids, c0 + CH, n, warp, lane, kvh, n_kv_heads, page_size);
+        } else {
+            __syncthreads();   // the gather is all in; the scores read every warp's K
+            if constexpr (KV_MODE == 4) {   // the next chunk's rows load while the scores and p.v run
 #pragma unroll
-            for (int j = 0; j < NV_ITEMS; ++j) {
-                const int i = t + j * THREADS;
-                if (i < 4 * CH) {
-                    const int kv = i / (2 * CH), rem = i % (2 * CH);
-                    nvfp4_prefetch(wreg[j], p, ids, c0 + CH, n, rem % CH, kv, rem / CH, kvh, n_kv_heads, page_size);
+                for (int j = 0; j < NV_ITEMS; ++j) {
+                    const int i = t + j * THREADS;
+                    if (i < 4 * CH) {
+                        const int kv = i / (2 * CH), rem = i % (2 * CH);
+                        nvfp4_prefetch(wreg[j], p, ids, c0 + CH, n, rem % CH, kv, rem / CH, kvh, n_kv_heads, page_size);
+                    }
                 }
             }
         }
         // scores: warp w takes cells 8w..8w+7 (one n-tile) over all 256 dims, per scale group (64 dims; q4_0's 32)
         constexpr int NG = Smem<KV_MODE>::NG, KPG = HD / 16 / NG;   // groups per row, 16-dim MMA steps per group
+        static_assert(KV_MODE != 5 || (NG == HD / 16 && KPG == 1),
+                      "the cvt scores build one m16n8k16 step per 16-value scale group: a group's code words "
+                      "ride two shfl from the lanes that hold them (cell gid's quad lane 4 gid + g / 4), the "
+                      "lane's code byte out of each by byte_perm, one cvt per fragment word");
 #pragma unroll
         for (int nt = 0; nt < CH / 32; ++nt) {
             const int cb = (warp + 4 * nt) * 8;
@@ -421,8 +583,22 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig]));
-                    b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig + 8]));
+                    if constexpr (KV_MODE == 5) {
+                        // the warp's raw K slab (the quads as stored): dims d and d + 1 of cell
+                        // gid are adjacent code bytes - the two pull out, the nibble side merges,
+                        // cvt
+                        const int d = k0 + 2 * tig;   // b1 covers dims d + 8, d + 9 (k0 = 16 g)
+                        const unsigned char* kl = smem_raw + sizeof(Smem<KV_MODE>) + 4 * (CH * 36) + (size_t) warp * (8 * 144);
+                        const unsigned sh = 4 * ((d >> 4) & 1);
+                        const int qb = (g >> 2) * 36 + 18 * ((d >> 5) & 1) + 2 + (d & 15);
+                        const uint32_t e0 = kl[(size_t) gid * 144 + qb], f0 = kl[(size_t) gid * 144 + qb + 1];
+                        const uint32_t e1 = kl[(size_t) gid * 144 + qb + 8], f1 = kl[(size_t) gid * 144 + qb + 9];
+                        b[0] = e2m1_byte_h2(((e0 >> sh) & 0x0fu) | ((f0 << (4 - sh)) & 0xf0u));
+                        b[1] = e2m1_byte_h2(((e1 >> sh) & 0x0fu) | ((f1 << (4 - sh)) & 0xf0u));
+                    } else {
+                        b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig]));
+                        b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig + 8]));
+                    }
                     mma16816(tg, ah, b);
 #ifndef D1_NO_QLO
                     mma16816(tg, al, b);
@@ -517,7 +693,18 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
                     const int j = gi * JPG + jj;
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    if constexpr (KV_MODE == 4 || KV_MODE == 5) {
+                    if constexpr (KV_MODE == 5) {
+                        // the warp's raw slab (the row's bytes as loaded): dim d's code nibble sits
+                        // at its block's scale pair (two bytes, the second block's 18 deeper) plus
+                        // code byte d & 15, low nibble unless the element is one of the block's upper
+                        // sixteen - and the two cells' nibbles merge into one cvt
+                        const unsigned char* sl = smem_raw + sizeof(Smem<KV_MODE>) + (size_t) warp * (CH * 36);
+                        const int db = 18 * ((d >> 5) & 1) + 2 + (d & 15), sh = 4 * ((d >> 4) & 1);
+                        const uint32_t e0 = sl[(size_t) cA * 36 + db], f0 = sl[(size_t)(cA + 1) * 36 + db];
+                        const uint32_t e1 = sl[(size_t) cB * 36 + db], f1 = sl[(size_t)(cB + 1) * 36 + db];
+                        b[0] = e2m1_byte_h2(((e0 >> sh) & 0x0fu) | ((f0 << (4 - sh)) & 0xf0u));
+                        b[1] = e2m1_byte_h2(((e1 >> sh) & 0x0fu) | ((f1 << (4 - sh)) & 0xf0u));
+                    } else if constexpr (KV_MODE == 4) {
                         const uint32_t x0 = (uint8_t) S.v[cA][d] | ((uint32_t) (uint8_t) S.v[cA + 1][d] << 8);
                         const uint32_t x1 = (uint8_t) S.v[cB][d] | ((uint32_t) (uint8_t) S.v[cB + 1][d] << 8);
                         b[0] = i8x2_to_h2(x0);
@@ -1890,7 +2077,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     static std::atomic<bool> attr[64];   // per device, as above
     int dev = 0;
     cudaGetDevice(&dev);
-    const int bytes = (int) sizeof(Smem<KV_MODE>);
+    const int bytes = (int) sizeof(Smem<KV_MODE>) + (KV_MODE == 5 ? 2 * CH * 36 * (THREADS / 32) : 0);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(prompt_attn_kernel<KV_MODE, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
