@@ -204,6 +204,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                               m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
             basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
                                             m.sel_ids + t0 * m.cap, m.cs, active);
+        // the selection watch (qsa_select.hpp): the chunk's LAST row only - the batch's rows rise with the
+        // position, so the prompt's final row is the last row of the last call, and its forward is what the
+        // first generated token reads.  It takes slot kQsaWatchPrefillSlot, away from the decode rows.
+        if ((t0 + nb >= T) && basalt::kernels::qsa_watch_on())
+            basalt::kernels::qsa_block_watch(v.layer(), basalt::kernels::kQsaWatchPrefillSlot,
+                                             m.sel_scores + (nb - 1) * sel_stride,
+                                             m.steps_dev + (t0 + nb - 1) * basalt::kernels::kStepCount,
+                                             m.sel_ids + (t0 + nb - 1) * m.cap, 1, sel_stride, m.cap, m.cs);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
             if (m.tp_ref_sc == nullptr) {

@@ -1534,6 +1534,174 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 }
 
 
+// ==== The selection watch (BASALT_QSA_WATCH_BLOCK): see qsa_select.hpp.  The kernel re-reads what the
+// scorer and the selection of the same call wrote - the scores row, the step counts, the ids - and derives
+// the watched block's rank and the cut from them; it writes nothing but its own mapped pinned rows. ====
+namespace {
+
+constexpr int WATCH_ROWS = 32, WATCH_LAYERS = 64, WATCH_SLOTS = WATCH_ROWS * WATCH_LAYERS;
+
+__device__ __forceinline__ float order_key_value(uint32_t k) {
+    return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+}
+
+__global__ void __launch_bounds__(TOPK_T) block_watch_kernel(const float* __restrict__ scores,
+                                                             const int32_t* __restrict__ steps,
+                                                             const int32_t* __restrict__ ids, int64_t max_blocks,
+                                                             int64_t cap, int64_t watch, int64_t layer,
+                                                             int64_t slot0, int64_t nrows,
+                                                             QsaWatchOut* __restrict__ out) {
+    const int64_t qi = blockIdx.x;
+    if (qi >= nrows) return;
+    const int t = threadIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    const float* sc = scores + qi * max_blocks;
+    const int32_t* row_ids = ids + qi * cap;
+    __shared__ float s_watch;
+    __shared__ unsigned s_cut;
+    __shared__ int s_gt, s_eqlo, s_hit, s_nsel;
+    if (t == 0) {
+        s_watch = 0.0f;
+        s_cut = 0xffffffffu;   // the order key of "nothing selected yet"
+        s_gt = 0;
+        s_eqlo = 0;
+        s_hit = 0;
+        s_nsel = 0;
+    }
+    __syncthreads();
+    // the watched block's rank among the completed blocks [0, n_bid): its cells are the width-th through
+    // width+3rd when 4*rank + ties fit the budget; the spare row n_bid (the tail cells' block) is not a rival
+    if (watch >= 0 && watch < n_bid) {
+        if (t == 0) s_watch = sc[watch];
+        const unsigned wk = order_key(sc[watch]);
+        int gt = 0, eqlo = 0;
+        for (int64_t b = t; b < n_bid; b += TOPK_T) {
+            if (b == watch) continue;
+            const unsigned k = order_key(sc[b]);
+            if (k > wk) ++gt;
+            else if (k == wk) ++eqlo;   // ties go to the lowest index: these rank ahead
+        }
+        atomicAdd(&s_gt, gt);
+        atomicAdd(&s_eqlo, eqlo);
+    }
+    // the cut and the membership from the selection's own ids: the lowest full-block score among the selected
+    // cells' blocks (the tail cells' block n_bid is the spare, never a full block)
+    for (int64_t j = t; j < width; j += TOPK_T) {
+        const int64_t cell = row_ids[j];
+        const int64_t b = cell / R;
+        if (b != n_bid) {
+            atomicMin(&s_cut, order_key(sc[b]));
+            if (b == watch) s_hit = 1;
+            if (j == 0 || row_ids[j - 1] / R != b) atomicAdd(&s_nsel, 1);
+        }
+    }
+    __syncthreads();
+    if (t != 0) return;
+    QsaWatchOut& o = out[slot0 + qi];
+    o.watch_score = watch >= 0 && watch < n_bid ? s_watch : __uint_as_float(0x7fffffffu);
+    o.cut_score = s_cut == 0xffffffffu ? __int_as_float(0x7f800000) : order_key_value(s_cut);
+    o.rank = s_gt;
+    o.tied_below = s_eqlo;
+    o.sel_blocks = s_nsel;
+    o.watch_sel = s_hit;
+    o.n_bid = (int32_t) n_bid;
+    o.n_kv = (int32_t) n_kv;
+    o.width = (int32_t) width;
+    o.pos = st[kStepPos];
+    o.layer = (int32_t) layer;
+    o.row = (int32_t) qi;
+}
+
+struct WatchState {
+    QsaWatchOut* host = nullptr;   // mapped pinned: the device writes, the host reads after the window's sync
+    QsaWatchOut* dev = nullptr;
+    int64_t block = -1;
+    bool tried = false;            // the env var parsed once
+    bool verbose = false;          // BASALT_QSA_WATCH_SCORES=1: every row, not the last one per layer
+};
+
+WatchState& watch_state() {
+    static WatchState w;
+    return w;
+}
+
+}  // namespace
+
+bool qsa_watch_on() {
+    WatchState& w = watch_state();
+    if (w.tried) return w.host != nullptr;
+    w.tried = true;
+    const char* e = std::getenv("BASALT_QSA_WATCH_BLOCK");
+    if (e == nullptr) return false;
+    w.block = std::atoll(e);
+    w.verbose = std::getenv("BASALT_QSA_WATCH_SCORES") != nullptr &&
+                std::getenv("BASALT_QSA_WATCH_SCORES")[0] == '1';
+    if (cudaHostAlloc((void**) &w.host, (size_t) WATCH_SLOTS * sizeof(QsaWatchOut), cudaHostAllocMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &w.dev, w.host, 0) != cudaSuccess) {
+        basalt::log::error("basalt qsa watch", "the mapped watch rows failed: %s", cudaGetErrorString(cudaGetLastError()));
+        w.host = nullptr;
+        return false;
+    }
+    std::memset(w.host, 0, (size_t) WATCH_SLOTS * sizeof(QsaWatchOut));
+    basalt::log::info("basalt qsa watch", "watching block %lld (cell %lld) of every qsa layer, rows %d, verbose %d",
+                      (long long) w.block, (long long) (w.block * R), WATCH_ROWS, (int) w.verbose);
+    return true;
+}
+
+int64_t qsa_watch_block() {
+    WatchState& w = watch_state();
+    return w.host != nullptr ? w.block : -1;
+}
+
+void qsa_block_watch(int64_t layer, int64_t slot0, const float* scores, const int32_t* steps, const int32_t* ids,
+                     int64_t nq, int64_t max_blocks, int64_t cap, void* stream) {
+    if (!qsa_watch_on() || scores == nullptr || ids == nullptr || nq <= 0 || nq > WATCH_ROWS || layer < 0 ||
+        layer >= WATCH_LAYERS || slot0 < 0 || slot0 + nq > WATCH_ROWS)
+        return;
+    WatchState& w = watch_state();
+    block_watch_kernel<<<(unsigned) nq, TOPK_T, 0, (cudaStream_t) stream>>>(scores, steps, ids, max_blocks, cap,
+                                                                            w.block, layer, slot0, nq,
+                                                                            w.dev + (std::size_t) layer * WATCH_ROWS);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) basalt::log::error("basalt qsa watch", "layer %lld: %s", (long long) layer, cudaGetErrorString(e));
+}
+
+void qsa_watch_flush(int rows, const char* tag) {
+    static unsigned long long windows = 0;
+    static bool prefill_said = false;
+    WatchState& w = watch_state();
+    if (!qsa_watch_on() || rows <= 0) return;
+    ++windows;
+    // the prompt path's last-row rows (slot kQsaWatchPrefillSlot of every layer) go out once, at the first
+    // decode flush after the prompt: the first window's own rows overwrite only [0, rows)
+    if (!prefill_said) {
+        prefill_said = true;
+        for (int64_t l = 0; l < WATCH_LAYERS; ++l) {
+            const QsaWatchOut& o = w.host[(std::size_t) l * WATCH_ROWS + kQsaWatchPrefillSlot];
+            if (o.n_kv > 0)
+                basalt::log::raw("basalt qsa watch: %s w0 prefill l%lld pos %d/%d rank %d tie %d of %d blocks, "
+                                 "width %d cells, score %.6g cut %.6g, sel %d (%d blocks)\n",
+                                 tag, (long long) l, o.pos, o.n_kv, o.rank, o.tied_below, o.n_bid, o.width,
+                                 (double) o.watch_score, (double) o.cut_score, o.watch_sel, o.sel_blocks);
+        }
+    }
+    for (int64_t l = 0; l < WATCH_LAYERS; ++l) {
+        const QsaWatchOut* base = w.host + (std::size_t) l * WATCH_ROWS;
+        const int last = rows - 1;   // the call's last row: the position whose forward emits the next token
+        for (int r = 0; r < rows; ++r) {
+            const QsaWatchOut& o = base[r];
+            if (o.n_kv <= 0) break;   // a layer that wrote nothing (not a qsa layer, or a stale row past its call)
+            if (!w.verbose && r != last) continue;
+            basalt::log::raw("basalt qsa watch: %s w%llu l%lld r%d pos %d/%d rank %d tie %d of %d blocks, "
+                             "width %d cells, score %.6g cut %.6g, sel %d (%d blocks)\n",
+                             tag, windows, (long long) l, r, o.pos, o.n_kv, o.rank, o.tied_below, o.n_bid,
+                             o.width, (double) o.watch_score, (double) o.cut_score, o.watch_sel, o.sel_blocks);
+        }
+    }
+}
+
+
 // ==== Two-pass block scores (the bound and the cut-off rule: qsa_two_pass.hpp) ====
 // qsa_block_scores_tc scores every block in 3xTF32.  Here every block is scored once in single-pass TF32 (S1), a
 // per-block bound eps encloses the 3xTF32 score S3 in [S1 - eps, S1 + eps], and only the blocks whose interval
