@@ -9,6 +9,7 @@ basalt::kernels::native_small_q80_kernel p+0,p+24
 basalt::kernels::native_small_q80_heads_kernel p+0,p+24
 basalt::kernels::native_small_q80_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96     # end[0] (p+8) and y[2] (p+88, nvcc 13.2) bleed through the merged seg_pick selects: the loads are the weight blocks' 16-bit words
 basalt::kernels::native_q80_mma_kernel p+0,p+24
+basalt::kernels::native_q80_mma_wide_kernel p+0,p+24
 basalt::kernels::native_q80_mma_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96       # end[0]; the p+88 (y[2]) loads are 16-bit weight-scale prefetches, the output word bleeds through the merged seg_pick selects
 basalt::kernels::dense_sk_kernel p+0,p+16,p+24,p+40                                 # w0, n0, w1, n1: the int8 rows held before the window lands
 basalt::kernels::q4_(moe|flash|a3b)::gr_down_staged(_deep)?_kernel p+48,p+904     # m.a[0].w_down; T (a[] is 8 x 112, xn p+896, T p+904)
