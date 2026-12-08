@@ -23,6 +23,22 @@ int weights(Context& context) {
     auto& hc8_names = *context.hc8_names;
     auto& pool_bytes = *context.pool_bytes;
 
+    // A LoRA adapter is one process-wide set of factors applied by every path: a split or a peer card would run
+    // layers whose factors it does not hold, and the on-disk conversation cache would survive a restart with a
+    // different adapter.  Refuse both before anything is allocated or captured.
+    if (!o.lora_files.empty()) {
+        if (multi_gpu || o.gpus.mode != basalt::program::GpuMode::One || o.peer_device >= 1 ||
+            !o.peer_devices.empty()) {
+            basalt::log::error("basalt generate", "LoRA runs on one GPU: no layer split or peer expert tier");
+            return 2;
+        }
+        if (o.conversation_cache_disk_mib > 0) {
+            basalt::log::error("basalt generate", "LoRA cannot use the on-disk conversation cache: its saved KV "
+                                 "would outlive the adapter");
+            return 2;
+        }
+    }
+
     // ---- the model's bytes from the model file's tables: the dense weights, the 8-bit copies, the draft layer, the head
     // and every expert (what the RAM and VRAM checks below weigh; the start's total is what its pass places).
     uint64_t model_bytes = 0, expert_total_bytes = 0, cuda0_fixed_bytes = 0;   // the latter: all but the cache fill
@@ -214,6 +230,16 @@ int weights(Context& context) {
         std::string ce;
         if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
+            return 2;
+        }
+    }
+    // likewise the adapter: uploaded before any graph is captured, switched per request through its device flag
+    if (!o.lora_files.empty()) {
+        const basalt::core::WeightRef* wo = wt.find("output.weight");
+        const int64_t n_vocab = wo != nullptr ? wo->ne1 : 0;
+        std::string lora_summary, le;
+        if (!cli::load_lora(o, g, lora_summary, le, n_vocab)) {
+            basalt::log::error("basalt generate", "lora: %s", le.c_str());
             return 2;
         }
     }

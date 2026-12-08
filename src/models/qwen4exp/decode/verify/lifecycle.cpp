@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -182,11 +183,13 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
     sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
     head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
-    if (head_ != nullptr && head_->vproxy() != nullptr) {
+    if (head_ != nullptr && head_->vproxy() != nullptr &&
+        !basalt::kernels::lora_has_module(basalt::kernels::kLoraOutput)) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
         head_from_d_ = b.take<int32_t>(4);
     }
-    if (head_ != nullptr && head_->planes_planned()) {
+    if (head_ != nullptr && head_->planes_planned() &&
+        !basalt::kernels::lora_has_module(basalt::kernels::kLoraOutput)) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q80p_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     }

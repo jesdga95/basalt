@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <algorithm>
 #include <exception>
@@ -100,7 +101,7 @@ bool Verifier::WindowRecorder::head() {
                 if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
-                } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
+                } else if (v_.hs_two_ && !v_.batch_rec_ && v_.head_keep_d_ != nullptr && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
                     // entries; CUDA0 posts the input first (the screen's wave fills the card, so a post launched beside it
                     // waits for the screen's end and the peer's share starts that late), then writes the list into its columns
@@ -151,6 +152,10 @@ bool Verifier::WindowRecorder::head() {
                 return false;
             }
         }
+        if (basalt::kernels::lora_has_module(basalt::kernels::kLoraOutput) &&
+            !basalt::kernels::lora_apply(-1, basalt::kernels::kLoraOutput, v_.head_mixed_, false, N, v_.head_logits_,
+                                         v_.n_vocab_, T, cs, err))
+            return false;
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.

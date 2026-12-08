@@ -279,6 +279,16 @@ Basalt refuses settings that would leave the machine without memory, and never s
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
 
+## Adapters: `--lora`
+
+`--lora FILE[:SCALE]` loads one llama.cpp adapter GGUF for the whole process. Supported targets are `attn_q` (fused
+query+gate output `2 * n_head * head_dim`), `attn_k`, `attn_v`, `attn_output`, `attn_qkv_gate`, `ssm_out`,
+`ssm_beta_alpha`, `ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp` and `output.weight`. An adapter naming any other
+tensor is refused at load time. The server passes the flag through unchanged.
+
+The runtime runs on one GPU: a layer split, a peer expert tier and the on-disk conversation cache are refused with the
+adapter. The RAM conversation cache is fine because the same adapter is loaded for the process's life.
+
 ## Vision: `--vision`
 
 `--vision off | dynamic | cpu | <GPU number>` (config: `"vision"` in `server`). The encoder is Basalt's own, and all modes give bitwise

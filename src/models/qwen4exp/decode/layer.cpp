@@ -31,6 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -200,7 +201,12 @@ st_begin(layer, 8, stream);
     }
     st_end(layer, 8, stream);
 // ---- 2. qkv = wqkv @ x, with the activation THIS layer's `attn_qkv` asks for
-st_begin(layer, 9, stream);    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;    st_end(layer, 9, stream);
+st_begin(layer, 9, stream);    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;
+    if (basalt::kernels::lora_has_module(basalt::kernels::kLoraAttnQkvGate) &&
+        !basalt::kernels::lora_apply_range(layer, basalt::kernels::kLoraAttnQkvGate, 0, C, mixed, false, g.n_embd,
+                                           b.qkv, C, 1, stream, err))
+        return false;
+    st_end(layer, 9, stream);
 // ---- 3. conv, then SiLU on the WHOLE conv output - before the q|k|v split, which is what
 //         the Python reference says and what makes the split a reshape rather than a copy.
 st_begin(layer, 10, stream);
@@ -227,14 +233,23 @@ st_end(layer, 11, stream);
 // each walks 2,560 elements alone.  The split form is several times faster, and there are two of them, in all 36
 // GDN layers.
 st_begin(layer, 12, stream);
-    if (fused_pre) {
+    const bool lora_ab = basalt::kernels::lora_has_module(basalt::kernels::kLoraSsmBetaAlpha);
+    const bool fused_ab = fused_pre && !lora_ab;
+    if (fused_ab) {
         fused_gdn_ab(mixed, (const uint16_t*) w_alpha->data, (const uint16_t*) w_beta->data, dt, ssm_a, b.gate, b.beta,
                      (int) g.n_embd, (int) g.ssm_v_heads, stream);
     } else {
-    project_bf16(mixed, (const uint16_t*) w_alpha->data, b.alpha, g.n_embd, g.ssm_v_heads, stream);
-    project_bf16(mixed, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, stream);
+        project_bf16(mixed, (const uint16_t*) w_alpha->data, b.alpha, g.n_embd, g.ssm_v_heads, stream);
+        project_bf16(mixed, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, stream);
+        if (lora_ab &&
+            (!basalt::kernels::lora_apply_range(layer, basalt::kernels::kLoraSsmBetaAlpha, 0, g.ssm_v_heads, mixed,
+                                                false, g.n_embd, b.beta, g.ssm_v_heads, 1, stream, err) ||
+             !basalt::kernels::lora_apply_range(layer, basalt::kernels::kLoraSsmBetaAlpha, g.ssm_v_heads,
+                                                g.ssm_v_heads, mixed, false, g.n_embd, b.alpha, g.ssm_v_heads, 1,
+                                                stream, err)))
+            return false;
     }
-    if (!fused_pre) try {
+    if (!fused_ab) try {
         native_gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
         native_gdn_gate(b.alpha, dt, ssm_a, b.gate, g.ssm_v_heads, stream);
     } catch (const std::exception& error) { err = v.name("gdn_gate") + ": " + error.what(); return false; }
@@ -255,6 +270,10 @@ st_begin(layer, 12, stream);
 // qkv's native quantize of `mixed` is still in the shared q8_1 scratch: nothing native ran in between.
 if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
                     w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
+if (basalt::kernels::lora_has_module(basalt::kernels::kLoraAttnQkvGate) &&
+    !basalt::kernels::lora_apply_range(layer, basalt::kernels::kLoraAttnQkvGate, C, g.ssm_value_dim, mixed, false,
+                                       g.n_embd, b.z, g.ssm_value_dim, 1, stream, err))
+    return false;
 try {
     if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
                                        (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
@@ -266,7 +285,12 @@ st_begin(layer, 15, stream);
     if (!w_out->native_data) {
         quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
         quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
-    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
+    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;
+    if (basalt::kernels::lora_loaded() &&
+        !basalt::kernels::lora_apply(layer, basalt::kernels::kLoraSsmOut, b.y, false, g.ssm_value_dim, out,
+                                     g.n_embd, 1, stream, err))
+        return false;
+    st_end(layer, 15, stream);    return true;}
 // ================================ the MoE block ================================
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2,
 // x_bf16
@@ -363,7 +387,7 @@ if (!w_sgate->native_data || !w_sup->native_data) {
         shared_expert(b.x_q8_0, b.x_q8k, f_gate, p_gate.codes, p_gate.scales, p_gate.offset,
                       f_up, p_up.codes, p_up.scales, p_up.offset, f_down, p_down.codes, p_down.scales,
                       p_down.offset, (const uint16_t*) w_ginp->data, b.sh_scratch, b.shared,
-                      g.n_embd, g.n_ff, /*tpr=*/32, stream, x, &native);
+                      g.n_embd, g.n_ff, /*tpr=*/32, stream, x, &native, layer);
     } catch (const std::exception& error) {
         err = v.name("shared_expert") + ": " + error.what();
         return false;
@@ -1254,6 +1278,13 @@ SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"
 // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
 if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
     if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
+    if (basalt::kernels::lora_loaded()) {
+        if (!basalt::kernels::lora_apply(layer, basalt::kernels::kLoraAttnK, x, false, g.n_embd, b.kcur,
+                                         g.n_head_kv * g.head_dim, 1, stream, err) ||
+            !basalt::kernels::lora_apply(layer, basalt::kernels::kLoraAttnV, x, false, g.n_embd, b.vcur,
+                                         g.n_head_kv * g.head_dim, 1, stream, err))
+            return false;
+    }
     dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
@@ -1288,6 +1319,10 @@ if (st.kv_k8v5) {
 // projection must be chosen by the tensor's own form: an S4 code plane read with a Q8_0 activation would still produce
 // a plausible vector, off by a percent.
 if (!gemv_quantized(*w_attnq, p_q, f_q, b.x_q8_0, b.x_q8k, b.q_full, g.n_embd, g.n_head * 2 * g.head_dim,                        v.name("attn_q.weight"), stream, err, x, w_attnv->native_data && w_attnq->native_data)) return false;
+if (basalt::kernels::lora_loaded() &&
+    !basalt::kernels::lora_apply(layer, basalt::kernels::kLoraAttnQ, x, false, g.n_embd, b.q_full,
+                                 g.n_head * 2 * g.head_dim, 1, stream, err))
+    return false;
 // `per_head[:, :head_dim]` - the FIRST half of each head's 2*head_dim block, copied out contiguously so
 // the norm and the rotation see whole rows.  A 2-D copy is a memcpy node, which captures (`pinned_capture`
 // case A) and needs no kernel.
@@ -1337,7 +1372,12 @@ try {
 } else {
     s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
                     g.n_head * g.head_dim, g.n_embd, f_o, stream);
-}    return true;}
+}
+    if (basalt::kernels::lora_loaded() &&
+        !basalt::kernels::lora_apply(layer, basalt::kernels::kLoraAttnOutput, b.attn32, false,
+                                     g.n_head * g.head_dim, out, g.n_embd, 1, stream, err))
+        return false;
+    return true;}
 // ================================ THE DOORBELL ================================
 namespace {}
 // namespace

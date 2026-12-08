@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -94,7 +95,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 &&
-                       qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
+                       qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD)) &&
+                       !basalt::kernels::lora_loaded();
     // The selection on branches of its own: the indexer key and its appends on one, the indexer query with its norm and
     // RoPE on another (before V, which only the attention waits for), then the scores and the top-k. They need neither
     // the query projection nor K/V, so they run beside them (the query projection takes the longest). The K/V appends
@@ -106,19 +108,22 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
-        auto launch_wq = [&] {
+        auto launch_wq = [&]() -> bool {
             PdlScope pq(pdl);   // after the q8_1 kernel
             if (qhalf)
                 qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
                                0, cs);
             else
                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+            return !basalt::kernels::lora_loaded() ||
+                   basalt::kernels::lora_apply(l, basalt::kernels::kLoraAttnQ, v_.mixed_, false, N, v_.qfull_,
+                                               (int64_t) NH * 2 * HD, n, cs, err);
         };
         // --exp qsa_kv_after_q=1: K and V start after the query projection. Their GEMMs cannot share an SM with its
         // tiles; queued beside it they may hold back the selection's small kernels. The same bits.
         static const bool kv_after_q = basalt::core::exp_flag("qsa_kv_after_q", 0) != 0;
         if (kv_after_q) {
-            launch_wq();
+            if (!launch_wq()) return false;
             cudaEventRecord(v_.qev_[0], cs);
         }
         {
@@ -137,6 +142,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             PdlScope pz(pdl, true);
             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
                        n, v_.qs_[1]);
+            if (basalt::kernels::lora_loaded() &&
+                !basalt::kernels::lora_apply(l, basalt::kernels::kLoraAttnV, v_.mixed_, false, N, v_.vcur_,
+                                             NKV * HD, n, v_.qs_[1], err))
+                return false;
         }
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
@@ -168,6 +177,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             PdlScope pz(pdl, true);
             dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
                        n, v_.qs_[0]);
+            if (basalt::kernels::lora_loaded() &&
+                !basalt::kernels::lora_apply(l, basalt::kernels::kLoraAttnK, v_.mixed_, false, N, v_.kcur_,
+                                             NKV * HD, n, v_.qs_[0], err))
+                return false;
         }
         cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
         {
@@ -176,7 +189,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             kv_post(ka, v_.qs_[0]);
         }
         cudaEventRecord(v_.qev_[3], v_.qs_[0]);
-        if (!kv_after_q) launch_wq();
+        if (!kv_after_q && !launch_wq()) return false;
         for (int i = 7; i <= 9; ++i) stamp(l, i);
         {
             QsaDecQPost qp1 = q_post_args();
@@ -204,7 +217,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+        if (basalt::kernels::lora_loaded() &&
+            !basalt::kernels::lora_apply(l, basalt::kernels::kLoraAttnK, v_.mixed_, false, N, v_.kcur_, NKV * HD, n,
+                                         cs, err))
+            return false;
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        if (basalt::kernels::lora_loaded() &&
+            !basalt::kernels::lora_apply(l, basalt::kernels::kLoraAttnV, v_.mixed_, false, N, v_.vcur_, NKV * HD, n,
+                                         cs, err))
+            return false;
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -254,6 +275,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
                    (int) (NH * 2 * HD), n, cs);
+        if (basalt::kernels::lora_loaded() &&
+            !basalt::kernels::lora_apply(l, basalt::kernels::kLoraAttnQ, v_.mixed_, false, N, v_.qfull_,
+                                         (int64_t) NH * 2 * HD, n, cs, err))
+            return false;
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);
@@ -363,6 +388,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     PdlScope ps(pdl);   // after the gate kernel
     if (!attn_q8) native_quantize_q8_1(v_.attn32_, v_.xq_, (int) (NH * HD), n, cs);
     dense_proj(16, wo->native_type, wo->native_data, v_.xq_, v_.bo_, (int) (NH * HD), (int) N, n, cs);
+    if (basalt::kernels::lora_loaded() &&
+        !basalt::kernels::lora_apply(l, basalt::kernels::kLoraAttnOutput, v_.attn32_, false, NH * HD, v_.bo_,
+                                     N, n, cs, err))
+        return false;
     return true;
 }
 
