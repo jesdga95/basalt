@@ -109,6 +109,26 @@ public:
             }
             vocab_ = std::move(pv);
         }
+        if (o.script_filter != basalt::program::CommonOptions::ScriptFilter::off) {
+            auto sv = std::make_shared<basalt::program::ScriptVocab>();
+            if (vocab_ && vocab_->vocab) {
+                sv->build(*vocab_->vocab);
+            } else {
+                std::vector<uint8_t> vj, tj;
+                std::string serr;
+                std::vector<std::string> bytes;
+                basalt::program::grammar::PackVocab markers;
+                std::vector<int32_t> ends(o.eos_ids.begin(), o.eos_ids.end());
+                if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, serr) &&
+                    basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, serr) &&
+                    basalt::program::grammar::decode_pack_bytes(std::string_view((const char*) vj.data(), vj.size()),
+                                                                std::string_view((const char*) tj.data(), tj.size()),
+                                                                (size_t) n_vocab, ends, bytes, markers, serr)) {
+                    sv->build(bytes, ends);
+                }
+            }
+            if (!sv->empty()) script_vocab = std::move(sv);
+        }
         return 0;
     }
     // the pack's quantization label (the model registry's, from its tensor formats) and the PCI bus ids of the cards this engine computes on, primary first: what a
@@ -1106,7 +1126,8 @@ public:
         d.tokens = window.data();
         d.n_tokens = T;
         d.pos = p;
-        const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) && ppl == nullptr;
+        const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
+                               !script_guard.on && ppl == nullptr;
         d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
         if (tail_only) d.next_token = &outv[(size_t) e0];
         else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
