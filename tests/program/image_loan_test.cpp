@@ -148,6 +148,14 @@ int main() {
         std::vector<int64_t> b = {32768}, m = {262144};
         CHECK(is(kv_ceiling(b, m, 100000LL * 1000, linear(b)), 32768 + 99840, 99840LL * 1000));
         CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768, 0));
+        // the cap: below the session's own ceiling it cuts the cells, floored to the grid (100000 -> 99840), and their bytes;
+        // -1 is the old result; above, nothing
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), 100000), 99840, (99840LL - 32768) * 1000));
+        // a session that backs more than the cap keeps its cells and adds no bytes
+        const std::vector<int64_t> over = {131072};
+        CHECK(is(kv_ceiling(over, m, 1LL << 40, linear(over), 100000), 131072, 0));
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), -1), 262144, (262144LL - 32768) * 1000));
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), 1LL << 40), 262144, (262144LL - 32768) * 1000));
         CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b)), 262144, (262144LL - 32768) * 1000));   // the whole context fits
         // a context off the grid is reached whole
         m = {40000};
