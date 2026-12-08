@@ -9,6 +9,11 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   the drafts change, never what verify keeps. When a request starts from another slot's checkpoint, DFlash 2 leaves out
   the draft history that was not copied; a prompt chunk that commits only its tail moves that floor past the gap. One-slot
   serving keeps the usual draft window for checkpoint resumes and conversation restores.
+- **MTP draft head (`--exp mtp_i8screen=1`):** a chain step scores the draft subset's base and context rows through a
+  2-bit copy of their int8 rows; the rows within 8 of the copy's best score (at most 64) are rescored with the W8A8
+  head's arithmetic, bitwise its logits. The draft is the int8 head's argmax whenever that row is rescored, and its
+  probability takes the copy's approximate terms for the rows not rescored, so the drafts and the chain's stopping point
+  can change. The target verifies every draft, so the output is unchanged.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
