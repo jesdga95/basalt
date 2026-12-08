@@ -67,14 +67,16 @@ bool Verifier::dm_sync(std::string& err) {
     // window's stream, in place of copies of the span between the first and the last.  res0's entries go as the
     // aligned int32 pairs that hold them, both halves from the mirror.
     ch.clear();
-    if (LE % 2 == 0 && std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0) {
+    const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
+    if (moved0 && LE % 2 == 0) {
         for (size_t i = 0; i < LE; ++i)
             if (hits_.h_res[i] != d->shadow0[i]) {
                 ch.push_back((uint32_t) i);
                 if (ch.size() > (size_t) basalt::kernels::kDmTablePutMax) break;
             }
     }
-    if (!ch.empty() && ch.size() <= (size_t) basalt::kernels::kDmTablePutMax) {
+    const bool put0 = !ch.empty() && ch.size() <= (size_t) basalt::kernels::kDmTablePutMax;
+    if (put0) {
         decode_events().tag(1u << 4);
         for (const uint32_t i : ch) d->shadow0[i] = hits_.h_res[i];
         basalt::kernels::DmTablePut rp, tp;
@@ -100,7 +102,7 @@ bool Verifier::dm_sync(std::string& err) {
             return false;
         }
     }
-    const bool up0 = span(hits_.h_res, d->shadow0, a, b);
+    const bool up0 = moved0 && !put0 && span(hits_.h_res, d->shadow0, a, b);
     if (up0) {
         decode_events().tag(1u << 4);
         const int32_t* src = d->shadow0.data() + a;
