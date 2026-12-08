@@ -368,15 +368,72 @@ Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
 
 size_t QfnSession::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
 
+size_t QfnSession::cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const {
+    size_t bytes = cells_bytes(positions);
+    if (!reuse) return bytes;
+    size_t i = 0;
+    for (size_t k = 0; k <= e_.stages.size(); ++k) {
+        const auto& u = e_.stage_state(k, b_);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+            if (i >= reuse->kv.size()) return SIZE_MAX;
+            const auto& st = u.qsa_states[u.qsa_ord0 + j];
+            size_t peak = 0;
+            std::string err;
+            if (!basalt::core::conversation_kv_capture_bytes(reuse->kv[i], st, e_.g, positions, true, peak, err, reuse->unchanged_tokens > 0))
+                return SIZE_MAX;
+            const size_t fresh = basalt::core::conversation_kv_bytes(st, e_.g, positions, true);
+            const size_t extra = peak > fresh ? peak - fresh : 0;
+            if (extra > SIZE_MAX - bytes) return SIZE_MAX;
+            bytes += extra;
+        }
+    }
+    return bytes;
+}
+
 Result QfnSession::save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    return save_park_cells(kv, positions, nullptr);
+}
+
+size_t QfnSession::park_cells_bytes(int64_t positions, size_t& full_segments) const {
+    full_segments = 0;
+    return e_.slot_cells_bytes(b_, positions, &full_segments);
+}
+
+Result QfnSession::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                  basalt::core::ConversationSegmentPool* pool) {
     std::string err;
-    if (!e_.slot_save_cells(b_, kv, positions, err)) return {Status::Error, err};
+    if (!e_.slot_save_cells(b_, kv, positions, err, pool)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                     basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    std::string err;
+    if (!e_.slot_save_cells(b_, kv, positions, err, nullptr, &reuse, reused_bytes)) return {Status::Error, err};
     return {};
 }
 
 Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
     std::string err;
     if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
+    return {};
+}
+
+bool QfnSession::copies_cells() const {
+    return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec);
+}
+
+bool QfnSession::can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const QfnSession*>(&from);
+    return f != nullptr && &f->e_ == &e_ && f->b_ != b_ && copies_cells() &&
+           (!e_.draft_cells() || e_.mtp.can_copy_store(f->b_, positions));
+}
+
+Result QfnSession::copy_cells_from(basalt::model::ModelSession& from, int64_t positions) {
+    const QfnSession* f = dynamic_cast<const QfnSession*>(&from);
+    if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
+    std::string err;
+    if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
     return {};
 }
 
@@ -391,11 +448,15 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
+    // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
+    // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
+    if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
+    if (stopped == 2) return {Status::Refused, err};
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
     return {Status::Error, err};
 }
@@ -404,17 +465,16 @@ void QfnSession::end_prompt() {
     if (!reading_) return;
     reading_ = false;
     std::string err;
-    if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
+    std::vector<uint32_t> hist;
+    int64_t hist_tokens = 0;
+    if (!e_.read_finish(b_, hist, hist_tokens, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
-    if (!e_.drive.d.usage.empty() && e_.stages.empty()) {
-        std::vector<uint32_t> hist;
-        int64_t hist_tokens = 0;
-        if (e_.sp.route_hist_take(hist, hist_tokens) && e_.slots_running_ <= 1)
-            seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert, e_.peer);
-    }
+    if (!hist.empty() && e_.slots_running_ <= 1)
+        seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
+                               e_.g.n_expert, e_.peer);
 }
 
 Result QfnSession::round_begin(int running) {

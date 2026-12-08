@@ -7,6 +7,7 @@
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_table.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
@@ -152,6 +153,7 @@ private:
     std::vector<uint8_t> embd_;
     uint32_t embd_type_ = 0;
     std::string diag_dump_;
+    core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
     int device_ = 0, fd_ = -1;
     int cut_ = 0, second_ = -1;               ///< the split: card 1's first layer and its CUDA device (-1: no split)

@@ -191,32 +191,39 @@ void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size
 }
 } // namespace
 
-bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                                   int64_t upto, bool index, size_t& bytes, std::string& error) {
+static bool capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                          int64_t upto, bool index, size_t& bytes, std::string& error, size_t* full_segments, bool compact_growth = false) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     bytes = 0;
     for (size_t i = 0; i < buffers.size(); ++i) {
-        const size_t n = buffers[i]->allocation_peak(sizes[i]);
+        const size_t n = buffers[i]->allocation_peak(sizes[i], compact_growth);
         if (n == SIZE_MAX || !conversation_detail::add(bytes, n)) {
             error = "conversation snapshot: segmented K/V allocation overflow";
             return false;
         }
     }
+    if (full_segments)
+        for (const size_t n : sizes) *full_segments += n / ConversationBuffer::segment_bytes;
     return true;
 }
 
-size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index) {
+bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                   int64_t upto, bool index, size_t& bytes, std::string& error, bool compact_growth) {
+    return capture_bytes(image, st, g, upto, index, bytes, error, nullptr, compact_growth);
+}
+
+size_t conversation_kv_bytes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, size_t* full_segments) {
     size_t bytes = 0;
     std::string error;
-    return conversation_kv_capture_bytes({}, st, g, upto, index, bytes, error) ? bytes : 0;
+    return capture_bytes({}, st, g, upto, index, bytes, error, full_segments) ? bytes : 0;
 }
 
 bool conversation_kv_save(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error,
-                          int64_t unchanged_tokens, size_t* reused_bytes) {
+                          int64_t unchanged_tokens, size_t* reused_bytes, ConversationSegmentPool* pool, bool compact_growth) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
@@ -232,6 +239,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.page_size = l.page_size;
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
+    image.held_from = -1;   // a draft store's save sets it
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
@@ -241,7 +249,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
-        dst[i]->resize_for_overwrite(sizes[i]);   // every new byte is copied in below
+        dst[i]->resize_for_overwrite(sizes[i], pool, compact_growth);   // every new byte is copied in below
         size_t page = 0, stride = 0;
         page_span(st, l, sizes[i], i, page, stride);
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {

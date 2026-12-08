@@ -23,7 +23,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -105,6 +105,7 @@ class ModelEntry:
     argv: list[str] = field(default_factory=list)
     shared_words: list[str] = field(default_factory=list)
     own_words: list[str] = field(default_factory=list)
+    vision_exe: str | None = None
 
 
 @dataclass
@@ -122,6 +123,10 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
             return ["--vision", vision_mode(value)]
         except ValueError as e:
             raise ValueError(f"{where}.{key}: {e}") from None
+    if name == "vision-exe":                           # custom vision executable path: a string, so the error names the key
+        if not isinstance(value, str):
+            raise ValueError(f"{where}.{key}: expected a string path")
+        return [flag, value]
     if name == "answer-room":                          # auto, or a whole number of tokens as a number or a string
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             raise ValueError(f'{where}.{key}: "auto" or a whole number of tokens (0 = none), not {value!r}')
@@ -155,6 +160,12 @@ def config_name(key) -> str:
     return str(key).strip().lower().replace("_", "-").removeprefix("--")
 
 
+def config_dir(path: str) -> Path:
+    """The directory a config file's relative paths resolve against: where the file is named, not where a symlink's
+    target lives. A config that is itself a symlink (a Hugging Face cache snapshot, say) finds the files beside it."""
+    return Path(os.path.abspath(path)).parent
+
+
 def read_config(path: str) -> dict:
     """The file's object, of this format and version; ValueError for anything else."""
     try:
@@ -172,7 +183,7 @@ def read_config(path: str) -> dict:
     if version > CONFIG_VERSION:
         raise ValueError(f"this is a v{version} config; this Basalt reads v{CONFIG_VERSION}")
     if version < CONFIG_VERSION or "models" not in raw or "v" in raw:
-        old = Path(path).resolve()
+        old = Path(os.path.abspath(path))
         new = old.with_name(f"{old.stem}.v{CONFIG_VERSION}{old.suffix}")
         raise ValueError(f"Basalt requires v{CONFIG_VERSION} config, please upgrade: "
                          f"python3 {ROOT / 'tools/migrations/config_v1_to_v2.py'} {old} -o {new}")
@@ -198,7 +209,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
                 raise ValueError("api-key can't be set in a config file; pass --api-key on the command line")
-    here = Path(path).resolve().parent
+    here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
     for key, value in server.items():
@@ -241,7 +252,10 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         argv += [w for words in entry_model.values() for w in words]
         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
         own_words = [w for words in entry_engine.values() for w in words]
-        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words))
+        vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
+        if vision_exe is not None and not isinstance(vision_exe, str):
+            raise ValueError(f'{where}.vision-exe: expected a string path')
+        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe))
     return ConfigFile(server_argv, models)
 
 
@@ -625,6 +639,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="image input: off (default), dynamic (inside the engine: it borrows expert-cache slots "
                          "on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a "
                          "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
+    ap.add_argument("--vision-exe", metavar="PATH",
+                    help="custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); "
+                         "default: basalt-vision beside the engine binary")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "

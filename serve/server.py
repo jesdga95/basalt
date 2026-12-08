@@ -242,7 +242,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         mode = a.vision
         spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
                                    vision=False if a.mock_engine or mode == "off" else mode,
-                                   engine_words=tuple(file_engine + cli_engine))
+                                   engine_words=tuple(file_engine + cli_engine),
+                                   vision_exe=a.vision_exe)
         try:
             cfg.update(modelfile.model_config(spec, a.engine_bin))
         except (OSError, ValueError, KeyError) as e:
@@ -435,6 +436,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
     dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
+    if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
+        print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,

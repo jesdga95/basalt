@@ -44,7 +44,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
   not. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
   `elastic KV: about N cells fit in the S sessions ...` gives the ceiling: the cells all sessions can hold before the expert
-  cache reaches the slots a prompt chunk needs, past which a request is refused. `/v1/status` gives its current value as
+  cache reaches the slots a prompt chunk needs, past which a request is refused. The cells come from the VRAM free above the
+  reserve (with slots, above the window graphs' room too), then from the expert cache's tail. The server's `kv` line states
+  the same ceiling in GiB and tokens ([the console log](../running.md#the-console-log)), and `/v1/status` gives its current value as
   `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
 
 ## Long prompts
@@ -70,8 +72,9 @@ and prose least.
 Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64
 ([running](../running.md#concurrent-requests)), and the batch windows are sized for N slots, so more slots leave a smaller
 expert cache. A start whose KV is not elastic (a layer split, `--kv-resident`, `--vram-elastic`, a context the elastic base
-covers) gives each of its N slots the whole context. Every `--kv` format serves its slots: `fp16` (resident) and `int8` run the slots' rows in shared windows, the rotated 4-bit
-formats (`q4_0`, `nvfp4`) and `k8v4`/`k8v5` have no shared-window attention kernel yet, so their slots take turns on the single-stream
+covers) gives each of its N slots the whole context. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5` (resident or streamed) and resident
+`nvfp4` run the slots' rows in shared windows, `q4_0` and `k8v4` have no shared-window attention kernel and streamed `nvfp4` no segment stream resolve, so their
+slots take turns on the single-stream
 window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
 holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when
 a slot needs its room, and the slots share one set of single-stream window graphs. Rounds of

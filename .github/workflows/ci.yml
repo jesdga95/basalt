@@ -1,16 +1,12 @@
 name: ci
 
-# Pull requests run the same jobs as main. Changes that only touch docs/ or Markdown files skip CI (community.yml checks the community rows). A pull
+# Pull requests run the same jobs as main, and ci-ok, the main ruleset's required check, sums them up. A pull
 # request that changes no native code (only the Python server, Python tools, requirements or Markdown) runs lint alone: the builds need a
 # C++/CUDA/CMake file, a test, a tool a CPU test runs, or the CI files themselves. Fork pull requests get a read-only token and no secrets (none are used).
 # No GPU is available: the engine is compiled for sm_120 and only the `cpu`-labelled tests run.
 on:
+  # every pull request runs, so ci-ok always reports: the changes job turns the builds off for paths that need none
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "tools/check_benchmarks.py"
-      - ".github/workflows/community.yml"
   push:
     branches: [main]
     paths-ignore:
@@ -126,9 +122,6 @@ jobs:
       - name: Migration tests
         run: python -m unittest discover -s tools/migrations -p "test_*.py"
 
-  # build-test runs the matrix when a build is needed and is a stub when none is, so the check name always
-  # reports: a required check that never reports stays pending and wedges the pull request. The two jobs can
-  # never run together (native true vs not), so they share the name and the required list stays one name.
   build-test:
     needs: changes
     if: needs.changes.outputs.native == 'true'
@@ -212,14 +205,6 @@ jobs:
           path: build/Testing/Temporary/
           if-no-files-found: ignore
 
-  build-test-stub:
-    needs: changes
-    if: needs.changes.outputs.native != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - run: echo "no native code changed; the build-test matrix is skipped on purpose"
-
   # A build of one model compiles and tests none of the others (-DBASALT_MODELS).
   build-single-model:
     needs: changes
@@ -265,3 +250,18 @@ jobs:
           mkdir -p build/tmp
           export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
           ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
+
+  # the one required check of the main ruleset: every job above passed or was skipped
+  ci-ok:
+    if: always()
+    needs: [changes, lint, build-test, build-single-model]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: every CI job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do
+            case "$r" in success|skipped) ;; *) echo "a CI job ended $r" >&2; exit 1 ;; esac
+          done

@@ -45,6 +45,7 @@ from serve.security import exposed_without_key  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
+posix_only = unittest.skipUnless(os.name == "posix", "POSIX paths and symlinks")
 
 
 def write(text: str, name: str | None = None) -> str:
@@ -105,10 +106,22 @@ class ConfigFile(unittest.TestCase):
     def test_paths_are_relative_to_the_file(self):
         p = conf({"server": {"tokenizer": "tok"}, "models": [{"model": "m/x.basalt"}]})
         cfg = load_config_file(p, build_parser())
-        here = Path(p).resolve().parent
+        here = Path(os.path.abspath(p)).parent
         self.assertEqual(cfg.server_argv, ["--tokenizer", str(here / "tok")])
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
+
+    @posix_only
+    def test_paths_are_relative_to_the_name_not_a_symlink_target(self):
+        # a config reached through a symlink (a Hugging Face cache snapshot, say): its relative paths resolve beside
+        # the name, where its files are, not beside the symlink's target
+        real, named = Path(TMP.name) / "real-link", Path(TMP.name) / "named-link"
+        real.mkdir(exist_ok=True)
+        named.mkdir(exist_ok=True)
+        (real / "config.json").write_text(json.dumps({"version": 2, "models": [{"model": "m.basalt"}]}))
+        (named / "config.json").symlink_to(real / "config.json")
+        cfg = load_config_file(str(named / "config.json"), build_parser())
+        self.assertEqual(cfg.models[0].path, str(named / "m.basalt"))
 
     def test_the_exact_shape(self):
         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
@@ -176,7 +189,7 @@ class ConfigFile(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             load_config_file(p, ap)
         words = str(cm.exception).split("upgrade: ", 1)[1].split()       # a command that runs as printed
-        self.assertEqual((words[0], words[2], words[3]), ("python3", str(Path(p).resolve()), "-o"))
+        self.assertEqual((words[0], words[2], words[3]), ("python3", str(Path(os.path.abspath(p))), "-o"))
         self.assertTrue(Path(words[1]).is_file())
         self.assertTrue(words[4].endswith(".v2.json"))
         with self.assertRaisesRegex(ValueError, "this is a v3 config; this Basalt reads v2"):

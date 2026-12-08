@@ -976,9 +976,7 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (m_.wedged()) return wedged();
         DsDrawMeta dm{};
-        const bool narrow = has_sampling_ &&
-                            bk::sampler_list_len(sampling_.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
-        if (narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
+        if (has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts) {
             dm.anchor = anchor;
             dm.pos = (int32_t) pos;
             dm.top_k = sampling_.top_k;
@@ -2382,9 +2380,7 @@ private:
         }
         sampling_ = sp;
         has_sampling_ = true;
-        // Drawn drafts verify exactly on the sampler's narrow lists; the wide path only takes them for a list of 64 or fewer
-        const bool narrow = bk::sampler_list_len(sp.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
-        const int drawn_n = (narrow && r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
+        const int drawn_n = (r.drawn_drafts && t0 == 0 && rows > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts)
                                 ? dspark_.drawn_prefix(r.tokens + 1, rows - 1)
                                 : 0;
         if (drawn_n > 0) {

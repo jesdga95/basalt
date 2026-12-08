@@ -128,6 +128,14 @@ class NgramTableTest(unittest.TestCase):
                 ng = E.NgramTable(p, NG_KV, NG_ROWS)
                 self.assertEqual((ng.type_id, ng.row_bytes), (180 + k, 2 + 20 * k))
 
+    def test_a_table_of_another_row_width_names_the_flag_that_skips_it(self):
+        # Qwen4-35B-A3B's table is 128 values a row (n_embd 2048 / 16); the engine's EXL3R_<K> rows are 160
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / E.NGRAM_FILE
+            make_ngram(p, k=3, md={"row_dim": "128"})
+            with self.assertRaisesRegex(S.ConvertError, "rows of 128 values.*--ngram-from-base"):
+                E.NgramTable(p, NG_KV, NG_ROWS)
+
     def test_other_tables_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / E.NGRAM_FILE
@@ -200,6 +208,24 @@ class DenseJobTest(unittest.TestCase):
                 got = S._dequantize(raw, ty).reshape(128, k_in)
                 self.assertLess(np.abs(got - want).max(), tol * np.abs(want).max(), ty)
             self.assertEqual(len(E._dense_job(("rows", parts, 128, 128, None, "Q6_K"))), 128 * k_in // 256 * 210)
+
+
+class GdnGeometryTest(unittest.TestCase):
+    """Exl3Dense reorders the GDN rows and columns with the checkpoint's own head counts, as the BF16 path does."""
+
+    def test_the_index_follows_the_checkpoints_heads(self):
+        for k_heads, v_heads in ((16, 48), (16, 32)):    # Flash-Next, Qwen4-35B-A3B
+            d = E.Exl3Dense.__new__(E.Exl3Dense)
+            d.gdn, d.gdn_first = (k_heads, v_heads, 128), 2 * k_heads * 128
+            qkv, z = 2 * k_heads * 128 + v_heads * 128, v_heads * 128
+            t = lambda how, ne: types.SimpleNamespace(src=how, how=how, ne=ne, type_name="Q8_0")
+            d.tensors = {"qkv": t("vrows", (256, qkv)), "z": t("zrows", (256, z)), "out": t("vcols", (z, 256))}
+            d.ck = types.SimpleNamespace(t={h: (None, 0, "EXL3") for h in ("vrows", "zrows", "vcols")},
+                                         parts={h: () for h in ("vrows", "zrows", "vcols")})
+            idx = {n: next(d.jobs(n))[4] for n in d.tensors}
+            np.testing.assert_array_equal(idx["qkv"], S.gdn_index(qkv, d.gdn_first, v_heads, k_heads, 128))
+            np.testing.assert_array_equal(idx["z"], S.gdn_index(z, 0, v_heads, k_heads, 128))
+            np.testing.assert_array_equal(idx["out"], idx["z"])
 
 
 class MatTypeTest(unittest.TestCase):
@@ -289,7 +315,14 @@ class VocabularyTest(unittest.TestCase):
         kv = self.KV
         for key, v in (("eos_token_id", 2), ("padding_token_id", 0), ("bos_token_id", 3)):
             self.refused("tokenizer.ggml." + key, {**kv, "tokenizer.ggml." + key: v})
-        self.refused("tokenizer.ggml.bos_token_id", {k: v for k, v in kv.items() if k != "tokenizer.ggml.bos_token_id"})
+        no_bos = {k: v for k, v in kv.items() if k != "tokenizer.ggml.bos_token_id"}
+        with tempfile.TemporaryDirectory() as tmp:   # no BOS is added on either side: a base without the id passes
+            self.tokenizer(Path(tmp))
+            E.check_vocabulary(Path(tmp), no_bos)
+        self.refused("tokenizer.ggml.bos_token_id", no_bos, **{"tokenizer_config.json": json.dumps(
+            {"added_tokens_decoder": {"3": {"content": "<|x|>"}}, "eos_token": "<|x|>", "pad_token": "b",
+             "add_bos_token": True})})
+        self.refused("add_bos_token", {**no_bos, "tokenizer.ggml.add_bos_token": True})
         self.refused("add_bos_token", {**kv, "tokenizer.ggml.add_bos_token": True})
         self.refused("tokenizer.ggml.eos_token_id is 2", kv, **{"tokenizer_config.json": json.dumps(
             {"added_tokens_decoder": {"3": {"content": "<|x|>"}}, "eos_token": "ab", "pad_token": "b"})})
@@ -632,7 +665,7 @@ class FromExl3Test(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def base(self, name="base.basalt", table=None, bias=None, extra=None):
+    def base(self, name="base.basalt", table=None, bias=None, extra=None, gguf_kv=None):
         """A BASE pack with the fake dense tensors, a table (bytes, tensor entry) and, if given, a head bias."""
         table = table or (self.rng.integers(0, 256, NG_ROWS * BASE_ROW_BYTES, dtype=np.uint8).tobytes(), NG_ENTRY)
         parts = [bytes([i.fill]) * i.nbytes for i in DENSE.values()]
@@ -659,7 +692,7 @@ class FromExl3Test(unittest.TestCase):
                                           "offset": offs[E.NGRAM_BIAS_NAME]}
         if extra:   # a tensor the checkpoint has no counterpart of
             tensors[extra] = tensors[E.NGRAM_NAME]
-        kv = {**NG_KV, "m.embedding_length": 256, "m.expert_feed_forward_length": 128}
+        kv = {**NG_KV, "m.embedding_length": 256, "m.expert_feed_forward_length": 128, **(gguf_kv or {})}
         w.add_bytes("meta", json.dumps({"format": 2, "name": "base", "gguf_kv": kv, "tensors": tensors}).encode())
         w.close()
         return path
@@ -711,6 +744,13 @@ class FromExl3Test(unittest.TestCase):
         self.assertEqual([s["path"] for s in meta["sources"]], ["model-00001-of-00001.safetensors", E.NGRAM_FILE])
         self.assertEqual(ModelFile(str(out)).names(), ModelFile(str(base)).names())
         self.assertEqual(ModelFile(str(out)).read("tokenizer"), b"tokens")
+
+    def test_the_pack_is_named_after_the_bases_model(self):
+        make_ngram(self.ck / E.NGRAM_FILE, k=3)
+        out, _ = self.convert(self.base(gguf_kv={"general.name": "Model"}))
+        self.assertEqual(self.read(out)[0]["name"], "Model EXL3-3.68bpw")
+        out, _ = self.convert(self.base(name="unnamed.basalt"), out="unnamed-out.basalt")   # no general.name: BASE's own name
+        self.assertEqual(self.read(out)[0]["name"], "base EXL3-3.68bpw")
 
     def test_ngram_from_base_keeps_the_base_table_and_ignores_the_file(self):
         make_ngram(self.ck / E.NGRAM_FILE, k=3)

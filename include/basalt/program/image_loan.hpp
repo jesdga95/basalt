@@ -51,11 +51,17 @@ struct KvVramRoom {
 /// Signed room after the reserve and headroom. Use live room when there is no budget or it falls past the plan's slack.
 KvVramRoom kv_budget_room(std::optional<int64_t> budget, int64_t tracked_bytes, int64_t reserve, int64_t live_free);
 
-/// The elastic KV's ceiling: the cells the sessions can hold together when each in turn backs what it can of `spare`
-/// bytes, on the 256-cell grid and up to its context.  `backed[i]`: the cells session i backs now (negative: it is not
-/// elastic and holds its whole context); `max_cells[i]`: its context; `grow(i, cells)`: the bytes session i would
-/// add to back `cells`.
-int64_t kv_ceiling_cells(const std::vector<int64_t>& backed, const std::vector<int64_t>& max_cells, int64_t spare,
-                         const std::function<int64_t(size_t, int64_t)>& grow);
+/// The elastic KV's ceiling: the cells the sessions hold together there, and the device bytes backing them adds to
+/// what is backed now.
+struct KvCeiling {
+    int64_t cells = 0;
+    int64_t grow_bytes = 0;
+};
+
+/// The elastic KV's ceiling when each session in turn backs what it can of `spare` bytes, on the 256-cell grid and up
+/// to its context.  `backed[i]`: the cells session i backs now (negative: it is not elastic and holds its whole
+/// context); `max_cells[i]`: its context; `grow(i, cells)`: the bytes session i would add to back `cells`.
+KvCeiling kv_ceiling(const std::vector<int64_t>& backed, const std::vector<int64_t>& max_cells, int64_t spare,
+                     const std::function<int64_t(size_t, int64_t)>& grow);
 
 }  // namespace basalt::program

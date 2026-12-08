@@ -309,10 +309,6 @@ const uint8_t* held_ram_device(const void* base) {
     }
 }
 
-uint64_t held_ram_bytes(uint64_t bytes) {
-    return platform::kBoundHostRegistration ? bytes : bytes + pin_tracking_bytes(bytes);
-}
-
 uint64_t ram_padded(uint64_t bytes) {
     constexpr uint64_t kHuge = 2ull << 20;
     return (bytes + kHuge - 1) / kHuge * kHuge;

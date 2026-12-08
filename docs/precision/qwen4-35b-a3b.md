@@ -6,7 +6,16 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 - **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
   the pack's draft vocabulary proposes only the listed and context-row tokens: their scores are the whole head's, so only
-  the drafts change, never what verify keeps.
+  the drafts change, never what verify keeps. When a request starts from another slot's checkpoint, DFlash 2 leaves out
+  the draft history that was not copied; a prompt chunk that commits only its tail moves that floor past the gap. One-slot
+  serving keeps the usual draft window for checkpoint resumes and conversation restores.
+- **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
+  passes sized to the prompt workspace; a smaller chunk takes the drafter's own decode pass. Where MMQ is built and fits,
+  the batched pass's input branches and K/V projections use the drafter's Q8_0 matrices through MMQ, where the drafter's
+  own decode uses mmvq, so the cells are close to the decode's, not bitwise equal. The attention hyper-connection read uses the
+  pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
+  width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
+  every draft, so the output is unchanged.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
@@ -22,7 +31,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
 | DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
-| KV cache | fp16 (default) or int8 |
+| KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `q4_0`, `k8v4` and `k8v5` are accepted and not measured on this model |
 
 ## Quality against BF16
 
@@ -73,6 +82,20 @@ activations, at about twice the prompt-read speed.
 `--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets: KLD
 +0.0016 ± 0.0012 on chat and +0.0006 ± 0.0015 on multilingual, top-1 +0.05 ± 0.11 and +0.08 ± 0.11 points. The multilingual gap to
 BF16 comes from the NVFP4 weights, not the cache.
+
+`--kv nvfp4` against `--kv int8` on one pack converted from RadixArk's NVFP4 checkpoint before the published pack's format
+(Q6_K and Q8_0 dense projections), over the quality suite's `qwen4-35b-a3b/` reference in
+[jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) (410 conversations of up to 5,120 tokens,
+201,448 assistant rows), through the decode path with each conversation's prompt read by the prompt path, RTX PRO 4500 Blackwell
+at 200 W, all experts in VRAM:
+
+| `--kv` | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int8 | 0.0773 ± 0.0039 | 0.00045 | 1.265 | 93.24 ± 0.26% | 1.0531 ± 0.0029 |
+| nvfp4 | 0.0836 ± 0.0043 | 0.00051 | 1.354 | 93.02 ± 0.27% | 1.0593 ± 0.0032 |
+
+Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.04 points against int8: the price of its
+half-size cache. nvfp4 is opt-in for that reason.
 
 ### Written conversations in transformers
 

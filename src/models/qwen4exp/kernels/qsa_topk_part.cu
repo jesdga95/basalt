@@ -7,8 +7,10 @@
 // key is its score's order bits over the complement of its index (unique: ties go to the lower index), so the
 // selection is qsa_block_topk's, id for id: the tail block n_bid (scored +1e9) is always in, and of the complete blocks
 // the K best, the last of them giving its first cells only (K = 513, or 512 when the tail block has 3 cells; together
-// `width` cells). Each 4096-block partition of a query keeps its K best; a query with more than one partition then
-// selects among the partitions' candidates. The kept blocks' cells go out in ascending order.
+// `width` cells). Each 4096-block partition of a query keeps its K best. A query with more than one partition then
+// selects among the partitions' candidates, FAN lists of candidates a CTA: past FAN partitions a level of merges
+// first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
+// never another kernel. The kept blocks' cells go out in ascending order.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/log.hpp"
 
@@ -26,7 +28,7 @@ constexpr int PART = 4096;         // blocks a partition
 constexpr int PITEMS = PART / PT;  // keys a thread in a partition
 constexpr int KMAX = 513;          // blocks kept: 512 complete ones and the one that gives the last cells
 constexpr int RB = 4;              // cells a block
-constexpr int MAXW = 2048;         // bitmap words for the ascending emit (65536 blocks)
+constexpr int FAN = 16;            // candidate lists a merge reads
 
 using Scan = cub::BlockScan<int, PT>;
 
@@ -251,33 +253,31 @@ __device__ __forceinline__ Query query_of(const int32_t* steps, int64_t qi) {
     return q;
 }
 
-// The kept blocks (sel[0..K), any order) as cells in ascending order: block ids into a bitmap, its words scanned;
-// the smallest key (the K-th best) gives its first last_cells cells; the tail block's cells close the row.
-struct Emit {
-    unsigned bits[MAXW];
-    unsigned long long low;
-};
-__device__ void emit_cells(const uint64_t* sel, const Query& q, Emit& e, Storage& s, int32_t* out) {
+// The kept blocks (sel[0..K), any order) as cells in ascending order: block ids into a bitmap of the query's blocks
+// (`bits`, (n_bid + 31) / 32 words), its words scanned; the smallest key (the K-th best) gives its first last_cells
+// cells; the tail block's cells close the row.
+__device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, unsigned long long& low, Storage& s,
+                           int32_t* out) {
     const int tid = threadIdx.x;
     const int words = (q.n_bid + 31) / 32;
-    for (int i = tid; i < words; i += PT) e.bits[i] = 0u;
-    if (tid == 0) e.low = ~0ull;
+    for (int i = tid; i < words; i += PT) bits[i] = 0u;
+    if (tid == 0) low = ~0ull;
     __syncthreads();
     for (int i = tid; i < q.K; i += PT) {
         const int b = key_id(sel[i]);
-        atomicOr(&e.bits[b >> 5], 1u << (b & 31));
-        atomicMin(&e.low, (unsigned long long) sel[i]);
+        atomicOr(&bits[b >> 5], 1u << (b & 31));
+        atomicMin(&low, (unsigned long long) sel[i]);
     }
     __syncthreads();
-    const int last = key_id((uint64_t) e.low);
+    const int last = key_id((uint64_t) low);
     // per thread a run of consecutive words
     const int per = (words + PT - 1) / PT, w0 = tid * per, w1 = min(words, w0 + per);
     int c = 0;
-    for (int w = w0; w < w1; ++w) c += __popc(e.bits[w]);
+    for (int w = w0; w < w1; ++w) c += __popc(bits[w]);
     int run;
     Scan(s.temp.scan).ExclusiveSum(c, run);
     for (int w = w0; w < w1; ++w) {
-        unsigned m = e.bits[w];
+        unsigned m = bits[w];
         while (m) {
             const int bit = __ffs(m) - 1;
             m &= m - 1;
@@ -293,18 +293,19 @@ __device__ void emit_cells(const uint64_t* sel, const Query& q, Emit& e, Storage
     for (int k = tid; k < q.tail_cells; k += PT) out[head + k] = q.n_bid * RB + k;
 }
 
-// the selection's keys and the emit's bitmap side by side: the emit reads the keys
-struct SmemSplit {
+// the selection's keys beside the select's own storage: the emit reads the keys
+struct Selection {
     Storage s;
     uint64_t sel[KMAX];
-    Emit e;
+    unsigned long long low;
 };
 
 // one CTA per (query, partition)
 __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
                                                        int64_t max_blocks, int64_t cap, int parts,
                                                        uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
-    __shared__ SmemSplit m;
+    __shared__ Selection m;
+    __shared__ unsigned bits[PART / 32];   // the emit's bitmap of a query within one partition
     const int64_t qi = blockIdx.x / parts;
     const int part = blockIdx.x % parts;
     const Query q = query_of(steps, qi);
@@ -328,7 +329,7 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
     if (q.n_bid <= PART) {
         select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
         __syncthreads();
-        emit_cells(m.sel, q, m.e, m.s, out);
+        emit_cells(m.sel, q, bits, m.low, m.s, out);
     } else {
         // a discarded key has K better ones in its own partition: it cannot be among the query's K
         uint64_t* dst = cand + ((int64_t) qi * parts + part) * KMAX;
@@ -336,31 +337,49 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
     }
 }
 
-// one CTA per query of more than one partition: the K best of the partitions' candidates
-template <int Items>
-__global__ void __launch_bounds__(PT) finish_kernel(const int32_t* __restrict__ steps, int64_t cap, int parts,
-                                                    const uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
-    __shared__ SmemSplit m;
-    const int64_t qi = blockIdx.x;
+// The K best of up to FAN lists of candidates, for a query of more than one partition. A list is the K best blocks of
+// `stride` consecutive partitions (all of them when it has no more than K), kept in the candidate slots of the first
+// of those partitions; a discarded key has K better ones in its own list, so it cannot be among the query's K.
+//   Last false: one CTA per (query, group of FAN lists); the group's K best replace its first list, which makes the
+//               group a list of stride * FAN partitions. A group of one list is that list already.
+//   Last true:  one CTA per query whose lists are no more than FAN; its K best are the selection. Every key is in
+//               registers by then, so the query's candidate slots hold the emit's bitmap (a partition's blocks take
+//               PART / 8 bytes of its KMAX keys): the kernel's shared memory does not grow with the context.
+template <int Items, bool Last>
+__global__ void __launch_bounds__(PT) merge_kernel(const int32_t* __restrict__ steps, int64_t cap, int parts, int stride,
+                                                   int groups, uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
+    __shared__ Selection m;
+    const int64_t qi = blockIdx.x / groups;
+    const int group = blockIdx.x % groups;
     const Query q = query_of(steps, qi);
-    if (q.n_kv <= q.width || q.n_bid <= PART) return;
-    const int qparts = (q.n_bid + PART - 1) / PART;
-    // the last partition may hold fewer than K keys: the rest of its slots are stale
-    const int last_n = min(q.K, q.n_bid - (qparts - 1) * PART);
-    const int count = (qparts - 1) * q.K + last_n;
-    const uint64_t* src = cand + (int64_t) qi * parts * KMAX;
+    if (q.n_kv <= q.width || q.n_bid <= PART) return;   // the partition kernel wrote these
+    const int64_t span = (int64_t) stride * PART;       // blocks a list covers
+    const int qlists = (int) ((q.n_bid + span - 1) / span);
+    const int lists = min(FAN, qlists - group * FAN);
+    if (lists < (Last ? 1 : 2)) return;
+    // every list holds K keys but the query's last, which holds its blocks when they are fewer (the rest of its
+    // slots are stale)
+    const int last_n = group * FAN + lists == qlists ? (int) min((int64_t) q.K, q.n_bid - (qlists - 1) * span) : q.K;
+    const int count = (lists - 1) * q.K + last_n;
+    uint64_t* src = cand + ((int64_t) qi * parts + (int64_t) group * FAN * stride) * KMAX;
     const int tid = threadIdx.x;
     uint64_t keys[Items];
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
         const int i = j * PT + tid;
         const int p = i / q.K, r = i % q.K;
-        keys[j] = i < count ? src[p * KMAX + r] : 0ull;
+        keys[j] = i < count ? src[(int64_t) p * stride * KMAX + r] : 0ull;
     }
-    select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
-    __syncthreads();
-    emit_cells(m.sel, q, m.e, m.s, ids + qi * cap);
+    if (Last) {
+        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
+        __syncthreads();
+        emit_cells(m.sel, q, reinterpret_cast<unsigned*>(cand + (int64_t) qi * parts * KMAX), m.low, m.s, ids + qi * cap);
+    } else {
+        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { src[r] = k; });
+    }
 }
+constexpr int kItemsFew = (7 * KMAX + PT - 1) / PT;      // a last merge of up to 7 lists
+constexpr int kItemsFan = (FAN * KMAX + PT - 1) / PT;
 
 }  // namespace
 
@@ -375,29 +394,32 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
     if (nq <= 0) return true;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t parts = (reach + PART - 1) / PART;
-    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || parts > 16 ||
-        reach > (int64_t) MAXW * 32 || nq * parts > 0x7fffffff)
+    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || reach > 0x7fffffff)
         return false;
     // the candidates of as many queries at a time as the scratch holds
     const uint64_t per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
-    const int64_t sub = per_q ? (int64_t) (scratch ? scratch_bytes / per_q : 0) : nq;
+    int64_t sub = per_q ? (int64_t) (scratch ? scratch_bytes / per_q : 0) : nq;
+    if (sub > 0x7fffffff / parts) sub = 0x7fffffff / parts;   // a launch's CTAs
     if (sub < 1) return false;
     cudaStream_t st = (cudaStream_t) stream;
+    uint64_t* cand = (uint64_t*) scratch;
     for (int64_t q0 = 0; q0 < nq; q0 += sub) {
         const int64_t n = nq - q0 < sub ? nq - q0 : sub;
         const int32_t* st0 = steps + q0 * kStepCount;
         const float* sc0 = scores + q0 * max_blocks;
         int32_t* ids0 = ids + q0 * cap;
-        partition_kernel<<<(unsigned) (n * parts), PT, 0, st>>>(sc0, st0, max_blocks, cap, (int) parts,
-                                                                (uint64_t*) scratch, ids0);
-        if (parts > 1) {
-            if (parts <= 7)
-                finish_kernel<(7 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts,
-                                                                                   (const uint64_t*) scratch, ids0);
-            else
-                finish_kernel<(16 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts,
-                                                                                    (const uint64_t*) scratch, ids0);
+        partition_kernel<<<(unsigned) (n * parts), PT, 0, st>>>(sc0, st0, max_blocks, cap, (int) parts, cand, ids0);
+        if (parts == 1) continue;
+        int64_t stride = 1;   // partitions a list covers
+        for (; parts > stride * FAN; stride *= FAN) {
+            const int64_t groups = (parts + stride * FAN - 1) / (stride * FAN);
+            merge_kernel<kItemsFan, false><<<(unsigned) (n * groups), PT, 0, st>>>(st0, cap, (int) parts, (int) stride,
+                                                                                 (int) groups, cand, nullptr);
         }
+        if ((parts + stride - 1) / stride <= 7)
+            merge_kernel<kItemsFew, true><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
+        else
+            merge_kernel<kItemsFan, true><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

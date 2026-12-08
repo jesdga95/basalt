@@ -501,7 +501,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                     if (card_of(l) == c) (g.is_dsa(l) ? dsa : hca) += 1;
                 size_t free_b = 0, total_b = 0;
                 core::OnDevice here(card_device(c));
-                cudaMemGetInfo(&free_b, &total_b);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
                 const ctxp::Plan p = ctxp::plan_context(
                     want, g.context_length, free_b / n_sessions, hca, dsa, hca_ratio,
                     g.hca_head_dim, g.mla_kv_lora, g.mla_qk_rope, g.idx_dim, cache_fmt_, (int) n_sessions);
@@ -512,7 +512,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
             ctx_ = least;
         } else {
             size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
+            basalt::core::gpu_mem_info(&free_b, &total_b);
             const int n_sessions = std::max(req.sessions, 1);
             const ctxp::Plan p = ctxp::plan_context(
                 req.max_context > 0 ? req.max_context : kDefaultContext, g.context_length,

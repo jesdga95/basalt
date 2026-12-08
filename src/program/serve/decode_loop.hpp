@@ -138,7 +138,31 @@ Flow Request::decode_loop(B& b) {
             a = b.accept_drafts(T);
         }
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
+        if (script_guard.on && ppl == nullptr && runtime_.script_vocab) {
+            const int max_emit = e0 + (int) std::max<int64_t>(0, max_new - produced_n);
+            if (!script_guard.check_window(
+                    runtime_.script_vocab.get(), outv.data(), e0, emit_a, a, max_emit, eos_ids, req_bias,
+                    [&](int miss, const std::vector<float>& bias, int32_t& t) {
+                        return b.resample_row(miss, p, bias, t, runtime_.err);
+                    })) {
+                std::printf("ERR %s\n", runtime_.err.empty() ? "the script filter draw failed" : runtime_.err.c_str());
+                return Flow::error;
+            }
+        }
         if (gguard != nullptr && gguard->on() && ppl == nullptr) {
+            std::shared_ptr<const std::vector<float>> g_sb;
+            std::vector<float> g_user_bias;
+            const std::vector<float>* g_bias_ptr = &req_bias;
+            if (script_guard.on && runtime_.script_vocab) {
+                if (req_bias.empty()) {
+                    g_sb = runtime_.script_vocab->bias(script_guard.banned_mask, script_guard.hard_ban);
+                    g_bias_ptr = g_sb.get();
+                } else {
+                    runtime_.script_vocab->combined_bias(req_bias, script_guard.banned_mask, script_guard.hard_ban,
+                                                         g_user_bias);
+                    g_bias_ptr = &g_user_bias;
+                }
+            }
             bool cont_ok = false;
             if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_temperature <= 0.0f);
             int scan_from = e0;
@@ -153,7 +177,7 @@ Flow Request::decode_loop(B& b) {
                 if (miss < 0) break;
                 int32_t gtok = 0;
                 const basalt::program::grammar::Redraw verdict = gguard->redraw(
-                    req_bias,
+                    *g_bias_ptr,
                     [&](const std::vector<float>& bias, int32_t& t) { return b.resample_row(miss, p, bias, t, runtime_.err); },
                     [&](std::vector<float>& lg) {
                         lg.resize((size_t) runtime_.n_vocab);

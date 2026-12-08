@@ -80,6 +80,13 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
     return min_slots(0) > min_slots(1) ? 0 : 1;
 }
 
+/// Sums each layer's mean routed-expert blob size onto its split card for `choose_drafter_card`.
+inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, int cut, uint64_t out[2]) {
+    out[0] = 0;
+    out[1] = 0;
+    for (int l = 0; l < (int) layer_avg_blob.size(); ++l) out[l >= cut] += layer_avg_blob[(size_t) l];
+}
+
 /// Device bytes of the compressed latents and index keys of every kv-source layer at `positions`.
 inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f) {
     uint64_t b = 0;
