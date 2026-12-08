@@ -365,9 +365,8 @@ public:
         drafter_ = m_.shared_drafter().lock();
         if (!drafter_) {
             // the ranking that says which experts each stage keeps ships beside the expert profiles
-            const std::string ranking = m_.tiers().profile_dir.empty() ? std::string()
-                : m_.tiers().profile_dir + "/deepseek41-" + std::to_string(g_.n_layers) + "x" + std::to_string(g_.n_expert) + "-dspark.prof";
-            drafter_ = DsparkDrafter::create(m_, drafter_dev_, ranking, m_.tiers().draft_experts, m_.sessions(), err);
+            drafter_ = DsparkDrafter::create(m_, drafter_dev_, dspark_ranking_path(m_.tiers().profile_dir), m_.tiers().draft_experts,
+                                             m_.sessions(), err);
             if (!drafter_) return false;
             m_.shared_drafter() = drafter_;
             basalt::log::info("basalt deepseek41", "drafter on GPU %d: %.2f GiB, %s, windows of at most %d tokens (--spec 0: off)", drafter_dev_,
