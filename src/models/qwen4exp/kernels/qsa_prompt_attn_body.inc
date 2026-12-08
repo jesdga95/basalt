@@ -1936,11 +1936,14 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V: mode 4; NVFP4: the pools' rotation domain routes - a rotated
                                    // pool the v3 warp kernel (the caller hands it rotated q), an unrotated
-                                   // `nvfp4-direct` pool mode 5, warp-owned tiles (no chunk barriers)
+                                   // `nvfp4-direct` pool mode 5. The warp-tile kernel below is parity-complete
+                                   // but slower (32K/2048: 18.7 vs 13.9 ms nvfp4-direct, 11.1 vs 10.6 ms q4_0:
+                                   // the barriers cost less than the doubled scoring and the per-tile fp4 decode
+                                   // it takes to go barrier-free); the chunk kernel keeps the dispatch
         if (pools.v_q4 == nullptr) return false;
-        if (!pools.kv_fp4) return launch_tile<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        if (!pools.kv_fp4) return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
         if (pools.kv_rot) return launch_warp<KV3_NVFP4, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
-        return launch_tile<5>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch<5>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
         if (!pools.k_scale) return false;
@@ -1964,12 +1967,11 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     if (pools.k_q80) return false;   // K8V5: no gated kernel for it
     if (pools.k_q4) {   // Q4_0: the caller rotates q and un-rotates the output, so the gate stays outside; NVFP4
                         // takes a gated kernel: a rotated pool the warp kernel (it rotates q in its prologue and
-                        // the output in its epilogue), an unrotated `nvfp4-direct` pool
-                        // prompt_attn_tile_kernel<5, true> - the gate applies to the output as it is, so the
-                        // pool's domain must route
+                        // the output in its epilogue), an unrotated `nvfp4-direct` pool prompt_attn_kernel<5, true>
+                        // - the gate applies to the output as it is, so the pool's domain must route
         if (pools.v_q4 == nullptr || !pools.kv_fp4) return false;
         if (pools.kv_rot) return launch_warp<KV3_NVFP4, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
-        return launch_tile<5, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
+        return launch<5, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
     }
     if (pools.v_q4) return false;   // hybrid K8V4: no gated kernel for it
     if (pools.k_q != nullptr) {
