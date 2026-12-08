@@ -99,8 +99,9 @@ struct alignas(16) ScoreShared {
 };
 
 // Tile `tile` (32 rows) by a block of 128 threads: four warps split the row length, lane = row.  Writes the tile's best
-// kPer approximate scores and the tile's softmax partial (max, sum of exp(score - max)).
-template <int N_IN, bool MAPPED>
+// kPer approximate scores and the tile's softmax partial (max, sum of exp(score - max)).  MAP_EARLY: the map is read
+// before the grid dependency wait (a map no kernel in flight writes); else after it.
+template <int N_IN, bool MAPPED, bool MAP_EARLY = true>
 __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, const uint4* __restrict__ wq,
                                            const uint32_t* __restrict__ sc, const X81* __restrict__ x, int n_rows,
                                            const int32_t* __restrict__ map, float2* __restrict__ cand,
@@ -120,8 +121,9 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
         s[j] = __ldcs(sc + base + (size_t) j * 32);
     }
     const int row = tile * 32 + lane;
-    const int32_t id = (MAPPED && warp == 0 && row < n_rows) ? __ldg(map + row) : 0;
+    int32_t id = (MAPPED && MAP_EARLY && warp == 0 && row < n_rows) ? __ldg(map + row) : 0;
     pdl_wait();
+    if (MAPPED && !MAP_EARLY && warp == 0 && row < n_rows) id = __ldcg(map + row);
     for (int i = tid; i < N_IN / 4; i += 128) xi[i] = reinterpret_cast<const int*>(x[i / 8].qs)[i % 8];
     if (tid < NB) {
         const int* q = reinterpret_cast<const int*>(x[tid].qs);

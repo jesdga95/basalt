@@ -21,13 +21,13 @@ constexpr int kIn = 2048;            // the copy's row width
 constexpr int kNb = kIn / 32;        // 32-weight groups a row
 constexpr int kVec = kIn / 512;      // a lane's 16-byte runs of a row (lane l: bytes 16 l + 512 j)
 
-// The approximate pass over the 2-bit copy, a tile of 32 rows a block (head_proxy.cuh).
+// The approximate pass over the 2-bit copy, a tile of 32 rows a block (head_proxy.cuh); the map is read after the wait.
 __global__ void __launch_bounds__(128) i8_proxy_score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
                                                             const px::X81* __restrict__ x, int n_rows,
                                                             const int32_t* __restrict__ map, float2* __restrict__ cand,
                                                             float2* __restrict__ part) {
     __shared__ px::ScoreShared<kIn> sh;
-    px::score_tile<kIn, true>(sh, (int) blockIdx.x, wq, sc, x, n_rows, map, cand, part);
+    px::score_tile<kIn, true, false>(sh, (int) blockIdx.x, wq, sc, x, n_rows, map, cand, part);
 }
 
 // One thread per 32-weight group: the group's int8 values times the row's scale, fitted into the copy.
