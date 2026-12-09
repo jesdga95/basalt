@@ -47,8 +47,9 @@ uint64_t logits_sum(const std::vector<float>& v) {
 
 std::string BatchCheck::summary() const {
     return "batch check: " + std::to_string(compared) + " windows compared, " + std::to_string(differ) + " differ, " +
-           std::to_string(unstable) + " not repeatable alone, " + std::to_string(control_differ) +
-           " differ in the control pass: " + (failed() ? "FAILED" : "PASSED") + "\n";
+           std::to_string(unstable) + " not repeatable alone, " + std::to_string(staged_differ) +
+           " differ in the staged pass, " + std::to_string(control_differ) + " differ in the control pass: " +
+           (failed() ? "FAILED" : "PASSED") + "\n";
 }
 
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out) {
@@ -152,8 +153,8 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         ref[(size_t) i] = std::move(pass[0]);
     }
     // A company pass: all sessions read the prompt from their starts (a fresh start), then the planned calls run in order. Each
-    // window's picks and logits hash are kept in call order, so a later pass compares bitwise with this one. vs_alone: this is
-    // the company pass compared with the solo windows (per-call lines, the solo rule).
+    // window's picks and logits hash are kept in call order, so later passes compare bitwise with this one. vs_alone: this is the
+    // company pass compared with the solo windows (per-call lines, the solo rule). staged: each call runs as stage 0 then stage 1.
     struct Pass {
         std::vector<std::vector<int32_t>> picks;
         std::vector<uint64_t> sums;
@@ -161,7 +162,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         int compared = 0, differ = 0;
         std::string first;               ///< the first differing window's name, or empty
     };
-    const auto company = [&](bool vs_alone, Pass& ps) -> Result {
+    const auto company = [&](bool staged, bool vs_alone, Pass& ps) -> Result {
         std::vector<std::vector<int32_t>> seq((size_t) n);
         for (int i = 0; i < n; ++i)
             if (Result r = read_prompt(i, seq[(size_t) i]); !r.ok()) return r;
@@ -183,7 +184,12 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                 reqs.push_back(r);
                 peers.push_back(ss[p.session]);
             }
-            if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
+            if (staged) {
+                if (Result e = peers[0]->decode_batch_stage0(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
+                if (Result e = peers[0]->decode_batch_stage1(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
+            } else if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) {
+                return e;
+            }
             const std::vector<int> ones(peers.size(), 1);
             if (Result e = peers[0]->decode_kept(peers.data(), ones.data(), (int) peers.size()); !e.ok()) return e;
             std::string line = "round " + std::to_string(c.round) + ", session:window x rows:";
@@ -212,7 +218,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         }
         return {};
     };
-    // the control pass: the company pass's calls again, from a fresh start; compared bitwise with the company pass window by window
+    // the passes after the solo comparison: each compared bitwise with the company pass, window by window
     const auto compare = [](const Pass& base, Pass& other) {
         for (size_t k = 0; k < base.picks.size() && k < other.picks.size(); ++k) {
             ++other.compared;
@@ -226,13 +232,23 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         return std::string(what) + ": " + std::to_string(p.compared) + " windows compared, " + std::to_string(p.differ) +
                " differ, first differing window: " + (p.first.empty() ? std::string("none") : p.first) + "\n";
     };
-    Pass company_p, control_p;
-    if (Result r = company(true, company_p); !r.ok()) return r;
+    Pass company_p, control_p, staged_p;
+    if (Result r = company(false, true, company_p); !r.ok()) return r;
     out.report += pass_line("company pass", company_p);
-    if (Result r = company(false, control_p); !r.ok()) return r;
+    // control: the same company pass again, from a fresh start; must be bitwise the first one
+    if (Result r = company(false, false, control_p); !r.ok()) return r;
     compare(company_p, control_p);
     out.control_differ = control_p.differ;
     out.report += pass_line("control pass (company again)", control_p);
+    // staged: the same company windows through the two split-pipeline stages; must be bitwise the company pass
+    if (ss[0]->split_pipeline_capable()) {
+        if (Result r = company(true, false, staged_p); !r.ok()) return r;
+        compare(company_p, staged_p);
+        out.staged_differ = staged_p.differ;
+        out.report += pass_line("staged pass (stage 0 then stage 1 per call)", staged_p);
+    } else {
+        out.report += "staged pass: not run (the sessions have no split pipeline)\n";
+    }
     return {};
 }
 
