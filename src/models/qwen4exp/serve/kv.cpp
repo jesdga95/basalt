@@ -266,7 +266,8 @@ bool Engine::pipe_land(std::string& e) {
 
 bool Engine::kv_drain(std::string& e) {
     const basalt::core::OnDevice on0(home_dev());   // (the callers may be on a stage's device: this drain is CUDA0's)
-    if (!pipe_land(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !finish_loan_return(true, e))
+    // the last window's batch commit lands before the cells move (its later stages launch at the settle)
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !finish_loan_return(true, e))
         return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
