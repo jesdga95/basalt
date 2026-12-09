@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
@@ -236,10 +237,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     bool multi_gpu = split_mode && !split_same;
-    {   // the unset value is the model's default spare: Qwen4-35B-A3B's, else the option's default
-        constexpr int kA3bReserveMib = 544;
+    constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
+    {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
+        // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
+        const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(
-            o.vram_reserve_given, o.vram_reserve_mib, a3b_pack ? kA3bReserveMib : o.vram_reserve_mib, vram_floor_mib());
+            o.vram_reserve_given, o.vram_reserve_mib,
+            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, vram_floor_mib());
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }
