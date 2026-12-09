@@ -456,6 +456,19 @@ private:
     bool stage_alt_{};   ///< the staged batch windows alternate the two chains (staged call k runs chain k%2)
     /// The chain the next staged batch window takes (batch_reserve_stage0 and batch_forward_stage0 agree on it).
     int stage_chain() const { return stage_alt_ ? (int) (stage_calls_ & 1) : 0; }
+    // serve's two-group pipeline (qwen4_pipe_batch=1): the standing conditions as round_begin last found them, the pipelined
+    // jobs since that round_begin, and the counters of the `basalt batch:` line. The windows' thread owns all of them but
+    // bt_s1, which the stage-1 thread adds to and round_begin reads with nothing in flight. The upkeep (round_begin: the
+    // batch line, room_take, the adaptive round, the gate check) runs once per kPipeUpkeepJobs pipelined jobs, and at once
+    // after a KV move, which clears pipe_ok_.
+    static constexpr int kPipeUpkeepJobs = 256;
+    bool pipe_ok_{};
+    int pipe_why_{-1};
+    int pipe_since_upkeep_{};
+    double bt_s0{}, bt_s1{};
+    int64_t bt_pipe{};
+    int64_t bt_drain{}, bt_drain_upkeep{};   ///< pipeline drains since the last batch line, and those that ran the upkeep
+    int64_t bt_chain[2]{};
     std::vector<uint8_t> kv_wait{};
     /// One batch window's arguments, handed from slot_windows_s0 to slot_windows_s1.
     struct WinArgs {
@@ -582,6 +595,7 @@ private:
     /// step 16 past 64), while the VRAM left stays above the reserve.
     bool batch_graphs_warm = false;
     void warm_batch_graphs();
+    void warm_pipe_graphs();
     /// Slot 0 reads two internal prompts through the real read path, one a full chunk and a one-row tail, one of an odd half chunk, so the
     /// first request pays no lazy module load or cuBLAS algorithm pick at its chunks' shapes.  The slot, its cells and the
     /// loan end as after any request.

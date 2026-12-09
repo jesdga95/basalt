@@ -23,6 +23,12 @@ uint64_t Engine::row_hash(int c, int t) {
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
     if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
+    if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
+        ++bt_drain;
+        if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
+    }
+    pipe_since_upkeep_ = 0;   // (nothing is in flight here: the pipeline's upkeep is this call)
+    pipe_ok_ = false;
     if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
         release_kept_own();
     }
@@ -30,10 +36,20 @@ bool Engine::round_begin(int running, std::string& e) {
     if (last_window_end_ != Clock::time_point{}) bt_gap += std::chrono::duration<double, std::milli>(rb0 - last_window_end_).count();
     if (bt_windows >= 256) {   // the engine's share of a round and the window's, over the last 256 windows
         const double w = (double) bt_windows;
+        const double st0_ms = ver.ms_stage_run + (pipe_batch_on ? ver_b.ms_stage_run : 0.0);
+        const double st1_ms = n_stages > 1 ? stage_ver(1).ms_stage_run + (pipe_batch_on ? stage_verb(1).ms_stage_run : 0.0) : 0.0;
+        const double pj = (double) std::max<int64_t>(1, bt_pipe);
         basalt::log::info("basalt batch", "%lld windows, %.2f rows each: window %.2f ms (commit %.2f, draft %.2f), between windows %.2f ms, "
-                          "round upkeep %.2f ms, stage0 %.2f ms, stage1 %.2f ms", (long long) bt_windows, bt_rows / w, bt_run / w,
-                          bt_commit / w, bt_draft / w, bt_gap / w, bt_up / w, ver.ms_stage_run / w, (n_stages > 1 ? stage_ver(1).ms_stage_run : 0.0) / w);
+                          "round upkeep %.2f ms, stage0 %.2f ms, stage1 %.2f ms, pipelined %lld (chain A %lld, chain B %lld), s0 %.2f ms, s1 %.2f ms, drains %lld (%lld for upkeep)",
+                          (long long) bt_windows, bt_rows / w, bt_run / w, bt_commit / w, bt_draft / w, bt_gap / w, bt_up / w, st0_ms / w, st1_ms / w,
+                          (long long) bt_pipe, (long long) bt_chain[0], (long long) bt_chain[1], bt_s0 / pj, bt_s1 / pj,
+                          (long long) bt_drain, (long long) bt_drain_upkeep);
         for (int st = 0; st < n_stages; ++st) stage_ver(st).ms_stage_run = 0;
+        if (pipe_batch_on)
+            for (int st = 0; st < 2; ++st) stage_verb(st).ms_stage_run = 0;
+        bt_pipe = bt_chain[0] = bt_chain[1] = 0;
+        bt_drain = bt_drain_upkeep = 0;
+        bt_s0 = bt_s1 = 0;
         {   // the windows' host side by section, and the experts the CPU served, a window and a layer
             const auto& d = drive.d;
             const DispSnap n1{ver.ms_wait, ver.ms_pool, ver.ms_host, d.ms_plan, d.ms_actq, d.ms_jobs, d.ms_run, d.multi_misses, d.multi_entries, d.cache_hits, d.pcie_experts, d.peer_entries};
@@ -136,6 +152,33 @@ bool Engine::round_begin(int running, std::string& e) {
                          (long long) (ba_rounds - ba_rounds_l), (double) (h - ba_h_l) / (2000.0 * g.n_layers),
                          (double) (m - ba_m_l) / (2000.0 * g.n_layers));
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
+        }
+    }
+    {   // the pipeline's standing conditions: nothing changes them until the next round_begin (a KV move clears pipe_ok_;
+        // swaps start here, loans and reads are commands, which drain the pipeline first, and a window whose graphs are
+        // held captures nothing)
+        int why = 0, why_v = -1, why_r = 0;
+        if (!pipe_batch_on || n_stages != 2) why = 1;
+        else if (!mrope_host.empty()) why = 2;
+        else if (xq_stage != 0 || ba_job) why = 3;
+        else {
+            basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+            for (int k = 0; k < 4 && why == 0; ++k) {
+                if (!vs[k]->zero_doorbell()) why = 4;
+                else if (vs[k]->batch_streamed()) why = 5;
+                else
+                    for (int R = 1; R <= ver.max_t() && why == 0; ++R)
+                        if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
+                if (why != 0) why_v = k;
+            }
+        }
+        pipe_ok_ = why == 0;
+        if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
+            static const char* const text[7] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
+                                                "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
+                                                "off: a slot's K/V is streamed", "off: a row count's graphs are not captured"};
+            basalt::log::info("basalt batch", "pipe batch: %s (verifier %d of A0 A1 B0 B1, rows %d)", text[why], why_v, why_r);
+            pipe_why_ = why;
         }
     }
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
