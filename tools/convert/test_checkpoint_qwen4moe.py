@@ -576,6 +576,32 @@ class ExpertsMxfp8Test(unittest.TestCase):
             self.assertIn("--splice with --experts-mxfp8 takes --checkpoint and --out", err)
 
     @needs_regex
+    def test_pack_from_the_checkpoint(self):
+        """--checkpoint DIR --experts-mxfp8 0-3 --dense-q8-0 --head-i8: the experts and head_i8 sections are the ones the
+        splices write, the projections are Q8_0 blocks, and the layers must all be named."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "mx8", experts="bf16")
+            tokenizer_files(d, spec.vocab)
+            base, spl, whole = (Path(tmp) / f"{n}.basalt" for n in ("base", "spl", "whole"))
+            self.convert("--checkpoint", d, "--dense-q8-0", "--out", base)
+            self.convert("--splice", base, "--experts-mxfp8", "0-3", "--checkpoint", d, "--out", spl)
+            self.convert("--checkpoint", d, "--experts-mxfp8", "0-3", "--dense-q8-0", "--head-i8", "--out", whole)
+            s, w = ModelFile(str(spl)), ModelFile(str(whole))
+            self.assertEqual(set(w.names()) - set(s.names()), {"head_i8"})
+            for name in ("dense", "dense.index", "experts", "experts.layout", "gguf", "hc8"):
+                self.assertEqual(w.read(name), s.read(name), name)
+            self.assertTrue(w.verify("head_i8"))
+            meta = json.loads(w.read("meta"))
+            self.assertEqual(meta["checkpoint"]["experts"]["format"], "mxfp8")
+            self.assertEqual(meta["head_i8"]["section"], "head_i8")
+            self.assertEqual({t["type"] for n, t in meta["tensors"].items() if n.startswith("blk.0.ffn_") and "shexp" in n and "inp" not in n},
+                             {"Q8_0"})
+            err = self.convert("--checkpoint", d, "--experts-mxfp8", "0-2", "--out", Path(tmp) / "x.basalt", ok=False)
+            self.assertIn("names every layer", err)
+
+    @needs_regex
     def test_nvfp4_checkpoint_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"

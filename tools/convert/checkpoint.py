@@ -543,7 +543,9 @@ class ExpertsMxfp8:
 
     GROUP = 8      # experts a job rounds
 
-    def __init__(self, ck: Checkpoint, layers: list[int], base_layout: list[tuple[int, int, int, int, int]], base: tuple):
+    def __init__(self, ck: Checkpoint, layers: list[int], base_layout: list[tuple[int, int, int, int, int]] | None = None,
+                 base: tuple | None = None):
+        """`base_layout` and `base` (see above) are None for a pack whose every layer is MXFP8, with no other pack to keep."""
         ce = CheckpointExperts(ck)
         if not ce.quantized or ce.source_form != "bf16":
             raise S.ConvertError("--experts-mxfp8 rounds a BF16 checkpoint's experts; this checkpoint's are not BF16")
@@ -555,6 +557,10 @@ class ExpertsMxfp8:
         bad = sorted(set(layers) - set(range(self.n_layers)))
         if bad:
             raise S.ConvertError(f"--experts-mxfp8: layers {bad} do not exist (the model has {self.n_layers})")
+        if base_layout is None:
+            if sorted(set(layers)) != list(range(self.n_layers)):
+                raise S.ConvertError(f"--experts-mxfp8 without a base pack names every layer (0-{self.n_layers - 1})")
+            base_layout, base = [(l, MXFP8, MXFP8, 0, 0) for l in range(self.n_layers)], (None, 0)
         if [x[0] for x in base_layout] != list(range(self.n_layers)):
             raise S.ConvertError("the base pack's expert layout does not list every layer once, in order")
         self.layers = frozenset(layers)
