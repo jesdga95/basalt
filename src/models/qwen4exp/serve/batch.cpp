@@ -230,6 +230,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     if (loan_return_.state.active()) ++loan_return_.windows;
     win_rows = R;
     win_segs = n;
+    win_ticket = ver.fold_ticket();
     measure_link();
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
     ++bt_windows;

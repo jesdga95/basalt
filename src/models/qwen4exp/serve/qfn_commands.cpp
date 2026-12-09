@@ -139,6 +139,7 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 }
 
 QfnEngine::~QfnEngine() {
+    if (ver.fold_on()) basalt::log::info("basalt batch", "gdn fold: %s", ver.fold_summary().c_str());
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {

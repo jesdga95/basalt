@@ -45,6 +45,7 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 bool QfnEngine::zero_slot(int b, std::string& e) {
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
+    if (ver.fold_on() && (!commit_settle(e) || !ver.wait_commit(e))) return false;   // the fold's stash lands first
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -53,9 +54,11 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
+            ver.fold_zeroed(b, false);
             return false;
         }
     }
+    ver.fold_zeroed(b, true);
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
     if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
@@ -265,6 +268,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
     if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
+    if (save && !gdn_current(b, "save", false, e)) return false;
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -324,7 +328,18 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
             }
         }
     }
-    return cards_idle("running state", e);
+    return cards_idle("running state", e) && ver.fold_restored(b, e);
+}
+
+bool QfnEngine::gdn_current(int b, const char* why, bool writes, std::string& e) {
+    return !ver.fold_on() || ver.fold_settle(&b, 1, why, writes, e);
+}
+
+// a restore writes the slot's state: every stream idle first, then the fold holds the slot until slot_running_restored
+bool QfnEngine::slot_restore_begin(int b, std::string& e) {
+    if (!ver.fold_on()) return true;
+    solo_leave(e);
+    return commit_settle(e) && ver.wait_commit(e) && cards_idle("running state", e) && ver.fold_restore_begin(b, e);
 }
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's

@@ -22,6 +22,10 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
+    if (!gdn_current(b, "solo", true, e)) {   // the solo windows read the state unfused: an error, not a routing decision
+        solo_err_ = e;
+        return false;
+    }
     // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
     // window differs from the same window in a batch)
     if (solo_bound_ != nullptr) solo_leave(e);

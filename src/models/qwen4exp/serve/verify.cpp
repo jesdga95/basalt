@@ -209,6 +209,20 @@ int QfnEngine::init_verify() {
             }
         }
     }
+    // --exp gdn_fold (1 on, 2 checked against a shadow): batch rounds drafted by the MTP, on one card
+    if (const int fold = (int) basalt::core::exp_flag("gdn_fold", 0); fold > 0) {
+        const char* need = o.batch < 1 || turns ? "batch rounds"
+                         : n_stages > 1 || pipe_on ? "one card (no layer split, no pipelined windows)"
+                         : !mtp_on || df_on || dm_on ? "MTP drafting" : nullptr;
+        if (need != nullptr) {
+            basalt::log::error("basalt serve", "--exp gdn_fold needs %s", need);
+            return 1;
+        }
+        if (!ver.fold_init(fold, err)) {
+            basalt::log::error("basalt serve", "%s", err.c_str());
+            return 1;
+        }
+    }
     for (int st = 0; st < n_stages && n_stages > 1; ++st) {
         split_drive.plan[st] = stage_ver(st).plan_sink();
         if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
