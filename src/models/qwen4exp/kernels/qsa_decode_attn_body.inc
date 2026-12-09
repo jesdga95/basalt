@@ -138,11 +138,18 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     const int c0 = chunk * CHUNK;
     const int n_here = min(CHUNK, n_ids - c0);
     const int slot = kvh * n_chunks + chunk;
-    if (n_here <= 0 || (SEG && tab.rows[blockIdx.z].slot < 0)) {
+    if (n_here <= 0) {
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
-    if constexpr (SEG) p = tab.slots[tab.rows[blockIdx.z].slot].pools();
+    if constexpr (SEG) {
+        const int sl = tab.rows[blockIdx.z].slot;
+        if (sl < 0) {
+            if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+            return;
+        }
+        p = tab.slots[sl].pools();
+    }
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
     if (t < CHUNK) {
         long long r = -1;

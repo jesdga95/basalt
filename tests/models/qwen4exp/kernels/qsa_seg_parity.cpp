@@ -219,14 +219,15 @@ int main(int argc, char** argv) {
     }
 
     struct Window {
-        int S = 0, R = 0;
+        int S = 0, R = 0, Rb = 0;   // Rb >= R: optional masked padding tail (slot = -1)
         int slot[NSLOT], first[NSLOT], len[NSLOT];
     };
     // the steps / positions of a window's rows from the slots' positions
     auto stage = [&](const Window& w, const std::vector<int>& pos0, bool commit_keep) {
+        const int Rb = w.Rb > w.R ? w.Rb : w.R;
         std::vector<int32_t> hs((size_t) MAXROWS * k::kStepCount), hq((size_t) MAXROWS * NH), hk((size_t) MAXROWS * NKV),
             hi((size_t) MAXROWS * IQ), hc((size_t) NSLOT * CB, -1);
-        std::vector<k::QsaSeg> rows(MAXROWS), segs(NSLOT, k::QsaSeg{-1, 0, 0, 0});   // unused entries: negative slot
+        std::vector<k::QsaSeg> rows(MAXROWS, k::QsaSeg{-1, 0, 0, 0}), segs(NSLOT, k::QsaSeg{-1, 0, 0, 0});   // unused entries: negative slot
         for (int j = 0; j < w.S; ++j) {
             segs[j] = {w.slot[j], w.first[j], w.len[j], 0};
             const int keep = commit_keep ? (int) (rng() % (w.len[j] + 1)) : w.len[j];
@@ -241,16 +242,23 @@ int main(int argc, char** argv) {
                 hc[w.slot[j] * CB + t] = t < keep ? p : -1;
             }
         }
+        for (int r = w.R; r < Rb; ++r) {   // masked padding rows: slot -1, n_kv = 0, n_bid = -1, width = 0
+            int32_t* st = hs.data() + r * k::kStepCount;
+            st[k::kStepPos] = 0;
+            st[k::kStepNKv] = 0;
+            st[k::kStepNBid] = -1;
+            st[k::kStepWidth] = 0;
+        }
         up(steps, hs); up(pos_q, hq); up(pos_k, hk); up(pos_i, hi); up(cpos, hc);
         up(d_rows, rows); up(d_segs, segs);
-        rnd(kcur0, (size_t) w.R * NKV * HD, 1.5f);
-        rnd(vcur, (size_t) w.R * NKV * HD, 1.0f);
-        rnd(raw, (size_t) w.R * ID, 2.0f);
-        rnd(qfull, (size_t) w.R * NH * 2 * HD, 1.2f);
-        rnd(qidx0, (size_t) w.R * IQ * ID, 1.2f);
+        rnd(kcur0, (size_t) Rb * NKV * HD, 1.5f);
+        rnd(vcur, (size_t) Rb * NKV * HD, 1.0f);
+        rnd(raw, (size_t) Rb * ID, 2.0f);
+        rnd(qfull, (size_t) Rb * NH * 2 * HD, 1.2f);
+        rnd(qidx0, (size_t) Rb * IQ * ID, 1.2f);
         for (Out& o : O) {
-            cpy(o.kcur, kcur0, (size_t) w.R * NKV * HD);
-            cpy(o.qidx, qidx0, (size_t) w.R * IQ * ID);
+            cpy(o.kcur, kcur0, (size_t) Rb * NKV * HD);
+            cpy(o.qidx, qidx0, (size_t) Rb * IQ * ID);
         }
     };
     auto kv_args = [&](Out& o, bool snap, int f) {
@@ -293,22 +301,25 @@ int main(int argc, char** argv) {
                         nullptr, mode == 5 || mode == 6);
     };
     auto seg_table = [&](const Window& w, int l) {
+        const int Rb = w.Rb > w.R ? w.Rb : w.R;
         k::QsaSegTable t;
-        t.slots = d_slots[l]; t.rows = d_rows; t.segs = d_segs; t.n_rows = w.R; t.n_seg = std::min(w.R, NSLOT);   // as many entries as rows, the unused ones skipped
+        t.slots = d_slots[l]; t.rows = d_rows; t.segs = d_segs; t.n_rows = Rb; t.n_seg = std::min(Rb, NSLOT);   // as many entries as rows, the unused ones skipped
         return t;
     };
     // modes 5/6: int8 = false, and the layer's uploaded table entries carry each slot's k_q4/v_q4/kv_fp4 (the mode loop
     // re-uploads d_slots with them before the packed runs)
     auto seg_kv = [&](const Window& w, int l, int mode) {
         if (mode == 0) return;
-        k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), w.R, S_, sc, /*int8=*/mode == 1, cs);
+        const int Rb = w.Rb > w.R ? w.Rb : w.R;
+        k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), seg_table(w, l), Rb, S_, sc, /*int8=*/mode == 1, cs);
     };
     auto seg_rest = [&](const Window& w, int l, int mode) {
+        const int Rb = w.Rb > w.R ? w.Rb : w.R;
         const k::QsaSegTable t = seg_table(w, l);
-        k::qsa_dec_q_post(q_args(O[1], 0), w.R, S_, sc, cs);
-        k::qsa_block_scores_seg(t, O[1].qidx, steps, w.R, MAXB, S_, O[1].scores, cs);
-        k::qsa_block_topk(O[1].scores, steps, w.R, MAXB, cap, S_, O[1].ids, cs);
-        k::qsa_dec_attn_seg(O[1].qcur, t, mode, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs, qfull,
+        k::qsa_dec_q_post(q_args(O[1], 0), Rb, S_, sc, cs);
+        k::qsa_block_scores_seg(t, O[1].qidx, steps, Rb, MAXB, S_, O[1].scores, cs);
+        k::qsa_block_topk(O[1].scores, steps, Rb, MAXB, cap, S_, O[1].ids, cs);
+        k::qsa_dec_attn_seg(O[1].qcur, t, mode, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, Rb, cs, qfull,
                             O[1].gated, O[1].xq, mode == 5 || mode == 6);
     };
     auto commit_solo = [&](const Window& w, int j) {
@@ -361,7 +372,7 @@ int main(int argc, char** argv) {
 
     // ---- parity: windows of random segments
     auto parity = [&](const char* label, int nseg, const std::vector<int>& start, int windows, int mode,
-                      int max_rows) {
+                      int max_rows, int pad_to = 0) {
         size_t tot = 0;
         std::vector<int> pos0(NSLOT, 0);
         for (int i = 0; i < NSLOT; ++i) pos0[i] = start[i % start.size()];
@@ -381,10 +392,11 @@ int main(int argc, char** argv) {
                 R += w.len[j];
             }
             w.R = R;
+            w.Rb = pad_to > R ? pad_to : R;
             rows_total += R;
             stage(w, pos0, true);
             for (int l = 0; l < NL; ++l) {
-                for (Out& o : O) { cpy(o.kcur, kcur0, (size_t) R * NKV * HD); cpy(o.qidx, qidx0, (size_t) R * IQ * ID); }
+                for (Out& o : O) { cpy(o.kcur, kcur0, (size_t) w.Rb * NKV * HD); cpy(o.qidx, qidx0, (size_t) w.Rb * IQ * ID); }
                 // the indexer appends of a layer-0 window are the commit's to redo: the snapshot keeps the pre-window tail
                 for (int j = 0; j < w.S; ++j) { solo_kv(w, j, l, mode); solo_rest(w, j, l, mode); }
                 seg_kv(w, l, mode);
@@ -441,6 +453,7 @@ int main(int argc, char** argv) {
         parity("one sequence", 1, {1700}, 24, mode, 8);
         parity("two, one at cell 0", 2, {0, 3000}, 24, mode, 12);
         parity("five, around the width", 5, {5, 2040, 2049, 2300, 5000}, 24, mode, 14);
+        parity("five, padded tail", 5, {5, 2040, 2049, 2300, 5000}, 16, mode, 12, MAXROWS);
         parity("eight, mixed", 8, {0, 1, 2047, 2051, 3333, 4096, 5400, 100}, 24, mode, 16);
     }
     // back to the plain slot tables (no 4-bit pools) the microbench's int8 runs expect
