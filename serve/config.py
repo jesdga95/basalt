@@ -207,8 +207,12 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         raise ValueError('"models" must be a list of at least one {"model": FILE, ...}')
     for section in (server, shared, *entries):
         for key in section:
-            if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
+            flat = re.sub(r"[^a-z]", "", str(key).lower())
+            if flat.startswith("apikey"):
                 raise ValueError("api-key can't be set in a config file; pass --api-key on the command line")
+            if flat.startswith("websearchkey"):
+                raise ValueError("web-search-key can't be set in a config file; pass --web-search-key on the "
+                                 "command line")
     here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
@@ -690,6 +694,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); command line only, "
                          "not allowed in a --config file")
     ap.add_argument("--api-key-file", default="", metavar="FILE",
+                    help="read that key from the first line of FILE, which keeps it out of the process list; command "
+                         "line only")
+    ap.add_argument("--web-search-key", default="",
+                    help="the DeepSeek API key the web_search tool searches with (POST "
+                         "https://api.deepseek.com/v1/tools/search); command line only, not allowed in a --config file")
+    ap.add_argument("--web-search-key-file", default="", metavar="FILE",
                     help="read that key from the first line of FILE, which keeps it out of the process list; command "
                          "line only")
     ap.add_argument("--allowed-host", action="append", default=[], metavar="NAME",

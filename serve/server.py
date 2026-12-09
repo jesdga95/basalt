@@ -586,6 +586,20 @@ def main() -> int:
     except ValueError as e:
         print(f"[server] error: {e}: give a key, or leave --api-key out", file=sys.stderr)
         return 2
+    if a.web_search_key_file:
+        if a.web_search_key:
+            print("[server] error: give --web-search-key or --web-search-key-file, not both", file=sys.stderr)
+            return 2
+        try:
+            a.web_search_key = api_key_from_file(a.web_search_key_file, "--web-search-key-file")
+        except ValueError as e:
+            print(f"[server] error: {e}", file=sys.stderr)
+            return 2
+    try:
+        shared.web_search_key = api_key_of(a.web_search_key)
+    except ValueError as e:
+        print(f"[server] error: {e}: give a key, or leave --web-search-key out", file=sys.stderr)
+        return 2
     try:
         shared.cors_origins = origins_of(a.cors_origin, "--cors-origin", wildcard=True)
         shared.session_headers = tuple(h.strip().lower() for h in (a.session_headers or "").split(",") if h.strip())
@@ -616,7 +630,8 @@ def main() -> int:
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
-                 + (" api-key=on" if shared.api_key else "")), flush=True)
+                 + (" api-key=on" if shared.api_key else "")
+                 + (" web-search=on" if shared.web_search_key else "")), flush=True)
     if a.host not in LOOPBACK_NAMES:
         # reachable from other devices: print the addresses
         ips = lan_addresses()

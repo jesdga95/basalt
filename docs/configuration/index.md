@@ -62,6 +62,8 @@ Command line `--name`; the Where column says which config block takes it.
 | `port` | server | integer | `8080` | TCP port. |
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |
 | `api-key-file` | command line | path | none | Read that key from the first line of this file, which keeps it out of the process list. Not with `api-key`. Command line only. |
+| `web-search-key` | command line | string | none | The DeepSeek API key the `web_search` tool searches with: a `/v1/messages` request carrying the tool sends its query to `https://api.deepseek.com/v1/tools/search`. A request with the tool and no key gets a 400. Command line only. |
+| `web-search-key-file` | command line | path | none | Read that key from the first line of this file, which keeps it out of the process list. Not with `web-search-key`. Command line only. |
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
 | `fit-max-tokens` | entry | switch | off | Clamp `max_tokens` to the remaining context instead of a 400. |

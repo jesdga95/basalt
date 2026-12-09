@@ -24,6 +24,7 @@ class Shared:
     def __init__(self, logs):
         self.logs = logs
         self.api_key = ""
+        self.web_search_key = ""            # the DeepSeek key the web_search tool searches with (--web-search-key)
         self.image_sources = ImageSources()
         self.cors_origins: list[str] = []
         self.session_headers: tuple[str, ...] = ()

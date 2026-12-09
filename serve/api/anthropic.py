@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 
+from serve.api import websearch
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
 from serve.frontend import Event
 from serve.prompt import tokens_known
@@ -11,7 +13,11 @@ from serve.service import Service
 
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None,
-                     live=None, pin_session: bool = False):
+                     live=None, pin_session: bool = False, search=None):
+    """`search` (search_events' state) makes this one pass of a web_search turn: the model's call of the search
+    tool becomes a server_tool_use block the pass ends at, the envelope belongs to the whole turn (message_start
+    once, message_delta and message_stop at its end), and what the pass wrote rides the state for the next
+    pass's prompt."""
     mid = live.id if live else "msg_" + uuid.uuid4().hex[:24]
 
     def start():
@@ -19,11 +25,24 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             "id": mid, "type": "message", "role": "assistant", "model": svc.model, "content": [],
             "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
 
+    def first_start():
+        """message_start belongs to the turn: only a web_search turn's first pass sends it."""
+        if search is None:
+            return start()
+        if search["passes"]:
+            return None
+        search["passes"] += 1
+        return start()
+
+    if search is not None:
+        search["text"] = search["reasoning"] = ""
     # the start carries the prompt's token count: when the engine tokenizes, it opens once the engine has counted
     started = tokens_known(ids)
     if started:
-        yield start()
-    index, open_kind, used_tool = -1, None, False
+        e = first_start()
+        if e is not None:
+            yield e
+    index, open_kind, used_tool = (search["index"] if search is not None else -1), None, False
     # Basalt's logprobs (the Messages API has none): each delta carries the entries of its tokens, the thinking's,
     # the text's or its call's; what is left rides message_delta
     want_lp = req.get(LOGPROBS_KEY) is not None
@@ -42,15 +61,20 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return "content_block_delta", e
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
-                           pin_session=pin_session,
-                           stream_tools=bool(req.get("stream"))):
+    draining = False                               # a search's call closed: the pass runs to its end for its count,
+    run = svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
+                  pin_session=pin_session, stream_tools=bool(req.get("stream")))
+    for kind, x in run:
         if not started and (kind != "ping" or tokens_known(ids)):
             started = True
-            yield start()
+            e = first_start()
+            if e is not None:
+                yield e
         if kind == "ping":
             yield None
             continue
+        if draining and kind != "done":
+            continue                               # what follows the call is dropped, the count is kept
         if kind == "logprobs":
             channel, entry, call = x
             (lps["tool"].setdefault(call, []) if channel == "tool" else lps[channel]).append(entry)
@@ -60,9 +84,46 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             if ev.kind == "tool_args":
                 yield delta({"type": "input_json_delta", "partial_json": ev.text}, "tool")
                 continue
+            if search is not None and ev.kind == "tool_start" and ev.call is not None \
+                    and ev.call.name == search["name"]:
+                # the call of the search tool: its block is Anthropic's server_tool_use, and the pass ends at the
+                # call's close for the search to run between passes (search_events continues the reply)
+                if open_kind is not None:
+                    yield close()
+                index += 1
+                open_kind = "server_tool_use"
+                search["call_id"] = ev.call.id
+                search["srv_id"] = "srvtoolu_" + uuid.uuid4().hex[:24]
+                yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": {
+                    "type": "server_tool_use", "id": search["srv_id"], "name": search["name"]}}
+                continue
+            if search is not None and ev.kind == "tool_call" and ev.call is not None \
+                    and (ev.call.name == search["name"] or ev.call.id == search.get("call_id")):
+                if search.get("call_id") is None and open_kind != "server_tool_use":
+                    # the call arrived whole (its tools do not stream): the server_tool_use block opens here
+                    if open_kind is not None:
+                        yield close()
+                    index += 1
+                    open_kind = "server_tool_use"
+                    search["srv_id"] = "srvtoolu_" + uuid.uuid4().hex[:24]
+                    yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": {
+                        "type": "server_tool_use", "id": search["srv_id"], "name": search["name"]}}
+                    yield delta({"type": "input_json_delta",
+                                 "partial_json": json.dumps(ev.call.arguments or {}, ensure_ascii=False)}, "tool")
+                if open_kind is not None:
+                    yield close()
+                    open_kind = None
+                search["index"] = index
+                search["uses"] += 1
+                search["pending"] = _pending_search(search, ev.call)
+                search["call_id"] = None
+                draining = True
+                continue
             if ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
                 continue
+            if search is not None and ev.text and ev.kind in ("content", "reasoning"):
+                search["text" if ev.kind == "content" else "reasoning"] += ev.text
             want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
             if ev.kind not in ("tool_call", "tool_start") and not ev.text:
                 continue
@@ -105,8 +166,141 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 last["timings"] = x["timings"]         # llama.cpp's field: the speed its clients show
             if want_lp:                             # entries no delta took (a call's closing markup)
                 last["logprobs"] = logprobs_part(lps["content"], lps["reasoning"], lps["tool"])
+            if search is not None:
+                # the turn's envelope goes out at its end (search_events): this pass only feeds it
+                search["index"] = index
+                search["stop"], search["stop_sequence"] = stop, x.get("stop_sequence")
+                search["out"] += x["completion_tokens"]
+                search["fresh"] += len(ids) - reused
+                search["reused"] += reused
+                if x.get("timings"):
+                    search["timings"] = x["timings"]
+                if want_lp and "logprobs" in last:
+                    search["lp"].append(last["logprobs"])
+                return
             yield "message_delta", last
             yield "message_stop", {"type": "message_stop"}
+
+
+def _pending_search(search: dict, call) -> dict:
+    """What search_events runs between passes when the model called the search tool: the query (or the error code
+    it is over the limit with), and the assistant turn this pass wrote, for the next pass's prompt."""
+    arguments = call.arguments if isinstance(call.arguments, dict) else {}
+    assistant = {"role": "assistant", "content": search.get("text") or ""}
+    if search.get("reasoning"):
+        assistant["reasoning_content"] = search["reasoning"]
+    assistant["tool_calls"] = [{"function": {"name": search["name"], "arguments": arguments},
+                                "_call_id": call.id}]
+    pending = {"id": search["srv_id"], "call_id": call.id, "assistant": assistant}
+    if search["uses"] > search["limit"]:
+        pending["code"] = "max_uses_exceeded"
+    else:
+        pending["query"] = arguments.get("query")
+    return pending
+
+
+def _search_code(pending: dict) -> str | None:
+    """Why a pending search cannot run as the model asked, or None when it can."""
+    if pending.get("code"):
+        return pending["code"]
+    query = pending.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return "invalid_tool_input"
+    if len(query) > websearch.QUERY_MAX:
+        return "query_too_long"
+    return None
+
+
+def search_events(svc: Service, req: dict, messages: list, tools, kw, max_new: int, search_cfg: dict, key: str,
+                  cancel, ids, thinking, force=None, session=None, live=None, pin_session: bool = False,
+                  image_access=None):
+    """The Messages events of a request that carries the web_search server tool: one engine pass per stretch of
+    reply, a search between the passes the model called the search tool for, and the results back in the messages
+    for the next pass. A search's blocks go out in Anthropic's order (the pass's server_tool_use, then its result),
+    and the turn's envelope (message_start, message_delta, message_stop) closes the whole of it."""
+    state = {"name": search_cfg["name"], "limit": search_cfg["max_uses"] or websearch.TURN_MAX, "uses": 0,
+             "index": -1, "passes": 0, "out": 0, "fresh": 0, "reused": 0, "lp": [], "stop": None,
+             "stop_sequence": None, "timings": None}
+    budget = max_new
+    while True:
+        for item in anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force, session=session,
+                                     live=live, pin_session=pin_session, search=state):
+            yield item
+        pending = state.pop("pending", None)
+        if pending is None:
+            break                               # the model answered: the turn is over
+        code = _search_code(pending)
+        results: list = []
+        if code is None:
+            box: list = []
+            settled = threading.Event()
+
+            def work():
+                try:
+                    box.append(websearch.deepseek_search(key, websearch.search_query(pending["query"], search_cfg)))
+                except BaseException:
+                    box.append(([], "unavailable"))
+                finally:
+                    settled.set()
+
+            # the search runs off this thread, so the stream keeps beating while it does
+            threading.Thread(target=work, daemon=True).start()
+            while not settled.wait(websearch.BEAT_S):
+                if cancel.is_set():
+                    return
+                yield None
+            results, code = box[0]
+        if code is None:
+            block = websearch.result_block(pending["id"], results)
+            text = websearch.results_text(results)
+        else:
+            block = websearch.error_block(pending["id"], code)
+            text = f"Web search failed: {code}."
+        index = state["index"] + 1
+        yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
+        yield "content_block_stop", {"type": "content_block_stop", "index": index}
+        state["index"] = index
+        messages.append(pending["assistant"])
+        messages.append({"role": "tool", "content": text, "_call_id": pending["call_id"]})
+        left = budget - state["out"]
+        if left < 1:
+            state["stop"] = state["stop"] or "max_tokens"
+            break
+        ids, thinking, max_new = svc.prepare(messages, tools, kw, left, image_access=image_access)
+    usage = {"input_tokens": state["fresh"], "cache_read_input_tokens": state["reused"],
+             "output_tokens": state["out"]}
+    if state["uses"]:
+        usage["server_tool_use"] = {"web_search_requests": state["uses"]}
+    last = {"type": "message_delta",
+            "delta": {"stop_reason": state["stop"] or "end_turn", "stop_sequence": state["stop_sequence"]},
+            "usage": usage}
+    if state["timings"]:
+        last["timings"] = state["timings"]
+    if state["lp"]:
+        last["logprobs"] = _merge_logprobs(state["lp"])
+    yield "message_delta", last
+    yield "message_stop", {"type": "message_stop"}
+
+
+def _merge_logprobs(parts: list) -> dict:
+    """The passes' logprobs parts as one object in logprobs_part's shape: the answer's and the thinking's tokens
+    in order, each tool call's its own."""
+    content: list = []
+    reasoning: list = []
+    tools: dict = {}
+    n = 0
+    for part in parts:
+        content.extend(part.get("content") or [])
+        reasoning.extend(part.get("reasoning_content") or [])
+        for call in part.get("tool_calls") or []:
+            tools[n] = (tools.get(n) or []) + (call.get("content") or [])
+            n += 1
+    out = {"content": content}
+    if reasoning:
+        out["reasoning_content"] = reasoning
+    if tools:
+        out["tool_calls"] = [{"index": i, "content": tools[i]} for i in sorted(tools)]
+    return out
 
 
 def anthropic_collect(events) -> dict:

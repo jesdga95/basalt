@@ -587,8 +587,10 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
+            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting);
+            # the api and search keys are command-line only
+            if name in ("api-key", "api-key-file", "web-search-key", "web-search-key-file",
+                        "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):
@@ -648,6 +650,12 @@ class ApiKey(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "api-key can't be set in a config file"):
             load_config_file(conf({"models": [{"model": "m", "api-key": "k"}]}), build_parser())
 
+    def test_the_config_cannot_hold_a_search_key(self):
+        for obj in ({"server": {"web-search-key": "k"}}, {"server": {"--web_search_key": "k"}},
+                    {"server": {"web-search-key-file": "k.txt"}}, {"engine": {"web_search_key": "k"}}):
+            with self.assertRaisesRegex(ValueError, "web-search-key can't be set in a config file"):
+                load_config_file(conf({**obj, "models": [{"model": "m"}]}), build_parser())
+
     def test_a_network_host_from_the_config_starts_without_a_key(self):
         cfg = {"server": {"host": "0.0.0.0"}}
         self.assertEqual(parse([], cfg)[0].host, "0.0.0.0")
@@ -706,6 +714,17 @@ class Startup(unittest.TestCase):
         code, err = self.run_server({"models": [entry]}, "--mock-engine", "--api-key-file", str(key_file) + ".missing")
         self.assertEqual(code, 2)
         self.assertIn("--api-key-file", err)
+        code, err = self.run_server({"models": [entry], "server": {"web-search-key": "k"}})
+        self.assertEqual(code, 2)
+        self.assertIn("web-search-key can't be set in a config file", err)
+        code, err = self.run_server({"models": [entry]}, "--mock-engine", "--web-search-key", "k",
+                                    "--web-search-key-file", str(key_file))
+        self.assertEqual(code, 2)
+        self.assertIn("give --web-search-key or --web-search-key-file, not both", err)
+        code, err = self.run_server({"models": [entry]}, "--mock-engine", "--web-search-key-file",
+                                    str(key_file) + ".missing")
+        self.assertEqual(code, 2)
+        self.assertIn("--web-search-key-file", err)
         code, err = self.run_server({"models": [entry], "server": {"nope": 1}})
         self.assertIn("not a server option", err)
         code, err = self.run_server({"models": [entry], "server": {"port": "abc"}})

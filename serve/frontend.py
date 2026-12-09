@@ -21,6 +21,7 @@ from jinja2 import nodes
 from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from serve.api import websearch
 from serve.api.documents import expand_documents, has_document
 
 
@@ -793,7 +794,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             content = [content]
         elif not isinstance(content, list):
             raise ValueError("message content must be a string, list, or object")
-        parts, reasoning, calls = [], [], []
+        parts, reasoning, calls, searched = [], [], [], []
         for block in content:
             if not isinstance(block, dict):
                 raise ValueError("message content blocks must be objects")
@@ -808,9 +809,20 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_use":
                 calls.append({"function": {"name": block.get("name"), "arguments": block.get("input") or {}},
                               "_call_id": block.get("id")})
+            elif kind == "server_tool_use":
+                # a search the server ran: the call it ran, as any call, for the template to render
+                calls.append({"function": {"name": block.get("name") or "web_search",
+                                           "arguments": block.get("input") or {}},
+                              "_call_id": block.get("id")})
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content")),
                                  "_call_id": block.get("tool_use_id")})
+            elif kind == "web_search_tool_result":
+                # the results of a server search, sent back as received: the tool response of that call. In an
+                # assistant message they follow the message itself, after its call.
+                result = {"role": "tool", "content": websearch.replay_text(block.get("content")),
+                          "_call_id": block.get("tool_use_id")}
+                (searched if role == "assistant" else messages).append(result)
         if parts or calls or reasoning:
             out = {"role": role, "content": _parts_of(parts)}
             if reasoning:
@@ -818,8 +830,14 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if calls:
                 out["tool_calls"] = [_checked_tool_call(c, "tool_use block") for c in calls]
             messages.append(out)
+        messages.extend(searched)
+    # the web_search server tool is not a tool of the model: the request's search runs it (serve.api.websearch),
+    # and the handler offers the model a tool of its own in its place
+    given = req.get("tools")
+    if isinstance(given, list):
+        given = [t for t in given if not websearch.is_server_tool(t)]
     tools = [{"name": t["name"], "description": t.get("description") or "", "parameters": t.get("input_schema") or {}}
-             for t in _tool_list(req.get("tools"), None)] or None
+             for t in _tool_list(given, None)] or None
     kwargs = {}
     # "thinking": {"type": "disabled" | "enabled", "budget_tokens"} and "output_config": {"effort"}
     thinking = req.get("thinking")

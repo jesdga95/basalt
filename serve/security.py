@@ -32,16 +32,16 @@ def api_key_of(value) -> str:
     return key.strip()
 
 
-def api_key_from_file(path: str) -> str:
+def api_key_from_file(path: str, flag: str = "--api-key-file") -> str:
     """The key in the first line of `path`. A file that cannot be read, or whose first line holds no key, raises
     ValueError: it never means "no key"."""
     try:
         with open(path, encoding="utf-8") as f:
             line = f.readline()
     except (OSError, UnicodeDecodeError) as e:
-        raise ValueError(f"--api-key-file {path}: {e}") from None
+        raise ValueError(f"{flag} {path}: {e}") from None
     if not line.strip():
-        raise ValueError(f"--api-key-file {path}: no key in its first line")
+        raise ValueError(f"{flag} {path}: no key in its first line")
     return line
 
 

@@ -20,7 +20,8 @@ from serve.api import responses as responses_api
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
-from serve.api.anthropic import anthropic_collect, anthropic_events
+from serve.api.anthropic import anthropic_collect, anthropic_events, search_events
+from serve.api import websearch
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
@@ -1557,12 +1558,23 @@ def make_handler(target: Service | Router):
         def _count_tokens(self, req):
             """Anthropic's token count: the rendered, tokenized prompt, without running the model."""
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+            search = websearch.search_tool_of(req)
+            if search is not None:                          # the same tool list the request itself is offered
+                tools = (tools or []) + [websearch.model_tool(search)]
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
             stop_strings(req)                                 # same 400 as the request itself
             self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
 
         def _anthropic(self, req):
+            search = websearch.search_tool_of(req)          # the request's web_search server tool, or None
+            if search is not None and not shared.web_search_key:
+                raise ValueError("web_search: this server was started without a search key (--web-search-key), so "
+                                 "it cannot search the web")
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+            if search is not None:
+                # the search is not a tool of the model: it runs between the model's passes, and the model is
+                # offered a tool of its own in the server tool's place
+                tools = (tools or []) + [websearch.model_tool(search)]
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
             max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
             response_format = anthropic_format(req)            # structured outputs
@@ -1584,10 +1596,16 @@ def make_handler(target: Service | Router):
                                                  image_access=self._image_access())
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = self._client_cancel()
-            events = primed(self.svc.monitor.capture(
-                anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                                  session=self._session_id(req), live=self.live,
-                                  pin_session=self._pin_session()), "anthropic"), ids)
+            if search is not None:
+                gen = search_events(self.svc, req, messages, tools, kw, max_new, search, shared.web_search_key,
+                                    cancel, ids, thinking, force=force, session=self._session_id(req),
+                                    live=self.live, pin_session=self._pin_session(),
+                                    image_access=self._image_access())
+            else:
+                gen = anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                                       session=self._session_id(req), live=self.live,
+                                       pin_session=self._pin_session())
+            events = primed(self.svc.monitor.capture(gen, "anthropic"), ids)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()
