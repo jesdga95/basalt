@@ -1,0 +1,524 @@
+// src/models/qwen4exp/decode/mtp/slots.cpp - draft_slots: one draft for each batch slot from one pass over every
+// slot's window rows.  The pass runs each kernel of the round graph either over up to eight rows of several slots
+// where every row's result is the row's alone (the Q8_0 projections, the norms, the routed experts, the W8A8 head and
+// its pick; tests/models/qwen4exp/kernels/mtp_rows_parity.cpp), or per slot with the slot's own rows as the round
+// graph runs it (the hyper-connection reads, the K/V appends and attention into the slot's store, the shared expert).
+#include "common.hpp"
+#include "basalt/core/device_copy.hpp"
+
+namespace basalt::core {
+
+using namespace mtp_detail;
+
+namespace {
+// the experts' and the head's per-pass buffers hold max_t rows; the multi-row kernels are checked up to eight
+int pass_width(int max_t) { return std::min(max_t, 8); }
+}  // namespace
+
+bool MtpDrafter::pass_alloc(std::string& err) {
+    const ModelGeometry& g = *g_;
+    const uint64_t R = kPassRows, S = kPassSlots, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
+    const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
+    const int wide = (int) std::max<uint64_t>(N, NH * HD);
+    auto carve = [&](Bump& b) {
+        pb_.tok = b.take<int32_t>(R); pb_.step = b.take<int32_t>(R * 4); pb_.pos = b.take<int32_t>(R * NH);
+        pb_.out = b.take<int32_t>(2 * S); pb_.prob = b.take<float>(2 * S);   // a tier's picks first apart, then in slot order
+        pb_.Rin = b.take<float>(R * HC * N); pb_.R = b.take<float>(R * HC * N);
+        pb_.emb = b.take<float>(R * N); pb_.en = b.take<float>(R * N); pb_.e2 = b.take<float>(R * N);
+        pb_.hn = b.take<float>(R * HC * N); pb_.h2 = b.take<float>(R * HC * N);
+        pb_.mixed = b.take<float>(R * N); pb_.inj = b.take<float>(R * HC); pb_.lo = b.take<float>(R * (uint64_t) g.hc_lr);
+        pb_.rs = b.take<float>(R * HC); pb_.kcur = b.take<float>(R * NKV * HD); pb_.vcur = b.take<float>(R * NKV * HD);
+        pb_.xq = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(wide, 8));
+        pb_.inj2 = b.take<float>(S * HC);
+        pb_.mixedf = b.take<float>(S * N); pb_.qfull = b.take<float>(S * NH * 2 * HD); pb_.qcur = b.take<float>(S * NH * HD);
+        pb_.attn = b.take<float>(S * NH * HD); pb_.attn32 = b.take<float>(S * NH * HD); pb_.bo = b.take<float>(S * N);
+        pb_.shared = b.take<float>(S * N); pb_.y = b.take<float>(S * N); pb_.sample = b.take<float>(S * N);
+        pb_.hs = b.take<float>(S * N);
+        pb_.xqf = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), (int) S));
+        neg_ids_ = b.take<int32_t>((uint64_t) kDraftCtxRows);
+    };
+    Bump count;
+    carve(count);
+    Bump real;
+    bool ok = cudaMalloc(&pass_arena_, count.used) == cudaSuccess;
+    if (ok) {
+        real.base = (uint8_t*) pass_arena_;
+        carve(real);
+    }
+    ok = ok && cudaHostAlloc((void**) &h_pout_, (size_t) S * 8, cudaHostAllocDefault) == cudaSuccess &&
+         cudaMemset(pass_arena_, 0, count.used) == cudaSuccess &&
+         cudaMemset(neg_ids_, 0xff, (size_t) kDraftCtxRows * 4) == cudaSuccess;
+    if (!ok) {   // the slots draft one by one
+        cudaGetLastError();
+        if (pass_arena_) cudaFree(pass_arena_);
+        if (h_pout_) cudaFreeHost(h_pout_);
+        pass_arena_ = nullptr;
+        h_pout_ = nullptr;
+        pb_ = PassBufs{};
+        neg_ids_ = nullptr;
+        err = "mtp: the slot pass's buffers do not fit";
+        return false;
+    }
+    vram_ += count.used;
+    basalt::log::info("basalt mtp", "slot drafts in one pass: up to %d slots and %d window rows, %llu bytes of buffers",
+                      kPassSlots, kPassRows, (unsigned long long) count.used);
+    return true;
+}
+
+bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
+    const basalt::kernels::QsaShapes sh = shapes_of(*g_);
+    // the round graph's paths this pass repeats: the per-row hyper-connection reads, the fused K/V and query posts,
+    // the one-launch attention, and the W8A8 head over the subset's rows
+    const bool layer = pass_arena_ != nullptr && view_pages_ > 0 && !dec_draft_hcf() && st_.kv_int8 && !st_.kv_q4 &&
+                       !st_.kv_rot && basalt::kernels::qsa_dec_fused_supported(sh) &&
+                       basalt::kernels::qsa_dec_attn_supported(qsa_attn_pools(st_), sh) && head_ != nullptr &&
+                       head_->i8() != nullptr && head_->type() != 13 && dvocab_ != nullptr && screen_ == nullptr &&
+                       proxy_ == nullptr && q4_ == nullptr && diag_ == nullptr && !capture_h_ && gstamp_ == nullptr &&
+                       !async_ && window_ == 0 && std::min(max_t_ - 1, max_drafts_) >= 1;
+    if (n < 2) return false;
+    if (!layer) { ++pass_count_[2]; return false; }
+    for (int i = 0; i < n; ++i) {
+        const SlotDraft& d = s[i];
+        if (d.cap != 1) { ++pass_count_[4]; return false; }
+        const int64_t lo = std::min(kept_end(d.id) >= 0 ? pend_cell0_[(size_t) d.id] : d.p, d.p);
+        if (d.T < 1 || d.T > std::min(max_t_, basalt::kernels::kVerifySegMaxT) || d.a < 0 || d.a >= d.T ||
+            !in_place(d.id) || work_holds(d.id) || !view_ok(d.id, lo, d.p + d.T + max_t_ + 1)) {
+            ++pass_count_[3];
+            return false;
+        }
+    }
+    return true;
+}
+
+bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int check) {
+    if (check > 0) {
+        static uint64_t checked = 0;
+        return slot_check(s, n, err, check == 2 && (checked++ & 1) != 0);
+    }
+    const OnDevice on_device(device_);
+    const Clock::time_point t0 = Clock::now();
+    if (cs_busy_) {
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        cs_busy_ = false;
+    }
+    // draft_seq's and draft_rows's host steps, slot by slot: the store in place and its deferred rows, the cells, the
+    // head's context rows the slot's picks add (the slot sees those filled so far) and the tier
+    std::vector<int64_t> lim((size_t) n);
+    std::vector<int> tier((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        const SlotDraft& d = s[i];
+        ++view_count_[0];
+        if (!enter_view(d.id, err) || !flush(d.id, err)) return false;
+        note_cells(d.p, d.p + d.T + max_t_ + 1);
+        if (n_xcap_ > 0) {
+            for (int t = 0; t <= d.a; ++t) ctx_note(d.tokens[t]);
+            ctx_flush(cs_);
+        }
+        lim[(size_t) i] = n_xused_;
+        if (!tier2_.empty()) {
+            for (int t = 0; t < d.T; ++t)
+                if (d.tokens[t] >= 0 && d.tokens[t] < (int32_t) tier2_.size() && tier2_[(size_t) d.tokens[t]]) tier2_recent_ = 32;
+            tier_ = tier2_recent_ > 0 ? 1 : 0;
+            if (tier2_recent_ > 0) --tier2_recent_;
+        }
+        tier[(size_t) i] = tier_;
+    }
+    int32_t* out = h_pout_;
+    float* prob = (float*) (h_pout_ + kPassSlots);
+    std::vector<int32_t> outs((size_t) n);
+    std::vector<float> probs((size_t) n);
+    // PLE: each slot's window pick, then its draft when the rule keeps it (draft_rows's order per slot)
+    struct Ple { SessionState* ss = nullptr; int32_t prev[2] = {0, 0}; };
+    std::vector<Ple> ple((size_t) n);
+    auto prefetch = [&](Ple& q, int32_t tok) {
+        if (q.ss == nullptr || tok < 0) return;
+        uint32_t rows16[basalt::kernels::PLE_N_HEADS];
+        basalt::kernels::ngram_rows(&tok, q.prev, 1, q.ss->ple.consts, rows16);
+        q.prev[0] = q.prev[1];
+        q.prev[1] = tok;
+        q.ss->ple.table->prefetch_rows(rows16);
+    };
+    for (int i = 0; i < n; ++i) {
+        SessionState* const pss = s[i].ple ? s[i].ple : ss_;
+        if (pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr) {
+            ple[(size_t) i].ss = pss;
+            ple[(size_t) i].prev[0] = pss->ple_prev[0];
+            ple[(size_t) i].prev[1] = pss->ple_prev[1];
+        }
+    }
+    for (int i0 = 0; i0 < n;) {   // passes of whole slots, within the buffers
+        int i1 = i0, rows = 0;
+        while (i1 < n && i1 - i0 < kPassSlots && rows + s[i1].T <= kPassRows) rows += s[i1++].T;
+        if (!slot_pass(s + i0, i1 - i0, lim.data() + i0, tier.data() + i0, out, prob, err)) return false;
+        if (i0 == 0) run_launch_hook();
+        for (int i = i0; i < i1; ++i) prefetch(ple[(size_t) i], s[i].tokens[s[i].a]);
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        for (int i = i0; i < i1; ++i) {
+            outs[(size_t) i] = out[i - i0];
+            probs[(size_t) i] = prob[i - i0];
+        }
+        i0 = i1;
+    }
+    for (int i = 0; i < n; ++i) {
+        const SlotDraft& d = s[i];
+        d.drafts[0] = outs[(size_t) i];
+        float pr[1] = {probs[(size_t) i]};
+        if (d.probs) d.probs[0] = pr[0];
+        for (int j = 1; j < max_t_ - 1; ++j) { d.drafts[j] = 0; if (d.probs) d.probs[j] = 0.0f; }
+        if (d.n_drafts) *d.n_drafts = 1;
+        const float cum_th = d.cum_th >= 0.0f ? d.cum_th : draft_cum_base();
+        const float host_th = host_th_ >= 0.0f ? host_th_ : cum_th;
+        const bool keep = rule_.on > 0.5f ? draft_rule_keep(pr, 0, rule_) : draft_keep(DraftCumTable::Mtp, pr, 0, host_th);
+        if (keep) prefetch(ple[(size_t) i], d.drafts[0]);
+    }
+    ++pass_count_[0];
+    pass_count_[1] += (uint64_t) n;
+    ms_draft += ms_since(t0);
+    rounds += n;
+    return true;
+}
+
+bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int64_t* lim, const int* tier, int32_t* out, float* prob,
+                           std::string& err) {
+    using namespace basalt::kernels;
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const cudaStream_t cs = cs_;
+    const int64_t N = g.n_embd, HC = g.hc, HCN = HC * N, K = ss.k, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
+    const QsaShapes sh = shapes_of(g);
+    const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    const int64_t np = st_.n_pages;
+    const int P = pass_width(max_t_);
+    const size_t qA = native_q8_1_bytes((int) (NH * HD), 1);
+    std::vector<int> r0((size_t) n + 1, 0);
+    for (int i = 0; i < n; ++i) r0[(size_t) i + 1] = r0[(size_t) i] + s[i].T;
+    const int R = r0[(size_t) n];
+    try {
+        // ---- the rows' tokens, step records and positions (draft_rows's), and their residuals
+        {
+            std::vector<int32_t> rec((size_t) R * (size_t) (1 + 4 + NH));
+            int32_t* tk = rec.data();
+            int32_t* stp = tk + R;
+            int32_t* ps = stp + 4 * (int64_t) R;
+            for (int i = 0; i < n; ++i) {
+                const int32_t off = (size_t) s[i].id < rope_off_.size() ? rope_off_[(size_t) s[i].id] : 0;
+                for (int t = 0; t < s[i].T; ++t) {
+                    const int r = r0[(size_t) i] + t;
+                    const int64_t cell = s[i].p + t;
+                    tk[r] = s[i].tokens[t];
+                    stp[r * 4 + 0] = (int32_t) cell;
+                    stp[r * 4 + 1] = (int32_t) (cell + 1);
+                    stp[r * 4 + 2] = (int32_t) ((cell + 1) / 4);
+                    stp[r * 4 + 3] = (int32_t) (cell + 1);
+                    for (int64_t h = 0; h < NH; ++h) ps[r * NH + h] = (int32_t) cell + off;
+                }
+            }
+            if (cudaMemcpyAsync(pb_.tok, tk, (size_t) R * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(pb_.step, stp, (size_t) R * 16, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+                cudaMemcpyAsync(pb_.pos, ps, (size_t) (R * NH) * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                err = "mtp: the slot pass's records upload failed";
+                return false;
+            }
+            for (int i = 0; i < n; ++i)
+                if (cudaMemcpyAsync(pb_.Rin + (size_t) r0[(size_t) i] * HCN, s[i].R_rows, (size_t) s[i].T * HCN * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    err = "mtp: staging the window rows failed";
+                    return false;
+                }
+        }
+        // ---- the two input branches over every row
+        const WeightRef* we = wt_->find("token_embd.weight");
+        if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
+        if (const NativeEmbed* ne = native_embed()) {
+            ne->gather_dev(pb_.tok, R, pb_.emb, cs);
+        } else {
+            const auto* codes = (const uint8_t*) we->data;
+            const auto* scales = (const float*) (codes + we->codes_bytes);
+            const auto* offsets = we->has_offset ? (const float*) (codes + we->codes_bytes + we->scales_bytes) : nullptr;
+            embedding_gather_dev(codes, scales, offsets, pb_.tok, R, we->ne0, we->code_bits, we->code_bias, we->group_elems,
+                                 (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), pb_.emb, cs);
+        }
+        for (int c0 = 0; c0 < R; c0 += 8) {
+            const int nc = std::min(8, R - c0);
+            native_qsa_rms_norm_weighted(pb_.emb + (size_t) c0 * N, f32("pre_fc_norm_embedding.weight"), pb_.en + (size_t) c0 * N,
+                                         (int) N, nc, EPS, cs);
+            native_quantize_q8_1(pb_.en + (size_t) c0 * N, pb_.xq, (int) N, nc, cs);
+            native_mmvq(GGML_Q8_0, q8("fc_embedding.weight"), pb_.xq, pb_.e2 + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        }
+        for (int c0 = 0; c0 < R; c0 += 8)   // the hidden branch (record_hidden), its norm per row of hc x n_embd
+            native_qsa_rms_norm_weighted(pb_.Rin + (size_t) c0 * HCN, f32("pre_fc_norm_hidden.weight"), pb_.hn + (size_t) c0 * HCN,
+                                         (int) HCN, std::min(8, R - c0), EPS, cs);
+        for (int64_t c0 = 0; c0 < (int64_t) R * HC; c0 += 8) {
+            const int nc = (int) std::min<int64_t>(8, (int64_t) R * HC - c0);
+            native_quantize_q8_1(pb_.hn + (size_t) c0 * N, pb_.xq, (int) N, nc, cs);
+            native_mmvq(GGML_Q8_0, q8("fc_hidden.weight"), pb_.xq, pb_.h2 + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+        }
+        add_streams_broadcast(pb_.h2, pb_.e2, pb_.R, N, (int) HC, R, cs);
+        // ---- the attention hyper-connection, per slot as its round reads it (one row: the per-row read)
+        for (int i = 0; i < n; ++i) {
+            const int a0 = r0[(size_t) i], T = s[i].T;
+            std::vector<FusedGrArgs> fa((size_t) T);
+            for (int t = 0; t < T; ++t) {
+                const int r = a0 + t;
+                fa[t].R = pb_.R + (size_t) r * HCN; fa[t].R_out = pb_.R + (size_t) r * HCN; fa[t].apply = false;
+                fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
+                fa[t].w_down = hc("attn_hyper_connection.input_mix_weight_down.weight");
+                fa[t].w_up = hc("attn_hyper_connection.input_mix_weight_up.weight");
+                fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
+                fa[t].eps = EPS; fa[t].lo = pb_.lo + (size_t) r * g.hc_lr; fa[t].rs = pb_.rs + (size_t) r * HC;
+                fa[t].inject_out = pb_.inj + (size_t) r * HC; fa[t].mixed = pb_.mixed + (size_t) r * N;
+            }
+            if (T == 1)
+                gr_read(fa[0].R, fa[0].w_norm, fa[0].w_down, fa[0].w_up, fa[0].w_inject, EPS, gs, ss.block.gr, fa[0].mixed,
+                        fa[0].inject_out, cs);
+            else
+                fused_gr_read_multi(fa.data(), T, xn_, cs);
+        }
+        // ---- K and V over every row, appended into each slot's store through its page table
+        for (int c0 = 0; c0 < R; c0 += 8) {
+            const int nc = std::min(8, R - c0);
+            native_quantize_q8_1(pb_.mixed + (size_t) c0 * N, pb_.xq, (int) N, nc, cs);
+            native_mmvq(GGML_Q8_0, q8("self_attn.k_proj.weight"), pb_.xq, pb_.kcur + (size_t) c0 * NKV * HD, (int) N,
+                        (int) (NKV * HD), nc, cs);
+            native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), pb_.xq, pb_.vcur + (size_t) c0 * NKV * HD, (int) N,
+                        (int) (NKV * HD), nc, cs);
+        }
+        for (int i = 0; i < n; ++i) {
+            const int a0 = r0[(size_t) i];
+            QsaDecKvPost kp;
+            kp.kcur = pb_.kcur + (size_t) a0 * NKV * HD; kp.vcur = pb_.vcur + (size_t) a0 * NKV * HD;
+            kp.pos_k = pb_.pos + (size_t) a0 * NH; kp.pos_stride = (int) NH;
+            kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = pb_.step + (size_t) a0 * 4;
+            kp.k_q = st_.k_q; kp.v_q = st_.v_q; kp.k_scale = st_.k_scale; kp.v_scale = st_.v_scale;
+            kp.page_table = view_tabs_ + (size_t) (s[i].id + 1) * (size_t) np; kp.host = st_.host; kp.eps = EPS;
+            qsa_dec_kv_post(kp, s[i].T, sh, rope_scaling(), cs);
+        }
+        // ---- the draft rows: each slot's row a goes on in place (its residual and injection), its mixed row next to the
+        // other slots' for the query projection
+        auto Rd = [&](int i) { return pb_.R + (size_t) (r0[(size_t) i] + s[i].a) * HCN; };
+        for (int i = 0; i < n; ++i) {
+            const int r = r0[(size_t) i] + s[i].a;
+            if (cudaMemcpyAsync(pb_.mixedf + (size_t) i * N, pb_.mixed + (size_t) r * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                err = "mtp: taking the draft rows failed";
+                return false;
+            }
+        }
+        for (int c0 = 0; c0 < n; c0 += 8) {   // the query projection
+            const int nc = std::min(8, n - c0);
+            native_quantize_q8_1(pb_.mixedf + (size_t) c0 * N, pb_.xq, (int) N, nc, cs);
+            native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), pb_.xq, pb_.qfull + (size_t) c0 * NH * 2 * HD, (int) N,
+                        (int) (NH * 2 * HD), nc, cs);
+        }
+        QsaAttnPools pools = qsa_attn_pools(st_);
+        for (int i = 0; i < n; ++i) {   // the query's norm and RoPE, then attention over the slot's store
+            const int r = r0[(size_t) i] + s[i].a;
+            QsaDecQPost qp;
+            qp.q_full = pb_.qfull + (size_t) i * NH * 2 * HD; qp.qcur = pb_.qcur + (size_t) i * NH * HD;
+            qp.pos_q = pb_.pos + (size_t) r * NH; qp.q_norm = f32("self_attn.q_norm.weight"); qp.eps = EPS;
+            qsa_dec_q_post(qp, 1, sh, rope_scaling(), cs);
+            pools.page_table = view_tabs_ + (size_t) (s[i].id + 1) * (size_t) np;
+            qsa_dec_attn(pb_.qcur + (size_t) i * NH * HD, pools, ident_, pb_.step + (size_t) r * 4, cap_, sh, attn_scratch_,
+                         pb_.attn + (size_t) i * NH * HD, 1, cs, pb_.qfull + (size_t) i * NH * 2 * HD,
+                         pb_.attn32 + (size_t) i * NH * HD, (void*) (pb_.xqf + (size_t) i * qA), nullptr, false);
+        }
+        for (int c0 = 0; c0 < n; c0 += 8)
+            native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), pb_.xqf + (size_t) c0 * qA, pb_.bo + (size_t) c0 * N,
+                        (int) (NH * HD), (int) N, std::min(8, n - c0), cs);
+        // ---- the MLP hyper-connection (the attention write, then the per-row read)
+        for (int i = 0; i < n; ++i) {
+            float* Rr = Rd(i);
+            gr_write(Rr, pb_.bo + (size_t) i * N, pb_.inj + (size_t) (r0[(size_t) i] + s[i].a) * HC, gs, Rr, cs);
+            gr_read(Rr, f32("mlp_hyper_connection.hc_norm.weight"), hc("mlp_hyper_connection.input_mix_weight_down.weight"),
+                    hc("mlp_hyper_connection.input_mix_weight_up.weight"), bf16("mlp_hyper_connection.block_inject_weight.weight"),
+                    EPS, gs, ss.block.gr, pb_.mixedf + (size_t) i * N, pb_.inj2 + (size_t) i * HC, cs);
+        }
+        // ---- MoE in passes of the experts' buffers: router per row, the resident experts, the shared expert, the
+        // combine and the write
+        NativeSharedWeights nsw;
+        nsw.gate_type = GGML_Q8_0; nsw.gate_data = q8("mlp.shared_expert.gate_proj.weight");
+        nsw.up_type = GGML_Q8_0; nsw.up_data = q8("mlp.shared_expert.up_proj.weight");
+        nsw.down_type = GGML_Q8_0; nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
+        nsw.q8_1 = xq_;
+        const SForm none{};
+        for (int c0 = 0; c0 < n; c0 += P) {
+            const int nc = std::min(P, n - c0);
+            for (int t = 0; t < nc; ++t) {
+                const float* x = pb_.mixedf + (size_t) (c0 + t) * N;
+                bf16_gemv_fp32_mmvf(x, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
+                if (native_router_supported(g.n_expert, K) && g.norm_topk)
+                    native_router(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, cs);
+                else
+                    router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs, g.norm_topk);
+            }
+            moe_group_resident(ids_, (int) (nc * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff),
+                               grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            quantize_q8_0_scaled(pb_.mixedf + (size_t) c0 * N, hit_xq_, hit_xs_, (int64_t) nc * N, cs);
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) nc * K, (int64_t) nc * K, hit_xq_,
+                           hit_xs_, hit_scratch_, parts_, cs);
+            for (int t = 0; t < nc; ++t) {
+                const size_t i = (size_t) (c0 + t);
+                shared_expert(nullptr, nullptr, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none,
+                              nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, pb_.shared + i * N,
+                              N, g.n_ff, 32, cs, pb_.mixedf + i * N, &nsw);
+                native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, pb_.shared + i * N, pb_.y + i * N, N, K, cs);
+                gr_write(Rd((int) i), pb_.y + i * N, pb_.inj2 + i * HC, gs, Rd((int) i), cs);
+            }
+        }
+        // ---- the final mixer per row
+        for (int i = 0; i < n; ++i)
+            gr_read(Rd(i), f32("hyper_connection_mixer.hc_norm.weight"),
+                    hc("hyper_connection_mixer.input_mix_weight_down.weight"),
+                    hc("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, ss.block.gr,
+                    pb_.sample + (size_t) i * N, dummy_inj_, cs);
+        // ---- the head, per tier over that tier's rows: the subset's W8A8 rows, the context rows a slot does not see
+        // yet masked as unfilled ones, the pick and its probability
+        for (int k = 0; k < 2; ++k) {
+            std::vector<int> rows;
+            for (int i = 0; i < n; ++i)
+                if (tier[i] == k) rows.push_back(i);
+            if (rows.empty()) continue;
+            const int64_t nv = k == 0 ? n_tier1_ : n_dvocab_;
+            const bool all = (int) rows.size() == n;
+            for (size_t j = 0; !all && j < rows.size(); ++j)
+                if (cudaMemcpyAsync(pb_.hs + j * N, pb_.sample + (size_t) rows[j] * N, (size_t) N * 4, cudaMemcpyDeviceToDevice,
+                                    cs) != cudaSuccess) {
+                    err = "mtp: grouping the head rows failed";
+                    return false;
+                }
+            const float* xs = all ? pb_.sample : pb_.hs;
+            for (int c0 = 0; c0 < (int) rows.size(); c0 += P) {
+                const int nc = std::min(P, (int) rows.size() - c0);
+                w8a8_quantize(xs + (size_t) c0 * N, xq_, (int) N, nc, cs);
+                w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, nc, head_logits_, cs);
+                if (n_xcap_ > 0)
+                    for (int t = 0; t < nc; ++t) {
+                        float* y = head_logits_ + (size_t) t * (size_t) nv + (size_t) xbase_;
+                        q5k_head_mask_unmapped(y, dvocab_ + xbase_, (int) n_xcap_, cs);
+                        const int64_t seen = lim[rows[(size_t) (c0 + t)]];
+                        if (seen < n_xused_) q5k_head_mask_unmapped(y + seen, neg_ids_, (int) (n_xused_ - seen), cs);
+                    }
+                // one tier's picks (rows not in slot order) land past the slots and are put in place below
+                int32_t* o = pb_.out + (all ? 0 : kPassSlots) + c0;
+                float* q = pb_.prob + (all ? 0 : kPassSlots) + c0;
+                if (!sample_greedy_top_prob(head_logits_, nc, (int) nv, dvocab_, (int*) o, q, cs)) {
+                    SamplerParams sp;
+                    sp.greedy = true;
+                    sp.temperature = 0.0f;
+                    sample_tokens(head_logits_, nc, (int) nv, nullptr, 0, sp, (int*) o, cs);
+                    row_top_prob(head_logits_, nc, (int) nv, (int*) o, q, cs);
+                    map_ids((int*) o, dvocab_, nc, cs);
+                }
+            }
+            if (!all)
+                for (size_t j = 0; j < rows.size(); ++j)
+                    if (cudaMemcpyAsync(pb_.out + rows[j], pb_.out + kPassSlots + j, 4, cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
+                        cudaMemcpyAsync(pb_.prob + rows[j], pb_.prob + kPassSlots + j, 4, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                        err = "mtp: the slot pass's picks failed";
+                        return false;
+                    }
+        }
+        if (cudaMemcpyAsync(out, pb_.out, (size_t) n * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaMemcpyAsync(prob, pb_.prob, (size_t) n * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+            err = "mtp: reading the slot pass's drafts failed";
+            return false;
+        }
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::slot_check(const SlotDraft* s, int n, std::string& err, bool tier1) {
+    const OnDevice on_device(device_);
+    // the reference: draft_seq slot by slot, each slot's context rows and tier as its draft saw them
+    std::vector<int64_t> lim((size_t) n);
+    std::vector<int> tier((size_t) n);
+    const float th = cum_th_;
+    const int cap = draft_cap_;
+    SessionState* const ple = ple_ss_;
+    if (tier1) tier2_recent_ = std::max(tier2_recent_, n);
+    for (int i = 0; i < n; ++i) {
+        const SlotDraft& d = s[i];
+        cum_th_ = d.cum_th;
+        draft_cap_ = d.cap;
+        ple_ss_ = d.ple;
+        int nd = 0;
+        const bool ok = draft_seq(d.id, d.R_rows, d.T, d.tokens, d.p, d.a, d.drafts, err, d.probs, d.n_drafts ? d.n_drafts : &nd);
+        cum_th_ = th;
+        draft_cap_ = cap;
+        ple_ss_ = ple;
+        if (!ok) return false;
+        lim[(size_t) i] = n_xused_;
+        tier[(size_t) i] = tier_;
+    }
+    if (cs_busy_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
+    cs_busy_ = false;
+    // the pages the rounds wrote, as the reference left them
+    const int64_t ps = shapes_of(*g_).page_size;
+    std::vector<std::vector<uint8_t>> before;
+    auto pages = [&](std::vector<std::vector<uint8_t>>& into) {
+        into.clear();
+        for (int i = 0; i < n; ++i)
+            for (int64_t pg = s[i].p / ps; pg <= (s[i].p + s[i].T - 1) / ps; ++pg)
+                for (int a = 0; a < 4; ++a) {
+                    std::vector<uint8_t> b((size_t) view_pb_[a]);
+                    if (basalt::core::device_copy(b.data(), store_at(s[i].id, a, pg % store_ring_[(size_t) s[i].id]), b.size(),
+                                                  cudaMemcpyDeviceToHost) != cudaSuccess)
+                        return false;
+                    into.push_back(std::move(b));
+                }
+        return true;
+    };
+    if (!pages(before)) { err = "mtp: reading the slots' K/V failed"; return false; }
+    int32_t* out = h_pout_;
+    float* prob = (float*) (h_pout_ + kPassSlots);
+    std::vector<int32_t> outs((size_t) n);
+    std::vector<float> probs((size_t) n);
+    int rows_all = 0;
+    for (int i0 = 0; i0 < n;) {
+        int i1 = i0, rows = 0;
+        while (i1 < n && i1 - i0 < kPassSlots && rows + s[i1].T <= kPassRows) rows += s[i1++].T;
+        if (!slot_pass(s + i0, i1 - i0, lim.data() + i0, tier.data() + i0, out, prob, err)) return false;
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        for (int i = i0; i < i1; ++i) { outs[(size_t) i] = out[i - i0]; probs[(size_t) i] = prob[i - i0]; }
+        rows_all += rows;
+        i0 = i1;
+    }
+    std::vector<std::vector<uint8_t>> after;
+    if (!pages(after)) { err = "mtp: reading the slots' K/V failed"; return false; }
+    ++check_count_[0];
+    check_count_[1] += (uint64_t) n;
+    ++check_rows_[rows_all <= 4 ? 0 : rows_all <= 16 ? 1 : rows_all <= 31 ? 2 : 3];
+    for (int i = 0; i < n; ++i) {
+        ++check_tier_[tier[(size_t) i] != 0];
+        check_count_[2] += outs[(size_t) i] != s[i].drafts[0];
+        float ref = 0.0f;
+        if (s[i].probs) ref = s[i].probs[0];
+        check_count_[3] += s[i].probs && std::memcmp(&ref, &probs[(size_t) i], 4) != 0;
+    }
+    for (size_t k = 0; k < before.size(); ++k) check_count_[4] += before[k] != after[k];
+    static bool told = false;   // the first round that differs, then every 256 rounds
+    const bool differs = check_count_[2] + check_count_[3] + check_count_[4] > 0;
+    if (check_count_[0] % 256 == 0 || (differs && !told)) {
+        told = told || differs;
+        basalt::log::info("basalt mtp", "slot pass check: %llu rounds, %llu slot drafts (tier 0 %llu, tier 1 %llu; "
+                              "rounds of 1-4 rows %llu, 5-16 %llu, 17-31 %llu, 32+ %llu): drafts differ %llu, "
+                              "probabilities %llu, K/V pages %llu",
+                              (unsigned long long) check_count_[0], (unsigned long long) check_count_[1],
+                              (unsigned long long) check_tier_[0], (unsigned long long) check_tier_[1],
+                              (unsigned long long) check_rows_[0], (unsigned long long) check_rows_[1],
+                              (unsigned long long) check_rows_[2], (unsigned long long) check_rows_[3],
+                              (unsigned long long) check_count_[2], (unsigned long long) check_count_[3],
+                              (unsigned long long) check_count_[4]);
+    }
+    return true;
+}
+
+}  // namespace basalt::core

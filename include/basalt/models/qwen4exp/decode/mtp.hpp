@@ -244,6 +244,30 @@ public:
     const float* keep_rows(const float* R_rows, int rows, std::string& err);
     bool draft_seq(int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                    std::string& err, float* probs, int* n_drafts);
+    /// One slot of `draft_slots`: draft_seq's arguments, the drafts it may take (`cap`), its cumulative threshold
+    /// (set_cum_th's) and its PLE session.
+    struct SlotDraft {
+        int id = 0;
+        const float* R_rows = nullptr;
+        int T = 0;
+        const int32_t* tokens = nullptr;
+        int64_t p = 0;
+        int a = 0;
+        int cap = 0;
+        float cum_th = -1.0f;
+        SessionState* ple = nullptr;
+        int32_t* drafts = nullptr;
+        float* probs = nullptr;
+        int* n_drafts = nullptr;
+    };
+    /// Whether `draft_slots` takes slots s[0..n): two or more, one draft each, each drafting in its own store in place,
+    /// and the layer on the kernels the pass repeats.  A refusal is counted by its reason.
+    bool slots_ok(const SlotDraft* s, int n);
+    /// One draft for each of slots s[0..n), with the bits and the drafter state that draft_seq gives slot by slot in
+    /// that order: every slot's rows in one pass whose weight reads serve up to eight rows.  `check`: draft_seq runs
+    /// on each slot and gives the drafts; the pass then repeats the round and counts the drafts, probabilities and
+    /// K/V pages that differ (`check` 2: every other round on the head's tier 1).
+    bool draft_slots(const SlotDraft* s, int n, std::string& err, int check = 0);
     /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
     bool catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     /// The same, later: the rows are kept and their cells are computed by the next `draft_seq` (or `flush`) of the
@@ -529,6 +553,35 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+
+    // draft_slots: a pass takes up to kPassSlots slots and kPassRows of their window rows; its own row buffers (the
+    // layer's scratch and the experts' per-pass buffers are the drafter's, reused in turn)
+    static constexpr int kPassSlots = 32, kPassRows = 64;
+    struct PassBufs {
+        int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *out = nullptr;
+        float *Rin = nullptr, *R = nullptr, *emb = nullptr, *en = nullptr, *e2 = nullptr, *hn = nullptr, *h2 = nullptr;
+        float *mixed = nullptr, *inj = nullptr, *lo = nullptr, *rs = nullptr, *kcur = nullptr, *vcur = nullptr;
+        uint8_t* xq = nullptr;   ///< q8_1 columns of the widest input
+        // the draft rows, one a slot
+        float *inj2 = nullptr, *mixedf = nullptr, *qfull = nullptr, *qcur = nullptr;
+        float *attn = nullptr, *attn32 = nullptr, *bo = nullptr, *shared = nullptr, *y = nullptr, *sample = nullptr;
+        float *hs = nullptr, *prob = nullptr;
+        uint8_t* xqf = nullptr;
+    };
+    void* pass_arena_ = nullptr;
+    PassBufs pb_;
+    int32_t* neg_ids_ = nullptr;   ///< kDraftCtxRows ids -1: the context rows filled after a slot's turn, unseen by it
+    int32_t* h_pout_ = nullptr;    ///< pinned: a pass's drafts, then their probabilities
+    bool pass_alloc(std::string& err);
+    /// the pass over s[0..n): slot i's head row sees the first lim[i] context rows and tier[i]'s rows; its draft and
+    /// probability to out[i], prob[i]
+    bool slot_pass(const SlotDraft* s, int n, const int64_t* lim, const int* tier, int32_t* out, float* prob,
+                   std::string& err);
+    bool slot_check(const SlotDraft* s, int n, std::string& err, bool tier1);
+    uint64_t pass_count_[5] = {};    ///< passes, slots drafted; rounds refused: the layer's paths, a slot's route, chains
+    uint64_t check_count_[5] = {};   ///< checked rounds, slot drafts, drafts differing, probabilities, K/V pages
+    uint64_t check_rows_[4] = {};    ///< checked rounds by window rows: 1-4, 5-16, 17-31, 32+
+    uint64_t check_tier_[2] = {};    ///< checked slot drafts by tier
 };
 
 }  // namespace basalt::core

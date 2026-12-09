@@ -19,6 +19,23 @@ MtpDrafter::~MtpDrafter() {
                           "there, %llu with cells the store lacks, %llu past its backed pages",
                           (unsigned long long) view_count_[0], (unsigned long long) view_count_[1],
                           (unsigned long long) view_count_[2], (unsigned long long) view_count_[3]);
+    if (pass_count_[0] + pass_count_[2] + pass_count_[3] + pass_count_[4] > 0)
+        basalt::log::info("basalt mtp", "slot drafts in one pass: %llu rounds, %llu drafts; rounds slot by slot: %llu the "
+                          "layer's paths, %llu a slot not in place, %llu chains",
+                          (unsigned long long) pass_count_[0], (unsigned long long) pass_count_[1],
+                          (unsigned long long) pass_count_[2], (unsigned long long) pass_count_[3],
+                          (unsigned long long) pass_count_[4]);
+    if (check_count_[0] > 0)
+        basalt::log::info("basalt mtp", "slot pass check: %llu rounds, %llu slot drafts (tier 0 %llu, tier 1 %llu; rounds "
+                          "of 1-4 rows %llu, 5-16 %llu, 17-31 %llu, 32+ %llu): drafts differ %llu, probabilities %llu, "
+                          "K/V pages %llu",
+                          (unsigned long long) check_count_[0], (unsigned long long) check_count_[1],
+                          (unsigned long long) check_tier_[0], (unsigned long long) check_tier_[1],
+                          (unsigned long long) check_rows_[0], (unsigned long long) check_rows_[1],
+                          (unsigned long long) check_rows_[2], (unsigned long long) check_rows_[3],
+                          (unsigned long long) check_count_[2], (unsigned long long) check_count_[3],
+                          (unsigned long long) check_count_[4]);
+    if (pass_arena_) cudaFree(pass_arena_);
     for (KvArena* a : store_arena_) delete a;   // the stores in place before the ranges they borrow
     delete view_work_;
     delete view_scales_;
@@ -59,7 +76,7 @@ MtpDrafter::~MtpDrafter() {
     if (proxy_) cudaFree(proxy_);
     if (proxy_scratch_) cudaFree(proxy_scratch_);
     if (gstamp_) cudaFree(gstamp_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, diag_};
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, diag_, h_pout_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
 

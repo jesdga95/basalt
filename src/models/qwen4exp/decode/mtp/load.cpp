@@ -11,16 +11,6 @@ using namespace mtp_detail;
 
 namespace {
 
-struct Bump {
-    uint8_t* base = nullptr;
-    uint64_t used = 0;
-    template <typename T> T* take(uint64_t n) {
-        T* p = base ? (T*) (base + used) : nullptr;
-        used += (n * sizeof(T) + 255) & ~255ull;
-        return p;
-    }
-};
-
 bool mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
@@ -350,6 +340,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += T * HC * N * sizeof(float);
         if (cudaMalloc((void**) &rkeep_, basalt::kernels::kVerifyMaxT * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
         vram_ += basalt::kernels::kVerifyMaxT * HC * N * sizeof(float);
+        std::string perr;   // draft_slots: every slot's rows in one pass (without its buffers, slot by slot)
+        if (view_pages_ > 0 && !pass_alloc(perr)) basalt::log::warn("basalt mtp", "%s; slots draft one by one", perr.c_str());
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
         pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
         pend_cell0_.assign((size_t) n_stores_ + 1, 0);
