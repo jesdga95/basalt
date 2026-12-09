@@ -237,7 +237,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   slot.
 - **Kernels:** the verifier's batch window (`Verifier::run_slot_segs`) runs segments of several slots over their own
   states, one graph per row count; a segment's rows are its slot's window.
-- **On the driver:** a slot is a `QfnSlotSession` (`serve/slot_session.cpp`), `batch_captured` false (the host serves each
+- **On the driver:** a slot is a `Session` (`serve/session.cpp`), `batch_captured` false (the host serves each
   layer's CPU experts). `batch_forward` runs the window on the verifier, which draws every row with its slot's sampling, and
   `batch_draw` hands back the picks. A window's kept rows are committed at `decode_kept`, beside the drafts when drafts
   follow. `draft_batch` runs the draft chain of each slot that goes on, stopped by its own length rule (`own_window`, so the

@@ -1,20 +1,20 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
-basalt::core::Verifier & QfnEngine::stage_ver(int st) {
+basalt::core::Verifier & Engine::stage_ver(int st) {
     return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
 }
 
-int QfnEngine::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); }
+int Engine::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); }
 
 // --diag-fixed-experts: a window's residency on `dev` says no expert is in VRAM (the CPU pool computes every row)
-bool QfnEngine::fixed_experts(basalt::core::VerifyHits& h, int dev) {
+bool Engine::fixed_experts(basalt::core::VerifyHits& h, int dev) {
     if (!o.diag_fixed_experts) return true;
     const size_t le = (size_t) (g.n_layers * g.n_expert);
     if (fixed_res.empty()) fixed_res.assign(le, -1);
@@ -33,9 +33,9 @@ bool QfnEngine::fixed_experts(basalt::core::VerifyHits& h, int dev) {
     return true;
 }
 
-basalt::core::Verifier & QfnEngine::stage_verb(int st) { return st == 0 ? ver_b : stages[(size_t) st - 1]->ver_b; }
+basalt::core::Verifier & Engine::stage_verb(int st) { return st == 0 ? ver_b : stages[(size_t) st - 1]->ver_b; }
 
-int QfnEngine::init_verify() {
+int Engine::init_verify() {
 
     d_hist = nullptr;
     hist_stage = std::vector<int32_t>(kHistSlots, -1);
@@ -227,7 +227,7 @@ int QfnEngine::init_verify() {
     return 0;
 }
 
-int QfnEngine::capture_windows() {
+int Engine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
     // every solo window width's graph is captured before READY, not by the first request that needs it
