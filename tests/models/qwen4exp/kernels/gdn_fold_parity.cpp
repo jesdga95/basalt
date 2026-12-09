@@ -51,6 +51,7 @@ template<typename V> V* upload(const std::vector<V>& h) {
     V* d = nullptr;
     CK(cudaMalloc(&d, h.size() * sizeof(V) + 64));
     CK(cudaMemcpy(d, h.data(), h.size() * sizeof(V), cudaMemcpyHostToDevice));
+    CK(cudaDeviceSynchronize());   // the default stream's copies do not order with the test's non-blocking stream
     return d;
 }
 template<typename V> std::vector<V> download(const V* d, size_t n) {
@@ -69,6 +70,7 @@ float* dev_copy(const float* src, size_t n) {
     float* d = nullptr;
     CK(cudaMalloc(&d, n * 4));
     CK(cudaMemcpy(d, src, n * 4, cudaMemcpyDeviceToDevice));
+    CK(cudaDeviceSynchronize());
     return d;
 }
 uint16_t bf16(float f) {
@@ -191,6 +193,7 @@ size_t run_case(cudaStream_t s, const Consts& cs, const char* name, const std::v
             const size_t off = ((size_t) g * nl + l) * SF;
             CK(cudaMemcpy(sb + off, st0 + off, SR * 4, cudaMemcpyDeviceToDevice));
         }
+    CK(cudaDeviceSynchronize());
     const size_t committed = count_diff(download(sa, nst).data(), download(st0, nst).data(), nst);
 
     // the pending rows packed from the previous window's h, gate and beta: per segment, per layer k | v | gate | beta
@@ -228,12 +231,14 @@ size_t run_case(cudaStream_t s, const Consts& cs, const char* name, const std::v
         a.single_in_place = in_place;
         dec_gdn_gates(a, R2, w2.gates, s);
         dec_gdn_rec_seg_split(a, rows2a, (size_t) l * SF, R2, max2, R2, s, nullptr, 0, 0, w2.gates);
+        CK(cudaStreamSynchronize(s));   // the stream does not order with the default stream's copies
         const std::vector<float> oa = download(w2.o, (size_t) R2 * ZV), ya = download(w2.y, (size_t) R2 * ZV);
         const std::vector<uint8_t> qa = download((const uint8_t*) w2.yq, nyq);
-        CK(cudaMemset(w2.o, 0xff, (size_t) R2 * ZV * 4)); CK(cudaMemset(w2.y, 0xff, (size_t) R2 * ZV * 4));
-        CK(cudaMemset(w2.yq, 0xff, nyq));
+        CK(cudaMemsetAsync(w2.o, 0xff, (size_t) R2 * ZV * 4, s)); CK(cudaMemsetAsync(w2.y, 0xff, (size_t) R2 * ZV * 4, s));
+        CK(cudaMemsetAsync(w2.yq, 0xff, nyq, s));
         dec_gdn_gates(a, R2, w2.gates, s);
         dec_gdn_rec_seg_split_fold(a, rows2b, (size_t) l * SF, R2, max2, R2, s, w2.gates, d_fold, (size_t) l * PL);
+        CK(cudaStreamSynchronize(s));
         out_diff += count_diff(oa.data(), download(w2.o, (size_t) R2 * ZV).data(), (size_t) R2 * ZV);
         out_diff += count_diff(ya.data(), download(w2.y, (size_t) R2 * ZV).data(), (size_t) R2 * ZV);
         const std::vector<uint8_t> qb = download((const uint8_t*) w2.yq, nyq);
@@ -326,6 +331,7 @@ void bench(cudaStream_t s, const Consts& cs, int nseg, int t, int k, std::mt1993
     });
     // the commit reads the window's saved rows: k <= t of them a segment
     CK(cudaMemcpy(w.hL, w.qL, (size_t) NL * R * C * 4, cudaMemcpyDeviceToDevice));
+    CK(cudaDeviceSynchronize());
     const double cm = graph_us(s, [&] { gdn_commit_layers_seg(commit_args(rows, w, NL, R), s, 32); });
     // conv history only: one-row segments the window wrote in place
     std::vector<SegRow> r1;
