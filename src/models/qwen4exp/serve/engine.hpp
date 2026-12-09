@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "pipe_gate.hpp"
 #include "reading_claims.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -462,6 +463,9 @@ private:
     // batch line, room_take, the adaptive round, the gate check) runs once per kPipeUpkeepJobs pipelined jobs, and at once
     // after a KV move, which clears pipe_ok_.
     static constexpr int kPipeUpkeepJobs = 256;
+    /// Waits for the open stage-1 work (a KV move needs the pipe quiet); the limit breaks the gate, see PipeGate::land.
+    static constexpr int kPipeLandMs = 30000;
+    PipeGate pipe_gate_;
     bool pipe_ok_{};
     int pipe_why_{-1};
     int pipe_since_upkeep_{};
@@ -566,6 +570,8 @@ private:
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
+    /// Waits until no staged window is open (see pipe_gate_). On the serving thread it also clears pipe_ok_.
+    bool pipe_land(std::string& e);
     /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();

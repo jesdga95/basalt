@@ -264,7 +264,8 @@ bool Engine::cards_idle(const char* what, std::string& e) {
 bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
-    if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
+    if (save && (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) ||
+                 !cards_idle("running state", e))) return false;   // every stream is idle
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -344,7 +345,8 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
                                basalt::core::ConversationSegmentPool* pool,
                                basalt::core::ConversationKvReuse* reuse, size_t* reused_bytes) {
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
+    if (!pipe_land(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("saving cells", e))
+        return false;
     if (reused_bytes) *reused_bytes = 0;
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += size_t(stage_state(k, b).qsa_alloc);
@@ -423,7 +425,8 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
         return false;
     }
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
+    if (!pipe_land(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
+        return false;
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
