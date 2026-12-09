@@ -28,7 +28,7 @@ from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_str
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
-from serve.config import more_samplers_on
+from serve.config import more_samplers_on, _num
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
 from serve.monitor import Monitor
@@ -1703,6 +1703,25 @@ class Service:
         budget_req = sampling
         budget_ready = False
         sampling = self.with_defaults(sampling)
+
+        def at_temperature(base, value):
+            """`base` at one phase's temperature: a greedy phase skips the server's default penalties."""
+            phase = self.with_defaults({**(budget_req or {}), "temperature": value})
+            out = {**base}
+            for key in GREEDY_DROPS:
+                if key in phase and key not in out:
+                    out[key] = phase[key]
+                elif key not in phase:
+                    out.pop(key, None)
+            return {**out, "temperature": value}
+
+        # thinking_temperature: the thinking runs at it and the answer at `temperature`; the first answer token ends
+        # the pass and the next one extends what the engine holds, at the answer temperature
+        think_temp = (sampling or {}).get("thinking_temperature") if thinking else None
+        answer_temp = (sampling or {}).get("temperature")
+        temp_swap = bool(_num(think_temp) and (answer_temp is None or float(think_temp) != float(answer_temp)))
+        if temp_swap:
+            sampling = at_temperature(sampling, think_temp)
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -1866,12 +1885,14 @@ class Service:
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
+                    swapped = False                     # the answer temperature took over from thinking_temperature
                     for ev in opening:
                         yield "event", ev
                     while True:
                         # answer now stops the engine at its own pace: the tokens it still writes are kept, so the
                         # next pass extends exactly what it holds and reads only the close
                         soft = threading.Event() if soft_stops else None
+                        temp_stop = False                # this pass was stopped to switch to the answer temperature
                         more = {"stop_soon": soft} if soft is not None else {}
                         # A thinking budget caps the pass itself, so the engine stops on the budget's token and holds
                         # exactly what was kept: the next pass extends its live state instead of reading the overshoot
@@ -2077,6 +2098,17 @@ class Service:
                                           and not parser.buf and not detok.pending()):
                                         opens = True    # at a clean point right after the thinking
                                         break
+                                if temp_swap and not swapped and not temp_stop and answered and not parser.buf and not detok.pending():
+                                    # the answer began: stop this pass and let the next one, at the answer
+                                    # temperature, extend what the engine holds. Keep the reason: a soft stop is
+                                    # otherwise read as answer now and closes a thinking block the model reopens
+                                    # while the engine drains this window
+                                    temp_stop = True
+                                    if soft is not None:
+                                        soft.set()
+                                    elif max_new - n > 0:
+                                        resumed = True
+                                        break
                             else:
                                 drained = True
                         except EngineDied as e:
@@ -2134,7 +2166,9 @@ class Service:
                             else:                       # a split tag or character, or the thinking ended on it
                                 resumed = True
                         if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
-                            if parser.state == "reasoning" and not parser.buf and not detok.pending():
+                            if temp_stop:
+                                resumed = True          # a reopened thinking block stays the model's own
+                            elif parser.state == "reasoning" and not parser.buf and not detok.pending():
                                 wrap = True
                                 asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
@@ -2245,6 +2279,11 @@ class Service:
                         # the engine takes no turn checkpoint inside the reply this prompt now carries
                         reply_at = base_len if reply_at is None else reply_at
                         sampling = {**(sampling or {}), REPLY_KEY: reply_at}
+                        if temp_swap and not swapped and (answered or wrap or ended_thinking or opens):
+                            # switch once the thinking is over: a pass that resumes inside it keeps the thinking
+                            # temperature, and the phase switch stays armed for the answer
+                            sampling = at_temperature(sampling, answer_temp)
+                            swapped = True
                         if has_grammar:
                             if resumed or quoted:
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len

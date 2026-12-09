@@ -24,7 +24,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
-    "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "temperature", "top-p", "top-k", "min-p",
+    "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "temperature", "thinking-temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
@@ -413,6 +413,7 @@ PENALTY_WINDOW_MAX = 4096
 # sampling key -> (converter, test, what is expected); the model file, the launch options and every request share it
 SAMPLING_KEYS = {
     "temperature": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (0 = greedy)"),
+    "thinking_temperature": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (0 = greedy)"),
     "top_p": (float, lambda v: _num(v) and 0 < v <= 1, "0 < top_p <= 1"),
     "min_p": (float, lambda v: _num(v) and 0 <= v <= 1, "0 <= min_p <= 1"),
     "top_k": (int, lambda v: _whole(v) and v >= -1, "an integer >= 0 (0 or -1 = off: every token)"),
@@ -717,6 +718,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "seconds (Linux; the driver suspends the engine's GPU state)")
     for key, text in (
             ("temperature", "0 = greedy; higher is more random"),
+            ("thinking-temperature", "temperature for the thinking phase; the answer runs at temperature (0 = greedy)"),
             ("top-p", "nucleus cutoff, 0 < value <= 1 (1 = off)"),
             ("top-k", "keep the K likeliest tokens (0 = off: every token)"),
             ("min-p", "drop tokens less likely than this times the likeliest, 0..1 (0 = off)"),
