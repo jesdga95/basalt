@@ -8,14 +8,14 @@
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
-    /// The forms the pack's weights are in, from its sections (qfn_run): the prompt path's readers and buffers follow them.
+    /// The forms the pack's weights are in, from its sections (engine_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
     /// The verifier's window rows, decided when the expert cache is sized (cache_size): the batch slots' whole draft
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
     int window_rows = 0;
-    /// The VRAM the start's batch-window graphs may take (QfnEngine::warm_batch_graphs), decided with window_rows from what
+    /// The VRAM the start's batch-window graphs may take (Engine::warm_batch_graphs), decided with window_rows from what
     /// is left once every expert and the slots' context are placed; 0: none captured at the start.
     int64_t window_graph_bytes = 0;
     /// The VRAM the start's plan left free beside the reserve for what the first requests allocate (cache_size); 0 when
@@ -132,8 +132,6 @@ struct Options : CommonOptions {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = 64;
-    /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
-    int mtp_max_t = 0;
     /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.

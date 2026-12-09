@@ -48,6 +48,26 @@ std::string arm_cpu_name(const std::string& cpuinfo);
 /// Intel die. Processors are named as above. Empty when the OS does not say.
 std::vector<std::vector<int>> cpu_l3_groups();
 
+namespace detail {
+
+/// What the OS says about one logical CPU: its package and core ids (-1 where it gives none) and the logical CPUs on
+/// its physical core (`siblings` empty where it gives no such list).
+struct CpuIdentity {
+    int cpu = -1;
+    long pkg = -1;
+    long core = -1;
+    std::vector<int> siblings;
+};
+
+/// One processor per physical core, in the order they are given: the first processor of each core, so a restricted
+/// affinity that leaves out a core's first sibling still gets that core.
+/// Two processors are one core when either one's `siblings` names the other. Without a sibling list a processor is
+/// matched on its (package, core) pair, against the pairs of the processors matched that way: a kernel that numbers
+/// `core` per cluster repeats one pair across distinct cores, which is why a read sibling list outranks the pair.
+std::vector<int> core_owners(const std::vector<CpuIdentity>& cpus);
+
+}  // namespace detail
+
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
 
