@@ -73,8 +73,12 @@ public:
                               o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
         if (o.conversation_cache_total_mib > 0) {
             conversations->total_cap((size_t) o.conversation_cache_total_mib << 20);
-            basalt::log::info("basalt serve", "conversation cache: all parked RAM stays under %lld MiB, the idle slots' "
-                              "conversations included; the arriving one is kept",
+            // with the budgeted cache off the cap still covers the idle slots' conversations, the only ones parked then
+            basalt::log::info("basalt serve", o.conversation_cache_mib > 0
+                              ? "conversation cache: all parked RAM stays under %lld MiB, the idle slots' conversations "
+                                "included; the arriving one is kept"
+                              : "conversation cache: off; the idle slots' parked conversations stay under %lld MiB, the "
+                                "arriving one is kept",
                               (long long) o.conversation_cache_total_mib);
         }
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
