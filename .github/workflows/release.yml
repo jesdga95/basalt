@@ -43,6 +43,12 @@ jobs:
           - os: windows-2022
             platform: windows-x64
             cuda_arch: 120
+          # Windows on Arm, the RTX Spark's integrated Blackwell (12.1, NEON). CUDA's windows-arm64 packages begin
+          # at 13.4.1, so this row builds against its own toolkit.
+          - os: windows-11-arm
+            platform: windows-arm64
+            cuda_arch: 121
+            cuda_version: "13.5.0"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     defaults:
@@ -57,7 +63,7 @@ jobs:
       # the same toolchain and cache keys as ci.yml, so a release build starts from main's compiler cache
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
+          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0

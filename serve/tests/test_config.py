@@ -739,6 +739,17 @@ class Startup(unittest.TestCase):
         self.assertIn(f"[server] error: model: file not found: {gone} (--model)", r.stderr)
         self.assertNotIn("Errno", r.stderr)
 
+    def test_script_filter(self):
+        from serve.config import checked_sampling
+        from serve.engine.process import ProcessEngine
+        for mode in ("off", "auto", "ban-cjk"):
+            checked_sampling({"script_filter": mode})
+            self.assertIn(f"script_filter={mode}", ProcessEngine.sampling_keys({"script_filter": mode}))
+        checked_sampling({"script_filter": None})
+        self.assertNotIn("script_filter=", ProcessEngine.sampling_keys({}))
+        with self.assertRaisesRegex(ValueError, "script_filter"):
+            checked_sampling({"script_filter": "invalid"})
+
 
 if __name__ == "__main__":
     unittest.main()

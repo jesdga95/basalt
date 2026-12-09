@@ -3,7 +3,8 @@ name: ci
 # Pull requests run the same jobs as main, and ci-ok, the main ruleset's required check, sums them up. A pull
 # request that changes no native code (only the Python server, Python tools, requirements or Markdown) runs lint alone: the builds need a
 # C++/CUDA/CMake file, a test, a tool a CPU test runs, or the CI files themselves. Fork pull requests get a read-only token and no secrets (none are used).
-# No GPU is available: the engine is compiled for sm_120 and only the `cpu`-labelled tests run.
+# No GPU is available: the engine is compiled for the runner's own architecture (sm_120 on x64, sm_121 on Arm64) and only the
+# `cpu`-labelled tests run.
 on:
   # every pull request runs, so ci-ok always reports: the changes job turns the builds off for paths that need none
   pull_request:
@@ -124,7 +125,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022]   # the Arm64 build is the DGX Spark's (12.1, NEON)
+        include:
+          - os: ubuntu-24.04
+          - os: ubuntu-24.04-arm     # the Arm64 build is the DGX Spark's (12.1, NEON)
+          - os: windows-2022
+          - os: windows-11-arm       # Windows on Arm: CUDA's windows-arm64 packages begin at 13.4.1
+            cuda_version: "13.5.0"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     defaults:
@@ -137,7 +143,7 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
+          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0

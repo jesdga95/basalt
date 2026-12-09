@@ -35,6 +35,8 @@ namespace basalt::core {
 struct ConversationKv;
 struct ConversationKvReuse;
 class ConversationSegmentPool;
+struct ConversationKvSource;
+class ConversationKvRead;
 struct Json;
 class LoadPlan;
 class ModelFile;
@@ -223,11 +225,11 @@ public:
     /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
-    /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
-    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), where that gave more tokens a ms.
-    /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
-    /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
-    /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
+    /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp). When routed_experts() is
+    /// non-zero, DraftCost prices each draft row against a fitted single-window cost model (superseding group splitting and
+    /// whole-round draft switching); otherwise GroupPolicy cuts rounds into groups and SpecPolicy toggles drafts per round.
+    /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
+    /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
     /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
@@ -398,6 +400,17 @@ public:
     /// Check source eligibility without changing either session or issuing device work.
     virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
     virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
+    /// Whether the session gives its cells where they are (cells_source) and takes them from a disk read that left them
+    /// in its files (restore_cells_read): a conversation RAM does not admit whole then goes to and from the disk tier a
+    /// buffer at a time.
+    virtual bool streams_cells() const { return false; }
+    /// What save_cells would copy, as readers of the session's own buffers (no copy now); the session stays as this
+    /// leaves it while `kv` is read, on the thread of this call.  A layer whose readers reach a buffer other sessions
+    /// write as they decode says so (ConversationKvSource::shared): the others' windows wait for such a read.
+    virtual Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// restore_cells from a disk read that left the cells in its files (`shapes`: the layers as restore_cells takes them,
+    /// with empty buffers), each piece copied into the session as it arrives.
+    virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) { (void) shapes; (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole

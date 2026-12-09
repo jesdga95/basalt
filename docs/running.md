@@ -172,6 +172,20 @@ The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) whil
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
 no line when it parks (DeepSeek) shows them after its first restore, without evictions.
 
+## Parked conversations hold their RAM
+
+The tier `--conversation-cache-mib` parks conversations in is ordinary host memory, and left alone the OS compresses it to swap the
+moment the machine needs room: the resident expert copy is page-locked through the driver and the checkpoint pool is page-locked for
+its device copies, so parked K/V was the one large host region here that reclaim was free to take. On a 59 GiB box serving one
+220k-token chat beside a 24 GiB resident expert copy, 8.63 of the engine's own 10.64 GiB in swap were parked K/V, and each conversation
+switch came back as 0.45-0.81 GiB/s of major faults for a few seconds (peak 212k pages/s), with memory pressure `full` at up to 33 %
+and the audio daemons faulting beside it. Parked K/V is now page-locked for as long as it stays parked, up to the tier's own size less
+whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
+locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
+pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
+total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+more; what stops hurting is the switch.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
@@ -187,6 +201,18 @@ one time; one larger than that is not stored. Raise it for a longer context (a m
 free above `conversation-cache-min-free-mib`, and the RAM is given back once the files are written. A conversation larger than the
 whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
 conversation off the disk.
+
+Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
+time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
+for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Such a write
+holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
+pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
+read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's
+window or between requests, and for the room made before a write. A conversation whose image RAM admits is captured, and the disk
+tier's writer thread writes it. When even the write buffer or the running states are not free above the RAM guard's floor, room is made
+first: the K/V kept for the next park is dropped, the queued images are written, and conversations parked in RAM leave it, the longest
+parked first, until there is room. Of those, one at most is written to disk for the step; the others leave only when the disk tier holds
+them already. A step that still finds no room is refused.
 
 ## Sleep: `--idle-sleep`
 

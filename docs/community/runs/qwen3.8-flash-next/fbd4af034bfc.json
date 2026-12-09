@@ -1,0 +1,36 @@
+{
+  "submitter": "zen",
+  "date": "2026-12-09",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX PRO 4000 Blackwell",
+      "vram_gib": 24,
+      "power_w": 145,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.3
+    }
+  ],
+  "ram_gib": 121,
+  "cpu": "AMD Ryzen 9 9900X, 12 cores",
+  "ram_gbps": 61.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2796.6,
+  "prefill_64k_tps": 4200.1,
+  "decode_tps": 190.5,
+  "decode_conv_tps": 125.8,
+  "decode_struct_tps": 229.6,
+  "decode_prose_tps": 122.2,
+  "accept_conv_pct": 72.8,
+  "accept_struct_pct": 98.3,
+  "accept_prose_pct": 69.8,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
