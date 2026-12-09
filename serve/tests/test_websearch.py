@@ -315,7 +315,8 @@ class Messages(Base):
         self.assertEqual(code, 200, msg)
         self.assertEqual([k for k, _ in self.blocks_of(msg)],
                          ["server_tool_use", "web_search_tool_result", "text"])
-        self.assertIn(ANSWER, msg["content"][-1]["text"])
+        # the answering pass writes only its answer: the first pass's forced opening does not come back
+        self.assertEqual(msg["content"][-1]["text"], ANSWER)
         # the forced opening is written where the call begins, and the model completes it
         self.assertTrue(self.tok.decode(self.engine.prompts[0]).endswith(FORCED))
 
@@ -417,10 +418,13 @@ class ErrorLoop(Base):
         finally:
             SearchHandler.status = 200
         self.assertEqual(code, 200, msg)
+        # the third call is refused, the turn gets one instruction to answer, and the model answers it
         self.assertEqual([b["type"] for b in msg["content"]],
-                         ["server_tool_use", "web_search_tool_result"] * 3)
-        self.assertEqual(msg["content"][-1]["content"],
+                         ["server_tool_use", "web_search_tool_result"] * 3 + ["text"])
+        self.assertEqual(msg["content"][-2]["content"],
                          {"type": "web_search_tool_result_error", "error_code": "unavailable"})
+        self.assertEqual(msg["content"][-1]["text"], ANSWER)
+        self.assertIn("Do not search again", self.tok.decode(self.engine.prompts[3]))
         self.assertEqual(len(SearchHandler.seen), 2)          # the third call was refused without a search
         self.assertEqual(msg["stop_reason"], "end_turn")
         self.assertEqual(msg["usage"]["server_tool_use"], {"web_search_requests": 3})
@@ -428,7 +432,7 @@ class ErrorLoop(Base):
 
 class OverLimitLoop(Base):
     """The live loop: searches run out (max_uses) and the model keeps calling anyway. The call after two
-    over-limit failures is refused and ends the turn."""
+    over-limit failures is refused, the instruction pass answers, and the turn ends."""
 
     @classmethod
     def engine_of(cls, tok):
@@ -439,11 +443,13 @@ class OverLimitLoop(Base):
             tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]))
         self.assertEqual(code, 200, msg)
         blocks = msg["content"]
-        self.assertEqual([b["type"] for b in blocks], ["server_tool_use", "web_search_tool_result"] * 4)
+        self.assertEqual([b["type"] for b in blocks],
+                         ["server_tool_use", "web_search_tool_result"] * 4 + ["text"])
         # the first result is the search itself; every later one is the over-limit error
         self.assertEqual([isinstance(b["content"], list) for b in blocks[1::2]], [True, False, False, False])
-        self.assertEqual(blocks[-1]["content"],
+        self.assertEqual(blocks[-2]["content"],
                          {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"})
+        self.assertEqual(blocks[-1]["text"], ANSWER)
         self.assertEqual(len(SearchHandler.seen), 1)
         self.assertEqual(msg["stop_reason"], "end_turn")
         self.assertEqual(msg["usage"]["server_tool_use"], {"web_search_requests": 4})

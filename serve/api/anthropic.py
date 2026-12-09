@@ -220,18 +220,19 @@ def search_events(svc: Service, req: dict, messages: list, tools, kw, max_new: i
     and the turn's envelope (message_start, message_delta, message_stop) closes the whole of it."""
     state = {"name": search_cfg["name"], "limit": search_cfg["max_uses"] or websearch.TURN_MAX, "uses": 0,
              "index": -1, "passes": 0, "out": 0, "fresh": 0, "reused": 0, "lp": [], "stop": None,
-             "stop_sequence": None, "timings": None, "errs": 0}
+             "stop_sequence": None, "timings": None, "errs": 0, "told": False}
     budget = max_new
     while True:
         for item in anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force, session=session,
                                      live=live, pin_session=pin_session, search=state):
             yield item
+        force = None            # only the first pass is forced: a later one answers, or searches of its own
         pending = state.pop("pending", None)
         if pending is None:
             break                               # the model answered: the turn is over
         code = _search_code(pending)
         # a model that keeps calling after failures loops to its cap: the call after two failures in a row is
-        # refused and ends the turn, and a failure tells it to answer from what it has
+        # refused, the model gets one direct instruction to answer, and its next call ends the turn
         refuse = state["errs"] >= 2
         if refuse and code is None:
             code = "unavailable"
@@ -272,8 +273,12 @@ def search_events(svc: Service, req: dict, messages: list, tools, kw, max_new: i
         messages.append(pending["assistant"])
         messages.append({"role": "tool", "content": text, "_call_id": pending["call_id"]})
         if refuse:
-            state["stop"] = state["stop"] or "end_turn"
-            break
+            if state["told"]:
+                state["stop"] = state["stop"] or "end_turn"
+                break
+            # one direct instruction to answer before the turn ends on its next call, whatever it does
+            state["told"] = True
+            messages.append({"role": "user", "content": websearch.ANSWER_NOW})
         left = budget - state["out"]
         if left < 1:
             state["stop"] = state["stop"] or "max_tokens"

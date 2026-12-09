@@ -16,6 +16,7 @@ TURN_MAX = 20                        # the searches one request runs when its to
 TIMEOUT_S = 60                       # one search's HTTP timeout
 BEAT_S = 2.0                         # the stream yields a heartbeat this often while a search runs
 TITLE_MAX = 2000                     # a result title's length a client accepts
+ANSWER_NOW = "Do not search again. Answer now from what you have."   # the turn's last instruction to the model
 
 MODEL_TOOL = {"name": "web_search",
               "description": "Search the web for information that is not in your training data or may have "
