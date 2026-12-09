@@ -1,5 +1,6 @@
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
 // the routed experts to RAM.
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
@@ -375,7 +376,7 @@ std::string Hy4Model::gpu_report(int card) const {
 }
 
 program::VramReserve Hy4Model::vram_reserve() const {
-    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, ctxp::default_vram_reserve_mib(cards()), 0);
+    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, models::default_vram_reserve_mib(models::kHy4flashReserve, cards()), 0);
 }
 
 model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,

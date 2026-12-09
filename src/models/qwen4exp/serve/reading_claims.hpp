@@ -3,7 +3,7 @@
 // while no read is open.
 //
 // The claim gates the serving round's reclaim (release_kept_own) from the moment the read starts: a read's first
-// access to a retained buffer (QfnRead::lend) must find the claim already in place.  A read that fails rolls its
+// access to a retained buffer (PromptRead::lend) must find the claim already in place.  A read that fails rolls its
 // claim back (the Guard): end_prompt does not always run after a failure, and a stale entry would both leak the
 // region and make the slot's next read skip its drafters' first-part setup.
 #pragma once

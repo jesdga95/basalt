@@ -169,6 +169,8 @@ private:
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr);
+    void emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s);
+    void destroy_batch_graphs();
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -239,6 +241,15 @@ private:
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     bool batch_synced_ = true;
+    // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
+    bool df_batch_graph_on_ = true;
+    bool batch_warmed_ = false;
+    struct BatchGraph {
+        std::vector<int> key;   // [out0, sess[0..count-1]]
+        cudaGraphExec_t exec = nullptr;
+        bool tried = false;
+    };
+    std::vector<BatchGraph> batch_graphs_;
 };
 
 }  // namespace basalt::core

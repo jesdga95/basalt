@@ -1,16 +1,16 @@
-// src/models/qwen4exp/serve/qfn_session.hpp - a Flash-Next slot as a session of the shared engine: its windows on the engine's
+// src/models/qwen4exp/serve/session.hpp - a Flash-Next slot as a session of the shared engine: its windows on the engine's
 // verifier over the slot's own state, its cells and running state, its prompt reads and its drafts.
 #pragma once
 
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 #include <limits>
 
 namespace basalt::models::qwen4exp::serve {
 
-class QfnSession final : public basalt::model::BatchSession {
+class Session final : public basalt::model::BatchSession {
 public:
     static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
-    QfnSession(QfnEngine& e, int b) : e_(e), b_(b) {}
+    Session(Engine& e, int b) : e_(e), b_(b) {}
     int slot() const { return b_; }
 
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
@@ -122,8 +122,8 @@ protected:
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
 
 private:
-    friend class QfnEngine;
-    QfnEngine& e_;
+    friend class Engine;
+    Engine& e_;
     const int b_;
     // the GDN fold's generation of the slot's state when this session took it (a zero at position 0 or a restore): a keep
     // names it, and the verifier refuses one whose slot changed hands since
