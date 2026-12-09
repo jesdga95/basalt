@@ -57,7 +57,7 @@ checkpoint and the DFlash 2 drafter (CPU only; the routed experts take most of t
 
 ```sh
 python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --experts-mxfp8 0-39 --dense-q8-0 --ple-q q8_0 --head-i8 \
-    --drafter Qwen4-35B-A3B-Dflash2 --out Qwen4-35B-A3B-MX8D.basalt
+    --drafter Qwen4-35B-A3B-Dflash2 --out Qwen4-35B-A3B-MXFP8.basalt
 ```
 
 | Part | Form |
