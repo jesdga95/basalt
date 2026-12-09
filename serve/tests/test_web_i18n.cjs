@@ -12,12 +12,12 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en"]);
+assert.deepEqual(codes, ["en", "es"]);
 
 const locales = {};
-{
+for (const code of codes) {
   const ctx = { window: {} };
-  vm.runInNewContext(fs.readFileSync(path.join(webDir, "i18n-en.js"), "utf8"), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(webDir, `i18n-${code}.js`), "utf8"), ctx);
   Object.assign(locales, ctx.window.BASALT_LOCALES);
 }
 const en = locales.en;
@@ -29,6 +29,22 @@ for (const [key, value] of Object.entries(en.strings)) {
   assert.equal(value, value.trim(), `en.${key} has leading/trailing space (fragment?): ${JSON.stringify(value)}`);
   assert.ok(!value.includes("—"), `en.${key} uses an em dash`);
 }
+
+// Spanish has exactly the English keys, no empty values, and the same {placeholders} per key.
+const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
+const es = locales.es;
+for (const part of ["strings", "states"]) {
+  assert.deepEqual(Object.keys(es[part]).sort(), Object.keys(en[part]).sort(), `es.${part} keys differ from en`);
+}
+for (const [key, value] of Object.entries(es.strings)) {
+  assert.equal(typeof value, "string", `es.${key} is not a string`);
+  assert.ok(value.length > 0, `es.${key} is empty`);
+  assert.ok(!value.includes("<"), `es.${key} contains markup: ${value}`);
+  assert.equal(value, value.trim(), `es.${key} has leading/trailing space: ${JSON.stringify(value)}`);
+  assert.ok(!value.includes("—"), `es.${key} uses an em dash`);
+  assert.deepEqual(placeholders(value), placeholders(en.strings[key]), `es.${key} placeholders differ from en`);
+}
+for (const [key, value] of Object.entries(es.states)) assert.ok(value.length > 0, `es.states.${key} is empty`);
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
@@ -50,7 +66,7 @@ const loaderSrc = fs.readFileSync(path.join(webDir, "i18n.js"), "utf8");
 assert.ok(!/document\.write\s*\(/.test(loaderSrc), "loader must not use document.write");
 assert.ok(!/createTreeWalker\s*\(/.test(loaderSrc), "loader must not walk English text");
 
-function loadLoader() {
+function loadLoader({ stored, language } = {}) {
   const textEl = {
     childNodes: [{ nodeType: 3 }], firstChild: { nodeType: 3 }, textContent: "old",
     getAttribute: () => "hero.decode", setAttribute() {},
@@ -62,8 +78,11 @@ function loadLoader() {
   };
   const ctx = { console };
   ctx.window = ctx;
+  ctx.localStorage = { getItem: k => (k === "basalt-lang" && stored) || null, setItem() {} };
+  ctx.navigator = { language };
   ctx.document = {
     documentElement: {},
+    getElementById: () => null,
     readyState: "complete",
     addEventListener() {},
     querySelectorAll(sel) {
@@ -73,13 +92,13 @@ function loadLoader() {
     },
   };
   // the classic script tags, in page order
-  vm.runInNewContext(fs.readFileSync(path.join(webDir, "i18n-en.js"), "utf8"), ctx);
+  for (const code of codes) vm.runInNewContext(fs.readFileSync(path.join(webDir, `i18n-${code}.js`), "utf8"), ctx);
   vm.runInNewContext(loaderSrc, ctx);
   ctx.textEl = textEl;
   ctx.titleEl = titleEl;
   return ctx;
 }
-const { BTI18N } = loadLoader();
+const { BTI18N } = loadLoader({ language: "fr-FR" });   // no dictionary for the browser language: English
 assert.equal(BTI18N.lang, "en");
 assert.equal(BTI18N.tag, "en-US");
 assert.equal(BTI18N.t("hero.decode"), "Decode");
@@ -98,4 +117,44 @@ const ctx2 = loadLoader();
 assert.equal(ctx2.textEl.textContent, "Decode");
 assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 
+// both pages load every dictionary before the loader and carry the language select
+for (const f of ["index.html", "monitor.html"]) {
+  const src = fs.readFileSync(path.join(webDir, f), "utf8");
+  const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n") > at("i18n-es"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(src.includes('<select class="lang" id="lang"'), `${f}: language select missing`);
+}
+
+// selection order: stored choice, else browser language with a dictionary, else English
+for (const [opts, lang, tag] of [
+  [{ stored: "es", language: "en-US" }, "es", "es-ES"],
+  [{ stored: "en", language: "es-ES" }, "en", "en-US"],
+  [{ language: "es-MX" }, "es", "es-ES"],
+  [{ language: "es" }, "es", "es-ES"],
+  [{ language: "en-GB" }, "en", "en-US"],
+  [{ language: "de-DE" }, "en", "en-US"],
+  [{ stored: "xx", language: "es-MX" }, "es", "es-ES"],
+  [{}, "en", "en-US"],
+]) {
+  const picked = loadLoader(opts);
+  assert.equal(picked.BTI18N.lang, lang, JSON.stringify(opts));
+  assert.equal(picked.BTI18N.tag, tag, JSON.stringify(opts));
+  assert.equal(picked.document.documentElement.lang, lang);
+}
+const spanish = loadLoader({ language: "es-MX" });
+assert.equal(spanish.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "Desde S: P tokens de prompt (U reusados), R leyendo, G generando");
+assert.equal(spanish.BTI18N.stateLabel("queued"), "En cola");
+assert.equal(spanish.titleEl.attrs.title, "Precios y totales");
+
 console.log("Web i18n dictionaries and loader: passed");
+
+// Visible static text in the pages carries a data-i18n key (its own element), apart from the id and path text the scripts fill in.
+for (const f of ["index.html", "monitor.html"]) {
+  const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/<(script|style|head)[\s\S]*?<\/\1>/g, "");
+  for (const m of src.matchAll(/<(\w+)([^>]*)>([^<]*[A-Za-z][^<]*)</g)) {
+    const text = m[3].trim();
+    if (!text || m[2].includes("data-i18n=") || /^(Basalt|j|k|c|[1-4])$/.test(text) || ["option", "b", "em"].includes(m[1])) continue;
+    assert.fail(`${f}: static text without data-i18n: <${m[1]}> ${text}`);
+  }
+}

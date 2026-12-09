@@ -12,6 +12,7 @@
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="web/app.css">
 <script src="web/i18n-en.js"></script>
+<script src="web/i18n-es.js"></script>
 <script src="web/i18n.js"></script>
 <script defer src="web/monitor.js"></script>
 </head>
@@ -25,6 +26,7 @@
   </div>
   <span class="grow"></span>
   <span class="where" id="host"></span>
+  <select class="lang" id="lang" aria-label="Language" data-i18n-aria-label="static.language"><option value="en">English</option><option value="es">Español</option></select>
   <button type="button" class="unload quiet" id="clear" data-i18n="static.monitor.clearAll">Clear all</button>
   <a class="unload link" href="/" data-i18n="static.monitor.backToBasalt">Back to Basalt</a>
 </header>
@@ -40,7 +42,7 @@
     <section class="mon-idx" aria-label="Requests" data-i18n-aria-label="static.monitor.requests">
       <input id="search" type="search" autocomplete="off" aria-label="Filter requests" data-i18n-aria-label="static.monitor.filterRequests" placeholder="Filter by id, path or model" data-i18n-placeholder="static.monitor.filterByIdPath">
       <div class="tog" id="mfilter" role="group" aria-label="Show" data-i18n-aria-label="static.monitor.show">
-        <button type="button" data-f="all" aria-pressed="true" data-i18n="static.monitor.all">All <em id="n-all"></em></button><span aria-hidden="true">·</span><button type="button" data-f="active" aria-pressed="false" data-i18n="static.monitor.active">Active <em id="n-active"></em></button><span aria-hidden="true">·</span><button type="button" data-f="error" aria-pressed="false" data-i18n="static.monitor.errors">Errors <em id="n-error"></em></button>
+        <button type="button" data-f="all" aria-pressed="true"><span data-i18n="static.monitor.all">All</span> <em id="n-all"></em></button><span aria-hidden="true">·</span><button type="button" data-f="active" aria-pressed="false"><span data-i18n="static.monitor.active">Active</span> <em id="n-active"></em></button><span aria-hidden="true">·</span><button type="button" data-f="error" aria-pressed="false"><span data-i18n="static.monitor.errors">Errors</span> <em id="n-error"></em></button>
       </div>
       <div class="mon-list" id="rows" role="listbox" aria-label="Requests" data-i18n-aria-label="static.monitor.requests"></div>
     </section>

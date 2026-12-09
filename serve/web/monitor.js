@@ -130,14 +130,14 @@ function readView(d) {
     const lastAsk = t.length - 1;
     t.forEach(([role, text, asked, kind], i) => { h += turn(role, text, `${d.id}:${i}`, { keep: i === lastAsk, cls: kind === "tool" ? "tool" : "" }); });
   }
-  if (d.error) h += turn("error", d.error.message, `${d.id}:err`, { cls: "err", keep: true });
+  if (d.error) h += turn(BTI18N.t('monitor.error'), d.error.message, `${d.id}:err`, { cls: "err", keep: true });
   const answering = generating && !!d.output;
-  if (d.reasoning) h += turn("thinking", d.reasoning, `${d.id}:think`, { cls: generating && !d.output ? "hot" : "", caret: generating && !d.output, keep: generating && !d.output,
+  if (d.reasoning) h += turn(BTI18N.t('monitor.thinking'), d.reasoning, `${d.id}:think`, { cls: generating && !d.output ? "hot" : "", caret: generating && !d.output, keep: generating && !d.output,
     sub: c.thinking ? BTI18N.t('monitor.read.tokensCount', { n: int(c.thinking) }) : "" });
   if (d.output) {
     let out = d.output;
     if (!generating) { try { out = JSON.stringify(JSON.parse(out), null, 2); } catch (err) { /* plain text */ } }
-    h += turn("answer", out, `${d.id}:out`, { cls: answering ? "hot" : "", caret: answering, keep: true });
+    h += turn(BTI18N.t('monitor.answer'), out, `${d.id}:out`, { cls: answering ? "hot" : "", caret: answering, keep: true });
   }
   const calls = d.tool_calls || [];
   calls.forEach((c, i) => {
@@ -145,7 +145,7 @@ function readView(d) {
     h += turn(BTI18N.t('monitor.read.toolCall'), call(c.name, c.arguments), `${d.id}:call${i}`, { cls: "tool" + (last ? " hot" : ""), caret: last, keep: last, sub: c.id });
   });
   if (!d.output && !calls.length && live(d) && !d.reasoning) h += `<div class="mon-turn"><div class="role hot">${esc(BTI18N.stateLabel(d.state))}</div><p class="mon-note">${esc(BTI18N.t('monitor.read.waitingFirstToken'))}</p></div>`;
-  else if (!d.output && !calls.length && !live(d) && !d.error) h += `<div class="mon-turn"><div class="role">answer</div><p class="mon-note">${esc(BTI18N.t('monitor.read.noTextRecorded'))}</p></div>`;
+  else if (!d.output && !calls.length && !live(d) && !d.error) h += `<div class="mon-turn"><div class="role">${esc(BTI18N.t('monitor.answer'))}</div><p class="mon-note">${esc(BTI18N.t('monitor.read.noTextRecorded'))}</p></div>`;
   if (d.output_truncated || d.reasoning_truncated || d.tool_calls_truncated) h += `<p class="mon-note">${esc(BTI18N.t('monitor.read.cutShortNote'))}</p>`;
   return `<div class="mon-tx">${h}</div>`;
 }
