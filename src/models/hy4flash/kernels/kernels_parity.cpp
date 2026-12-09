@@ -11,6 +11,8 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -1866,6 +1868,114 @@ void test_fp4_batch_nvfp4() {
     cudaStreamDestroy(st);
 }
 
+void test_fused_q8_planes() {
+    namespace q8 = basalt::prefill::q8;
+    const int R = 131, R_sub = 17, M = 128;
+    auto check_case = [&](const char* label, bool swiglu, int C) {
+        const std::vector<float> hg = randn((size_t) R * C, 1.5f);
+        const std::vector<float> hx = randn((size_t) R * C, 1.5f);
+        const Q8 w = make_q8(M, C);
+        float *dg = dev(hg), *dx = dev(hx), *dtmp = devf((size_t) R * C);
+        float *dy_f = devf((size_t) R * M), *dy_r = devf((size_t) R * M), *dy_sub = devf((size_t) R_sub * M);
+        void *act_f = nullptr, *act_r = nullptr, *act_sub = nullptr, *dw_raw = nullptr, *dw_pl = nullptr;
+        uint16_t* dsc = nullptr;
+        const size_t act_b = q8::act_bytes(R, C), act_sub_b = q8::act_bytes(R_sub, C);
+        cudaMalloc(&act_f, act_b);
+        cudaMalloc(&act_r, act_b);
+        cudaMalloc(&act_sub, act_sub_b);
+        cudaMalloc(&dw_raw, w.bytes.size());
+        cudaMalloc(&dw_pl, w.bytes.size());
+        cudaMalloc(&dsc, q8::scale_plane_bytes(M, C));
+        basalt::core::device_copy(dw_raw, w.bytes.data(), w.bytes.size(), cudaMemcpyHostToDevice);
+        bk::wgemm::q8_planes(dw_raw, M, C, dw_pl, nullptr);
+        q8::transpose_scales(reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(dw_pl) + (size_t) M * C), M, C, dsc, nullptr);
+        cudaMemset(act_f, 0, act_b);
+        cudaMemset(act_r, 0, act_b);
+        cudaMemset(act_sub, 0, act_sub_b);
+        if (swiglu) {
+            swiglu_q8_planes(dg, dx, R, C, act_f, nullptr);
+            swiglu_q8_planes(dg, dx, R_sub, C, act_sub, nullptr);
+            bk::swiglu_scaled(dg, dx, nullptr, nullptr, dtmp, R, C, C, nullptr);
+        } else {
+            mul_sigmoid_q8_planes(dg, dx, R, C, act_f, nullptr);
+            mul_sigmoid_q8_planes(dg, dx, R_sub, C, act_sub, nullptr);
+            basalt::core::device_copy(dtmp, dx, (size_t) R * C * 4, cudaMemcpyDeviceToDevice);
+            mul_sigmoid(dg, dtmp, R * C, nullptr);
+        }
+        q8::quantize(dtmp, R, C, C, act_r, nullptr);
+        q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_f, R, dy_f, M, q8::Epilogue::Store, nullptr);
+        q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_r, R, dy_r, M, q8::Epilogue::Store, nullptr);
+        q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_sub, R_sub, dy_sub, M, q8::Epilogue::Store, nullptr);
+        cudaDeviceSynchronize();
+        const std::vector<uint8_t> af = host(static_cast<const uint8_t*>(act_f), act_b);
+        const std::vector<uint8_t> ar = host(static_cast<const uint8_t*>(act_r), act_b);
+        const std::vector<float> yf = host(dy_f, (size_t) R * M);
+        const std::vector<float> yr = host(dy_r, (size_t) R * M);
+        const std::vector<float> ys = host(dy_sub, (size_t) R_sub * M);
+        const bool bit_eq = (af == ar) && (yf == yr);
+        const bool row_inv = std::equal(ys.begin(), ys.end(), yf.begin());
+        double max_abs = 0.0, max_ref = 0.0;
+        for (int r = 0; r < R_sub; ++r) {
+            std::vector<double> gated((size_t) C);
+            for (int c = 0; c < C; ++c) {
+                const double g = hg[(size_t) r * C + c], x = hx[(size_t) r * C + c];
+                gated[(size_t) c] = swiglu ? (g / (1.0 + std::exp(-g))) * x : x / (1.0 + std::exp(-g));
+            }
+            for (int m = 0; m < M; ++m) {
+                double acc = 0.0;
+                for (int c = 0; c < C; ++c) acc += (double) w.vals[(size_t) m * C + c] * gated[(size_t) c];
+                max_abs = std::max(max_abs, std::fabs((double) yf[(size_t) r * M + m] - acc));
+                max_ref = std::max(max_ref, std::fabs(acc));
+            }
+        }
+        const double max_rel = max_ref > 0.0 ? max_abs / max_ref : 0.0;
+        const bool ok = bit_eq && row_inv && max_rel < 1e-2;
+        std::printf("%-30s C=%-5d bitwise=%s row_inv=%s fp64_abs=%.3e fp64_rel=%.3e  %s\n",
+                    label, C, bit_eq ? "exact" : "DIFF", row_inv ? "exact" : "DIFF",
+                    max_abs, max_rel, ok ? "ok" : "FAIL");
+        failures += !ok;
+        cudaFree(dg); cudaFree(dx); cudaFree(dtmp); cudaFree(dy_f); cudaFree(dy_r); cudaFree(dy_sub);
+        cudaFree(act_f); cudaFree(act_r); cudaFree(act_sub); cudaFree(dw_raw); cudaFree(dw_pl); cudaFree(dsc);
+    };
+    check_case("mul_sigmoid_q8_planes", false, 16384);
+    check_case("swiglu_q8_planes", true, 1536);
+
+    auto bench_fused = [&](const char* label, bool swiglu, int rows, int cols) {
+        const std::vector<float> hg = randn((size_t) rows * cols, 1.0f);
+        const std::vector<float> hx = randn((size_t) rows * cols, 1.0f);
+        float *dg = dev(hg), *dx = dev(hx);
+        void* act = nullptr;
+        const size_t act_b = q8::act_bytes(rows, cols);
+        cudaMalloc(&act, act_b);
+        cudaStream_t st = nullptr;
+        cudaStreamCreate(&st);
+        cudaEvent_t t0, t1;
+        cudaEventCreate(&t0); cudaEventCreate(&t1);
+        const int iters = 40;
+        for (int i = 0; i < 5; ++i) {
+            if (swiglu) swiglu_q8_planes(dg, dx, rows, cols, act, st);
+            else mul_sigmoid_q8_planes(dg, dx, rows, cols, act, st);
+        }
+        cudaStreamSynchronize(st);
+        cudaEventRecord(t0, st);
+        for (int i = 0; i < iters; ++i) {
+            if (swiglu) swiglu_q8_planes(dg, dx, rows, cols, act, st);
+            else mul_sigmoid_q8_planes(dg, dx, rows, cols, act, st);
+        }
+        cudaEventRecord(t1, st);
+        cudaEventSynchronize(t1);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, t0, t1);
+        const double us = (double) ms * 1e3 / iters;
+        const double bytes = 2.0 * (double) rows * cols * 4.0 + (double) rows * cols + (double) rows * (cols / 32) * 4.0;
+        std::printf("bench: %-22s %dx%d: %.1f us (%.1f GB/s)\n", label, rows, cols, us, bytes / (us * 1e3));
+        cudaEventDestroy(t0); cudaEventDestroy(t1); cudaStreamDestroy(st);
+        cudaFree(dg); cudaFree(dx); cudaFree(act);
+    };
+    bench_fused("mul_sigmoid_q8_planes", false, 2048, 16384);
+    bench_fused("swiglu_q8_planes", true, 2048, 1536);
+}
+
 }  // namespace
 
 int main() {
@@ -1900,6 +2010,7 @@ int main() {
     test_mmq_expert(14, "mmq experts Q6_K");
     test_prompt_vs_decode_nvfp4();
     test_fp4_batch_nvfp4();
+    test_fused_q8_planes();
     test_read_ahead();
     bench_hc_plain();
     bench_mla();

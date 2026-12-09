@@ -181,7 +181,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
     // a sampled or penalized request's head sampling queued behind the window now, not after a sync
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const float phase_t = phase_.active() ? phase_.think_temperature : sampling_.temperature;
+    const bool sampled = phase_t > 0.0f && (!sampling_.greedy || phase_.active());
     const bool biased = sampling_.logit_bias != nullptr;
     const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
     // the draft probe: row t asks for the probability of the window's token t + 1
@@ -193,6 +194,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (early_sample) {
         SamplerParams sp = sampling_;
+        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
@@ -464,6 +466,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     }
     if (head_sampling_ && (sampled || hist_d_ != nullptr || biased) && !early_sample) {
         SamplerParams sp = sampling_;
+        if (phase_.active()) sp.temperature = phase_.think_temperature;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err))
@@ -477,6 +480,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     }
     gm.mark(2);
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), T);
     gm.mark(3);
     ++windows;
     progress_at("decode");

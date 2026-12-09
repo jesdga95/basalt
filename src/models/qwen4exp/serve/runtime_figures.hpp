@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/qfn_runtime.hpp - the persistent driver over startup's loaded engine.
+// src/models/qwen4exp/serve/runtime_figures.hpp - the persistent driver over startup's loaded engine.
 #pragma once
 
 #include "basalt/model/stage_tuner.hpp"

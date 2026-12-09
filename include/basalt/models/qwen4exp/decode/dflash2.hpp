@@ -30,7 +30,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/window_gemm.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <algorithm>
@@ -169,6 +169,8 @@ private:
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr);
+    void emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s);
+    void destroy_batch_graphs();
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -220,22 +222,13 @@ private:
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
     const int8_t* i8_codes_ = nullptr;
     const float* i8_scales_ = nullptr;
-    // the draft vocabulary: position p of the head's list is token map_[p]: the base list, the context rows (a ring), -1 padding
-    bool ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
-    /// The positions the head scores for a list of `n_base` tokens: those and the context rows, in whole 128-row producers.
-    static int64_t listed_rows(int64_t n_base) { return (n_base + Dflash2CtxRows::kRows + 127) / 128 * 128; }
+    // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;
-    int32_t* map_ = nullptr;
-    int64_t n_base_ = 0, n_rows_ = 0;   ///< listed tokens, and the positions the head scores (a multiple of 128)
-    Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
-    std::mutex ctx_mu_;
+    Dflash2VocabMap vocab_map_;
     std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
                                         ///< windows) and the prompt-read thread both RMW it for the same session, and a
                                         ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
                                         ///< projected (an OOB ring write)
-    int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
-    cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
-    bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
     int32_t *tok_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int32_t* q_ids_ = nullptr;   // [kBatchSlots][block-1][top_k] proposal ids on device (drawn drafts)
     float* q_p_ = nullptr;       // [kBatchSlots][block-1][top_k] proposal probs on device (drawn drafts)
@@ -248,6 +241,15 @@ private:
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     bool batch_synced_ = true;
+    // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
+    bool df_batch_graph_on_ = true;
+    bool batch_warmed_ = false;
+    struct BatchGraph {
+        std::vector<int> key;   // [out0, sess[0..count-1]]
+        cudaGraphExec_t exec = nullptr;
+        bool tried = false;
+    };
+    std::vector<BatchGraph> batch_graphs_;
 };
 
 }  // namespace basalt::core

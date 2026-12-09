@@ -2,6 +2,7 @@
 // BF16 token embeddings to host RAM, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
 #include "models/ernie55/model.hpp"
 
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -529,7 +530,7 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
 
     flags_ = req;
     {
-        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 0, 0);
+        const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kErnie55Reserve.mib, 0);
         program::log_vram_reserve("basalt ernie55", reserve);
         flags_.vram_reserve_mib = reserve.mib;
     }

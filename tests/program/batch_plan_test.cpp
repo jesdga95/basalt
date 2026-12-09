@@ -5,8 +5,10 @@
 #include "basalt/model/prefill_yield.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -471,6 +473,57 @@ int run_batch_plan_test() {
         check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
         basalt::program::serve::SpecPolicy settled;
         check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
+    }
+
+    {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
+        basalt::program::serve::DraftCost dc;
+        dc.set_experts(384, 8);
+        check(!dc.ready(), "DraftCost: starts uncalibrated");
+        check(std::fabs(dc.uniq(1) - 8.0) < 1e-9 && dc.uniq(64) < 384.0 && dc.uniq(64) > dc.uniq(16),
+              "DraftCost: uniq(R) models sublinear unique-expert saturation");
+        // Invalid observations are ignored and do not poison or calibrate the model
+        dc.observe(0, 10.0);
+        dc.observe(4, 0.0);
+        dc.observe(4, -5.0);
+        dc.observe(4, std::numeric_limits<double>::quiet_NaN());
+        dc.observe(4, std::numeric_limits<double>::infinity());
+        check(!dc.ready(), "DraftCost: invalid observations do not calibrate");
+        // Boundary inputs while uncalibrated: empty, cap < n, most == 1, and exploration rounds stay bounded
+        check(dc.shares({}, 6, 64).empty(), "DraftCost: empty joint returns empty shares");
+        const Joint asym = {{0.95, 0.90, 0.85, 0.80, 0.75}, {0.05, 0.02, 0.01, 0.005, 0.002}};
+        check(dc.shares(asym, 6, 1) == Rows({1, 1}), "DraftCost: cap < n leaves 1 row per slot");
+        check(dc.shares(asym, 1, 64) == Rows({1, 1}), "DraftCost: most == 1 leaves 1 row per slot");
+        for (int r = 0; r < 4; ++r) {
+            const Rows ex = dc.shares(asym, 6, 64);
+            check(ex.size() == 2 && ex[0] >= 1 && ex[0] <= 6 && ex[1] >= 1 && ex[1] <= 6 && ex[0] + ex[1] <= 64,
+                  "DraftCost: uncalibrated exploration stays within [1, most] and cap");
+        }
+        // Synthetic off-card MoE cost: 8 ms base + 0.15 ms/row + 0.45 ms/unique-expert, 4 ms drafter pass
+        const auto true_ms = [&](int r) { return 8.0 + 0.15 * r + 0.45 * dc.uniq(r); };
+        for (int i = 0; i < 40; ++i) {
+            const int r = 2 + (i % 10) * 4;
+            dc.observe(r, true_ms(r));
+        }
+        dc.observe_draft(4.0);
+        check(dc.ready(), "DraftCost: calibrated after 40 windows across widths");
+        check(std::fabs(dc.predict(12) - true_ms(12)) / true_ms(12) < 0.05, "DraftCost: NNLS predicts window cost within 5%");
+        // One high-confidence slot beside one low-confidence slot: high slot takes full 6-row window, low slot pruned to 1
+        const Rows sh = dc.shares(asym, 6, 64);
+        check(sh == Rows({6, 1}), "DraftCost: asymmetric slots give high-confidence slot full window and prune junk slot to 1");
+        // Zero room (cap == n) returns 1 row per slot
+        check(dc.shares(asym, 6, 2) == Rows({1, 1}), "DraftCost: cap == n leaves 1 row per slot");
+        // All-junk slots take 0 draft rows (no kSpecMin floor)
+        const Joint junk = {{0.05, 0.02, 0.01}, {0.04, 0.01, 0.005}, {0.03, 0.01, 0.005}, {0.02, 0.01, 0.002}};
+        check(dc.shares(junk, 6, 64) == Rows({1, 1, 1, 1}), "DraftCost: all low-confidence slots prune to 1 row each");
+        // Dense model (0 experts): uniq(R) == 0, NNLS converges without NaN or div-by-zero
+        basalt::program::serve::DraftCost dense;
+        dense.set_experts(0, 0);
+        for (int i = 0; i < 32; ++i) {
+            const int r = 2 + (i % 8) * 3;
+            dense.observe(r, 5.0 + 0.3 * r);
+        }
+        check(dense.ready() && std::isfinite(dense.predict(8)) && std::fabs(dense.predict(8) - 7.4) < 0.5,
+              "DraftCost: dense (0, 0) model calibrates cleanly");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
