@@ -500,6 +500,7 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     double ms_launch = 0;   ///< host time inside the window graph's launch
+    double ms_stage_run = 0;   ///< host time from the window graph's launch to the end of its sync (run_slot_segs)
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
