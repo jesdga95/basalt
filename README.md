@@ -102,6 +102,24 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
 
+## Agent skills
+
+This repository ships an agent-skills marketplace plugin (agent-agnostic first under `.agents/plugins/`, with Codex and Claude Code manifests alongside). The skills teach a coding agent how to build Basalt, run `basalt serve`, submit community benchmarks, and follow [CONTRIBUTING.md](CONTRIBUTING.md).
+
+From a clone of this repo (or after adding the GitHub repo as a marketplace source):
+
+```sh
+# Codex: add this repository as a marketplace, then enable basalt@basalt
+codex plugin marketplace add jesdga95/basalt
+# then enable basalt@basalt in the Plugins Directory
+
+# Claude Code
+claude plugin marketplace add jesdga95/basalt
+claude plugin install basalt@basalt
+```
+
+Agents that already load the working tree also pick up the repo marketplace at `.agents/plugins/marketplace.json` and the skills under `skills/`.
+
 ## Credits
 
 - **Code:** [Strata](https://github.com/Niko1221/Strata), the project Basalt forks (MIT); [Infernix](https://github.com/Wallawalla47/Infernix)

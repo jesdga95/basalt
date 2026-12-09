@@ -1,0 +1,41 @@
+{
+  "name": "basalt",
+  "version": "0.1.0",
+  "description": "Agent skills for building, serving, benchmarking, and contributing to Basalt on NVIDIA Blackwell.",
+  "author": {
+    "name": "jesdga95",
+    "url": "https://github.com/jesdga95"
+  },
+  "homepage": "https://basalt.jgulfo.com",
+  "repository": "https://github.com/jesdga95/basalt",
+  "license": "MIT",
+  "keywords": [
+    "basalt",
+    "llm",
+    "inference",
+    "cuda",
+    "blackwell",
+    "openai-api",
+    "anthropic-api"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Basalt",
+    "shortDescription": "Build, serve, and contribute to Basalt local inference.",
+    "longDescription": "Skills that teach a coding agent how to build Basalt from source, run its OpenAI- and Anthropic-compatible server, submit community benchmarks, and follow CONTRIBUTING.md when changing the C++/CUDA engine or Python server. Commands and flags are taken from the repository docs; read those docs before inventing options.",
+    "developerName": "jesdga95",
+    "category": "Coding",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://basalt.jgulfo.com",
+    "logo": "./assets/basalt-mark.svg",
+    "brandColor": "#F2662B",
+    "defaultPrompt": [
+      "Build Basalt for the models I need and run the relevant tests.",
+      "Configure and start basalt serve, then call the OpenAI or Anthropic API.",
+      "Follow CONTRIBUTING.md before changing engine or server code."
+    ]
+  }
+}

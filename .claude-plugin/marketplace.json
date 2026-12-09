@@ -1,0 +1,26 @@
+{
+  "name": "basalt",
+  "owner": {
+    "name": "jesdga95"
+  },
+  "metadata": {
+    "description": "Claude Code marketplace for Basalt agent skills.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "basalt",
+      "displayName": "Basalt",
+      "source": "./",
+      "description": "Agent skills for building, serving, benchmarking, and contributing to Basalt.",
+      "category": "development",
+      "keywords": [
+        "basalt",
+        "llm",
+        "inference",
+        "cuda",
+        "blackwell"
+      ]
+    }
+  ]
+}
