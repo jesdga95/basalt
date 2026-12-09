@@ -491,6 +491,14 @@ void Verifier::fold_zeroed(int slot, bool ok) {
         if (f.sample[i] == slot) f.sh_valid[i] = false;
 }
 
+void Verifier::fold_zero_check(int slot) {
+    if (fold_ == nullptr || fold_->mode < 2 || slot < 0 || slot >= fold_->book.n_slots()) return;
+    const FoldBook::Pend p = fold_->book.owner(slot).pend;
+    if (p != FoldBook::Pend::None && p != FoldBook::Pend::Pending) return;   // nothing current to compare
+    std::string e;
+    if (!fold_settle(&slot, 1, "zero", true, e)) basalt::log::warn("basalt verify", "%s", e.c_str());
+}
+
 std::string Verifier::fold_summary() const {
     if (fold_ == nullptr) return {};
     const GdnFold& f = *fold_;

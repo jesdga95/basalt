@@ -392,6 +392,8 @@ public:
     bool fold_restored(int slot, std::string& err);
     /// The slot was zeroed (ok: the zero's own sync succeeded) - a new owner.
     void fold_zeroed(int slot, bool ok);
+    /// Check mode, before a zero: the outgoing owner's state settled and compared with the shadow (a state boundary).
+    void fold_zero_check(int slot);
     /// The teardown line's part: windows, rows folded, stashed and settled, settles by reason, check counts.
     std::string fold_summary() const;
     /// The next batch window's staging fails right after its outstanding ticket died (the fold self-test).

@@ -46,6 +46,7 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (ver.fold_on() && (!commit_settle(e) || !ver.wait_commit(e))) return false;   // the fold's stash lands first
+    ver.fold_zero_check(b);
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
