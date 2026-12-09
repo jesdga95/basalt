@@ -165,7 +165,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         bool ok = false;
         ~FoldEnd() { if (v != nullptr) v->fold_window_end(ok); }
     } fold_end{fold_ != nullptr ? this : nullptr};
-    if (fold_ != nullptr) fold_launched(rows, lens, S);
+    if (fold_ != nullptr) fold_launched(rows, S);
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;

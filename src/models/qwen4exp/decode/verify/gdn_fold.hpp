@@ -30,6 +30,7 @@ struct Verifier::GdnFold {
     float* P = nullptr;    // [slot][GDN layer][p_layer]
     basalt::kernels::GdnFoldSeg *h_tab = nullptr, *m_tab = nullptr, *d_tab = nullptr;   // [segf_cap_], beside segf_
     basalt::kernels::GdnFoldSettle *h_set = nullptr, *m_set = nullptr;                 // [slots]
+    int seg_len[FoldBook::kMaxSeg] = {};   // the staged window's segment lengths (1 each without a length table)
     std::vector<int> last_k;   // the rows the slot's last keep stashed
     bool commit_open = false;  // a commit graph launched and not yet confirmed
     bool fail_stage = false;   // the next staging fails after its ticket died (fold_fail_next_stage)
@@ -49,8 +50,11 @@ struct Verifier::GdnFold {
     basalt::kernels::SegDst* d_shdst = nullptr;                                     // the shadow rows' destinations
     basalt::kernels::SegRow *h_shc = nullptr, *m_shc = nullptr;                     // the shadow's commit table
     basalt::kernels::SegRow *h_bnd = nullptr, *m_bnd = nullptr;                     // a boundary's pair: live, shadow
-    unsigned int* d_cnt = nullptr;   // [4], device: window comparisons, mismatches; boundary comparisons, mismatches
-    uint64_t seen_window = 0, seen_bound = 0;          // mismatches already reported
+    unsigned int* d_cnt = nullptr;   // [kShadow][4], device: window comparisons, mismatches; boundary comparisons, mismatches
+    unsigned int cnt_seen[kShadow][4] = {};   // the device counters at the last read (they wrap; the totals do not)
+    uint64_t cnt[kShadow][4] = {};            // the totals, each sampled slot's
+    std::string mismatch;    // the first difference found: fatal unless a fault is planted
+    std::string check_err;   // a check that could not run or be read: always fatal
 };
 
 }  // namespace basalt::core

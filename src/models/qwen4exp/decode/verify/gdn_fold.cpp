@@ -2,9 +2,12 @@
 // commit leaves each multi-row segment's kept rows in its slot's rows of P, and the slot's next fold window replays them
 // in its recurrence's prologue, or a settle does first.
 //
-// --exp gdn_fold_fault plants a fault on the first sampled slot, for check mode to catch:
-//   1 the prologue skipped, 2 a settle skipped, 3 one pending row dropped, 4 the last stashed rows replayed again,
-//   5 the fold table indexed per row instead of per segment.
+// --exp gdn_fold_fault (check mode only) plants a fault on the first sampled slot, for check mode to catch:
+//   1 the prologue skipped, 2 a settle skipped, 3 one pending row dropped, 4 the last stashed rows replayed again by a
+//   window after a settle or an abandoned window, 5 the fold table indexed per row instead of per segment.
+//
+// Check mode stops at the first difference (every later staging, keep and settle is refused); with a planted fault it
+// counts on.  A check that cannot run or be read always stops it.
 #include "common.hpp"
 #include "gdn_fold.hpp"
 #include "basalt/core/diag.hpp"
@@ -62,7 +65,7 @@ void fold_layout(Bump& b, const FoldGeom& q, int slots, int max_t, int cap, int 
     put.shw = b.take<SegRow>(K);
     put.shl = b.take<SegRow>(K);
     put.dst = b.take<SegDst>(K);
-    put.cnt = b.take<unsigned int>(4);
+    put.cnt = b.take<unsigned int>(4 * K);
 }
 
 }  // namespace
@@ -98,6 +101,7 @@ bool Verifier::fold_init(int mode, std::string& err) {
     };
     f->mode = mode;
     f->fault = (int) exp_flag("gdn_fold_fault", 0);
+    if (f->fault != 0 && (mode < 2 || f->fault < 1 || f->fault > 5)) return fail("gdn_fold_fault takes 1 to 5, in check mode (gdn_fold=2)");
     f->book = FoldBook(n);
     f->n_gdn = q.n_gdn;
     f->gdn_floats = q.gdn_floats;
@@ -169,13 +173,72 @@ uint32_t Verifier::fold_gen(int slot) const {
     return fold_ && slot >= 0 && slot < fold_->book.n_slots() ? fold_->book.owner(slot).gen : 0;
 }
 void Verifier::fold_fail_next_stage() { if (fold_) fold_->fail_stage = true; }
-void Verifier::fold_counts(uint64_t c[4]) const {
-    unsigned int h[4] = {};
-    if (fold_ != nullptr && fold_->d_cnt != nullptr) {
-        const OnDevice on_device(device_);
-        (void) cudaMemcpy(h, fold_->d_cnt, sizeof h, cudaMemcpyDeviceToHost);
+
+// the device counters' growth since the last read into the totals (one read covers far less than a wrap)
+bool Verifier::fold_poll(std::string& err) {
+    GdnFold& f = *fold_;
+    if (f.d_cnt == nullptr) return true;
+    unsigned int h[GdnFold::kShadow][4] = {};
+    const OnDevice on_device(device_);
+    if (const cudaError_t ce = cudaMemcpy(h, f.d_cnt, sizeof h, cudaMemcpyDeviceToHost); ce != cudaSuccess) {
+        err = std::string("gdn fold check: its counts could not be read: ") + cudaGetErrorString(ce);
+        if (f.check_err.empty()) f.check_err = err;
+        return false;
     }
-    for (int i = 0; i < 4; ++i) c[i] = h[i];
+    for (int i = 0; i < GdnFold::kShadow; ++i)
+        for (int j = 0; j < 4; ++j) {
+            f.cnt[i][j] += (uint64_t) (unsigned int) (h[i][j] - f.cnt_seen[i][j]);
+            f.cnt_seen[i][j] = h[i][j];
+        }
+    return true;
+}
+
+bool Verifier::fold_counts(int slot, uint64_t c[4], std::string& err) {
+    for (int j = 0; j < 4; ++j) c[j] = 0;
+    if (fold_ == nullptr || fold_->mode < 2) { err = "gdn fold: not in check mode"; return false; }
+    if (!fold_poll(err)) return false;
+    bool any = false;
+    for (int i = 0; i < GdnFold::kShadow; ++i) {
+        if (fold_->sample[i] < 0 || (slot >= 0 && fold_->sample[i] != slot)) continue;
+        any = true;
+        for (int j = 0; j < 4; ++j) c[j] += fold_->cnt[i][j];
+    }
+    if (!any) { err = "gdn fold: slot " + std::to_string(slot) + " is not sampled"; return false; }
+    return true;
+}
+
+// a check failure stops check mode: any failure to run or read a check, a difference unless a fault is planted
+bool Verifier::fold_check_ok(std::string& err) const {
+    const GdnFold& f = *fold_;
+    if (f.mode < 2) return true;
+    if (!f.check_err.empty()) { err = "gdn fold check failed: " + f.check_err; return false; }
+    if (!f.mismatch.empty() && f.fault == 0) { err = "gdn fold check failed: " + f.mismatch; return false; }
+    return true;
+}
+
+// the sampled slot's mismatches grew since `before` (its totals at the last read): the first one is the run's failure
+void Verifier::fold_note(int i, const uint64_t before[4], int at, const char* where) {
+    GdnFold& f = *fold_;
+    if (f.cnt[i][at] == before[at]) return;
+    const std::string m = "slot " + std::to_string(f.sample[i]) + ": " + where + " differ from the shadow's (" +
+                          std::to_string(f.cnt[i][at] - before[at]) + " words)";
+    basalt::log::error("basalt verify", "gdn fold check: %s", m.c_str());
+    if (f.mismatch.empty()) f.mismatch = m;
+}
+
+bool Verifier::fold_check_failed() const {
+    return fold_ != nullptr && (!fold_->check_err.empty() || !fold_->mismatch.empty());
+}
+
+void Verifier::fold_revoke_window() {
+    if (fold_ == nullptr) return;
+    GdnFold& f = *fold_;
+    const FoldBook::Ticket& tk = f.book.ticket();
+    if (tk.st != FoldBook::Tk::Launched && tk.st != FoldBook::Tk::Confirmed) return;
+    for (int i = 0; i < GdnFold::kShadow; ++i)
+        for (int sg = 0; sg < tk.nseg; ++sg)
+            if (tk.slot[sg] == f.sample[i]) f.sh_valid[i] = false;
+    f.book.window_failed();
 }
 
 // ---- the commit ----
@@ -202,6 +265,7 @@ bool Verifier::fold_confirm_commit(std::string& err) {
 
 bool Verifier::fold_keep(const int* n_keep, const FoldKeep* keep, std::string& err) {
     if (keep == nullptr) { err = "gdn fold: a keep without its window's ticket"; return false; }
+    if (!fold_check_ok(err)) return false;
     int nk[FoldBook::kMaxSeg];
     for (int sg = 0; sg < last_nseg_ && sg < FoldBook::kMaxSeg; ++sg) nk[sg] = n_keep != nullptr ? n_keep[sg] : last_seg_len_[sg];
     std::string why;
@@ -268,8 +332,18 @@ bool Verifier::fold_stage(const int* slots, const int* lens, int S, std::string&
         err = "gdn fold: the staging failed (planted)";
         return false;
     }
+    if (!fold_check_ok(err)) return false;
     std::string why;
     if (!f.book.usable(slots, S, why)) { err = "gdn fold: " + why; return false; }
+    // the fold's recurrence and the shadow's rows take a segment of kFoldMaxK rows at most
+    for (int sg = 0; sg < S; ++sg) {
+        f.seg_len[sg] = lens != nullptr ? lens[sg] : 1;
+        if (f.seg_len[sg] < 1 || f.seg_len[sg] > kFoldMaxK) {
+            err = "gdn fold: a segment of " + std::to_string(f.seg_len[sg]) + " rows (at most " + std::to_string(kFoldMaxK) + ")";
+            return false;
+        }
+    }
+    lens = f.seg_len;
     for (int i = 0; i < segf_cap_; ++i) f.h_tab[i] = GdnFoldSeg{};
     for (int sg = 0, r0 = 0; sg < S; r0 += lens[sg], ++sg) {
         const int slot = slots[sg];
@@ -310,10 +384,10 @@ bool Verifier::fold_stage(const int* slots, const int* lens, int S, std::string&
     return true;
 }
 
-void Verifier::fold_launched(const int* slots, const int* lens, int S) {
+void Verifier::fold_launched(const int* slots, int S) {
     GdnFold& f = *fold_;
     for (int sg = 0; sg < S; ++sg) f.folded += (uint64_t) f.book.fold_k(slots[sg]);
-    f.book.launched(slots, lens, S);
+    f.book.launched(slots, f.seg_len, S);
     ++f.windows;
 }
 
@@ -329,13 +403,11 @@ void Verifier::fold_window_end(bool ok) {
     }
     f.book.confirmed();
     if (f.mode < 2) return;
-    uint64_t c[4];
-    fold_counts(c);
-    if (c[1] != f.seen_window) {
-        basalt::log::error("basalt verify", "gdn fold check: a window's GDN state or outputs differ from the shadow's "
-                           "(%llu words so far, %llu comparisons)", (unsigned long long) c[1], (unsigned long long) c[0]);
-        f.seen_window = c[1];
-    }
+    uint64_t before[GdnFold::kShadow][4];
+    std::copy(&f.cnt[0][0], &f.cnt[0][0] + GdnFold::kShadow * 4, &before[0][0]);
+    std::string e;
+    if (!fold_poll(e)) { basalt::log::error("basalt verify", "%s", e.c_str()); return; }
+    for (int i = 0; i < GdnFold::kShadow; ++i) fold_note(i, before[i], 1, "a window's GDN state or outputs");
 }
 
 // ---- the graphs ----
@@ -370,7 +442,7 @@ void Verifier::fold_record_layer(int64_t gi, const basalt::kernels::DecRecArgs& 
         c.state_off = (size_t) gi * f.gdn_floats; c.state_words = f.gdn_floats;
         c.a_o = ra.o; c.b_o = f.sh_o; c.o_words = f.vd;
         c.a_yq = static_cast<const uint8_t*>(ra.yq); c.b_yq = f.sh_yq; c.yq_bytes = f.yq_row;
-        c.counters = f.d_cnt;
+        c.counters = f.d_cnt + 4 * i;
         gdn_fold_check(c, cs);
     }
 }
@@ -392,7 +464,7 @@ void Verifier::fold_record_commit(int R, cudaStream_t cs) {
 
 // ---- settle, restore, zero ----
 
-void Verifier::fold_boundary_check(int slot) {
+bool Verifier::fold_boundary_check(int slot, std::string& err) {
     using namespace basalt::kernels;
     GdnFold& f = *fold_;
     for (int i = 0; i < GdnFold::kShadow; ++i) {
@@ -402,17 +474,19 @@ void Verifier::fold_boundary_check(int slot) {
         GdnFoldCheck c;
         c.a = f.m_bnd; c.b = f.m_bnd + 1;
         c.state_words = (size_t) f.n_gdn * f.gdn_floats;
-        c.counters = f.d_cnt + 2;
+        c.counters = f.d_cnt + 4 * i + 2;
         gdn_fold_check(c, cs_);
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) return;
-        uint64_t n[4];
-        fold_counts(n);
-        if (n[3] != f.seen_bound) {
-            basalt::log::error("basalt verify", "gdn fold check: slot %d's settled GDN state differs from the shadow's "
-                               "(%llu words so far, %llu comparisons)", slot, (unsigned long long) n[3], (unsigned long long) n[2]);
-            f.seen_bound = n[3];
+        if (const cudaError_t se = cudaStreamSynchronize(cs_); se != cudaSuccess) {
+            err = "gdn fold check: slot " + std::to_string(slot) + "'s boundary compare: " + cudaGetErrorString(se);
+            if (f.check_err.empty()) f.check_err = err;
+            return false;
         }
+        uint64_t before[4];
+        std::copy(f.cnt[i], f.cnt[i] + 4, before);
+        if (!fold_poll(err)) return false;
+        fold_note(i, before, 3, "the settled GDN state");
     }
+    return true;
 }
 
 bool Verifier::fold_settle(const int* slots, int n, const char* why, bool writes, std::string& err) {
@@ -452,12 +526,12 @@ bool Verifier::fold_settle(const int* slots, int n, const char* why, bool writes
         if (f.book.needs_settle(b)) f.settled += (uint64_t) f.book.owner(b).k;
         f.book.settled(b);
         if (f.mode < 2) continue;
-        fold_boundary_check(b);
+        if (!fold_boundary_check(b, err)) return false;
         if (writes)
             for (int i = 0; i < GdnFold::kShadow; ++i)
                 if (f.sample[i] == b) f.sh_valid[i] = false;
     }
-    return true;
+    return fold_check_ok(err);
 }
 
 bool Verifier::fold_restore_begin(int slot, std::string& err) {
@@ -499,9 +573,11 @@ void Verifier::fold_zero_check(int slot) {
     if (!fold_settle(&slot, 1, "zero", true, e)) basalt::log::warn("basalt verify", "%s", e.c_str());
 }
 
-std::string Verifier::fold_summary() const {
+std::string Verifier::fold_summary() {
     if (fold_ == nullptr) return {};
     const GdnFold& f = *fold_;
+    std::string pe;
+    if (f.mode >= 2) (void) fold_poll(pe);   // a failed read is the check's failure below
     std::string s = std::to_string(f.windows) + " windows, " + std::to_string(f.folded) + " rows folded, " +
                     std::to_string(f.stashed) + " stashed, " + std::to_string(f.settled) + " settled in " +
                     std::to_string(f.settles) + " settles";
@@ -509,10 +585,19 @@ std::string Verifier::fold_summary() const {
     for (const auto& [why, c] : f.settle_why) w += (w.empty() ? "" : ", ") + why + " " + std::to_string(c);
     if (!w.empty()) s += " (" + w + ")";
     if (f.mode >= 2) {
-        uint64_t c[4];
-        fold_counts(c);
+        uint64_t c[4] = {};
+        std::string per;
+        for (int i = 0; i < GdnFold::kShadow; ++i) {
+            if (f.sample[i] < 0) continue;
+            for (int j = 0; j < 4; ++j) c[j] += f.cnt[i][j];
+            per += std::string(per.empty() ? "" : ", ") + "slot " + std::to_string(f.sample[i]) + " " +
+                   std::to_string(f.cnt[i][0]) + "/" + std::to_string(f.cnt[i][1]) + "/" + std::to_string(f.cnt[i][2]) + "/" +
+                   std::to_string(f.cnt[i][3]);
+        }
         s += "; check: " + std::to_string(c[0]) + " window comparisons, " + std::to_string(c[1]) + " words differ; " +
-             std::to_string(c[2]) + " boundary comparisons, " + std::to_string(c[3]) + " words differ";
+             std::to_string(c[2]) + " boundary comparisons, " + std::to_string(c[3]) + " words differ (" + per + ")";
+        const std::string& bad = !f.check_err.empty() ? f.check_err : f.mismatch;
+        s += bad.empty() ? "; check passed" : "; check FAILED: " + bad;
     }
     return s;
 }

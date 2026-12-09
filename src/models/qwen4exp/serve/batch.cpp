@@ -225,12 +225,13 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (drive.d.failed) ver.fold_revoke_window();   // the verifier confirmed a window whose pool failed
         return false;
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
     win_rows = R;
     win_segs = n;
-    win_ticket = ver.fold_ticket();
+    if (ver.fold_on()) win_ticket = ver.fold_ticket();
     measure_link();
     bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
     ++bt_windows;

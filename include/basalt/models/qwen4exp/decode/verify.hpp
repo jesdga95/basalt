@@ -394,12 +394,17 @@ public:
     void fold_zeroed(int slot, bool ok);
     /// Check mode, before a zero: the outgoing owner's state settled and compared with the shadow (a state boundary).
     void fold_zero_check(int slot);
-    /// The teardown line's part: windows, rows folded, stashed and settled, settles by reason, check counts.
-    std::string fold_summary() const;
+    /// The last window, confirmed here, failed in its caller (its experts' pool): its keep is refused and its slots are
+    /// indeterminate until a zero or a restore.
+    void fold_revoke_window();
+    /// The teardown line's part: windows, rows folded, stashed and settled, settles by reason, check counts and verdict.
+    std::string fold_summary();
+    bool fold_check_failed() const;   ///< check mode found a difference or could not run a check
     /// The next batch window's staging fails right after its outstanding ticket died (the fold self-test).
     void fold_fail_next_stage();
-    /// Check mode's counts: window comparisons, differing words; boundary comparisons, differing words.
-    void fold_counts(uint64_t c[4]) const;
+    /// Check mode's counts for a sampled slot (slot -1: both): window comparisons, differing words; boundary
+    /// comparisons, differing words.  False when the slot is not sampled or the counts cannot be read.
+    bool fold_counts(int slot, uint64_t c[4], std::string& err);
     /// A slot's sampling (temperature / top_p / top_k / min_p / seed / penalties, the histories by set_batch_history):
     /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
     /// default.  Set on the first stage, it reaches the last.
@@ -602,11 +607,14 @@ private:
     bool fold_confirm_commit(std::string& err);
     void fold_commit_end(bool ok);
     bool fold_stage(const int* slots, const int* lens, int S, std::string& err);   // stage_batch's fold half
-    void fold_launched(const int* slots, const int* lens, int S);
+    void fold_launched(const int* slots, int S);   // the staged lengths
     void fold_window_end(bool ok);
     bool fold_keep(const int* n_keep, const FoldKeep* keep, std::string& err);
     void fold_commit_launched(const int* n_keep, bool ok);
-    void fold_boundary_check(int slot);
+    bool fold_boundary_check(int slot, std::string& err);
+    bool fold_poll(std::string& err);
+    bool fold_check_ok(std::string& err) const;
+    void fold_note(int i, const uint64_t before[4], int at, const char* where);
     // the graphs' parts: the tables' copies, a layer's recurrence, the commit's stash
     void fold_record_inputs(int T, cudaStream_t cs);
     void fold_record_layer(int64_t gi, const basalt::kernels::DecRecArgs& ra, int n, cudaStream_t cs);

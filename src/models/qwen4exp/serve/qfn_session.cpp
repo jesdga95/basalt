@@ -167,15 +167,18 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
     }
     // the GDN fold: the keep names the window's ticket and each slot as its session took it
-    int kb[basalt::kernels::kVerifyMaxT] = {};
-    uint32_t kg[basalt::kernels::kVerifyMaxT] = {};
-    for (int i = 0; i < n; ++i) {
-        const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
-        kb[i] = s.b_;
-        kg[i] = s.gen_;
-    }
+    int kb[basalt::kernels::kVerifyMaxT];
+    uint32_t kg[basalt::kernels::kVerifyMaxT];
     const basalt::core::Verifier::FoldKeep fk{rt.win_ticket, kb, kg, n};
-    const basalt::core::Verifier::FoldKeep* keep = rt.ver.fold_on() ? &fk : nullptr;
+    const basalt::core::Verifier::FoldKeep* keep = nullptr;
+    if (rt.ver.fold_on()) {
+        for (int i = 0; i < n; ++i) {
+            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            kb[i] = s.b_;
+            kg[i] = s.gen_;
+        }
+        keep = &fk;
+    }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
         if (!rt.ver.commit_slots_begin(nk, err, keep)) return {Status::Error, err};
@@ -580,6 +583,7 @@ int QfnSession::prefill_window_rows() const {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
+    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};   // reads run between rounds
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};

@@ -213,7 +213,8 @@ int QfnEngine::init_verify() {
     if (const int fold = (int) basalt::core::exp_flag("gdn_fold", 0); fold > 0) {
         const char* need = o.batch < 1 || turns ? "batch rounds"
                          : n_stages > 1 || pipe_on ? "one card (no layer split, no pipelined windows)"
-                         : !mtp_on || df_on || dm_on ? "MTP drafting" : nullptr;
+                         : !mtp_on || df_on || dm_on ? "MTP drafting"
+                         : !mrope_host.empty() ? "text prompts (no --vision)" : nullptr;
         if (need != nullptr) {
             basalt::log::error("basalt serve", "--exp gdn_fold needs %s", need);
             return 1;
