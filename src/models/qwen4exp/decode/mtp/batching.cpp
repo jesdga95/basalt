@@ -34,12 +34,7 @@ bool MtpDrafter::draft_seq(int id, const float* R_rows, int T, const int32_t* to
             return false;
         }
     }
-    const bool ok = draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
-    if (ok && n_drafts != nullptr && id >= 0) {   // whether its chain went past the first draft (draft_slots' guess)
-        if ((size_t) id >= chained_.size()) chained_.resize((size_t) id + 1, 0);
-        chained_[(size_t) id] = *n_drafts > 1;
-    }
-    return ok;
+    return draft_rows(T, tokens, p, a, drafts, err, probs, n_drafts);
 }
 
 bool MtpDrafter::flush(int id, std::string& err) {

@@ -313,9 +313,10 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
-    // the drafting slots in one pass when each takes one draft in its own store (MtpDrafter::draft_slots); slot by slot
-    // otherwise.  --exp mtp_slot_pass: 0 slot by slot; 2 the pass checked against slot by slot, 3 with rounds on tier 1,
-    // 4 and 5 with a planted fault the check must count (a slot's K/V appends; a slot's context limit)
+    // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
+    // its own store (MtpDrafter::draft_slots); slot by slot otherwise.  --exp mtp_slot_pass: 0 slot by slot; 2 the
+    // passes checked against slot by slot, 3 with rounds on tier 1, 4-6 with a planted fault the check must count (a
+    // slot's K/V appends; a slot's context limit; a chain step's input), 7 with a planted failure after a chain depth
     static const int pass_mode = (int) basalt::core::exp_flag("mtp_slot_pass", 1);
     bool one_pass = pass_mode != 0 && nfull >= 2;
     std::vector<basalt::core::MtpDrafter::SlotDraft> sd;
