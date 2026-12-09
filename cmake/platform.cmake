@@ -28,7 +28,8 @@ endif()
 # standalone test programs can all link it.
 add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/file.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/kv_ssd_store.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp)
 target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)

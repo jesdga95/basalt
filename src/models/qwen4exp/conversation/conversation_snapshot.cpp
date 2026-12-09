@@ -3,13 +3,16 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace basalt::core {
 namespace {
@@ -102,6 +105,12 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+    if (st.ssd_tier != nullptr) {
+        if (st.kv_mode != 1 || !st.kv_int8 || !st.ssd_tier->is_ready()) {
+            error = "conversation snapshot: invalid KV SSD tier state";
+            return false;
+        }
+    }
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
@@ -190,6 +199,24 @@ void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size
     page = l.cells > 0 && bytes ? bytes / (size_t) (l.cells / l.page_size) : 0;
     stride = i < 4 && st.page_mul > 1 && st.kv_group != nullptr ? page * (size_t) st.page_mul : page;
 }
+
+bool write_buf(ConversationBuffer& buf, size_t off, const void* src, size_t len) {
+    if (len == 0) return true;
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    return buf.visit(off, len, [&](uint8_t* p, size_t n, size_t at) {
+        std::memcpy(p, s + (at - off), n);
+        return true;
+    });
+}
+
+bool read_buf(const ConversationBuffer& buf, size_t off, void* dst, size_t len) {
+    if (len == 0) return true;
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    return buf.visit(off, len, [&](const uint8_t* p, size_t n, size_t at) {
+        std::memcpy(d + (at - off), p, n);
+        return true;
+    });
+}
 } // namespace
 
 static bool capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -252,6 +279,49 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    if (st.ssd_tier != nullptr) {
+        const int64_t whole_blocks = whole_cells / l.page_size;
+        const int64_t total_blocks = l.cells / l.page_size;
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t keep = l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+            if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+            dst[i]->resize_for_overwrite(sizes[i], pool);
+            if (reused_bytes) *reused_bytes += keep;
+        }
+        constexpr int64_t kChunk = 256;
+        std::vector<uint8_t> tmp_k((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        std::vector<uint8_t> tmp_v((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        std::vector<uint16_t> tmp_ks((size_t) kChunk * 32);
+        std::vector<uint16_t> tmp_vs((size_t) kChunk * 32);
+        for (int64_t b0 = whole_blocks; b0 < total_blocks; b0 += kChunk) {
+            const int64_t nb = std::min<int64_t>(kChunk, total_blocks - b0);
+            if (!st.ssd_tier->read_blocks_split_host(b0, nb, tmp_k.data(), tmp_v.data(), tmp_ks.data(), tmp_vs.data())) {
+                error = "conversation snapshot: KV SSD tier read failed";
+                return false;
+            }
+            if (!write_buf(image.k, (size_t) b0 * basalt::kernels::kKvSsdHalfBytes, tmp_k.data(),
+                           (size_t) nb * basalt::kernels::kKvSsdHalfBytes) ||
+                !write_buf(image.v, (size_t) b0 * basalt::kernels::kKvSsdHalfBytes, tmp_v.data(),
+                           (size_t) nb * basalt::kernels::kKvSsdHalfBytes) ||
+                !write_buf(image.k_scale, (size_t) b0 * basalt::kernels::kKvSsdScaleBytes, tmp_ks.data(),
+                           (size_t) nb * basalt::kernels::kKvSsdScaleBytes) ||
+                !write_buf(image.v_scale, (size_t) b0 * basalt::kernels::kKvSsdScaleBytes, tmp_vs.data(),
+                           (size_t) nb * basalt::kernels::kKvSsdScaleBytes)) {
+                error = "conversation snapshot: KV SSD buffer write failed";
+                return false;
+            }
+        }
+        const size_t keep_p = index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0;
+        if (keep_p > image.pooled.size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        image.pooled.resize_for_overwrite(sizes[4], pool);
+        size_t page = 0, stride = 0;
+        page_span(st, l, sizes[4], 4, page, stride);
+        if (!image.pooled.visit(keep_p, sizes[4] - keep_p, [&](uint8_t* p, size_t n, size_t at) {
+                return paged_transfer(false, src[4], page, stride, p, n, at, error);
+            })) return false;
+        if (reused_bytes) *reused_bytes += keep_p;
+        return true;
+    }
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -372,6 +442,72 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    if (st.ssd_tier != nullptr) {
+        st.ssd_tier->reset();
+        const int64_t total_blocks = l.cells / l.page_size;
+        const int64_t complete_blocks = upto / l.page_size;
+        constexpr int64_t kChunk = 256;
+        uint8_t* tmp_packed = static_cast<uint8_t*>(
+            basalt::platform::DirectFile::alloc_aligned((size_t) kChunk * basalt::kernels::kKvSsdCodeBytes));
+        if (!tmp_packed) {
+            error = "conversation snapshot: failed to allocate aligned SSD restore buffer";
+            return false;
+        }
+        std::vector<uint8_t> tmp_k((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        std::vector<uint8_t> tmp_v((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        std::vector<uint16_t> tmp_ks((size_t) kChunk * 32);
+        std::vector<uint16_t> tmp_vs((size_t) kChunk * 32);
+        for (int64_t b0 = 0; b0 < complete_blocks; b0 += kChunk) {
+            const int64_t nb = std::min<int64_t>(kChunk, complete_blocks - b0);
+            if (!read_buf(image.k, (size_t) b0 * basalt::kernels::kKvSsdHalfBytes, tmp_k.data(),
+                          (size_t) nb * basalt::kernels::kKvSsdHalfBytes) ||
+                !read_buf(image.v, (size_t) b0 * basalt::kernels::kKvSsdHalfBytes, tmp_v.data(),
+                          (size_t) nb * basalt::kernels::kKvSsdHalfBytes) ||
+                !read_buf(image.k_scale, (size_t) b0 * basalt::kernels::kKvSsdScaleBytes, tmp_ks.data(),
+                          (size_t) nb * basalt::kernels::kKvSsdScaleBytes) ||
+                !read_buf(image.v_scale, (size_t) b0 * basalt::kernels::kKvSsdScaleBytes, tmp_vs.data(),
+                          (size_t) nb * basalt::kernels::kKvSsdScaleBytes)) {
+                basalt::platform::DirectFile::free_aligned(tmp_packed);
+                error = "conversation snapshot: KV SSD buffer read failed";
+                return false;
+            }
+            for (int64_t i = 0; i < nb; ++i) {
+                uint8_t* p = tmp_packed + (size_t) i * basalt::kernels::kKvSsdCodeBytes;
+                std::memcpy(p, tmp_k.data() + (size_t) i * basalt::kernels::kKvSsdHalfBytes,
+                            basalt::kernels::kKvSsdHalfBytes);
+                std::memcpy(p + basalt::kernels::kKvSsdHalfBytes,
+                            tmp_v.data() + (size_t) i * basalt::kernels::kKvSsdHalfBytes,
+                            basalt::kernels::kKvSsdHalfBytes);
+            }
+            if (!st.ssd_tier->put_blocks_bulk_host(b0, nb, tmp_packed, tmp_ks.data(), tmp_vs.data())) {
+                basalt::platform::DirectFile::free_aligned(tmp_packed);
+                error = "conversation snapshot: KV SSD tier bulk write failed";
+                return false;
+            }
+        }
+        basalt::platform::DirectFile::free_aligned(tmp_packed);
+        if (complete_blocks < total_blocks) {
+            if (!read_buf(image.k, (size_t) complete_blocks * basalt::kernels::kKvSsdHalfBytes, tmp_k.data(),
+                          basalt::kernels::kKvSsdHalfBytes) ||
+                !read_buf(image.v, (size_t) complete_blocks * basalt::kernels::kKvSsdHalfBytes, tmp_v.data(),
+                          basalt::kernels::kKvSsdHalfBytes) ||
+                !read_buf(image.k_scale, (size_t) complete_blocks * basalt::kernels::kKvSsdScaleBytes, tmp_ks.data(),
+                          basalt::kernels::kKvSsdScaleBytes) ||
+                !read_buf(image.v_scale, (size_t) complete_blocks * basalt::kernels::kKvSsdScaleBytes, tmp_vs.data(),
+                          basalt::kernels::kKvSsdScaleBytes) ||
+                !st.ssd_tier->write_ring_put_block_host(complete_blocks, tmp_k.data(), tmp_v.data(),
+                                                        tmp_ks.data(), tmp_vs.data())) {
+                error = "conversation snapshot: KV SSD trailing block restore failed";
+                return false;
+            }
+        }
+        size_t page = 0, stride = 0;
+        page_span(st, l, image.pooled.size(), 4, page, stride);
+        if (!image.pooled.visit(0, image.pooled.size(), [&](const uint8_t* p, size_t n, size_t at) {
+                return paged_transfer(true, dst[4], page, stride, const_cast<uint8_t*>(p), n, at, error);
+            })) return false;
+        return settle_resident(st, g, upto, error);
+    }
     for (size_t i = 0; i < src.size(); ++i) {
         size_t page = 0, stride = 0;
         page_span(st, l, src[i]->size(), i, page, stride);
@@ -447,6 +583,70 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
+    if (from.ssd_tier != nullptr || to.ssd_tier != nullptr) {
+        if (from.ssd_tier == nullptr || to.ssd_tier == nullptr) {
+            error = "conversation snapshot: cannot copy between --kv-ssd and non-SSD sessions directly";
+            return false;
+        }
+        to.ssd_tier->reset();
+        const int64_t total_blocks = a.cells / a.page_size;
+        const int64_t complete_blocks = upto / a.page_size;
+        constexpr int64_t kChunk = 256;
+        uint8_t* tmp_packed = static_cast<uint8_t*>(
+            basalt::platform::DirectFile::alloc_aligned((size_t) kChunk * basalt::kernels::kKvSsdCodeBytes));
+        if (!tmp_packed) {
+            error = "conversation snapshot: failed to allocate aligned SSD copy buffer";
+            return false;
+        }
+        std::vector<uint8_t> tmp_k((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        std::vector<uint8_t> tmp_v((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        std::vector<uint16_t> tmp_ks((size_t) kChunk * 32);
+        std::vector<uint16_t> tmp_vs((size_t) kChunk * 32);
+        for (int64_t b0 = 0; b0 < complete_blocks; b0 += kChunk) {
+            const int64_t nb = std::min<int64_t>(kChunk, complete_blocks - b0);
+            if (!from.ssd_tier->read_blocks_split_host(b0, nb, tmp_k.data(), tmp_v.data(), tmp_ks.data(), tmp_vs.data())) {
+                basalt::platform::DirectFile::free_aligned(tmp_packed);
+                error = "conversation snapshot: KV SSD tier copy read failed";
+                return false;
+            }
+            for (int64_t i = 0; i < nb; ++i) {
+                uint8_t* p = tmp_packed + (size_t) i * basalt::kernels::kKvSsdCodeBytes;
+                std::memcpy(p, tmp_k.data() + (size_t) i * basalt::kernels::kKvSsdHalfBytes,
+                            basalt::kernels::kKvSsdHalfBytes);
+                std::memcpy(p + basalt::kernels::kKvSsdHalfBytes,
+                            tmp_v.data() + (size_t) i * basalt::kernels::kKvSsdHalfBytes,
+                            basalt::kernels::kKvSsdHalfBytes);
+            }
+            if (!to.ssd_tier->put_blocks_bulk_host(b0, nb, tmp_packed, tmp_ks.data(), tmp_vs.data())) {
+                basalt::platform::DirectFile::free_aligned(tmp_packed);
+                error = "conversation snapshot: KV SSD tier copy write failed";
+                return false;
+            }
+        }
+        basalt::platform::DirectFile::free_aligned(tmp_packed);
+        if (complete_blocks < total_blocks) {
+            if (!from.ssd_tier->read_blocks_split_host(complete_blocks, 1, tmp_k.data(), tmp_v.data(),
+                                                       tmp_ks.data(), tmp_vs.data()) ||
+                !to.ssd_tier->write_ring_put_block_host(complete_blocks, tmp_k.data(), tmp_v.data(),
+                                                        tmp_ks.data(), tmp_vs.data())) {
+                error = "conversation snapshot: KV SSD trailing block copy failed";
+                return false;
+            }
+        }
+        if (sizes[4]) {
+            if (!dst[4]) { error = "conversation snapshot: missing target state buffer"; return false; }
+            size_t page = 0, from_stride = 0, to_stride = 0;
+            page_span(from, a, sizes[4], 4, page, from_stride);
+            page_span(to, b, sizes[4], 4, page, to_stride);
+            if (from_stride == page && to_stride == page) {
+                if (!transfer(dst[4], src[4], sizes[4], error)) return false;
+            } else {
+                const cudaError_t e = cudaMemcpy2D(dst[4], to_stride, src[4], from_stride, page, sizes[4] / page, cudaMemcpyDefault);
+                if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
+            }
+        }
+        return settle_resident(to, g, upto, error);
+    }
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
         size_t page = 0, from_stride = 0, to_stride = 0;
@@ -483,6 +683,54 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
+    if (st.ssd_tier != nullptr) {
+        Layout l{};
+        if (!layout(st, g, upto, index, l, error)) return false;
+        const int64_t total_blocks = l.cells / l.page_size;
+        constexpr int64_t kChunk = 256;
+        std::vector<uint8_t> tmp_k((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        std::vector<uint8_t> tmp_v((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        std::vector<uint16_t> tmp_ks((size_t) kChunk * 32);
+        std::vector<uint16_t> tmp_vs((size_t) kChunk * 32);
+        std::vector<uint8_t> exp_buf((size_t) kChunk * basalt::kernels::kKvSsdHalfBytes);
+        auto check_part = [&](const ConversationBuffer& buf, const void* actual, size_t off, size_t bytes) -> bool {
+            if (!read_buf(buf, off, exp_buf.data(), bytes)) {
+                error = "conversation snapshot: verify buffer read failed";
+                return false;
+            }
+            if (std::memcmp(actual, exp_buf.data(), bytes) != 0) {
+                error = "conversation snapshot: restored K/V bytes differ";
+                return false;
+            }
+            const uint8_t* a = static_cast<const uint8_t*>(actual);
+            for (size_t i = 0; i < bytes; ++i) { hash ^= a[i]; hash *= 1099511628211ull; }
+            return true;
+        };
+        for (int64_t b0 = 0; b0 < total_blocks; b0 += kChunk) {
+            const int64_t nb = std::min<int64_t>(kChunk, total_blocks - b0);
+            if (!st.ssd_tier->read_blocks_split_host(b0, nb, tmp_k.data(), tmp_v.data(), tmp_ks.data(), tmp_vs.data())) {
+                error = "conversation snapshot: KV SSD tier verify read failed";
+                return false;
+            }
+            if (!check_part(image.k, tmp_k.data(), (size_t) b0 * basalt::kernels::kKvSsdHalfBytes,
+                            (size_t) nb * basalt::kernels::kKvSsdHalfBytes) ||
+                !check_part(image.v, tmp_v.data(), (size_t) b0 * basalt::kernels::kKvSsdHalfBytes,
+                            (size_t) nb * basalt::kernels::kKvSsdHalfBytes) ||
+                !check_part(image.k_scale, tmp_ks.data(), (size_t) b0 * basalt::kernels::kKvSsdScaleBytes,
+                            (size_t) nb * basalt::kernels::kKvSsdScaleBytes) ||
+                !check_part(image.v_scale, tmp_vs.data(), (size_t) b0 * basalt::kernels::kKvSsdScaleBytes,
+                            (size_t) nb * basalt::kernels::kKvSsdScaleBytes)) {
+                return false;
+            }
+        }
+        size_t page = 0, stride = 0;
+        page_span(st, l, image.pooled.size(), 4, page, stride);
+        if (!image.pooled.visit(0, image.pooled.size(), [&](const uint8_t* p, size_t n, size_t at) {
+                return compare(authoritative[4], p, n, true, page, stride, at);
+            })) return false;
+        fingerprint = hash;
+        return true;
+    }
     for (size_t i = 0; i < saved.size(); ++i) {
         size_t page = 0, stride = 0;
         Layout l{};

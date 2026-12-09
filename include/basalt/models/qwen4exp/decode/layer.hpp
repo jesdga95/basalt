@@ -34,6 +34,7 @@
 #include "basalt/core/weights.hpp"
 
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
@@ -276,6 +277,7 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    basalt::kernels::KvSsdTier* ssd_tier = nullptr;  ///< 3-tier NVMe backing when --kv-ssd is enabled (kv_mode == 1, int8)
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body.inc`'s
@@ -295,6 +297,13 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+/// 3-tier NVMe SSD backing for streamed INT8 QSA layers (`--kv-ssd`, `--kv-ssd-dir`, `--kv-ram-mib`).
+void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib, int64_t ring_blocks = 1024);
+bool qsa_kv_ssd_enabled();
+/// Flush committed complete blocks `[old .. committed_cells / 4)` from the write-ring to SSD (+ optional RAM L2).
+bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram = true, bool force = false);
+/// Stage `[0 .. n_blocks)` from SSD/RAM L2 + write-ring into a prefill staging pool.
+bool qsa_ssd_stage_from_tier(const QsaState& st, const basalt::kernels::KvHostPools& stage, int64_t n_blocks, void* stream);
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();

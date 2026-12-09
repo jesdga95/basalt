@@ -141,6 +141,10 @@ std::optional<int> validate_kv_streaming(const Options& o) {
         basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
         return 2;
     }
+    if (o.kv_ssd && o.kv != "int8") {
+        basalt::log::error("basalt generate", "--kv-ssd currently requires --kv int8");
+        return 2;
+    }
     return std::nullopt;
 }
 

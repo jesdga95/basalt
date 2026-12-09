@@ -19,6 +19,7 @@
 // Rows are `steps`-indexed as in the single-sequence kernels (the row's own position and counts), INT8, FP16 or NVFP4 pools.
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -44,6 +45,7 @@ struct QsaSegSlot {
     int32_t* page_table = nullptr;
     KvHostPools host;                                 ///< the host copy; all null when resident
     KvStreamMap map;                                  ///< a streamed slot's residency map; null `ctl` when resident
+    KvSsdTierDev ssd_tier;                            ///< 3-tier NVMe backing when --kv-ssd is enabled; null `ring` otherwise
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
@@ -100,6 +102,10 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
 /// (null map), are skipped.  Capturable.  Every streamed slot holds at least kKvStreamMinSlots pages.
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream);
+
+/// Multi-slot 3-tier NVMe SSD resolver over segments (for --kv-ssd with max-running >= 1).
+void kv_ssd_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
+                        const QsaShapes& s, void* stream);
 
 /// qsa_dec_attn over rows of different sequences: `mode` is kv_mode_of's (0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4);
 /// rotate_out un-turns each head's output before the gate for the rotated modes (5/6), so the merge can gate and

@@ -317,6 +317,19 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
                 sx.ple_prev[1] = last_tokens_[r0 + j];
             }
         }
+    for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
+        SessionState& sx = *slots_[(size_t) last_seg_slot_[sg]];
+        if (sx.qsa_states == nullptr) continue;
+        const int k = n_keep != nullptr ? n_keep[sg] : last_seg_len_[sg];
+        const int64_t committed_cells = last_pos_b_[r0] + k;
+        for (int64_t qi = 0; qi < sx.qsa_alloc; ++qi) {
+            const QsaState& qst = sx.qsa_states[sx.qsa_ord0 + qi];
+            if (qst.ssd_tier != nullptr && !qsa_ssd_flush_committed(qst, committed_cells, /*cache_in_ram=*/true)) {
+                err = "verify: batch KV SSD tier commit flush failed";
+                return false;
+            }
+        }
+    }
     commit_next_keep_.assign(n_keep != nullptr ? n_keep : nullptr, n_keep != nullptr ? n_keep + last_nseg_ : nullptr);
     return true;
 }
