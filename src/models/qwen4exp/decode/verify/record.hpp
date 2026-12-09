@@ -52,7 +52,7 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
+    const bool dm = v_.tail_on() && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
@@ -78,6 +78,8 @@ struct Verifier::WindowRecorder {
     bool ring_fork = false;   // the group's ring stream is joined in post
     int mid_ord = 0;   // the mid chain's launches so far in this graph
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
+    bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
+    void flush_comb();
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 

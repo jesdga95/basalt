@@ -21,12 +21,15 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/draft_cum.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -38,6 +41,7 @@ class LoadPlan;
 
 class NativeHead;
 struct ConversationKv;
+struct ConversationKvSource;
 
 /// The longest draft chain (the drafter's `max_t`): a verify window holds at most kVerifyMaxT rows, a chain may run on
 /// past it so a window launched ahead has drafts.
@@ -55,6 +59,13 @@ struct MtpFiles {
         return f;
     }
 };
+
+/// The first row of a chunk (its rows start at cell p0, T of them) that a bounce must copy: the drafter reads from its
+/// window's first row on, so the rows before it are skipped, cut to whole prefill groups of G rows.
+constexpr int64_t split_bounce_first_row(int64_t first_needed, int64_t p0, int64_t T, int64_t G) {
+    const int64_t r0 = std::max<int64_t>(0, std::min<int64_t>(first_needed - p0, T));
+    return r0 - r0 % G;
+}
 
 class MtpDrafter {
 public:
@@ -83,6 +94,11 @@ public:
     void note_candidates(const int32_t* ids, int n);
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    /// With one draft a round, its forward also copies the draft row's pre-head hidden (the row that proposed T1)
+    /// into the buffer `draft_hidden` reads; set before `prewarm`, so the copy is in the captured graphs.
+    void set_capture_hidden(bool on) { capture_h_ = on; }
+    /// The captured row, device [n_embd]; null while the capture is off.
+    const float* draft_hidden() const { return capture_h_ ? draft_h_ : nullptr; }
     /// Captures every conditional draft graph (each draft-head tier, each window width) now rather than at its first
     /// use. After `bind` and `set_max_drafts`.
     bool prewarm(std::string& err);
@@ -92,6 +108,17 @@ public:
     /// The threshold the host waits by: draft() returns after the drafts this rule keeps while the device (a lower
     /// `set_cum_th`) goes on with the chain; `draft_more` collects those.  Negative: the same as set_cum_th's.
     void set_host_th(float th) { host_th_ = th; }
+    /// The cost-aware rule for the next chains in place of the cumulative threshold (nullptr: the threshold again).
+    void set_rule(const DraftRule* r) { rule_ = r != nullptr ? *r : DraftRule{}; }
+    /// Fire-and-forget rounds (the DMTP round): draft() launches the round and returns before it runs; the caller
+    /// orders its work behind done_event().  The host reads nothing (the first draft's id and chance are read on
+    /// the device, see draft_tok_dev / draft_prob_dev).
+    void set_async(bool on) { async_ = on; }
+    /// The first draft's token id on the device (the round's step end leaves it here): fixed location, read by
+    /// whoever waits for done_event().
+    const int32_t* draft_tok_dev() const { return tok_; }
+    /// The first draft's chance on the device (the mapped staging the round's step end writes).
+    const float* draft_prob_dev() const { return m_prob_; }
     /// An event behind everything queued on the drafter's stream so far (a window on this card waits for it: the chain's
     /// kernels and a window's co-resident kernels must not share the card's SMs).
     cudaEvent_t done_event();
@@ -155,12 +182,59 @@ public:
         rope_off_[(size_t) id] = offset;
     }
     bool use_main(std::string& err) { return use_store(n_stores_, err); }
-    /// Cells [0, cells) of sequence `from` into sequence `to`.
-    bool copy_store(int from, int to, int64_t cells, std::string& err);
+    /// Cells [0, cells) of sequence `from` into sequence `to`.  `held`: `from` may have run past `cells` (another slot
+    /// decoding on): only the pages it still keeps are copied, and the copy is refused when they miss the draft window
+    /// at `cells` (store_span).
+    bool copy_store(int from, int to, int64_t cells, std::string& err, bool held = false);
+    /// Host-only check of the source's draft window, including the rows copy_store would flush.
+    bool can_copy_store(int from, int64_t cells) const;
+    /// The pages copy_store takes from a sequence that holds its own cells from `low` on (held_from): from `first` up
+    /// to the page of `cells`, `keep` pages at most, not below the page of `low`.  `ok` is false when the window of
+    /// `window` cells (and the 64 a draft reads past it) before `cells` starts below `low`; with no window (`window`
+    /// <= 0) when any cell is not held.
+    struct StoreSpan { int64_t first = 0; bool ok = true; };
+    static StoreSpan store_span(int64_t cells, int64_t low, int64_t ps, int64_t window, int64_t keep) {
+        StoreSpan s;
+        s.first = std::max<int64_t>(0, (cells + ps - 1) / ps - keep);
+        if (window <= 0) {   // no window: drafts read every cell, so every one below `cells` must be held
+            s.ok = low <= 0;
+            return s;
+        }
+        s.ok = std::max<int64_t>(0, cells - window - 64) >= low;
+        s.first = std::max(s.first, low / ps);
+        return s;
+    }
+    /// The first cell a sequence holds as its own after a write of cells [lo, hi), when it held them from `low`
+    /// before.  A write below `low` makes its cells the sequence's again from `lo`; a buffer of `ring` pages that cannot
+    /// hold the sequence's `pages` keeps only the last `ring` pages written, so it never holds a cell below them.  A
+    /// rolled-back end does not lower it: the pages the ring gave away stay gone until they are written again.
+    static int64_t held_from(int64_t low, int64_t lo, int64_t hi, int64_t ring, int64_t pages, int64_t ps) {
+        if (hi <= lo) return low;
+        low = std::min(low, lo);
+        if (ring > 0 && ring < pages) low = std::max(low, ((hi + ps - 1) / ps - ring) * ps);
+        return low;
+    }
+    /// The first cell an image of a sequence holds as written: the sequence's own, and from a store not in the working
+    /// state, not below the store's last `ring` pages up to `n1`
+    static int64_t image_held_from(int64_t low, bool from_store, int64_t n1, int64_t ring, int64_t ps) {
+        return from_store ? std::max(low, std::max<int64_t>(0, n1 - ring) * ps) : low;
+    }
+    /// The first cell a sequence restored from an image's cells [0, cells) holds: the image's, or none below `cells`
+    /// when the image does not know it
+    static int64_t restored_held_from(int64_t held, int64_t cells) { return held >= 0 ? held : cells; }
+    /// The main sequence's cells [0, cells) came in from a conversation image whose pages hold its own cells from
+    /// `held` on (ConversationKv::held_from).
+    void restored_main(int64_t cells, int64_t held);
     /// Cells [0, cells) of sequence `id` as a conversation image of the working state's layout (the pages its store
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.
     bool save_store(int id, int64_t cells, ConversationKv& out, std::string& err);
+    /// The same image as readers of the K/V where it is (no copy now), for a write a buffer at a time: the pages the
+    /// sequence's store keeps, read there with the working state moved off it first, and zeros below them (past the
+    /// drafter's window).  `out.shared` when a tail the store has not mapped is read from the working state instead,
+    /// which other sequences' windows change.  The drafter stays as this leaves it while `out` is read, apart from other
+    /// sequences' windows when it is not shared.
+    bool store_source(int id, int64_t cells, ConversationKvSource& out, std::string& err);
     /// Before a conversation snapshot reads `kv_state()` as the main sequence's draft K/V: with KV streaming beside
     /// stores, the main sequence in the working state and its pages from the ring over the host copy the snapshot
     /// reads.  A no-op otherwise.
@@ -179,6 +253,14 @@ public:
     /// sequence, in one pass.  The copy runs on the drafter's stream: `idle` before the rows' buffer is reused.
     bool defer_rows(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     bool flush(int id, std::string& err);
+    /// Whether `defer_rows` has its buffers (the drafter keeps K/V stores).
+    bool can_defer() const { return !pend_R_.empty(); }
+    /// The cell after store `id`'s kept rows (-1: none kept); `drop_rows` forgets them.
+    int64_t kept_end(int id) const {
+        return id >= 0 && (size_t) id < pend_tok_.size() && !pend_tok_[(size_t) id].empty()
+                   ? pend_cell0_[(size_t) id] + (int64_t) pend_tok_[(size_t) id].size() : -1;
+    }
+    void drop_rows(int id) { if (id >= 0 && (size_t) id < pend_tok_.size()) pend_tok_[(size_t) id].clear(); }
     /// Diagnostic (gate spec_log): the top-k tokens and softmax probabilities of the last draft's step j, from the
     /// draft head's logits kept per step.  Returns the count written (0 when the diagnostic is off).
     int diag_top(int j, int k, int32_t* ids, float* probs) const;
@@ -194,9 +276,12 @@ public:
     const float* tensor_f32(const char* name) const { return f32(name); }
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
+    const uint16_t* tensor_hc(const char* name) const { return hc(name); }
     QsaState& kv_state_rw();
     void wrote(int64_t lo, int64_t hi) { note_cells(lo, hi); }
     int64_t first_needed() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
+    /// the rows one prefill group takes (prefill_cur splits a call into groups of this many rows)
+    int prefill_group() const { return (int) std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT); }
     int device() const { return device_; }
     bool idle(std::string& err) {
         const OnDevice on_device(device_);
@@ -228,6 +313,9 @@ private:
     int chain_j_ = 0;   ///< record_forward: the chain step being recorded (the diagnostic logits' slot)
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
+    /// A hyper-connection matrix as its reads take it: the FP8 rows' codes (the 2048-wide shape's hc_fp8 copies, keyed
+    /// for hc_fp8), else the bf16 tensor (whose 8-bit copy the reads look up)
+    const uint16_t* hc(const char* name) const;
     const void* q8(const char* name) const;
 
     const ModelGeometry* g_ = nullptr;
@@ -278,7 +366,7 @@ private:
         std::string name, kind;
         int64_t rows = 0, cols = 0;
         uint64_t off = 0, bytes = 0;
-        const void* dev = nullptr;   ///< set: the tensor lives here instead of in dense_ (an 8-bit copy)
+        const void* dev = nullptr;   ///< set: the tensor lives here instead of in dense_ (an 8-bit or FP8 copy)
     };
     std::vector<Tensor> tensors_;
     static bool parse_index(const FileRange& index, std::vector<Tensor>& out, std::string& err);
@@ -307,6 +395,7 @@ private:
     std::vector<int64_t> store_cells_;   ///< set_stores: the slots' contexts
     std::vector<int64_t> store_pages_;   ///< pages each sequence can reach (the main store: all of st_'s)
     std::vector<int64_t> store_ring_;    ///< pages each store's buffer keeps: the sequence's last ones, page p at p % ring
+    std::vector<int64_t> store_lo_;      ///< per sequence: the first cell its pages hold as written (held_from)
     /// cells below a sequence's end that a turn may roll back to and still find its draft window in the store
     static constexpr int64_t kStoreRollback = 16384;
     /// pages [a, b) of one sequence's K/V into another's; `*_work`: that side is the working state (all pages in place,
@@ -331,7 +420,9 @@ private:
     std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
     std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens
     std::vector<int64_t> pend_cell0_;              ///< the first one's cell
-    void note_cells(int64_t lo, int64_t hi);
+    /// Cells [lo, hi) of the current sequence changed in the working state; `wrote` false: they only go back to its
+    /// store, nothing new was written there
+    void note_cells(int64_t lo, int64_t hi, bool wrote = true);
     bool prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,
@@ -341,6 +432,8 @@ private:
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float cum_th_ = -1.0f;   // < 0: the rule's own threshold
     float host_th_ = -1.0f;  // < 0: cum_th_
+    DraftRule rule_{};       // on: the chain's rule (set_rule)
+    bool async_ = false;     ///< set_async: the round goes out without a host wait (the DMTP round)
     int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     float* diag_ = nullptr;                         ///< spec_log: the draft head's logits per chain step (pinned)
@@ -349,6 +442,15 @@ private:
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head.  A Q6_K head
     // reads its rows from the main head through dvocab_ (rows_mapped_); other formats keep a copy in dhead_.
     uint8_t* dhead_ = nullptr;
+    // --exp mtp_q4head: the draft head scored from a Q4_0 copy (NInfer's optimized proposal head): 1 the subset's
+    // rows (dhead_ requantized, context rows as they fill), 2 the whole vocabulary (no subset)
+    int q4_mode_ = -1;   // read at the first bind_bytes or bind
+    uint8_t* q4_ = nullptr;
+    int q4_mode() const;
+    // mtp_q4head=3: the whole vocabulary's argmax and its probability through the head's 2-bit screen (q80_screen.hpp),
+    // the near-best rows rescored from the main head's Q8_0 rows
+    void* screen_ = nullptr;
+    void* screen_scr_ = nullptr;
     bool rows_mapped_ = false;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
@@ -384,6 +486,8 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;
+    float* draft_h_ = nullptr;   ///< set_capture_hidden: the draft row's pre-head hidden, one row
+    bool capture_h_ = false;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr, *out_ids_ = nullptr;
     uint8_t* hit_xq_ = nullptr;
     unsigned long long* grp_ptr_ = nullptr;

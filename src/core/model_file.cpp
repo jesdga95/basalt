@@ -466,6 +466,7 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.mtp_experts = m.range("mtp/experts");
     s.mtp_draft_vocab = m.range("mtp/draft_vocab");
     s.dflash2 = m.range("dflash2");
+    s.dmtp = m.range("dmtp");
     s.vision = m.range("vision/mmproj");
     s.model_path = m.path();
 }
@@ -523,5 +524,60 @@ bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::stri
     }
     return true;
 }
+
+// ================================ the hc_fp8 table ================================
+
+namespace {
+std::map<std::string, HcFp8Copy>& hc_fp8_table() {
+    static std::map<std::string, HcFp8Copy> t;
+    return t;
+}
+}  // namespace
+
+bool hc_fp8_read(const ModelFile& mf, std::string& err) {
+    auto& t = hc_fp8_table();
+    t.clear();
+    const Json* rec = mf.meta().get("hc_fp8");
+    if (rec == nullptr) return true;
+    const FileRange r = mf.range("hc_fp8");
+    const Json* tensors = rec->get("tensors");
+    if (r.empty() || tensors == nullptr || !tensors->is_object()) {
+        err = "meta.hc_fp8 does not describe the hc_fp8 section";
+        return false;
+    }
+    const auto is_u64 = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
+    const auto mul_u64 = [](uint64_t a, uint64_t b, uint64_t& prod) {
+        if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+        prod = a * b;
+        return true;
+    };
+    for (const auto& [name, e] : tensors->members) {
+        const Json *rows = e.get("rows"), *cols = e.get("cols"), *codes = e.get("codes"), *scales = e.get("scales");
+        uint64_t q_bytes = 0, s_bytes = 0;
+        const bool ok = is_u64(rows) && is_u64(cols) && is_u64(codes) && is_u64(scales) &&
+                        rows->u64() <= std::numeric_limits<uint32_t>::max() &&
+                        cols->u64() <= std::numeric_limits<uint32_t>::max() &&
+                        mul_u64(rows->u64(), cols->u64(), q_bytes) && mul_u64(rows->u64(), 2, s_bytes) &&
+                        codes->u64() <= r.bytes && q_bytes <= r.bytes - codes->u64() &&
+                        scales->u64() <= r.bytes && s_bytes <= r.bytes - scales->u64();
+        if (!ok) {
+            err = "meta.hc_fp8: " + name + " lies outside the section";
+            t.clear();
+            return false;
+        }
+        t[name] = HcFp8Copy{r.path, (uint32_t) rows->u64(), (uint32_t) cols->u64(), r.offset + codes->u64(),
+                            r.offset + scales->u64()};
+    }
+    return true;
+}
+
+const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols) {
+    const auto it = hc_fp8_table().find(name);
+    if (it == hc_fp8_table().end() || (int) it->second.rows != rows || (int) it->second.cols != cols) return nullptr;
+    return &it->second;
+}
+
+bool hc_fp8_loaded() { return !hc_fp8_table().empty(); }
+const std::map<std::string, HcFp8Copy>& hc_fp8_all() { return hc_fp8_table(); }
 
 }  // namespace basalt::core

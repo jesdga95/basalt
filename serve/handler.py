@@ -24,6 +24,7 @@ from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
+from serve.engine.process import WakeEvent
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -35,7 +36,7 @@ from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
-from serve.router import Router
+from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
 from serve.api.structured import anthropic_format, check_format
@@ -168,17 +169,23 @@ def make_handler(target: Service | Router):
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
         # its conversations with x-grok-conv-id / x-grok-session-id on every request, to any base URL.  Deliberately
         # not here: x-client-request-id, which identifies one request and would give every turn a session of its own.
-        SESSION_HEADERS = ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                           "x-grok-conv-id", "x-grok-session-id")
+        SESSION_HEADERS = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                           "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
 
         def _session_id(self, req) -> str | None:
             """The conversation this request belongs to, or None when it names no session (admission is prompt-only)."""
-            for h in self.SESSION_HEADERS:
+            extra = getattr(router.shared, "session_headers", ())
+            headers = (*extra, *(h for h in self.SESSION_HEADERS if h not in extra)) if extra else self.SESSION_HEADERS
+            for h in headers:
                 v = (self.headers.get(h) or "").strip()
                 if v:
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
             return v if isinstance(v, str) and v else None
+
+        def _pin_session(self) -> bool:
+            """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
+            return (self.headers.get("x-session-conversations") or "").strip() == "1"
 
         def log_message(self, fmt, *args):
             pass
@@ -318,43 +325,98 @@ def make_handler(target: Service | Router):
         def _client_cancel(self) -> threading.Event:
             """The event set when this request's client hangs up, watched from the first call."""
             if self.cancel is None:
-                self.cancel = threading.Event()
+                self.cancel = WakeEvent()
                 self._watch_client(self.cancel)
             return self.cancel
 
-        def _take_turn(self, stream: bool = False) -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
-            self.turn = router.join(self.svc)
-            if router.wait(self.turn, 0):
-                return
-            cancel, beat = self._client_cancel(), time.monotonic()
-            while not router.wait(self.turn, TURN_POLL_S):
-                if cancel.is_set():
-                    raise ClientGone
-                if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
-                    beat = time.monotonic()
-                    try:
-                        self._sse()
-                        self.wfile.write(b": keep-alive\n\n")
-                        self.wfile.flush()
-                    except OSError:
-                        raise ClientGone from None
+            live = self.live
+            prefix = ""
+            if live is not None and not live.session and self.svc in router.pools:
+                if messages is None:
+                    prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
+                else:
+                    # Each message has its own boundary so adding turns preserves the earlier prefix.
+                    chunks = ["chat\n"]
+                    remaining = POOL_PREFIX_CHARS - len(chunks[0])
+                    for message in messages:
+                        chunk = json.dumps(message, sort_keys=True, ensure_ascii=False)[:remaining] + "\n"
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                        if remaining <= 0:
+                            break
+                    prefix = "".join(chunks)
+            self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
+                                    prefix=prefix)
+            if not router.wait(self.turn, 0):
+                cancel, beat = self._client_cancel(), time.monotonic()
+                while not router.wait(self.turn, TURN_POLL_S):
+                    if cancel.is_set():
+                        raise ClientGone
+                    if stream and time.monotonic() - beat >= QUEUE_BEAT_S:
+                        beat = time.monotonic()
+                        try:
+                            self._sse()
+                            self.wfile.write(b": keep-alive\n\n")
+                            self.wfile.flush()
+                        except OSError:
+                            raise ClientGone from None
+            self.svc = self.turn.replica
 
         def _watch_client(self, cancel: threading.Event) -> None:
-            """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
-            read is EOF (the request is fully read, so data is not a hang-up)."""
-            done = self.watch_done = threading.Event()
+            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the
+            request is fully read, so data is not a hang-up). Uses a socketpair to wake on done/cancel without polling."""
+            done = self.watch_done = WakeEvent()
             sock = self.connection
 
             def watch():
+                wake_r = wake_w = None
+                detach_done = detach_cancel = None
+                try:
+                    wake_r, wake_w = socket.socketpair()
+                    def wake():
+                        try:
+                            wake_w.send(b"\x00")
+                        except OSError:
+                            pass
+                    done.add_callback(wake)
+                    detach_done = lambda: done.remove_callback(wake)
+                    if hasattr(cancel, "add_callback"):
+                        cancel.add_callback(wake)
+                        detach_cancel = lambda: cancel.remove_callback(wake)
+                    while not done.is_set() and not cancel.is_set():
+                        readable, _, _ = select.select([sock, wake_r], [], [])
+                        if wake_r in readable:
+                            return
+                        if sock in readable and sock.recv(1, socket.MSG_PEEK) == b"":
+                            cancel.set()
+                            return
+                except (ConnectionError, TimeoutError):
+                    cancel.set()
+                    return
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    if detach_done is not None:
+                        detach_done()
+                    if detach_cancel is not None:
+                        detach_cancel()
+                    for s in (wake_r, wake_w):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+                # Fallback if socketpair/select is unavailable (e.g. a mock connection without a socket fd)
                 while not done.wait(0.5) and not cancel.is_set():
                     try:
                         readable, _, _ = select.select([sock], [], [], 0)
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
-                    except (OSError, ValueError):            # socket closed: the request has ended
+                    except (OSError, ValueError):
                         return
                     if gone:
                         cancel.set()
@@ -480,7 +542,7 @@ def make_handler(target: Service | Router):
                 return
             if path == "/api/monitor":
                 if not self._authorized():
-                    return self._json(401, {"error": {"message": "unauthorized"}})
+                    return
                 q = parse_qs(urlsplit(self.path).query)
                 rid = (q.get("id") or [None])[0]
                 data = gather(router.services, rid)
@@ -501,7 +563,8 @@ def make_handler(target: Service | Router):
                                 return
                         else:
                             svcs = list(router.services) if hasattr(router, "services") else [router.shown()]
-                        entries = [(router.metrics(s, model_queue=True), s.prom_snapshot()) for s in svcs]
+                        snap_of = router.prom_snapshot if hasattr(router, "prom_snapshot") else lambda s: s.prom_snapshot()
+                        entries = [(router.metrics(s, model_queue=True), snap_of(s)) for s in svcs]
                         body = render_prometheus(entries).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", PROM_CT)
@@ -547,10 +610,21 @@ def make_handler(target: Service | Router):
                 shown = router.shown()
                 with shown.status_lock:
                     s = dict(shown.status)
+                    live = list(shown.live_reqs.values())
+                    if live:                          # batch mode: self.status is a start-time copy;
+                        st = dict(live[-1][0])        # serve the newest request
+                        st.setdefault("started", shown.status.get("started"))
+                        s.update(st)
+                    elif not s.get("busy"):           # no request running: a finished copy is stale
+                        s.update(phase=None, generated=0)
+                    # the rate belongs to the service, as in metrics(): any running request decoding,
+                    # though the one shown may still be reading its prompt
+                    decoding = any(st.get("first_token") is not None for st, _ in live) or \
+                               (not live and s.get("first_token"))
                 now = time.time()
                 if s.get("busy"):
                     s["elapsed_s"] = round(now - s["started"], 1)
-                    if s.get("first_token"):
+                    if decoding:
                         s["tokens_per_s"] = round(shown._tok_s(), 1)
                         s["tokens_per_s_mean"] = round(shown._tok_s_mean(), 1)
                 for k in ("started", "first_token"):
@@ -616,7 +690,7 @@ def make_handler(target: Service | Router):
                 self.svc = router.shown()
                 try:
                     self._take_turn()
-                    self.svc.load()
+                    router.load(self.svc)
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
@@ -636,7 +710,10 @@ def make_handler(target: Service | Router):
                     result = router.sleep_control(wake=path == "/wake")
                     code = (200 if result in ("asleep", "awake") else 409 if result == "busy"
                             else 501 if result == "unsupported" else 503)
-                    self._json(code, {"status": result})
+                    body = {"status": str(result)}
+                    if getattr(result, "reason", None):                 # a refusal: its numbers, then why
+                        body = {**result.fields, "status": str(result), "reason": result.reason}
+                    self._json(code, body)
                     return
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
@@ -654,9 +731,9 @@ def make_handler(target: Service | Router):
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
-                    elif target.loading:                 # a load in progress: wait for it like any request
+                    elif target in router.pools or target.loading:                 # a load in progress: wait for it like any request
                         self._take_turn()
-                        target.load()
+                        router.load(target)
                         result = "loaded"
                     else:
                         self._take_turn()                # another model's turn: this load waits for it
@@ -996,7 +1073,7 @@ def make_handler(target: Service | Router):
             stop_strings(req)                                 # likewise a bad stop
             self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
@@ -1005,7 +1082,8 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             chunks = primed(self.svc.monitor.capture(
                 openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=self._session_id(req), live=self.live, include_usage=include_usage), "openai"), ids)
+                              session=self._session_id(req), live=self.live, include_usage=include_usage,
+                              pin_session=self._pin_session()), "openai"), ids)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
@@ -1043,7 +1121,8 @@ def make_handler(target: Service | Router):
                 yield from asm.start()
                 done = None
                 with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
-                                          session=self._session_id(req), live=self.live)) as inference:
+                                          session=self._session_id(req), live=self.live,
+                                          pin_session=self._pin_session())) as inference:
                     for kind, x in inference:
                         if kind == "ping":
                             yield None
@@ -1132,6 +1211,11 @@ def make_handler(target: Service | Router):
         def _responses_prepare(self, req):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
+            items = req.get("input")
+            if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
+                    and any(item.get("type") in responses_api.COMPACTION_ITEMS for item in items)):
+                self.svc.foreign_compaction_noted = True
+                print("[server] warning: /v1/responses skipped compaction history it cannot decode", flush=True)
             tools, names, skipped = responses_api.request_tools(req)
             try:
                 tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
@@ -1179,7 +1263,7 @@ def make_handler(target: Service | Router):
             except ValueError as e:
                 raise ResponsesError(str(e), "stop") from None
             self._open_live(responses_api.new_id("resp"), req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             try:
                 ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
@@ -1299,7 +1383,7 @@ def make_handler(target: Service | Router):
                 sampling["stop"] = stop
             sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
             self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), prompt=prompt)
             self.svc.load()
             ctx = self.svc.engine.max_context
             if ctx <= 0:
@@ -1393,7 +1477,7 @@ def make_handler(target: Service | Router):
             if trim_stop is not None and not isinstance(trim_stop, bool):
                 raise ValueError("trim_stop: true or false")
             self._open_live("kcpp-" + uuid.uuid4().hex[:24], req)
-            self._take_turn(kobold_stream)
+            self._take_turn(kobold_stream, prompt=prompt)
             self.svc.load()
             ctx = self.svc.engine.max_context
             if ctx <= 0:
@@ -1467,7 +1551,7 @@ def make_handler(target: Service | Router):
             `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
             messages, tools, kw = openai_to_messages(req)
             tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
-            prompt, _ = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))
+            prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
             self._json(200, {"prompt": prompt})
 
         def _count_tokens(self, req):
@@ -1494,7 +1578,7 @@ def make_handler(target: Service | Router):
             req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
             stop_strings(req)                                 # likewise a bad stop
             self._open_live("msg_" + uuid.uuid4().hex[:24], req)
-            self._take_turn(bool(req.get("stream")))
+            self._take_turn(bool(req.get("stream")), messages=messages)
             self.svc.load()
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
@@ -1502,7 +1586,8 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             events = primed(self.svc.monitor.capture(
                 anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                                  session=self._session_id(req), live=self.live), "anthropic"), ids)
+                                  session=self._session_id(req), live=self.live,
+                                  pin_session=self._pin_session()), "anthropic"), ids)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()

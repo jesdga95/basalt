@@ -100,8 +100,13 @@ class Statements(unittest.TestCase):
         out = cs.run_rows(runs)
         self.assertEqual(len(out), len(runs))
         for (rel, row), (i, model, data) in zip(runs, out):
-            self.assertEqual((i, model, json.loads(data)), (cb.row_id(row), row["model"], row))
+            self.assertEqual((i, model, json.loads(data)), (cb.row_id(row), row["model"], cs.stored_row(row)))
             self.assertNotIn("\n", data)
+
+    def test_unknown_quant_is_stored_capitalised(self):
+        self.assertEqual(cs.stored_row({"model": "m", "quant": "unknown"})["quant"], "Unknown")
+        row = {"model": "m", "quant": "NVFP4"}
+        self.assertIs(cs.stored_row(row), row)
 
     def test_run_rows_rejects_nonfinite(self):
         with self.assertRaises(ValueError):

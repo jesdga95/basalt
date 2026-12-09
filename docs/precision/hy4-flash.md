@@ -34,7 +34,7 @@ down on 19 layers).
 
 | Stage | Format | Arithmetic |
 | --- | --- | --- |
-| Routed experts | NVFP4 | q8_1 activations on the GPU, Q8_0 on the CPU; prompt chunks MMQ (int8 mma) with each matrix's FP32 scale applied after |
+| Routed experts | NVFP4 | q8_1 activations on the GPU, Q8_0 on the CPU; prompt chunks of 256+ rows with all layer experts on the GPU run two-term FP4 activations on FP4 block-scaled tensor cores (fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10, fp32 accumulation); shorter chunks and partial-GPU layers fall back to MMQ (int8 mma) |
 | Q8_0 projections | Q8_0 | q8_1 activations (decode); MMQ (prompt) |
 | Output head | Q8_0 | q8_1 activations, fp32 logits |
 | Engram rows | E4M3 | decoded to fp32; the per-head norms and everything after in fp32, every norm with FP32's machine epsilon ([below](#the-engram-gates-epsilon)) |
@@ -77,9 +77,16 @@ A decode row's arithmetic does not depend on how many rows share its window.
 
 ## Prompt path
 
-Prompt chunks run the dense and expert products as MMQ (q8_1 rows, int8 mma, fp32 accumulation) and the attention on fp16
-tensor cores, so their rows round differently from decoded ones. The chunk size moves the rounding too: a 4,500-row prompt read
-in one chunk against 1,024-row chunks gives last-row KL 0.0032.
+Prompt chunks run dense projections via MMQ (q8_1 rows, int8 mma, fp32 accumulation) and attention on fp16 tensor cores; NVFP4 routed experts of 256 or more rows (when all layer experts are resident in VRAM or the prompt ring) run on the FP4 block-scaled tensor cores with two FP4 activation terms (`fp4::run(..., two=true)`, fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10), while shorter chunks and partial-GPU layers stay on MMQ. Paired against MMQ over the 100-chunk wikitext KLD gate (25,500 rows, T 1, `hy4flash-bf16-base.kld`, GB10 100% VRAM residency): KLD mean 0.21089 vs 0.20460 (dKLD +0.00629, 95% chunk-bootstrap CI [-0.00030, +0.01293]), top-1 86.17% vs 86.22% (-0.05 pp, CI [-0.40, +0.28]), PPL 17.5391 vs 17.6184 (dNLL -0.00451, CI [-0.01469, +0.00606]); all three 95% intervals include 0. The chunk size moves the rounding too: a 4,500-row prompt read in one chunk against 1,024-row chunks gives last-row KL 0.0032.
+
+- **FP8 prompt attention:** with `--kv fp8`, a chunk's QK and PV products accumulate in fp16 over each 32-dim pair and are
+  flushed into fp32; the softmax statistics and the output stay fp32. Against the fp32-accumulating kernel on the FP32-epsilon
+  base (100 chunks, 25,500 rows, `--kv fp8`, `--expert-cache 4800`, T 1): mean KLD 0.2072 against 0.2041 (paired +0.0030,
+  95% interval -0.0034 to +0.0097), top-1 86.19% against 86.45% (-0.26 points, -0.58 to +0.07), PPL 17.562 against 17.534.
+  Both differences are inside their paired interval.
+- **Indexer scores:** the tensor-core scores split each query into an fp16 high part, accumulated in fp32, and its rounding
+  residual, accumulated in fp16; the parity test puts them within 3e-7 relative of the fp32 scores. The top-K select on
+  given scores is exact, ties included.
 
 ## Drafting
 
@@ -102,6 +109,18 @@ Reference: [quality](quality.md#the-bf16-reference), `hy4flash-bf16-base.kld` (b
 The base was built with FP32's epsilon in the llama.cpp port's Engram gate ([below](#the-engram-gates-epsilon)). An earlier
 base (sha abab2c9f…, base PPL 18.572) kept bf16's. The tables below that were measured against it (`--kv fp8`, the output
 head, the lossy routing flags) compare their rows with each other, not with the table above.
+
+### Hybrid K-quant packs
+
+Measured against the FP32-epsilon base (`hy4flash-bf16-base.kld`, base PPL 18.4162, 100 chunks, 25,500 rows, T 1, `--kv fp8`,
+dual 16 GB Blackwell split):
+
+| Pack | Disk | RAM loaded (tot.) | Mean KLD | Median KLD | p99 KLD | Top-1 | Mean `\|dlogp\|` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 25L-Q6_K / 16L-NVFP4 | 169.6 GiB | 100.0 GiB (107.2) | 0.13973 | 0.01590 | 2.4752 | 89.29% | 0.21104 |
+| 25L-Q5_K / 16L-Q4_K-Q5_K | 159.7 GiB | 91.0 GiB (98.2) | 0.14435 | 0.01673 | 2.4083 | 88.86% | 0.21779 |
+| Official NVFP4 (above) | 147.8 GiB | 77.8 GiB (85.4) | 0.209 | - | ~3.21 | 86.14% | - |
+| 25L-Q4_K / 16L-Q3_K | 139.7 GiB | 71.0 GiB (78.2) | 0.23735 | 0.03671 | 3.7949 | 85.08% | 0.32346 |
 
 ### The Engram gate's epsilon
 

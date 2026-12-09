@@ -52,24 +52,31 @@ Decode activations are int8 (q8_1) into every quantized matmul. The hc read stay
 
 GPU experts run the same kernels on every tier, so an expert gives the same bits on either card. CPU experts quantize activations with
 ggml's `vec_dot_type` (Q8_K per 256 for i-quant gate/up, Q8_0 for down). They round about 1% of a layer's routed output differently, so
-which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks.
+which experts sit where changes the last bits. Pin `--adapt-swaps 0 --peer-adapt-swaps 0` for identity checks, or run both sides with
+`--reproducible`: it keeps the adaptive placement but takes its decisions from fixed costs, so greedy requests replayed one at a time
+place their experts the same way. Both settings return prompt loans before decode, so a copy's completion time does not pick the
+expert tier. This changes which path computes an expert, not the arithmetic of either path.
 
 ### Prefill
 
 Prefill is a different computation from decode: fp16 and BF16 GEMMs, int8 MMQ, and FP4 tensor cores for NVFP4 experts. The gate
-scores the decode path.
+scores the decode path. A solo request reads a part of up to `--short-read` tokens (64) through decode windows; a batch slot reads
+every part batched, so a short prompt rounds differently solo and in a slot (about 1e-3 relative in the GDN state). Decode rows
+themselves have the same bits solo and batched ([greedy identity](quality.md#greedy-identity)).
 
 | Path | Format | Rounding |
 |---|---|---|
 | Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
 | Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
+| Routed experts, fused int8 (native packs, chunks of 6,144 or more): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S gate/up with one format for gate and up, Q2_0 or IQ4_NL down | weights decoded to their exact int8 values in the mma fragments, int8 activations, int32 dot products, fp32 scales and sums | the same int8 activation rounding as MMQ, summed in another order (rel RMS 3e-5 to 6e-5 against the earlier fused kernels) |
 | Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate (q4_0 KV: hi + lo fp16 parts) | output within 1.5e-3 of an FP64 reference |
 | GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
 
-Rounding moves with the chunking: `--prefill auto` reads at most 16,384 tokens per chunk (32,768 for NVFP4), and the K/V rounding follows
-the chunk boundaries. Prompts above the cap read a first chunk of 16,384 tokens. The CPU computes a fixed 0.6 of streamed prompt experts.
+Rounding moves with the chunking: the K/V rounding follows the chunk boundaries, and `--prefill auto` picks the chunk cap from the
+placement (16,384 tokens on one card that holds every expert in VRAM, up to 65,536 when experts stream from RAM;
+[guide](../models/qwen38-flash-next.md#long-prompts)). Prompts above the cap read in the fewest equal chunks under it. The CPU computes a fixed 0.6 of streamed prompt experts.
 Split reads across cards match a main-card read: KLD mean 0.0008 (65,535 tokens) and 0.0005 (122,879), top-1 64 of 64 in both.
 
 Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8 KV, 100-chunk gate unless noted):
@@ -80,6 +87,7 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 | FP4 vs MMQ, 8,193-token prompts, 6 chunks | KLD +0.0008 [-0.0015, +0.0030]; not resolved at 6 chunks |
 | FP4 vs MMQ speed, 400 W + 180 W, cold | MMQ 17 to 19% slower: 16K 6,456 against 7,807 tok/s; 64K 8,201 against 10,126 tok/s |
 | CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
+| Fused int8 kernels for every format of a native pack, against the earlier kernels (GSQ-RCO IQ3_XXS, RTX 5080, 360 W; wikitext-2 KLD against llama.cpp on the same GGUF, 4 chunks of 16,384, 8,192 prefilled, paired) | KLD +0.00003 [-0.00032, +0.00035]; top-1 -0.09 points [-0.27, +0.12]; within noise |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
 
 ## QAD checkpoint

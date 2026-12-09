@@ -48,6 +48,18 @@ class Tmp(unittest.TestCase):
 
 
 class Derivation(Tmp):
+    def test_a_qwen4_tokenizer_without_the_protocol_key_is_qwen4s_chat(self):
+        """A Qwen4 pack converted before the protocol key existed renders with Qwen4's encoder, not the bundled Qwen3.5
+        template, whose thinking-off prompt lets the model write its reasoning into the answer."""
+        from serve.models import dialect_for
+        from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4
+        for pre, protocol in (("qwen4", QWEN4_PROTOCOL), ("qwen35", None)):
+            with self.subTest(pre):
+                kv = {"general.architecture": "qwen4exp", "tokenizer.ggml.pre": pre}
+                cfg = modelfile.model_config(modelfile.ModelSpec(self.build(meta={"gguf_kv": kv})), str(self.engine_bin))
+                self.assertEqual(cfg["chat_protocol"], protocol)
+                self.assertEqual(isinstance(dialect_for(cfg["arch"], None, cfg["chat_protocol"]), Qwen4), bool(protocol))
+
     def test_config(self):
         path = self.build()
         cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
@@ -222,7 +234,8 @@ class Cli(Tmp):
             if made[0].done:
                 raise KeyboardInterrupt
             real_sleep(0.01)
-        with mock.patch.object(sys, "argv", ["server", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
+        # port 0: the start's port probe never meets a server already running on the box
+        with mock.patch.object(sys, "argv", ["server", "--port", "0", *argv]), mock.patch.object(server, "serve", return_value=mock.MagicMock()), \
                 mock.patch.object(server, "Registry", Spy), mock.patch.object(server.time, "sleep", sleep):
             try:
                 return types.SimpleNamespace(code=server.main())

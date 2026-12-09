@@ -9,6 +9,11 @@
 
 namespace basalt::prefill {
 
+/// Rows per hand-off buffer to retain a finite draft window across two buffers; zero means no finite window.
+inline int64_t split_hand_rows(int64_t chunk, int64_t draft_window) {
+    return std::max(chunk, draft_window / 2 + draft_window % 2);
+}
+
 /// The rows of the last card's output a split read can hold for the draft layer before the kept last chunk: the last
 /// two chunks handed on stay in the two hand-off buffers they came in, and earlier ones go past `chunk` rows in either
 /// buffer of `hand_rows` rows, which no chunk writes.  `chunks`: the part's chunk sizes, the kept last one included.
@@ -36,10 +41,13 @@ inline std::pair<int64_t, int64_t> one_card_chunks(int64_t tokens, int64_t cap, 
     int64_t head = 0;
     if (head_ok && tokens > cap && tokens >= 2 * head_chunk && cap > head_chunk) {
         const int64_t rem = tokens - head_chunk, parts = (rem + cap - 1) / cap;
-        want = grid_chunk((rem + parts - 1) / parts, cap);
-        head = head_chunk;
+        const int64_t tail_want = grid_chunk((rem + parts - 1) / parts, cap);
+        // keep the original balanced chunk when head_chunk is not smaller than the tail chunk
+        if (tail_want > head_chunk) {
+            want = tail_want;
+            head = head_chunk;
+        }
     }
-    if (head >= want) head = 0;
     return {want, head};
 }
 

@@ -275,8 +275,8 @@ bool parity_gdnf(cudaStream_t s) {
         const std::vector<float> st0 = down(L.state, (size_t) S * HV * S + (size_t) C * 3);
         float* x = upload(randn((size_t) kVerifyMaxT * N, 1.f, rng));
         clear(w8, s);
-        run_gdnf(L, x, w8, kVerifyMaxT, s);
-        for (int T = 1; T <= kVerifyMaxT; ++T) {
+        run_gdnf(L, x, w8, kVerifySegMaxT, s);
+        for (int T = 1; T <= kVerifySegMaxT; ++T) {
             clear(r, s); clear(n, s);
             run_ref(L, x, r, T, s);
             run_gdnf(L, x, n, T, s);
@@ -420,8 +420,8 @@ bool parity_seg(cudaStream_t s) {
             std::vector<int> T(nseg), keep(nseg), row0(nseg);
             int R = 0, tmax = 1;
             for (int k = 0; k < nseg; ++k) {
-                T[k] = trial == 0 ? 1 : 1 + (int) (rng() % kVerifyMaxT);
-                if (trial == 2 && k % 2) T[k] = kVerifyMaxT;
+                T[k] = trial == 0 ? 1 : 1 + (int) (rng() % kVerifySegMaxT);
+                if (trial == 2 && k % 2) T[k] = kVerifySegMaxT;
                 keep[k] = trial == 0 ? 1 : (int) (rng() % (T[k] + 1));
                 row0[k] = R;
                 R += T[k];

@@ -20,10 +20,7 @@
 
 namespace basalt::kernels {
 
-/// What the staged copies of missed experts reach beside the CPU pool's own reads of the same DRAM (GB/s), against the idle link's
-/// ~29: both planners of a window's bus share (the device tail's staged share, the host planner's bus_by_rows) take it as the link's rate.
-constexpr double kStagedLinkGBps = 18.0;
-constexpr int kDmCap = 128;          ///< entries per window: kVerifyMaxT tokens x top-10 fit
+constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.
@@ -40,18 +37,9 @@ struct DmPlan {
     int32_t start[kDmCap + 1];
     int32_t dst[kDmCap];
     int32_t tok[kDmCap];
-    int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 1 the staged share, 2 + the peers, -1 the CPU pool
+    int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 2 + the peers, -1 the CPU pool
     unsigned long long ptr[kDmCap];
-    /// the staged share (kind 1): CPU misses CUDA0 copies from host RAM into staging and computes; its own lists
-    int32_t scounts[2];              ///< [0] groups, [1] entries
-    int32_t sstart[kDmCap + 1];
-    int32_t sdst[kDmCap];
-    int32_t stok[kDmCap];
-    unsigned long long sptr[kDmCap]; ///< each group's blob in staging
 };
-
-/// Staged groups a layer takes at most (the staging slots).
-constexpr int kDmStageMax = 16;
 
 struct DmRouteArgs {
     const int32_t* ids = nullptr;    ///< device: n_tok * k routed experts
@@ -94,20 +82,10 @@ struct DmRouteArgs {
     /// for the layer's next window
     unsigned int* pub_ctr = nullptr;
     unsigned int pub_target = 0;
-    /// the staged share (a card without peers): this layer's [n_expert] host-RAM blob address (device alias) or 0,
-    /// and per count of the layer's distinct CPU misses the staged ones (kDmCap + 1 entries, device); null: none
-    const unsigned long long* stage_src = nullptr;
-    const int32_t* stage_k = nullptr;
 };
 /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
 int dec_moe_route_blocks(int n_tok, int n_embd);
 void dec_moe_route(const DmRouteArgs& a, void* stream);
-/// The staged share of one layer: the same split the ring's kinds make (a.stage_src, a.stage_k, a.res0, a.ids),
-/// the staged blobs copied from host RAM into `staging` (slot q at q * stride, whole 128-byte lines, the blob at its
-/// source's offset within its first line), and their groups into a.plan's staged lists.
-void dec_moe_stage(const DmRouteArgs& a, uint8_t* staging, int64_t stride, int64_t blob_bytes, int blocks, void* stream);
-/// Bytes a staging slot needs for blobs of `blob_bytes`: whole 128-byte lines from an address 16-byte aligned.
-inline int64_t dec_moe_stage_stride(int64_t blob_bytes) { return (blob_bytes + 127 + 127) / 128 * 128; }
 
 /// DEC_GLUE & 1: CUDA0's grouped gate/up, SwiGLU and down launches (native_expert_grouped's DEC_GU2=2
 /// chain, the same bits) with the route's VRAM plan built inside the gate/up launch: every block groups the entries
@@ -207,8 +185,8 @@ size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff);
 /// kernel for a model with Q2_0 gate/up layers.
 int dec_moe_peer_blocks(bool q2 = false);
 /// Whether the persistent kernels cover this layer's expert formats (`up_type`: the up rows' type, -1 for gu_type's).
-/// `peer`: the peer card's kernel too, which is built for one expert width; without it CUDA0's grouped kernels take
-/// any width they support.
+/// `peer`: the peer card's kernel too (experts up to 640 wide, in 32-value steps); without it CUDA0's grouped kernels
+/// take any width they support.
 bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type = -1, bool peer = true);
 /// Whether a layer joins the tail: the persistent kernels cover its formats, or its activation is the float rows
 /// (`gu_act == kNativeActF32`, the EXL3 layers), which the grouped kernels read and need no peer kernel, so only

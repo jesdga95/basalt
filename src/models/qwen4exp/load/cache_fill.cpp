@@ -1,4 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/program/image_loan.hpp"
+#include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -46,9 +49,9 @@ int cache_fill(Context& context) {
     auto peer_split_bytes = [&](int dev0) -> int64_t {
         const int64_t gs = basalt::core::Verifier::gs_peer_bytes(wt, g, dev0, o.peer_device);
         if (gs == 0) return 0;
-        const int64_t hs = native_head.loaded()
+        const int64_t hs = native_head.weights() != nullptr
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd,
-                                                    std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), dev0, o.peer_device) : 0;
+                                                    basalt::models::qwen4exp::window_rows(o), dev0, o.peer_device) : 0;
         return hs + gs;
     };
     // what one peer card can hold of experts: its free memory less its tier's buffers and reserve
@@ -90,7 +93,8 @@ int cache_fill(Context& context) {
             const uint64_t vram = cuda0_fixed_bytes + cache_bytes_now;
             uint64_t outside = expert_total_bytes - cache_bytes_now;   // the experts no cache on the primary holds
             uint64_t ram = basalt::core::ram_tier_room(
-                *free_ram, std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())), o.resident_pin);
+                o.resident_pin ? std::min(*free_ram, basalt::platform::pinnable_memory()) : *free_ram,
+                std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())), o.resident_pin);
             if (o.resident_cpu_experts && (o.resident_budget > 0 || o.resident_soft)) {
                 const uint64_t margin = 256ull << 20;
                 ram = ram > margin ? ram - margin : 0;
@@ -175,6 +179,24 @@ int cache_fill(Context& context) {
             if (used + b > room) break;
             used += b;
             sized.push_back((int64_t) lay.blob_bytes(pr.first));
+        }
+        // as CUDA0 (cache_size.cpp): the elastic KV's tail of this stage's sessions (--vram-elastic stays off under a split)
+        const int64_t kv_floor = *context.kv_floor;
+        if (kv_floor > 0) {
+            int64_t tail = 0;
+            auto add = [&](const basalt::core::SessionState& s) {
+                tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+            };
+            add(st.ss);
+            const size_t bk = (size_t) (&stp - stages.data()) + 1;   // bslot_ss[0] is CUDA0's slots
+            if (bk < context.bslot_ss->size())
+                for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
+            // as CUDA0's tail (cache_size.cpp): the reserve and the window graphs' headroom come out of it, and the request
+            // is rounded up to a granule
+            const bool windows = !context.bslot_ss->empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+            st.cache.set_elastic_tail(basalt::program::kv_tail_bytes(
+                std::max<int64_t>(0, tail), (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
+                (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
         }
         if (sized.empty() ||
             !st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {

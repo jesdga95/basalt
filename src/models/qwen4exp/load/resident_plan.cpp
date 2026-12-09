@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "context.hpp"
+#include "pin_plan.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -40,7 +41,7 @@ int resident_plan(Context& context) {
         auto& pool = pool_store.emplace(1, basalt::kernels::cpu::PoolAffinity::All);
         drive.d.pool = &pool;
         context.measure_pinned_share = no_share;
-        context.lend_pct_for_share = []() -> int64_t { return 90; };
+        context.lend_pct_for_share = []() -> int64_t { return kMaxLendPct; };
         context.auto_lend_pct = &no_pct;
         context.kMaxAutoChunk = &max_chunk;
         context.auto_ceiling = &ceiling;
@@ -90,13 +91,19 @@ int resident_plan(Context& context) {
     measure_pinned_share();
     // The share of a cache a lent prompt chunk may take: 90% when the copies are DMA from pinned RAM, 85% when host
     // copies are the limit (lending more only streams more through them).
-    auto lend_pct_for_share = [] { return basalt::prefill::Prefill::pinned_share() >= 0.9 ? (int64_t) 90 : (int64_t) 85; };
+    auto lend_pct_for_share = [] { return basalt::prefill::Prefill::pinned_share() >= 0.9 ? kMaxLendPct : (int64_t) 85; };
     int64_t auto_lend_pct = lend_pct_for_share();
     // The largest chunk --prefill auto may pick: the operator's ceiling (--prefill auto:N) and never past the context,
     // but never below 8192.  A bare `auto` is cut back once the RAM complement is built (below) to what the lend can
     // fund, and again to the fewest-equal-chunks cap when a prompt is read; without the resident RAM mode there is no
     // complement to size it from, so it stays at 8192.
-    const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
+    // On one card that holds every expert in VRAM a chunk past 16384 tokens costs more than it saves: the loan it needs
+    // refills after the prompt, and the refill is the PCIe link's.  When experts stream from RAM, every chunk streams
+    // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
+    // own (gpu-mode peer, layer split).
+    const bool experts_in_vram = cache_fill_bytes >= expert_total_bytes;
+    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
+                                  : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
@@ -142,7 +149,8 @@ int resident_plan(Context& context) {
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
     // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
     // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, and
-    // the checkpoint pool every chain shares (--checkpoint-pool-mib)
+    // the solo chain's checkpoints (--prompt-cache, within --checkpoint-pool-mib); the serve start adds the slots'
+    // checkpoints to that pool from the RAM the copy leaves
     {
         const int64_t chunk_max = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
         bool ok = true;
@@ -153,24 +161,19 @@ int resident_plan(Context& context) {
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
         if (ok && o.serve && o.prompt_cache > 0) {
-            size_t bytes = basalt::core::conversation_checkpoint_bytes(ss, g);   // a checkpoint: every stage's part
-            for (size_t i = 0; i < stages.size(); ++i) bytes += basalt::core::conversation_checkpoint_bytes(stages[i]->ss, g);
-            const size_t pool = basalt::program::conv_cache::pool_checkpoints((uint64_t) o.checkpoint_pool_mib << 20, bytes,
-                                                                              o.prompt_cache, o.batch);
-            if (pool == 0)
+            uint64_t bytes = 0;   // a checkpoint: every stage's part
+            std::vector<uint64_t> parts;
+            checkpoint_parts(g, ss, stages, bytes, parts);
+            const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20,
+                                                          o.prompt_cache, 0);
+            if (cb.pool == 0)
                 return fatal_start_error("--checkpoint-pool-mib " + std::to_string(o.checkpoint_pool_mib) +
                                          " fits fewer than two checkpoints of this model (" +
                                          std::to_string((bytes + (1u << 20) - 1) >> 20) +
                                          " MiB each): raise it, or turn checkpoints off with --prompt-cache 0");
-            const size_t keep = pool + 1;   // and the one a save fills before the least recently used leaves
-            auto reserve = [&](const basalt::core::SessionState& u) {
-                basalt::core::ConversationStateSizes z;
-                std::string ze;
-                return !basalt::core::conversation_session_sizes(g, u, z, ze) ||
-                       basalt::core::CheckpointBytes::allocator_type::reserve(z.gdn, keep, &basalt::core::kCheckpointPin);
-            };
-            ok = reserve(ss);
-            for (size_t i = 0; ok && i < stages.size(); ++i) ok = reserve(stages[i]->ss);
+            // each session's part, and the one a save fills before the least recently used leaves
+            for (size_t i = 0; ok && i < parts.size(); ++i)
+                ok = basalt::core::CheckpointBytes::allocator_type::reserve(parts[i], cb.keep, &basalt::core::kCheckpointPin);
         }
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }
@@ -211,10 +214,13 @@ int resident_plan(Context& context) {
         const auto topo = basalt::platform::detect_cpu_topology(true, basalt::platform::CpuAffinity::All);
         bp::AutoInputs in;
         in.ram_total = basalt::platform::total_physical_memory();
-        // the container-aware reading (a memory cap below the machine's RAM), the one the RAM copy is checked against
-        in.ram_available = basalt::platform::available_memory();
-        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm) && hm.available > 0)
-            in.ram_available = in.ram_available > 0 ? std::min(in.ram_available, hm.available) : hm.available;
+        // the RAM copy is sized from the total RAM (a container's cap lowers it), not the free reading: the page
+        // cache the load drops is not free RAM.  A pinned copy is sized from what may be pinned instead.
+        uint64_t base_ram = o.resident_pin ? basalt::platform::pinnable_memory() : in.ram_total;
+        if (base_ram == 0) base_ram = basalt::platform::available_memory();
+        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm))
+            if (hm.cgroup_limit < base_ram) base_ram = hm.cgroup_limit;
+        in.ram_available = base_ram > 0 ? base_ram : basalt::platform::available_memory();
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();

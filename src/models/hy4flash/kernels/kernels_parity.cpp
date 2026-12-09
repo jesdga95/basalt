@@ -3,11 +3,13 @@
 // preparation and attention with a sink, the router and the Engram apply. Exit 77 without a GPU.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
@@ -1628,6 +1630,240 @@ void test_prompt_vs_decode_nvfp4() {
     const bool caught = max_abs / std::max(max_ref, 1e-30) > 3e-2;
     std::printf("%-30s max rel %.3e without the tails  %s\n", label, max_abs / std::max(max_ref, 1e-30), caught ? "ok (caught)" : "FAIL (not caught)");
     failures += !caught;
+    // Zero-copy w_ptrs + single-pass xlat quantize + gather_q8 + fused swiglu_clamped_quantize vs baseline chain.
+    void* xq_all = nullptr;
+    cudaMalloc(&xq_all, mmq::q8_bytes(R, L));
+    std::vector<const void*> h_gu_ptrs(NE), h_dn_ptrs(NE);
+    for (int e = 0; e < NE; ++e) {
+        h_gu_ptrs[(size_t) e] = dw + (size_t) e * stride;
+        h_dn_ptrs[(size_t) e] = dw + (size_t) e * stride + lay.down_off;
+    }
+    const void** d_gu_ptrs = dev(h_gu_ptrs);
+    const void** d_dn_ptrs = dev(h_dn_ptrs);
+    mmq::quantize(dx, nullptr, xq_all, kNvfp4, L, L, R, st);
+    mmq::gather_q8(xq_all, R, dt, xq1, R, L, st);
+    mmq::Product p_zc = p;
+    p_zc.w = nullptr;
+    p_zc.w_ptrs = d_gu_ptrs;
+    ctx.run(p_zc, st);
+    mmq::ClampedTails ct;
+    ct.ptrs = (const uint8_t* const*) d_gu_ptrs;
+    ct.tail_off = lay.bytes - 16;
+    ct.bounds = db;
+    ct.n = NE;
+    mmq::swiglu_clamped_quantize(gu, nullptr, xq2, kNvfp4, R, F, limit, st, &ct, /*exact_exp=*/true);
+    mmq::Product d_zc = p;
+    d_zc.w = nullptr;
+    d_zc.w_ptrs = d_dn_ptrs;
+    d_zc.w_rows = L;
+    d_zc.w_cols = F;
+    d_zc.xq = xq2;
+    d_zc.dst = out;
+    d_zc.ld_dst = L;
+    ctx.run(d_zc, st);
+    cudaStreamSynchronize(st);
+    const std::vector<float> got_zc = host(out, (size_t) R * L);
+    const bool zc_bitwise = std::memcmp(got_zc.data(), got.data(), got.size() * sizeof(float)) == 0;
+    const std::vector<double> got_ref(got.begin(), got.end());
+    report("prompt zero-copy+fused vs ref", got_zc, ref, 3e-2);
+    std::printf("%-30s %s\n", "prompt zero-copy vs baseline", zc_bitwise ? "bitwise identical  ok" : "DIFFERS  FAIL");
+    failures += !zc_bitwise;
+    // Unclamped separate gate/up exact_exp fused SwiGLU-MMQ quantize vs 2-step swiglu_scaled + mmq::quantize (Q8_0/DS4).
+    {
+        const int kQ8_0 = 8;
+        const std::vector<float> gs = randn((size_t) R * F, 3.f), us = randn((size_t) R * F, 3.f);
+        float *dg = dev(gs), *du = dev(us), *dh = nullptr;
+        void *xq_ref = nullptr, *xq_f = nullptr;
+        const size_t qb = mmq::q8_bytes(R, F), qused = qb - mmq::q8_bytes(0, F);
+        cudaMalloc(&dh, (size_t) R * F * sizeof(float));
+        cudaMalloc(&xq_ref, qb);
+        cudaMalloc(&xq_f, qb);
+        bk::swiglu_scaled(dg, du, nullptr, nullptr, dh, R, F, F, st);
+        mmq::quantize(dh, nullptr, xq_ref, kQ8_0, F, F, R, st);
+        mmq::swiglu_clamped_quantize(dg, du, xq_f, kQ8_0, R, F, 0.0f, st, nullptr, /*exact_exp=*/true);
+        cudaStreamSynchronize(st);
+        const std::vector<uint8_t> hr = host((const uint8_t*) xq_ref, qused), hf = host((const uint8_t*) xq_f, qused);
+        const bool sep_bitwise = std::memcmp(hr.data(), hf.data(), qused) == 0;
+        std::printf("%-30s %s\n", "prompt shared fused vs 2-step", sep_bitwise ? "bitwise identical  ok" : "DIFFERS  FAIL");
+        failures += !sep_bitwise;
+        cudaFree(dg);
+        cudaFree(du);
+        cudaFree(dh);
+        cudaFree(xq_ref);
+        cudaFree(xq_f);
+    }
+    cudaFree(xq_all);
+    cudaFree(d_gu_ptrs);
+    cudaFree(d_dn_ptrs);
+}
+
+// 2-term W4A8 FP4 expert pipeline (1536x1536, NE=140, clamped & unclamped SwiGLU, fp16 H/down + weighted_sum_tokens_f16)
+// against the MMQ NVFP4 prompt chain.
+void test_fp4_batch_nvfp4() {
+    namespace fp4 = basalt::prefill::fp4;
+    namespace mmq = basalt::prefill::mmq;
+    const int kNvfp4 = 40, L = 1536, F = 1536, NE = 140, R = 64, K = 4, NP = R * K;
+    if (!mmq::built()) return;
+    const bk::NativeExpertLayout lay = bk::native_expert_layout(kNvfp4, kNvfp4, L, F, 10.0f);
+    const size_t stride = (lay.bytes + 255) & ~(size_t) 255;
+    constexpr int kTemplates = 4;
+    std::vector<uint8_t> blobs(stride * kTemplates, 0);
+    std::uniform_int_distribution<int> sd(0x18, 0x20), code(0, 255);
+    for (int t = 0; t < kTemplates; ++t) {
+        uint8_t* b = blobs.data() + stride * t;
+        for (size_t o = 0; o + 36 <= lay.bytes - 16; o += 36) {
+            for (int i = 0; i < 4; ++i) b[o + i] = (uint8_t) sd(rng);
+            for (int i = 4; i < 36; ++i) b[o + i] = (uint8_t) code(rng);
+        }
+        const float tail[4] = {1.5f + 0.25f * t, 1.25f + 0.25f * t, 0.5f + 0.1f * t, 0.f};
+        std::memcpy(b + lay.bytes - 16, tail, 16);
+    }
+    // Scale inputs so some gate/up values exceed 10.0 (exercising clamped SwiGLU) while keeping fp16 intermediates well in range;
+    // row 0 stays all-zero to test zero-scale guards.
+    std::vector<float> x = randn((size_t) R * L, 1.0f);
+    std::fill(x.begin(), x.begin() + L, 0.0f);
+    std::vector<int32_t> h_ids(NP);
+    std::vector<float> h_rw(NP);
+    std::uniform_int_distribution<int> edist(0, NE - 1);
+    for (int r = 0; r < R; ++r) {
+        for (int k = 0; k < K; ++k) {
+            h_ids[r * K + k] = (k == 0 && (r & 1)) ? (128 + (r % (NE - 128))) : edist(rng);
+            h_rw[r * K + k] = 0.25f + 0.1f * k;
+        }
+    }
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    uint8_t* dw = dev(blobs);
+    float *dx = dev(x), *drw = dev(h_rw);
+    int32_t* dids = dev(h_ids);
+
+    std::vector<unsigned long long> h_blobs(NE);
+    for (int e = 0; e < NE; ++e) h_blobs[e] = (unsigned long long) (uintptr_t) (dw + stride * (e % kTemplates));
+    unsigned long long* d_blobs = dev(h_blobs);
+
+    void *a4x = nullptr, *a4h = nullptr, *sort_scr = nullptr;
+    uint16_t* h16 = nullptr;
+    float *gsx = devf(R), *gsh = devf(fp4::scale_count(NP, NE)), *out_fp4 = devf((size_t) R * L);
+    int32_t *bounds = nullptr, *tile_off = nullptr, *blk_off = nullptr;
+    int32_t *tok = nullptr, *dst = nullptr, *exp_arr = nullptr;
+    cudaMalloc(&a4x, 2 * fp4::token_bytes(R, L));
+    cudaMalloc(&a4h, fp4::a4_bytes(NP, 2 * F, NE));
+    cudaMalloc(&h16, (size_t) NP * F * 2);
+    cudaMalloc(&sort_scr, bk::moe_sort_scratch(NP, NE));
+    cudaMalloc(&bounds, (NE + 1) * 4);
+    cudaMalloc(&tile_off, (NE + 1) * 4);
+    cudaMalloc(&blk_off, (NE + 1) * 4);
+    cudaMalloc(&tok, NP * 4);
+    cudaMalloc(&dst, NP * 4);
+    cudaMalloc(&exp_arr, NP * 4);
+
+    auto run_fp4_chain = [&](float limit) {
+        fp4::quantize_tokens(dx, R, L, L, a4x, gsx, st, /*two=*/true);
+        bk::moe_sort(dids, R, K, NE, sort_scr, bounds, tok, dst, exp_arr, st);
+        fp4::plan_blocks(bounds, NE, tile_off, blk_off, st);
+        fp4::Product gu;
+        gu.blobs = d_blobs; gu.blk_off = blk_off; gu.blocks = fp4::max_blocks(NP, NE); gu.n = NE;
+        gu.w_rows = 2 * F; gu.w_cols = L; gu.a4 = a4x; gu.gs = gsx; gu.bounds = bounds;
+        gu.ids = tok; gu.tokens = R; gu.swiglu = true; gu.tail_off = lay.bytes - 16;
+        gu.swiglu_limit = limit; gu.dst_f16 = h16; gu.ld_dst = F; gu.two = true;
+        fp4::run(gu, st);
+        fp4::quantize_f16(h16, bounds, tile_off, NE, a4h, gsh, F, F, NP, st);
+        fp4::Product dn = gu;
+        dn.swiglu = false; dn.ids = nullptr; dn.w_off = lay.down_off; dn.w_rows = L; dn.w_cols = F;
+        dn.a4 = a4h; dn.gs = gsh; dn.tile_off = tile_off; dn.dst_f16 = h16; dn.dst_ids = dst; dn.ld_dst = L;
+        fp4::run(dn, st);
+        weighted_sum_tokens_f16(h16, drw, R, K, L, out_fp4, st);
+        cudaStreamSynchronize(st);
+        return host(out_fp4, (size_t) R * L);
+    };
+
+    // Reference MMQ chain using the exact same sorted order and weights
+    mmq::load(kNvfp4, 2 * F);
+    mmq::load(kNvfp4, L);
+    mmq::Context ctx;
+    void *xq1 = nullptr, *xq2 = nullptr;
+    cudaMalloc(&xq1, mmq::q8_bytes(NP, L));
+    cudaMalloc(&xq2, mmq::q8_bytes(NP, F));
+    float *gu = devf((size_t) NP * 2 * F), *dm_ref = devf((size_t) NP * L), *out_ref = devf((size_t) R * L);
+    int32_t *ident = nullptr, *pair_map = nullptr;
+    cudaMalloc(&ident, (NP + 128) * 4);
+    cudaMalloc(&pair_map, NP * 4);
+    mmq::iota(ident, NP + 128, st);
+    std::vector<const void*> h_gu_ptrs(NE), h_dn_ptrs(NE);
+    for (int e = 0; e < NE; ++e) {
+        h_gu_ptrs[e] = dw + stride * (e % kTemplates);
+        h_dn_ptrs[e] = dw + stride * (e % kTemplates) + lay.down_off;
+    }
+    const void** d_gu_ptrs = dev(h_gu_ptrs);
+    const void** d_dn_ptrs = dev(h_dn_ptrs);
+
+    auto run_mmq_chain = [&](float limit) {
+        bk::moe_sort(dids, R, K, NE, sort_scr, bounds, tok, dst, exp_arr, st);
+        const std::vector<int32_t> hb = host(bounds, NE + 1);
+        const std::vector<int32_t> hdst = host(dst, NP);
+        std::vector<int32_t> hmap(NP);
+        for (int i = 0; i < NP; ++i) hmap[hdst[i]] = i;
+        basalt::core::device_copy(pair_map, hmap.data(), NP * 4, cudaMemcpyHostToDevice);
+        int64_t maxr = 0;
+        for (int e = 0; e < NE; ++e) maxr = std::max<int64_t>(maxr, hb[e + 1] - hb[e]);
+        mmq::quantize(dx, tok, xq1, kNvfp4, L, L, NP, st);
+        mmq::Product p;
+        p.w_ptrs = d_gu_ptrs; p.type = kNvfp4; p.w_rows = 2 * F; p.w_cols = L; p.n = NE; p.xq = xq1; p.bounds = bounds;
+        p.ids = ident; p.total_rows = NP; p.max_rows = maxr; p.dst = gu; p.ld_dst = 2 * F;
+        ctx.run(p, st);
+        mmq::ClampedTails ct;
+        ct.ptrs = (const uint8_t* const*) d_gu_ptrs;
+        ct.tail_off = lay.bytes - 16;
+        ct.bounds = bounds;
+        ct.n = NE;
+        mmq::swiglu_clamped_quantize(gu, nullptr, xq2, kNvfp4, NP, F, limit, st, &ct, /*exact_exp=*/true);
+        mmq::Product d = p;
+        d.w_ptrs = d_dn_ptrs; d.w_rows = L; d.w_cols = F; d.xq = xq2; d.dst = dm_ref; d.ld_dst = L;
+        ctx.run(d, st);
+        weighted_sum_tokens(dm_ref, pair_map, drw, R, K, L, out_ref, st);
+        cudaStreamSynchronize(st);
+        return host(out_ref, (size_t) R * L);
+    };
+
+    auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double dot = 0, na = 0, nb = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += (double) a[i] * b[i];
+            na += (double) a[i] * a[i];
+            nb += (double) b[i] * b[i];
+        }
+        return dot / std::max(std::sqrt(na * nb), 1e-30);
+    };
+
+    const std::vector<float> fp4_c = run_fp4_chain(10.0f);
+    const std::vector<float> ref_c = run_mmq_chain(10.0f);
+    const std::vector<float> fp4_u = run_fp4_chain(0.0f);
+    const std::vector<float> ref_u = run_mmq_chain(0.0f);
+    bool finite_zero_ok = true;
+    for (int i = 0; i < L; ++i)
+        if (!std::isfinite(fp4_c[i]) || fp4_c[i] != 0.0f) finite_zero_ok = false;
+    for (float v : fp4_c) if (!std::isfinite(v)) finite_zero_ok = false;
+    for (float v : fp4_u) if (!std::isfinite(v)) finite_zero_ok = false;
+    const double cos_c = cos_sim(fp4_c, ref_c);
+    const double cos_u = cos_sim(fp4_u, ref_u);
+    double diff_cu = 0;
+    for (size_t i = 0; i < fp4_c.size(); ++i) diff_cu = std::max(diff_cu, std::fabs((double) fp4_c[i] - fp4_u[i]));
+    const bool ok_c = finite_zero_ok && cos_c > 0.998;
+    const bool ok_u = finite_zero_ok && cos_u > 0.998;
+    const bool ok_clamp = diff_cu > 1e-2;
+    std::printf("%-30s cos=%.6f  %s\n", "fp4 2term 1536x1536 clamped", cos_c, ok_c ? "ok" : "FAIL");
+    std::printf("%-30s cos=%.6f  %s\n", "fp4 2term 1536x1536 unclamped", cos_u, ok_u ? "ok" : "FAIL");
+    std::printf("%-30s max|c-u|=%.3e  %s\n", "fp4 2term swiglu_limit active", diff_cu, ok_clamp ? "ok" : "FAIL");
+    failures += (!ok_c) + (!ok_u) + (!ok_clamp);
+
+    cudaFree(dw); cudaFree(dx); cudaFree(drw); cudaFree(dids); cudaFree(d_blobs);
+    cudaFree(a4x); cudaFree(a4h); cudaFree(h16); cudaFree(sort_scr);
+    cudaFree(gsx); cudaFree(gsh); cudaFree(out_fp4);
+    cudaFree(bounds); cudaFree(tile_off); cudaFree(blk_off);
+    cudaFree(tok); cudaFree(dst); cudaFree(exp_arr);
+    cudaFree(xq1); cudaFree(xq2); cudaFree(gu); cudaFree(dm_ref); cudaFree(out_ref);
+    cudaFree(ident); cudaFree(pair_map); cudaFree(d_gu_ptrs); cudaFree(d_dn_ptrs);
+    cudaStreamDestroy(st);
 }
 
 }  // namespace
@@ -1663,6 +1899,7 @@ int main() {
     test_mmq_expert(12, "mmq experts Q4_K");
     test_mmq_expert(14, "mmq experts Q6_K");
     test_prompt_vs_decode_nvfp4();
+    test_fp4_batch_nvfp4();
     test_read_ahead();
     bench_hc_plain();
     bench_mla();

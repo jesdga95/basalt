@@ -20,6 +20,20 @@ Download it from [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt)
 [model file](../model-file/hy4-flash.md#hy4-flash-nvfp4-pack). A test pack from AngelSlim's Q4_K_M GGUF converts too
 ([model file](../model-file/hy4-flash.md#hy4-flash-test-pack)).
 
+### Community hybrid packs
+
+Three deterministic, uncalibrated hybrid packs built directly from Tencent's BF16 checkpoint keep the 25 most sensitive MoE
+layers (`L01..08`, `L17..33`) at higher precision than the 16 less sensitive layers (`L09..16`, `L34..41`). All three keep the
+same Q8_0 dense weights, E4M3 Engram table (59.0 GiB in the file, not in loaded RAM), BF16 head, vision projector and DFly2
+drafter. Precision figures: [precision](../precision/hy4-flash.md#hybrid-k-quant-packs).
+
+| Pack | Sensitive 25L / Other 16L | Disk | RAM loaded (+ ~7.2 GiB GPU) | System RAM |
+|---|---|---:|---:|---|
+| [25L-Q6_K / 16L-NVFP4](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q6_K-NVFP4-Basalt) | Q6_K / NVFP4 | 169.6 GiB | 100.0 GiB (107.2 tot.) | 192 GB (128 GB tight) |
+| [25L-Q5_K / 16L-Q4_K-Q5_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q5_K-Q4_K-Basalt) | Q5_K / Q4_K gate+up, Q5_K down | 159.7 GiB | 91.0 GiB (98.2 tot.) | 128 to 192 GB |
+| Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
+| [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
+
 ## Architecture
 
 The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four identity hyper-connection streams.
@@ -127,10 +141,10 @@ basalt hy4flash: drafter: 5 layers reading target layers 25..41, 0.66 GiB on the
 
 ## Parallel slots
 
-Slots come from the KV pool, up to 64 ([continuous batching](../architecture/continuous.md)); `--max-running N` (the server's
-`max-running`) caps them. An idle slot holds
+Slots come from the KV pool: one request runs at a time unless `--max-running N` (the server's `max-running`) asks for up to 64
+([continuous batching](../architecture/continuous.md)). An idle slot holds
 nothing: its rings, logits and drafter are made with its first position and go with its last. The busy slots decode together
-in batch windows of up to 64 rows, the experts of a window asked of the tier once for all its rows, so an expert's weights are
+in batch windows of 8 rows a slot up to 64 (sized for N at start), the experts of a window asked of the tier once for all its rows, so an expert's weights are
 read once for every row that routed to it. A prompt reads alone, the other slots waiting between its chunks (its chunks lend
 the expert tier and the CPU pool). With experts in RAM a row's expert can run on the card in a batch and on the CPU alone, so
 a request's tokens are not guaranteed the same alone and batched (as DeepSeek's).

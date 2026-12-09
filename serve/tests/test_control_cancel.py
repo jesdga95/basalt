@@ -10,7 +10,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from serve.engine.errors import EngineSilent  # noqa: E402
-from serve.engine.process import ProcessEngine, time  # noqa: E402
+from serve.engine.process import ProcessEngine, WakeEvent, time  # noqa: E402
 
 
 class ControlCancelTest(unittest.TestCase):
@@ -105,6 +105,25 @@ class ControlCancelTest(unittest.TestCase):
                     self.assertIsNone(eng._release_slot_when_done(0, cancel=threading.Event()))
                     self.assertEqual(eng.slot_busy, [False])
                 eng.proc.kill.assert_called_once()
+
+    def test_wake_event_wakes_control_immediately(self):
+        cancel = WakeEvent()
+        eng = self._engine([])
+        eng.silence_s = 0.0
+        eng.batch_progress = 0.0
+        sent_at = []
+
+        def record_send(msg):
+            sent_at.append(time.monotonic())
+            eng.sent.append(msg)
+            eng.lines.put("DONE 0")
+
+        eng._send = record_send
+        t0 = time.monotonic()
+        threading.Timer(0.02, cancel.set).start()
+        list(eng._control(cancel, lambda t: None))
+        self.assertEqual(eng.sent, ["STOP"])
+        self.assertLess(sent_at[0] - t0, 0.2)
 
 
 if __name__ == "__main__":

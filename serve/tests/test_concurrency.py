@@ -159,7 +159,8 @@ class Concurrent(Slots):
 
     def test_stop_strings_are_per_request(self):
         self.start({"alpha": "keep going STOP and more text", "beta": "keep going STOP and more text"})
-        ts, res = self.run_all([lambda: self.chat("alpha", stop=["STOP"]), lambda: self.chat("beta")])
+        ts, res = self.run_all([lambda: self.chat("alpha", stop=["STOP"], max_tokens=400),
+                                lambda: self.chat("beta", max_tokens=400)])
         for t in ts:
             t.join(10)
         self.assertEqual(res[0].strip(), "keep going")
@@ -224,7 +225,7 @@ class SlotRows(Slots):
 
     def test_a_slot_reads_before_it_decodes(self):
         self.start({"go": "word " * 5}, delay=0.2)
-        ts, _ = self.run_all([lambda: self.chat("go slowly")])
+        ts, _ = self.run_all([lambda: self.chat("go slowly", max_tokens=400)])
         reading = self.busy_rows(1, "one slot busy")[0]
         self.assertEqual((reading["state"], reading["generated"]), ("prefill", 0))
         self.assertGreater(reading["prompt_tokens"], 0)
@@ -313,6 +314,26 @@ class Admission(unittest.TestCase):
         self.assertTrue(q.may_go(a))
         q.leave(a)
         self.assertTrue(q.may_go(b))
+
+    def test_only_eligible_waiters_hold_the_line(self):
+        q = AdmissionQueue()
+        pinned = q.join("A")
+        ordinary = q.join()
+        same_session = q.join("A")
+        other_session = q.join("B")
+        busy = {"A"}
+
+        self.assertFalse(q.may_go(pinned, busy))
+        self.assertTrue(q.may_go(ordinary, busy))
+        self.assertFalse(q.may_go(other_session, busy), "the oldest eligible request still goes first")
+        q.leave(ordinary)
+        self.assertTrue(q.may_go(other_session, busy))
+        self.assertEqual(len(q), 3, "blocked requests stay in the line")
+        self.assertTrue(q.may_go(pinned, set()), "the freed pin retains its original position")
+        self.assertFalse(q.may_go(same_session, set()))
+        self.assertFalse(q.may_go(other_session, set()))
+        q.leave(pinned)
+        self.assertTrue(q.may_go(same_session, set()))
 
     def test_no_overtaking(self):
         q = AdmissionQueue()

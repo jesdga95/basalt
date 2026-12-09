@@ -15,6 +15,7 @@ class Qwen(Dialect):
     effort_turn = "<|im_start|>system\n{}<|im_end|>\n"
     video_pad = "<|video_pad|>"
     video_marker = "<|vision_start|><|video_pad|><|vision_end|>"
+    grammar_bans_thinking = True        # a prompt with thinking off already holds its <think></think>
     # chat_template.jinja: tools and several calls per turn, the efforts xhigh/medium/low, a leading system turn,
     # and `preserve_thinking`
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
@@ -35,4 +36,4 @@ class Qwen(Dialect):
         return "".join(f"<{t:.1f} seconds><|vision_start|>{self.video_pad * rows}<|vision_end|>" for t in times)
 
     def forced_opening(self, name):
-        return frontend.CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
+        return frontend.CALL_START + (f"\n<function={name}>\n" if name else "\n")

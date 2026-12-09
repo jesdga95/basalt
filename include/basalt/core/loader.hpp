@@ -4,8 +4,8 @@
 // each say "these bytes of the file land there", with an optional elementwise conversion on the way.  The Loader moves
 // the bytes: unbuffered reads on a pool of threads, straight into host memory where the destination allows it and
 // through pinned staging with asynchronous copies on per-device streams where it is device memory, so the drive, the
-// bus and the conversion overlap.  Every byte placed adds to the one progress counter and to its destination's share
-// (load_progress.hpp).
+// bus and the conversion overlap.  Every byte placed adds to the one progress counter and to its part of the total:
+// its destination's share, or the part the item names (load_progress.hpp).
 //
 // An item may instead copy bytes the same plan places (a second home of an expert, a stage's image of weights already on
 // a card): the loader runs those after every file read of the plan is complete, so one run is one pass over the file.
@@ -60,6 +60,8 @@ struct LoadItem {
     int device = 0;
     Conv conv = Conv::Copy;
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
+    const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
+                                     ///< the plan), instead of its destination's: `n-gram table`
 };
 
 /// An ordered list of items over a set of files.
@@ -75,7 +77,8 @@ public:
     int file(const std::string& path);
     /// The index of the open descriptor `fd`, added when new.
     int file_fd(int fd);
-    /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion, extends it.
+    /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion and
+    /// part, extends it.
     void add(LoadItem item);
     /// Appends every item of `other`, its files taken into this plan's.
     void append(const LoadPlan& other);
@@ -94,9 +97,10 @@ public:
     bool empty() const { return items_.empty() && steps_.empty(); }
     /// The bytes the bar counts for the whole plan.
     uint64_t counted() const;
-    /// The bytes the bar counts per destination, in the order a start places them: each card the plan writes
-    /// (`cuda<N>`, `main_card` first, then the others by ordinal), then `ram` when it writes host memory.  A destination
-    /// the plan writes is listed even when it counts nothing; the bytes sum to counted().
+    /// The bytes the bar counts per part of the total, in the order a start places them: each card the plan writes
+    /// (`cuda<N>`, `main_card` first, then the others by ordinal), then host memory (`ram`) and the parts items name
+    /// (LoadItem::part), in the order the plan queues them.  A part the plan writes is listed even when it counts
+    /// nothing; the bytes sum to counted().
     std::vector<std::pair<std::string, uint64_t>> counted_by_target(int main_card) const;
 
 private:

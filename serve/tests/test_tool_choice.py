@@ -34,8 +34,8 @@ class CallingEngine(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
         self.prompts.append(list(ids))
         prompt = self.tok.decode(ids)
-        if prompt.endswith("<function="):
-            text = "search>\n" + ARGS
+        if prompt.endswith("<tool_call>\n"):
+            text = "<function=search>\n" + ARGS
         elif prompt.endswith("<function=search>\n"):
             text = ARGS
         elif prompt.endswith("</think>\n\n"):
@@ -83,7 +83,7 @@ class Parsing(unittest.TestCase):
         tools = [{"name": "a"}, {"name": "b"}]
         self.assertEqual(forced_call("auto", tools), (tools, None))
         self.assertEqual(forced_call("none", tools), (None, None))
-        self.assertEqual(forced_call("required", tools), (tools, "<tool_call>\n<function="))
+        self.assertEqual(forced_call("required", tools), (tools, "<tool_call>\n"))
         self.assertEqual(forced_call("required", tools[:1]), (tools[:1], "<tool_call>\n<function=a>\n"))
         self.assertEqual(forced_call({"type": "tool", "name": "b"}, tools), (tools, "<tool_call>\n<function=b>\n"))
         for value, given in (("required", None), ({"type": "tool", "name": "c"}, tools)):
@@ -119,7 +119,7 @@ class Base(unittest.TestCase):
         return "search the web" in self.tok.decode(self.engine.prompts[0])
 
     def opening(self, name):
-        return "<tool_call>\n<function=" + (name + ">\n" if name else "")
+        return "<tool_call>\n" + (f"<function={name}>\n" if name else "")
 
 
 class OpenAI(Base):
@@ -128,7 +128,7 @@ class OpenAI(Base):
 
     def chat(self, **extra):
         return self.post("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
-                                                  "max_tokens": 400, "tools": FN, **extra})
+                                                  "max_tokens": 600, "tools": FN, **extra})
 
     def call_of(self, code, b, stream):
         """-> (finish_reason, [(name, arguments)], reasoning)"""
@@ -180,7 +180,7 @@ class OpenAI(Base):
         finish, calls, reasoning = self.call_of(*self.chat(tool_choice="required", reasoning_budget_tokens=20), False)
         self.assertEqual((finish, calls), ("tool_calls", [("search", {"q": "2+2"})]))
         first, second = self.engine.prompts
-        extra = self.tok.encode(REASONING_WRAP_UP + "<tool_call>\n<function=", parse_special=True)
+        extra = self.tok.encode(REASONING_WRAP_UP + "<tool_call>\n", parse_special=True)
         self.assertEqual(second, first + self.tok.encode(CallingEngine.THOUGHT[:20]) + extra)
 
     def test_auto_absent_and_none_leave_it_to_the_model(self):
@@ -222,7 +222,7 @@ class Anthropic(Base):
     THINKING = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
 
     def msg(self, **extra):
-        return self.post("/v1/messages", {"model": "basalt", "max_tokens": 400, "tools": AN,
+        return self.post("/v1/messages", {"model": "basalt", "max_tokens": 600, "tools": AN,
                                           "messages": [{"role": "user", "content": "2+2?"}], **extra})
 
     def blocks(self, code, b, stream):
@@ -283,7 +283,7 @@ class Anthropic(Base):
 
 class Responses(Base):
     def resp(self, **extra):
-        return self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "max_output_tokens": 400, "tools": RS,
+        return self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "max_output_tokens": 600, "tools": RS,
                                            **extra})
 
     def calls(self, code, b):
@@ -368,7 +368,7 @@ class Inkling2Forcing(unittest.TestCase):
         httpd = serve(svc, port=0)
         try:
             body = {"model": "basalt", "messages": [{"role": "user", "content": "2+2?"}],
-                    "max_tokens": 400, "tools": FN, "tool_choice": tool_choice}
+                    "max_tokens": 600, "tools": FN, "tool_choice": tool_choice}
             if effort is not None:
                 body["reasoning_effort"] = effort
             req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",

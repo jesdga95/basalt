@@ -103,8 +103,8 @@ int main(int argc, char** argv) {
         const int64_t active = *std::max_element(c.nbid.begin(), c.nbid.end()) + 1;
         ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
         ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
-        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_a, st, -1, true);        // the decode entry
-        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active, false);   // the reference kernel
+        k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_a, st, -1, true);        // the decode entry
+        k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S_, d_b, st, active, false);   // the reference kernel
         ck(cudaStreamSynchronize(st), "sync");
         const auto got = down(d_a, (size_t) c.nq * MAXB), ref = down(d_b, (size_t) c.nq * MAXB);
         const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
@@ -139,8 +139,8 @@ int main(int argc, char** argv) {
         up(d_p2, pooled2);
         up(d_dd2, dead2);
         k::QsaSegSlot slots[2];
-        slots[0].pooled = d_pooled; slots[0].dead = d_dead;
-        slots[1].pooled = d_p2; slots[1].dead = d_dd2;
+        slots[0].pooled = d_pooled; slots[0].dead = d_dead; slots[0].pooled_stride = (int32_t) ID;
+        slots[1].pooled = d_p2; slots[1].dead = d_dd2; slots[1].pooled_stride = (int32_t) ID;
         k::QsaSegSlot* d_slots = dalloc<k::QsaSegSlot>(2);
         ck(cudaMemcpy(d_slots, slots, sizeof slots, cudaMemcpyHostToDevice), "slots");
         std::vector<k::QsaSeg> rows(16);
@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
         bool same = true;
         for (int i = 0; i < nq; ++i) {   // one reference call per row: its slot's keys, its own count
             ck(cudaMemset(d_b, 0, (size_t) MAXB * 4), "z");
-            k::qsa_block_scores(slots[rows[i].slot].pooled, slots[rows[i].slot].dead, d_q + (size_t) i * IQ * ID,
+            k::qsa_block_scores(slots[rows[i].slot].pooled, (int64_t) ID, slots[rows[i].slot].dead, d_q + (size_t) i * IQ * ID,
                                 d_steps + i * k::kStepCount, 1, MAXB, S_, d_b, st, nkv[i] / R + 1, false);
             ck(cudaStreamSynchronize(st), "sync");
             const auto ref = down(d_b, (size_t) MAXB);
@@ -262,18 +262,18 @@ int main(int argc, char** argv) {
         const double bytes = 12501.0 * ID * 4;
         for (int cold = 0; cold < 2; ++cold) {
             const double us = time_us(st, iters, cold ? flush : nullptr, flush_n,
-                                      [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true); });
+                                      [&] { k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true); });
             std::printf("bench scores keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
         }
         const double empty = [&] {
             std::vector<int32_t> id(3 * k::kStepCount, 0);
             for (int i = 0; i < 3; ++i) { id[i * k::kStepCount + k::kStepNKv] = 10; id[i * k::kStepCount + k::kStepWidth] = 10; }
             up(d_steps, id);
-            return time_us(st, iters, nullptr, 0, [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true); });
+            return time_us(st, iters, nullptr, 0, [&] { k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true); });
         }();
         std::printf("bench floor (empty launch, event timing): %.2f us\n", empty);
         up(d_steps, steps);
-        k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true);
+        k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, 3, MAXB, S_, d_a, st, -1, true);
         for (int nq : {1, 3}) {
             const double us = time_us(st, iters, nullptr, 0, [&] { k::qsa_block_topk(d_a, d_steps, nq, MAXB, cap, S_, d_ids, st); });
             std::printf("bench top-k nq=%d: %7.2f us/call\n", nq, us);
@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
             const double bytes = (double) (ctx / R) * ID * 4;
             for (int cold = 0; cold < 2; ++cold) {
                 const double us = time_us(st, iters, cold ? flush : nullptr, flush_n,
-                                          [&] { k::qsa_block_scores(d_k, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
+                                          [&] { k::qsa_block_scores(d_k, (int64_t) ID, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
                 std::printf("bench scores %d rows, %6lld cells, keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", nq,
                             (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
             }

@@ -3,6 +3,7 @@
 #include "basalt/protocol.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
+#include "basalt_version.h"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -102,6 +103,7 @@ void last_look_dump(const char* why) {
 
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
+    report_park_pool();
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
                                                                     restored, restored_ms));
@@ -119,7 +121,9 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
 bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
-    if (!conversations || !(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
+    if (!conversations) return false;
+    (void) shed_park_pool();
+    if (!(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
         return false;   // (no telemetry is not a shortage: it never sheds)
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
@@ -132,13 +136,25 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
             for (auto& sc : conversations->take_spilled())
                 if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
-                    disk.put(std::move(sc), kDiskQueueCap))
+                    disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
         });
     if (shed)
         basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
                           shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
     return capture_admit(need, floor);
+}
+
+uint64_t Runtime::untiered_park_floor() const {
+    return std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
+}
+
+size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
+    basalt::core::Admission room;
+    if (!capture_admit(0, untiered_park_floor(), &room)) return 0;
+    const size_t headroom = (size_t) (room.available - room.floor);
+    return full_segments ? std::min(headroom, *full_segments * basalt::core::ConversationBuffer::segment_bytes)
+                         : headroom;
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
@@ -293,11 +309,12 @@ int Runtime::init_protocol() {
             buf.erase(0, n);
             return true;
         };
-        // PROMPT <nbytes> [plain=a:b,...] + nbytes of text: the same, held by handle and answered at once "PROMPT
-        // <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
-        // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] + nbytes of UTF-8: tokenize here and hand
-        // the main loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends
-        // inside the payload.
+        // PROMPT <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of text: the same, held by handle and answered at once
+        // "PROMPT <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
+        // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of UTF-8: tokenize
+        // here (`plain` byte spans are text; pre-tokenizing starts afresh at each `cut` byte offset) and hand the main
+        // loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends inside the
+        // payload.
         auto take_text = [&](const std::string& head_line, std::string& line_out) -> bool {
             std::vector<std::string> tk;
             {
@@ -307,11 +324,12 @@ int Runtime::init_protocol() {
             const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
-            std::string plain_text;
+            std::string plain_text, cut_text;
             bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
+                else if (tk[i].rfind("cut=", 0) == 0) cut_text = tk[i].substr(4);
                 else if (tk[i] == "sp=0") sp = false;
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
                 else if (nbytes < 0) {
@@ -322,7 +340,7 @@ int Runtime::init_protocol() {
                 }
             }
             if (tk.size() < lead || nbytes < 0 || nbytes > (1LL << 31)) {
-                line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
+                line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]";
                 return true;
             }
             std::string payload;
@@ -339,9 +357,21 @@ int Runtime::init_protocol() {
                 p = (size_t) (e2 - plain_text.c_str());
                 if (p < plain_text.size() && plain_text[p] == ',') ++p;
             }
+            std::vector<size_t> cuts;
+            for (size_t p = 0; p < cut_text.size();) {
+                char* e = nullptr;
+                const unsigned long long c = std::strtoull(cut_text.c_str() + p, &e, 10);
+                if (e == cut_text.c_str() + p || (!cuts.empty() && c <= cuts.back()) || c > payload.size()) {
+                    line_out = "ERR_GENT bad cut list: ascending byte offsets into the text";
+                    return true;
+                }
+                cuts.push_back((size_t) c);
+                p = (size_t) (e - cut_text.c_str());
+                if (p < cut_text.size() && cut_text[p] == ',') ++p;
+            }
             std::vector<int32_t> tids;
             std::string terr;
-            if (!text_tokenizer.encode(payload, sp, spans, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
+            if (!text_tokenizer.encode(payload, sp, spans, cuts, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
             if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();
@@ -415,20 +445,22 @@ int Runtime::init_protocol() {
     ram_stop.store(false);
 
     after_input_start();
-    {
-        // what is left once everything is allocated: a GPU filled to the brim may not fail but page, and a page-in
-        // while the verify graph spins on a host flag stalls the request for good
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
-        const int64_t free_mib = (int64_t) (free_b >> 20);
-        if (free_mib >= vram_floor_mib()) {
-            basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
-        } else {
-            basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
-                                 "programs that use the GPU", (long long) free_mib);
-        }
-    }
     return 0;
+}
+
+// What is left once everything is allocated, which init_after_input calls after the start's last allocations: a GPU
+// filled to the brim may not fail but page, and a page-in while the verify graph spins on a host flag stalls the request
+// for good
+void Runtime::note_free_vram() {
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const int64_t free_mib = (int64_t) (free_b >> 20);
+    if (free_mib >= vram_floor_mib()) {
+        basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
+    } else {
+        basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
+                             "programs that use the GPU", (long long) free_mib);
+    }
 }
 
 int Runtime::announce() {

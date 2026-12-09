@@ -1,0 +1,35 @@
+{
+  "submitter": "NakaneSumomo",
+  "date": "2026-12-05",
+  "commit": "a52b57980c",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 800,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 43.6
+    }
+  ],
+  "ram_gib": 93,
+  "cpu": "AMD EPYC 4585PX, 16 cores",
+  "ram_gbps": 61.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 14576.9,
+  "prefill_64k_tps": 18412.7,
+  "decode_tps": 796.0,
+  "decode_conv_tps": 486.9,
+  "decode_struct_tps": 1086.4,
+  "decode_prose_tps": 402.8,
+  "accept_conv_pct": 70.2,
+  "accept_struct_pct": 95.4,
+  "accept_prose_pct": 64.6,
+  "draft_len_conv": 2.0,
+  "draft_len_struct": 6.5,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

@@ -338,6 +338,42 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([4000, 0], 4040), 0)            # all 4000: the conversation's own slot
         self.assertEqual(e.pick_slot([3, 0], len(prompt), "s"), 1)   # and the session's own slot does not change that
 
+    def test_a_long_shared_head_goes_to_the_slot_that_holds_it(self):
+        e = self.engine(3)
+        e.slot_held = [7000, 0, 6900]               # slots 0 and 2 hold chats that start with the same system prompt
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([6700, 0, 6700], 6750), 2)     # its checkpoint, not the empty slot; the older chat first
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750), 0)
+        self.assertEqual(e.pick_slot([1000, 0, 0], 1050), 1)        # below the minimum: the empty slot keeps slot 0's chat
+        self.assertEqual(e.pick_slot([7000, 0, 6700], 7050), 0)     # a continuation still outranks a shared head
+        # A live session-owned slot holding another conversation is not clobbered by a shared head when an unowned slot is free.
+        e.claim_slot(0, "s1")
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 1)
+
+    def test_a_cancelled_slot_reuses_its_checkpoint(self):
+        e = self.engine(3)
+        e.slot_held = [400, 0, 400]                 # below SHARED_HEAD_MIN: slot 0 ended cancelled, slot 2 ended normally
+        e.slot_cancelled = [True, False, False]
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([350, 0, 0], 380), 0)          # cancelled slot reuses its checkpoint even below 1024
+        self.assertEqual(e.pick_slot([0, 0, 350], 380), 1)          # live non-cancelled slot below 1024 is still protected
+        # On a tie at >= SHARED_HEAD_MIN, a cancelled slot is reused ahead of a live idle slot.
+        e.slot_held = [7000, 0, 7000]
+        e.slot_cancelled = [True, False, False]
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([6700, 0, 6700], 6750), 0)
+        # Session-owned cancelled slot is reused ahead of an unowned empty slot (both below and above SHARED_HEAD_MIN).
+        e.claim_slot(0, "s1")
+        e.slot_held = [400, 0, 0]
+        e.slot_cancelled = [True, False, False]
+        self.assertEqual(e.pick_slot([350, 0, 0], 380, "s1"), 0)
+        e.slot_held = [7000, 0, 0]
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 0)
+        # Non-cancelled early BSTOP (e.g. stop string or budget wrap-up) must not flag the slot as cancelled.
+        e.slot_cancelled = [False, False, False]
+        e._hold(0, 400, cancelled=False)
+        self.assertFalse(e.slot_cancelled[0])
+
 
 class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
@@ -803,6 +839,8 @@ class ParallelService(unittest.TestCase):
         self.assertIn("tg=55", lines[0])
         self.assertIn(" dl=2.9 ", lines[0])
         self.assertEqual(self.svc.history[-1]["draft_len"], 2.89)
+        timings, = self.timed_chats(["only LONGREPLY"])
+        self.assertEqual((timings["decode_window_tokens"], timings["decode_windows"]), (55, 19))
 
     def test_dl_is_the_engines_windows_in_the_slots(self):
         # two requests decoding together: each one's windows are its own, over its solo and slot runs
@@ -815,11 +853,25 @@ class ParallelService(unittest.TestCase):
             self.assertTrue(2.5 <= dl <= 3.5, l)       # 3 tokens a window, the odd ones out at a run's ends
         self.assertTrue(all(2.5 <= h["draft_len"] <= 3.5 for h in self.svc.history), self.svc.history)
 
+    def test_raw_completion_records_its_decode_windows(self):
+        self.start(2, multi=3, counts=True, windows=True)
+        req = urllib.request.Request(self.base + "/v1/completions",
+                                     data=json.dumps({"prompt": "only LONGREPLY", "max_tokens": 200}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            tokens = json.load(response)["usage"]["completion_tokens"]
+        timings = self.svc.last_timings
+        self.assertEqual(timings["decode_window_tokens"], tokens)
+        # The fake sends 54 text tokens and a stop token, three per window.
+        self.assertEqual((tokens, timings["decode_windows"]), (54, 19))
+
     def test_no_windows_from_the_engine_no_dl(self):
         self.start(2, multi=3, counts=True)
         lines = self.done_lines(["first LONGREPLY", "second LONGREPLY"])
         self.assertEqual(len(lines), 2, lines)
         self.assertTrue(all(" dl=" not in l and " acc=" in l for l in lines), lines)
+        self.assertNotIn("decode_windows", self.svc.last_timings)
+        self.assertNotIn("decode_window_tokens", self.svc.last_timings)
 
     def test_windows_of_a_request_in_several_runs_add_up(self):
         e = ProcessEngine("missing-executable", [], lazy=True)
@@ -1068,14 +1120,38 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.engine.slot_owner, {})
 
     def test_the_session_headers_a_load_balancer_sends_all_count(self):
-        self.start(6)
+        self.start(8)
+        hdrs = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
         self.together([(lambda h=h, n=n: self.chat_session("turn " * n, {h: "s-" + h}))
-                       for n, h in enumerate(("x-llm-flow-id", "x-claude-code-session-id", "x-session-id",
-                                              "x-session-affinity", "x-grok-conv-id", "x-grok-session-id"))])
+                       for n, h in enumerate(hdrs)])
         owners = set(self.engine.slot_owner.values())
-        for h in ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                  "x-grok-conv-id", "x-grok-session-id"):
+        for h in hdrs:
             self.assertIn("s-" + h, owners, h)
+
+    def test_opencode_and_custom_session_headers_take_precedence(self):
+        self.start(3)
+        self.together([lambda: self.chat_session("alpha " * 10, {"x-session-id": "parent", "x-opencode-session-id": "child-1"}),
+                       lambda: self.chat_session("beta " * 10, {"x-session-id": "parent", "x-opencode-session-id": "child-2"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertIn("child-1", owners)
+        self.assertIn("child-2", owners)
+        self.svc.session_headers = ("x-custom-conv",)
+        self.together([lambda: self.chat_session("gamma " * 10, {"x-opencode-session-id": "child-1", "x-custom-conv": "custom-9"}),
+                       lambda: self.chat_session("delta " * 10, {"x-opencode-session-id": "child-2", "x-custom-conv": "custom-10"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertIn("custom-9", owners)
+        self.assertIn("custom-10", owners)
+
+    def test_x_session_conversations_1_pins_session_to_one_slot(self):
+        self.start(3)
+        h = {"x-session-id": "pi-1", "x-session-conversations": "1"}
+        out = self.together([lambda: self.chat_session("alpha " * 10, h),
+                             lambda: self.chat_session("beta " * 14, h)])
+        self.assertEqual(len(out), 2)
+        slots = [int(x.split()[1]) for x in self.log.read_text().splitlines() if x.startswith(("BGEN", "SGEN"))]
+        self.assertEqual(len(set(slots)), 1, slots)                  # serialized on its own single slot
+        self.assertEqual(self.slots_of("pi-1"), set(slots))
 
     def test_overlapping_requests_of_one_session_spread_over_slots(self):
         """A session's slot is busy with its first request: the second takes a free slot of its own, without giving
@@ -1159,12 +1235,17 @@ class ParallelService(unittest.TestCase):
         self.check_counts(got[1:], 1)
 
     def test_timings_of_a_request_that_returns_from_a_slot_to_solo_sum_all_parts(self):
-        self.start(2, counts=True, slot_cache=True)
+        self.start(2, counts=True, slot_cache=True, windows=True)
         got = self.timed_chats(["blocker LONGREPLY", "second one"], gap=0.1, max_tokens=400)
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]
         self.assertEqual(kinds, ["GEN", "BGEN", "BGEN", "GEN"], kinds)    # solo, a slot (and the other's), solo again
         self.check_counts(got[:1], 1)
         self.check_counts(got[1:], 1)
+        history = {r["output_tokens"]: r for r in self.svc.history}
+        for timings in got:
+            tokens = timings["predicted_n"]
+            self.assertEqual(timings["decode_window_tokens"], tokens)
+            self.assertEqual(round(tokens / timings["decode_windows"], 2), history[tokens]["draft_len"])
 
     def test_the_prompt_time_of_a_request_that_moves_between_solo_and_slots_is_its_read_not_the_last_run(self):
         """A request that goes solo -> slot -> solo again reads its prompt once; the runs after the first re-read one
@@ -1381,7 +1462,7 @@ class RestartRaces(unittest.TestCase):
         # force first pick_slot to wait once (releasing ctl -> holding=False), then pick slot 0 on gen 1
         picks = [None, 0, 1]
 
-        def fake_pick(meet, size, session=None):
+        def fake_pick(meet, size, session=None, pin_session=False):
             if picks:
                 val = picks.pop(0)
                 if val is None:

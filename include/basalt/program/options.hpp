@@ -75,6 +75,11 @@ struct CommonOptions {
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.
     bool grammar = false;
+    /// --script-filter off|auto|ban-cjk: suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai,
+    /// Arabic) in replies without touching the hot path. off (default, exact): disabled; auto: -10.0 logit penalty on
+    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul.
+    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2 };
+    ScriptFilter script_filter = ScriptFilter::off;
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
     bool more_samplers = false;
@@ -82,10 +87,10 @@ struct CommonOptions {
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
-    /// The model makes its slots from its KV pool (ModelAdapter::pool_slots): --max-running caps them.
+    /// A served start runs --max-running slots, 1 when unset (ModelAdapter::pooled_slots).
     int batch = 0;
-    /// --max-running N: the most requests a model whose slots come from its KV pool runs at once (vLLM's max_num_seqs;
-    /// 0: the model's own most, ModelAdapter::pool_slots)
+    /// --max-running N: the most requests a model that batches runs at once (vLLM's max_num_seqs; 0: unset, one). The
+    /// model sizes its batch windows and slot buffers from it (model::batch_window_rows).
     int max_running = 0;
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
     bool pool_affinity_given = false;    // --pool-affinity on the command line
@@ -102,10 +107,9 @@ struct CommonOptions {
     bool gpu_plan = false;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
-    std::string model_name;            ///< the adapter's community-row name, for --gpu-plan
+    std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
     std::string quality_flags;         ///< the flags the quality gate starts this model with, for --gpu-plan
-    std::string community_quant;       ///< the adapter's quant label for community rows when the pack name has none
-    std::string community_kv;          ///< the adapter's KV format for community rows, for --gpu-plan
+    std::string community_kv;          ///< the model registry's KV format for community rows, for --gpu-plan
     int quality_window = 1;            ///< the widest window the gate scores on this model (0: as the request asks)
     int plan_spec = 0;                 ///< the verify window this start would run, for --gpu-plan (0: plain decode)
     /// Speculative decoding with a verify window of this many tokens (the last accepted token and spec-1 drafts);
@@ -117,6 +121,10 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
+    /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
+    /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
+    bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
@@ -153,15 +161,26 @@ struct CommonOptions {
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = 4096;
+    int64_t conversation_cache_prefault_mib = 0; // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)
+    /// --serve: the disk tier stores only conversations of at least N tokens (-1 = the model's own floor)
+    int conversation_cache_disk_min_tokens = -1;
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation
     /// that leaves the session or the RAM cache, and every one the process holds when it ends, is written there and
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
     std::string conversation_cache_dir;
     int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
+    /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
+    /// its copy off the card until its files are written).  A conversation whose image is larger is not written.
+    int64_t conversation_cache_disk_queue_mib = 4096;
+    /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
+    /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
+    /// often it was reused and how long it has sat idle since)
+    enum class ConversationEviction { Lru, Value };
+    ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -172,6 +191,9 @@ struct CommonOptions {
     /// The token of the role that opens the model's reply after turn_token (the template's TokenNames::reply_role; -1:
     /// none): a boundary that opens the reply is the new turn's header, never the chain's root.
     int64_t reply_role_token = -1;
+    /// The token of the role that opens a system turn after turn_token (TokenNames::system_role; -1: none): the chain's
+    /// root goes past a run of leading system turns, to the end of the last.
+    int64_t system_role_token = -1;
     /// --serve (opt-in): the role token of a short turn the server puts right before the new assistant turn (the
     /// "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.

@@ -24,7 +24,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-from batch_stop_test import slot_flag
 
 ROOT = Path(__file__).resolve().parents[2]
 # each session's line at the engine's end: its decode windows' lookups (a batch window's on its leader) and the CPU's share
@@ -130,7 +129,7 @@ def main() -> int:
     long_ids = long_ids[: args.long]
 
     def run(tag: str, jobs: list[tuple[int, int, list[int]]], tmp: Path) -> tuple[list[int], int, int]:
-        eng = Engine([args.engine, "--model", args.model, "--serve", slot_flag(args.engine, args.model), "2",
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2",
                       "--prompt-cache", "0", *extra],
                      tmp / f"{tag}.log")
         try:

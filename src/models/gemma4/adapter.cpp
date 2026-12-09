@@ -70,23 +70,8 @@ public:
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
     // the slots back their caches from the KV pool and pack into batch windows of kBatchRows rows
     int max_slots() const override { return kMaxSlots; }
-    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? kMaxSlots : 1; }
+    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_pool; }
     // one architecture for every size: the pack's experts and layer count name it
-    const char* model_name(const core::Json& kv) const override {
-        if (kv.get("gemma4.expert_count") != nullptr) return "Gemma-4-26B-A4B";
-        const core::Json* layers = kv.get("gemma4.block_count");
-        return layers != nullptr && layers->i64() >= 60 ? "Gemma-4-31B" : "Gemma-4-12B";
-    }
-    // NVFP4 for a pack with routed experts or an NVFP4 MLP, else FP8
-    const char* community_quant(const core::Json& meta) const override {
-        const core::Json* kv = meta.get("gguf_kv");
-        if (kv != nullptr && kv->get("gemma4.expert_count") != nullptr) return "NVFP4";
-        const core::Json* tensors = meta.get("tensors");
-        const core::Json* up = tensors != nullptr ? tensors->get("blk.0.ffn_up.weight") : nullptr;
-        const core::Json* type = up != nullptr ? up->get("type") : nullptr;
-        return type != nullptr && type->is_string() && type->s == "NVFP4_PLANES" ? "NVFP4" : "FP8";
-    }
-
     // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (a == "--kv") {
@@ -127,7 +112,7 @@ public:
     // <turn|> ends a reply (<eos> the text, <|tool_response> a tool call's turn), <|turn> opens a turn, runs of <|image|>
     // hold a picture's rows.
     model::TokenNames token_names() const override {
-        return {{"<turn|>", "<eos>", "<|tool_response>"}, "<|turn>", "<|image|>", "<|video|>", "model"};
+        return {{"<turn|>", "<eos>", "<|tool_response>"}, "<|turn>", "<|image|>", "<|video|>", "model", ""};
     }
 
 private:

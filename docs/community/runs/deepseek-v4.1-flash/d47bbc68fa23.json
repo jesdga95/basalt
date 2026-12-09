@@ -1,0 +1,35 @@
+{
+  "submitter": "giveen",
+  "date": "2026-12-05",
+  "commit": "89c9403421",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 475,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 48.3
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 73.9,
+  "os": "Linux",
+  "quant": "IQ2_XXS",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 3615.6,
+  "prefill_64k_tps": 5777.7,
+  "decode_tps": 144.1,
+  "decode_conv_tps": 84.4,
+  "decode_struct_tps": 185.0,
+  "decode_prose_tps": 84.6,
+  "accept_conv_pct": 73.7,
+  "accept_struct_pct": 97.9,
+  "accept_prose_pct": 60.4,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 5.2,
+  "draft_len_prose": 1.2,
+  "engine_args": "--gpu 0 --max-context 61709 --kv fp8"
+}

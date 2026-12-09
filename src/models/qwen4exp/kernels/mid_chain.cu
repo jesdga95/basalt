@@ -52,10 +52,16 @@ struct MP {
     unsigned* cnt;                       // [2][NCTR] hand-off counters, then the arrival ticket
     unsigned par;                        // the counter set of this launch
     int pair_only;                       // bench: stop after the pair
+    int out;                             // the output projection in the chain (0: it ends at the recurrence's q8_1)
     TmaDesc stm;                         // rec state [S rows][R_HV * S], box S x S
     unsigned long long* stamps;          // bench: [launch][CTA][point] phase times
     int lay;                             // bench: the launch's index in the stamp buffer
+    int in_place;                        // MidChainArgs::in_place
+    int rflag;                           // MidChainArgs::rec_flags
 };
+// per-launch-set flag words: one per qkv tile, then the alpha/beta producers' count
+constexpr int NFLG = P_NTQ + 1;
+constexpr int FLG0 = 2 * NCTR + 1;
 // the stamp points
 enum { ST_ENTRY, ST_WAIT, ST_TILE0, ST_PAIR_REL = ST_TILE0 + 7, ST_PZ_REL = ST_PAIR_REL + 2, ST_PAIR_END = ST_PZ_REL + 2, ST_OUT_REQ0, ST_OUT_REQ1,
        ST_OFULL, ST_R_PAIR, ST_R_STATE, ST_R_TOKENS, ST_R_PZ, ST_R_REC, ST_O_REC, ST_O_DONE, ST_N };
@@ -123,16 +129,23 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     STP(tid == 0, ST_ENTRY);
     unsigned PH = 0;   // mbarrier parities (PB_*)
     unsigned* c = p.cnt + (size_t) p.par * NCTR;
-    // the full-size grid keeps its tuned split; a smaller one (fewer SMs) deals the tiles round-robin, puts the rec heads on
-    // the last min(heads, G) CTAs (a CTA takes several heads when there are fewer) and gives a CTA several out tiles
+    unsigned* flg = p.cnt + FLG0 + (size_t) p.par * NFLG;
+    // the full-size grid keeps its tuned split. On a smaller grid an instance with the qkv-first split (-4) keeps it while
+    // the grid has at least 2 x R_HV CTAs (as many other CTAs as rec ones): the rec CTAs take no z tiles, so they reach
+    // the qkv wait as soon as their own qkv rows are out. Below that, and for every other instance, a smaller grid deals
+    // the tiles round-robin. Either way the rec heads go on the last min(heads, G) CTAs (a CTA takes several heads when
+    // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
-    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, G == R_CTA0 + R_HV ? MID_SPLIT : -1);
+    const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
+    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
+    // alpha/beta producers (CTAs holding jobs), the count a rec head waits for
+    const int nab_tot = (R_HV * 2 * T + 7) / 8, nab = full ? (nab_tot < 40 ? nab_tot : 40) : (nab_tot < G ? nab_tot : G);
     const int n_heads = rec_role ? (R_HV - (b - rec0) + rec_n - 1) / rec_n : 0;
     constexpr int O_TILES = O_NOUT / 16;
-    const int n_out = b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
+    const int n_out = p.out != 0 && b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
     const bool out_role = n_out > 0;
     // the weights do not depend on the first read: the CTA's first pair tiles and the rec head's state and conv history
     // are requested before the grid dependency wait
@@ -159,6 +172,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     pdl_wait();
     STP(tid == 0, ST_WAIT);
     if (b == 0 && tid == 0) for (int k = 0; k < NCTR; ++k) p.cnt[(1 - p.par) * NCTR + k] = 0;   // the set the next launch uses
+    if (b == 0 && p.rflag != 0) for (int k = tid; k < NFLG; k += CT) p.cnt[FLG0 + (1 - p.par) * NFLG + k] = 0;
     pdl_launch_dependents();
     // ======== pair
     {
@@ -178,6 +192,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 if (lane == 0) p.abv[head * 2 * XT + r] = v;
             }
             barn(2 + gi, 256);
+            if (p.rflag != 0 && ltid == 0 && j0 < R_HV * 2 * T) redrel(&flg[P_NTQ]);
         };
         const bool no_qkv = gi >= mine || ps.tile(gi) >= P_NTQ;   // no qkv tile in this group
         if (!full && gi == 1 && no_qkv) ab_jobs();
@@ -197,7 +212,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             rw[(g + 8) * kMaxCols + 2 * t] = acc[2];
             rw[(g + 8) * kMaxCols + 2 * t + 1] = acc[3];
             barn(2 + gi, 256);
-            STP(ltid == 0, ST_TILE0 + k);
+            STP(ltid == 0 && k < ST_PAIR_REL - ST_TILE0, ST_TILE0 + k);   // the first tiles only: the record has room for seven
             const bool qrel = ps.tile(k) < P_NTQ && (k + 2 >= mine || ps.tile(k + 2) >= P_NTQ);   // this group's last qkv tile
             if (ltid == 0 && k + ns < mine && !qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // the slot's next tile
             if (ltid < 16 * kMaxCols) {
@@ -206,12 +221,16 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     const float* rr2 = gred + row * kMaxCols + col;
                     constexpr int WS = 16 * kMaxCols;
                     const float v = ((rr2[0] + rr2[4 * WS]) + (rr2[WS] + rr2[5 * WS])) + ((rr2[2 * WS] + rr2[6 * WS]) + (rr2[3 * WS] + rr2[7 * WS]));
-                    y[(size_t) col * no + row0 + row] = v;
+                    if (ty == kNativeI8Row)   // times the row's scale, past the matrix's codes
+                        y[(size_t) col * no + row0 + row] = i8row_out(v, ps.tile(k) < P_NTQ ? P.lwq : P.lwz, no, row_bytes, row0 + row);
+                    else
+                        y[(size_t) col * no + row0 + row] = v;
                 }
             }
             barn(2 + gi, 256);
             if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
+            if (p.rflag != 0 && ltid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
             if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // after the release
         }
         if (ltid == 0) { STP(true, ST_PZ_REL + gi); redrel(&c[C_PZ]); }
@@ -238,7 +257,20 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
         }
         const float gam = __ldg(a.gamma + col);
-        if (tid == 0) spin_ge(&c[C_PAIR], (unsigned) (2 * G));
+        if (p.rflag != 0) {   // this head's 24 qkv tiles and the alpha/beta producers, polled by one warp
+            if (wp == 0) {
+                const int sec = lane >> 3;
+                const int tl = (sec == 0 ? qh * S : sec == 1 ? qk + qh * S : 2 * qk + head * S) / 16 + (lane & 7);
+                const unsigned* w = lane < 24 ? flg + tl : flg + P_NTQ;
+                const unsigned need = lane < 24 ? 1u : (unsigned) nab;
+                const bool act = lane <= 24;
+                if (!__all_sync(0xffffffffu, !act || ldacq(w) >= need)) {
+                    const unsigned long long t0_ = mkb_now();
+                    while (!__all_sync(0xffffffffu, !act || ldacq(w) >= need))
+                        if (mkb_now() - t0_ > basalt::kernels::kWaitPollNs && mkb_give_up(t0_, 2, __LINE__)) break;
+                }
+            }
+        } else if (tid == 0) spin_ge(&c[C_PAIR], (unsigned) (2 * G));
         cbar();
         STP(tid == 0, ST_R_PAIR);
         if (rg == 0 && lane < 2 * T) {   // every rank's copy of the head's alpha/beta (computed in the pair phase)
@@ -328,6 +360,11 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (rg == 0)
                 RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
         }
+        if (p.in_place != 0 && T == 1) {   // a one-row window keeps its row: the state after it, where it was read
+            float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) sb[r * (size_t) a.h_v * S] = sreg[r];
+        }
         if (rg == 0)   // the sums of squares after the chain (the same butterfly per token)
             for (int t = 0; t < T; ++t) {
                 const float sq_part = sq32(RS_.oc[rank][t][lane]);
@@ -357,6 +394,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         const int g = lane >> 2, t = lane & 3, nb32 = O_NIN / 32;
         const int ors = P.geo.ors, osb = sb_bytes(P.geo.to);
         constexpr int RC = o_rc(TM);
+        // a Q8_0 row that fits in smem is added as every other type's: dense_tc's one-tile order
+        constexpr bool Q8_SPLIT2 = FO == 8 && O_NIN > 512 * O_Q8_SMEM_CH;
         constexpr bool oxs_fixed = FO != 0 && TM <= RXT && make_geo(23, 23, FO, RC).ox + TM * (O_NIN / 32) * kQ81 <= OFF_PERM;
         const bool oxs = FO != 0 && TM <= RXT ? oxs_fixed : P.geo.ox + T * nb32 * kQ81 <= OFF_PERM;   // x staged in smem (else read from L2 through L1)
         const uint8_t* xsm = oxs ? reinterpret_cast<const uint8_t*>(sm + P.geo.ox) : P.lyq;
@@ -375,9 +414,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         MW(&P.ofull, PB_OW);
         STP(tid == 0, ST_OFULL);
         const uint8_t* slot = reinterpret_cast<const uint8_t*>(sm);
-        if constexpr (FO == 8) {
-            // Q8_0: the warp order of the one-kernel projection it replaces (dense_tc's 1024-value chunks over two warp
-            // groups): warp 4 * ks + hb adds its half super-block of the 512-value chunks 2 j + ks in order
+        if constexpr (Q8_SPLIT2) {
+            // Q8_0 rows past the smem part: the warp order of the one-kernel projection it replaces (dense_tc's 1024-value
+            // chunks over two warp groups): warp 4 * ks + hb adds its half super-block of the 512-value chunks 2 j + ks in order
             if (wp < 8) {
                 const int hb = wp & 3, ks = wp >> 2, sbi = hb >> 1, n = hb & 1;
                 const uint8_t* rowA = slot + g * ors + sbi * osb;
@@ -489,7 +528,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 constexpr int WS = 16 * RC;
                 const float* rr2 = red + row * RC + col;
                 float bov;
-                if constexpr (FO == 8) {   // ((hb0 + hb1) + hb2) + hb3 per warp group, then the groups
+                if constexpr (Q8_SPLIT2) {   // ((hb0 + hb1) + hb2) + hb3 per warp group, then the groups
                     bov = (((rr2[0] + rr2[WS]) + rr2[2 * WS]) + rr2[3 * WS]) + (((rr2[4 * WS] + rr2[5 * WS]) + rr2[6 * WS]) + rr2[7 * WS]);
                 } else {
                     float h[4];
@@ -502,12 +541,30 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     }
                     bov = (h[0] + h[1]) + (h[2] + h[3]);
                 }
+                if (P.geo.to == kNativeI8Row) bov = i8row_out(bov, P.lwo, O_NOUT, P.geo.orow, ot * 16 + row);
                 P.lbo[(size_t) col * O_NOUT + ot * 16 + row] = bov;
             }
         }
         cbar();   // the reduction has read this tile's partial sums
         }
         STP(tid == 0, ST_O_DONE);
+    }
+    if (p.in_place != 0 && T == 1) {
+        // a one-row window: the conv history after the row ([h1, h2, x0], gdn_conv_commit_n's), once every rec head has
+        // read it (C_REC), from the CTAs with neither an out tile nor a head when there are some, else from all
+        const int idle0 = O_TILES < rec0 ? O_TILES : rec0, n_idle = rec0 - idle0;
+        const int wi = n_idle > 0 ? b - idle0 : b, nw = n_idle > 0 ? n_idle : G;
+        if (wi >= 0 && wi < nw && wi * CT < P.ra.C) {
+            if (tid == 0) spin_ge(&c[C_REC], R_HV);
+            cbar();
+            float* hist = const_cast<float*>(P.ra.state) + (size_t) S * P.ra.h_v * S;
+            for (int ch = wi * CT + tid; ch < P.ra.C; ch += nw * CT) {
+                const float h1 = hist[ch * 3 + 1], h2 = hist[ch * 3 + 2];
+                hist[ch * 3] = h1;
+                hist[ch * 3 + 1] = h2;
+                hist[ch * 3 + 2] = P.ra.qkv[ch];
+            }
+        }
     }
 #undef STP
 #endif
@@ -549,8 +606,9 @@ constexpr int kMidCtas = R_CTA0 + R_HV;   // the grid that keeps the tuned split
 constexpr int kMidMinCtas = 16;
 using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
-// Q8_0 has its own instance: all three types Q8_0, not the stamping build
+// Q8_0 has its own instance: all three types Q8_0, not the stamping build; so has the int8-row form
 bool types_ok(const MidChainArgs& a) {
+    if (a.type_q == kNativeI8Row && a.type_z == kNativeI8Row && a.type_o == kNativeI8Row) return I8ROW_FITS && a.stamps == nullptr;
     if (!type_ok(a.type_q) || !type_ok(a.type_z) || !type_ok(a.type_o)) return false;
     const int n8 = (a.type_q == 8) + (a.type_z == 8) + (a.type_o == 8);
     return n8 == 0 || (n8 == 3 && a.stamps == nullptr);
@@ -558,7 +616,7 @@ bool types_ok(const MidChainArgs& a) {
 
 // One kernel per (window rows, projection types) for the projection type triples of the packs, and the generic one (the
 // types picked at run time) for any other.
-#define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8)
+#define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8) X(kNativeI8Row, kNativeI8Row, kNativeI8Row)
 template <int T>
 MFn mid_pick_t(int q, int z, int o) {
 #define X(a, b, c) if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;
@@ -602,8 +660,8 @@ void MID_FN(mid_chain_init)() {
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
     wait_abort_init();
     unsigned long long* const word = wait_abort_device_word();
-    bool ok = cudaMalloc((void**) &d.cnt, (2 * NCTR + 1) * 4) == cudaSuccess &&
-              cudaMemset(d.cnt, 0, (2 * NCTR + 1) * 4) == cudaSuccess &&
+    bool ok = cudaMalloc((void**) &d.cnt, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
+              cudaMemset(d.cnt, 0, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&
               cudaMalloc((void**) &d.abv, (size_t) R_HV * 2 * XT * 4) == cudaSuccess &&
               cudaMemcpyToSymbol(mkb_word, &word, sizeof word) == cudaSuccess;
     for (const int t : {1, 2, 3, 4, XT}) {
@@ -625,6 +683,14 @@ void MID_FN(mid_chain_init)() {
 
 #ifndef MID_VARIANT
 int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(type_q, type_z, type_o, 4).ns; }
+#endif
+
+#ifndef MID_VARIANT
+// the out phase adds a row as dense_tc_one does (a Q8_0 row too long for the tile's smem part: as the two-warp-group
+// 1024-value chunks)
+bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
+    return dense_tc_layout(type_o, n_in, n_out, wo) == (type_o == 8 && n_in > 512 * O_Q8_SMEM_CH ? DenseTcLayout::split2 : DenseTcLayout::one);
+}
 #endif
 
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
@@ -662,8 +728,11 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.abv = d.abv;
     p.cnt = d.cnt;
     p.pair_only = a.pair_only ? 1 : 0;
+    p.out = a.out ? 1 : 0;
     p.stamps = a.stamps;
     p.lay = a.ord;
+    p.in_place = a.in_place ? 1 : 0;
+    p.rflag = a.rec_flags ? 1 : 0;
     CUtensorMap stm_map;
     if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
         basalt::log::error("basalt", "mid_chain: the state's tensor map failed");
@@ -673,7 +742,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     // consecutive launches of a graph alternate between two counter sets; the first zeroes both, the others clear the
     // set the next one uses once their predecessor has completed (see the kernel)
     p.par = (unsigned) (a.ord & 1);
-    if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (2 * NCTR + 1) * 4, (cudaStream_t) stream);
+    if (a.ord == 0) cudaMemsetAsync(d.cnt, 0, (FLG0 + 2 * NFLG) * 4, (cudaStream_t) stream);
     launch_pdl(mid_pick(a.T, a.type_q, a.type_z, a.type_o, a.stamps != nullptr), dim3(a.ctas > 0 ? a.ctas : d.ctas), dim3(CT), (size_t) SMEM_MAX, (cudaStream_t) stream, p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

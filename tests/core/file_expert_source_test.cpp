@@ -148,6 +148,77 @@ void test_native_variable_layout() {
     source.close();
 }
 
+void test_v8_mixed_layout() {
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 2;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2560;
+    constexpr int64_t feed_forward = 640;
+    TempDirectory dir;
+
+    NativeFmt wide_fmt, narrow_fmt, uniform_fmt;
+    std::string err;
+    require(native_fmt(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, embedding, feed_forward, wide_fmt, err),
+            "IQ3_XXS/IQ4_NL format failed: " + err);
+    err.clear();
+    require(native_fmt(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, embedding, feed_forward, narrow_fmt, err),
+            "IQ2_XS/IQ4_NL format failed: " + err);
+    err.clear();
+    require(native_fmt(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL, embedding, feed_forward, uniform_fmt, err),
+            "IQ2_XXS/IQ4_NL format failed: " + err);
+    require(wide_fmt.bytes > narrow_fmt.bytes, "per-expert test formats need distinct sizes");
+
+    // Layer 0: per-expert v8 (wide, narrow, wide); Layer 1: uniform (no e-lines).
+    const uint64_t l0_bytes = wide_fmt.bytes + narrow_fmt.bytes + wide_fmt.bytes;
+    const uint64_t l1_bytes = uniform_fmt.bytes * (uint64_t) experts;
+    const uint64_t total = l0_bytes + l1_bytes;
+    std::ostringstream layout_text;
+    layout_text << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 3, total " << total
+                << ")\n";
+    layout_text << "0 " << GGML_TYPE_IQ3_XXS << ' ' << GGML_TYPE_IQ4_NL << " 0 " << wide_fmt.bytes << ' '
+                << GGML_TYPE_IQ3_XXS << '\n';
+    layout_text << "1 " << GGML_TYPE_IQ2_XXS << ' ' << GGML_TYPE_IQ4_NL << ' ' << l0_bytes << ' '
+                << uniform_fmt.bytes << ' ' << GGML_TYPE_IQ2_XXS << '\n';
+    layout_text << "e 0 0 " << GGML_TYPE_IQ3_XXS << ' ' << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ3_XXS << ' '
+                << wide_fmt.bytes << '\n';
+    layout_text << "e 0 1 " << GGML_TYPE_IQ2_XS << ' ' << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ2_XS << ' '
+                << narrow_fmt.bytes << '\n';
+    layout_text << "e 0 2 " << GGML_TYPE_IQ3_XXS << ' ' << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ3_XXS << ' '
+                << wide_fmt.bytes << '\n';
+
+    const uint64_t o00 = 0, o01 = wide_fmt.bytes, o02 = wide_fmt.bytes + narrow_fmt.bytes;
+    const uint64_t o10 = l0_bytes, o11 = l0_bytes + uniform_fmt.bytes, o12 = l0_bytes + 2 * uniform_fmt.bytes;
+    create_experts(dir.path, total,
+                   {{o00, 'A'}, {o01, 'B'}, {o02, 'C'}, {o10, 'D'}, {o11, 'E'}, {o12, 'F'}, {total - 1, 'Z'}});
+
+    require(expert_layout_load_text(layout_text.str(), layers, experts, err, embedding, feed_forward),
+            "mixed v8 layout failed to load: " + err);
+    FileExpertSource source;
+    require(source.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "mixed v8 FileExpertSource::open failed: " + err);
+    require(source.expert_bytes() == total, "mixed v8 expert_bytes() did not match exact total");
+
+    const uint8_t* p00 = source.blob(0, 0);
+    const uint8_t* p01 = source.blob(0, 1);
+    const uint8_t* p02 = source.blob(0, 2);
+    const uint8_t* p10 = source.blob(1, 0);
+    const uint8_t* p11 = source.blob(1, 1);
+    const uint8_t* p12 = source.blob(1, 2);
+    require(p00 && p01 && p02 && p10 && p11 && p12, "mixed v8 blob() returned null on per-expert or uniform layer");
+    require(p00[0] == 'A' && p01[0] == 'B' && p02[0] == 'C' && p10[0] == 'D' && p11[0] == 'E' && p12[0] == 'F',
+            "mixed v8 blob() markers mismatched");
+    require((uint64_t) (p01 - p00) == o01 && (uint64_t) (p02 - p00) == o02 &&
+                (uint64_t) (p10 - p00) == o10 && (uint64_t) (p11 - p00) == o11 && (uint64_t) (p12 - p00) == o12,
+            "mixed v8 blob offsets mismatched");
+
+    int fd = -1;
+    uint64_t off = 0;
+    require(source.file_extent(0, 2, fd, off) && off == o02, "mixed v8 file_extent wrong on per-expert layer");
+    require(source.file_extent(1, 2, fd, off) && off == o12, "mixed v8 file_extent wrong on uniform layer");
+    source.close();
+}
+
 void test_complement_plan() {
     using namespace basalt::core::detail;
     std::vector<uint64_t> offsets;
@@ -506,6 +577,41 @@ void test_host_memory() {
     // no /proc/self/cgroup at all: MemAvailable alone
     require(host_available_memory(m, mi, (t.path / "missing").string(), root) && m.available == 100 * GiB &&
                 m.cgroup_limit == ~0ull, "no cgroup file");
+    // CMA pageblocks cannot back a long-term pin: the larger of CmaTotal and CmaFree (reported even with CmaTotal 0)
+    // leaves `pinnable`, never `available`; a cgroup room below that caps both
+    require(probe("") && m.pinnable == 100 * GiB, "no CmaFree: pinnable is the available RAM");
+    put("meminfo", "MemTotal: 134217728 kB\nMemFree: 94371840 kB\nMemAvailable: 104857600 kB\nCmaTotal: 0 kB\n"
+                   "CmaFree: 13631488 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 87 * GiB, "CmaFree left out of pinnable");
+    require(m.free == 90 * GiB && m.cma_free == 13 * GiB && m.cma_total == 0, "MemFree, CmaFree and CmaTotal read");
+    put("fs/box/memory.max", "48G\n");
+    require(!probe("0::/box\n") && m.free == 90 * GiB && m.cma_free == 13 * GiB,
+            "a malformed cgroup file keeps the meminfo figures");
+    put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");   // the v2 group above, its limit back
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available,
+            "a cgroup room below the pinnable RAM caps it");
+    put("fs/box/memory.max", std::to_string(112 * GiB) + "\n");   // a room between the pinnable and available RAM
+    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB,
+            "a cgroup room above the pinnable RAM keeps CmaFree out");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaTotal: 20971520 kB\nCmaFree: 2097152 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 80 * GiB,
+            "the cache in CMA pageblocks counted as pinnable");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaFree: 125829120 kB\n");
+    require(probe("") && m.available == 100 * GiB && m.pinnable == 0, "CmaFree above MemAvailable: nothing pinnable");
+    // a pinned fill whose end leaves fewer free pages outside the CMA pageblocks than in them takes base pages
+    HostMemory cma{100 * GiB, ~0ull, 87 * GiB, 100 * GiB, 13 * GiB};
+    HostMemory cached{100 * GiB, ~0ull, 87 * GiB, 23 * GiB, 13 * GiB};   // most of the RAM is page cache
+    HostMemory cma_cached{100 * GiB, ~0ull, 87 * GiB, 40 * GiB, 0, 13 * GiB};   // the CMA pageblocks hold cache
+    HostMemory room_only{100 * GiB, ~0ull, 80 * GiB, 95 * GiB, 2 * GiB, 20 * GiB};   // only the pinnable room says so
+    HostMemory small_cma{100 * GiB, ~0ull, 100 * GiB, 1 * GiB, 32ull << 20};      // a CMA area below the floor
+    require(!basalt::core::pin_reaches_cma(60 * GiB, cma) && basalt::core::pin_reaches_cma(80 * GiB, cma) &&
+                basalt::core::pin_reaches_cma(1 * GiB, cached) && basalt::core::pin_reaches_cma(30 * GiB, cma_cached) &&
+                !basalt::core::pin_reaches_cma(20 * GiB, cma_cached) &&
+                basalt::core::pin_reaches_cma(70 * GiB, room_only) &&
+                !basalt::core::pin_reaches_cma(99 * GiB, small_cma) &&
+                !basalt::core::pin_reaches_cma(99 * GiB, HostMemory{100 * GiB, ~0ull, 100 * GiB}),
+            "pin_reaches_cma");
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
     // no MemAvailable: the RAM cannot be determined
     put("meminfo-old", "MemTotal: 134217728 kB\nMemFree: 1024 kB\n");
     require(!host_available_memory(m, (t.path / "meminfo-old").string(), cg, root), "no MemAvailable accepted");
@@ -517,6 +623,17 @@ void test_host_memory() {
     const uint64_t avail = available_memory();
     require(host_available_memory(m) && avail > 0 && avail <= m.available + GiB && m.available <= avail + GiB,
             "available_memory() is not the host reading");
+    // ram_budget() and pinnable_memory() take the pinnable reading
+    bool known = false;
+    const uint64_t pinnable = pinnable_memory(), budget = ram_budget(&known), reserve = ram_reserve();
+    const uint64_t want = pinnable > reserve ? pinnable - reserve : 0;
+    require(host_available_memory(m) && pinnable <= m.pinnable + GiB && m.pinnable <= pinnable + GiB && known &&
+                budget <= want + GiB && want <= budget + GiB,
+            "ram_budget() or pinnable_memory() is not the pinnable reading");
+    // ram_budget(.., false), for memory that is not pinned, takes the available reading
+    const uint64_t unpinned = ram_budget(&known, false), plain = avail > reserve ? avail - reserve : 0;
+    require(known && unpinned <= plain + GiB && plain <= unpinned + GiB,
+            "ram_budget(pinned=false) is not the available reading");
 }
 
 // A container whose own cgroup namespace shows its group as the mount's root, while /proc/self/cgroup names the
@@ -598,7 +715,8 @@ int main() {
         test_host_memory();
         test_host_memory_namespaced();
         test_native_variable_layout();
-            std::cout << "file_expert_source_test: PASS\n";
+        test_v8_mixed_layout();
+        std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "file_expert_source_test: " << error.what() << '\n';

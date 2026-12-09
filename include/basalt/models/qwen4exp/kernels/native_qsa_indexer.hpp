@@ -38,7 +38,8 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
 
 /// DEC_COMMIT: every QSA layer's commit in one launch - layer l's tail restored from tail_snap (mapped), then
 /// rows raw + t * idx_dim appended at relative positions pos[t] (t < n_tok, < 0 skipped), as n_tok
-/// native_qsa_indexer_append calls with pos_base 0 would, bitwise.
+/// native_qsa_indexer_append calls with pos_base 0 would, bitwise.  With rope_pos, row t's pooled key rotates by
+/// rope_pos[t * rope_stride] - pos[t] more, as the window's own append rotated it (an image prompt's offset).
 constexpr int kQsaCommitMaxLayers = 16;
 struct QsaCommitLayer {
     const float* raw = nullptr;
@@ -47,18 +48,26 @@ struct QsaCommitLayer {
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     int32_t* block_pos = nullptr;
     int max_cells = 0;
+    int pooled_stride = 0;   ///< floats from a pooled row to the next
 };
 struct QsaCommitLayers {
     QsaCommitLayer layer[kQsaCommitMaxLayers];
     const int32_t* pos = nullptr;
+    const int32_t* rope_pos = nullptr;   ///< the window's K rotary positions (null: no offset)
+    int rope_stride = 0;
     float epsilon = 0.0f;
     int n_layers = 0, n_tok = 0;
 };
 void native_qsa_indexer_commit_layers(const QsaCommitLayers& a, const QsaShapes& s, const RopeScaling& scaling,
                                       void* stream);
+// rope_pos_device: the row's K rotary position; a completed block's pooled key rotates by its difference from the
+// cell (a decode window's image offset), the block position unchanged
 void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_device,
                                int32_t pos_base, const float* gamma, float epsilon,
                                const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
-                               int64_t max_cells, const RopeScaling& scaling, void* stream);
+                               int64_t max_cells, const RopeScaling& scaling, void* stream,
+                               const int32_t* rope_pos_device = nullptr);
 
+/// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
+void native_qsa_indexer_warm();
 } // namespace basalt::kernels

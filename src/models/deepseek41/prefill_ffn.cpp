@@ -13,18 +13,22 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -33,6 +37,7 @@
 #include <deque>
 #include <mutex>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -44,6 +49,24 @@ constexpr int kReadThreads = 8;     // concurrent blob reads
 constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
+constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
+constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
+
+struct alignas(32) StqFusedPlan {
+    unsigned long long ptr;
+    int32_t start[2];
+    int32_t ng;
+};
+
+inline bool is_exl3_type(int t) {
+    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+}
+inline bool layer_is_exl3(const ExpertLayer& el) {
+    if (is_exl3_type(el.gu_type)) return true;
+    for (int t : el.expert_gu_type)
+        if (is_exl3_type(t)) return true;
+    return false;
+}
 
 // The scale tails of a launch's experts (NVFP4 only), either via per-expert device pointers or strided staging blobs.
 basalt::prefill::mmq::ClampedTails clamped_tails_of(const ExpertLayer& el, const void* const* w_ptrs,
@@ -78,9 +101,16 @@ public:
         core::OnDevice here(device_);
         stop_prefetch();
         if (copy_) cudaStreamSynchronize(copy_);
+        if (dq_st_) cudaStreamSynchronize(dq_st_);
         if (ids_st_) cudaStreamSynchronize(ids_st_);
         for (int i = 0; i < 2; ++i)
             if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+        for (int i = 0; i < 2; ++i) {
+            if (dq_done_[i]) cudaEventDestroy(dq_done_[i]);
+            if (dq_free_[i]) cudaEventDestroy(dq_free_[i]);
+        }
+        if (dq_st_) cudaStreamDestroy(dq_st_);
+        if (blas_) cublasDestroy(blas_);
         for (cudaEvent_t e : pf_events_) cudaEventDestroy(e);
         for (const auto& o : pf_out_) cudaEventDestroy(o.first);
         for (Stage& b : stage_) {
@@ -104,11 +134,18 @@ public:
     bool init(std::string& err) {
         core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
-        for (const ExpertLayer& e : m_.pack().experts)
+        all_stq_ = !m_.pack().experts.empty();
+        for (const ExpertLayer& e : m_.pack().experts) {
+            if (layer_is_exl3(e)) {
+                has_stq_ = true;
+                continue;
+            }
+            all_stq_ = false;
             if (!mmq::fits(e.gu_type, 2 * g_.n_ff_exp) || !mmq::fits(e.d_type, g_.n_embd)) {
                 err = "deepseek41: the prompt MMQ path does not cover an expert format of this pack";
                 return false;
             }
+        }
         // the host buffers were allocated with the tier, before it took the free RAM
         tier_tried_ = true;
         tier_ = ops_.expert_tier(err);
@@ -122,22 +159,53 @@ public:
         max_rows_ = prefillp::stage_rows(K, cap_);
         const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
         const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
-        // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer
-        bool ok = dev(xq1_, mmq::q8_bytes((int64_t) R, g_.n_embd)) &&
-                  dev(xq2_, mmq::q8_bytes((int64_t) R, g_.n_ff_exp)) &&
+        // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
+        // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
+        const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
+                                                  has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
+        const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
+                                                  has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+        bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
                   dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd));
-        ok = ok && dev(gu_, R * 2 * ff * 4);
+        const size_t gu_bytes = R * 2 * ff * 4;
+        ok = ok && dev(gu_, gu_bytes);
         ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
              dev(bnd_all_, bnd_cap * 4);
+        if (has_stq_) {
+            stq_v8_plan_words_ = (12 * (size_t) g_.n_expert + 16) & ~size_t(1);   // 8-byte aligned per buf
+            // Largest batched row count whose exl3_expert_grouped_v8 scratch fits in `gu_` (zero extra VRAM).
+            int64_t lo = 0, hi = std::min<int64_t>((int64_t) E, 65535);
+            while (lo < hi) {
+                const int64_t mid = (lo + hi + 1) / 2;
+                if (kernels::exl3_expert_scratch_bytes(mid, g_.n_embd, g_.n_ff_exp) <= gu_bytes) lo = mid;
+                else hi = mid - 1;
+            }
+            stq_v8_max_rows_ = lo;
+            ok = ok && dev(tok_all_, E * 4) &&
+                 dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
+                 dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
+                 pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
+                 dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
+                 pin(h_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t));
+            for (int i = 0; i < 2; ++i) {
+                ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
+                     dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
+                     cudaEventCreateWithFlags(&dq_done_[i], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&dq_free_[i], cudaEventDisableTiming) == cudaSuccess;
+            }
+            ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
+                 cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
+        }
         ok = ok && pin(h_ids_, E * 4);
         for (int i = 0; i < 2; ++i) {
             ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
                  cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
         }
+        const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
         for (int i = 0; i < 2; ++i) {
             Stage& b = stage_[i];
             b.host = host.stage[i];
-            ok = ok && dev(b.blobs, slot_ * kStageExperts) && dev(b.tok, R * 4) &&
+            ok = ok && dev(b.blobs, slot_ * stage_cap) && dev(b.tok, R * 4) &&
                  dev(b.w_gu, kStageExperts * sizeof(void*)) && dev(b.w_dn, kStageExperts * sizeof(void*)) &&
                  pin(b.h_w_gu, kStageExperts * sizeof(void*)) && pin(b.h_w_dn, kStageExperts * sizeof(void*)) &&
                  cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
@@ -160,6 +228,7 @@ public:
             if (std::find(v.begin(), v.end(), std::make_pair(t, rows)) == v.end()) v.emplace_back(t, rows);
         };
         for (const ExpertLayer& e : m_.pack().experts) {
+            if (layer_is_exl3(e)) continue;
             add(routed, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
             add(routed, e.d_type, g_.n_embd);
         }
@@ -203,7 +272,7 @@ public:
             stop_prefetch();
             ahead_ = false;
             ahead_primed_ = true;
-            if (tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+            if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
                 ahead_ = start_ahead();
                 if (ahead_) {
                     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
@@ -223,17 +292,21 @@ public:
         namespace mmq = basalt::prefill::mmq;
         const int K = g_.n_used;
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
-        const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
-        if (L.bytes != el.blob_bytes) {
-            err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
-            return false;
-        }
         cudaStream_t st = (cudaStream_t) stream;
         if (!tier_ && !tier_tried_) {
             tier_tried_ = true;
             std::string terr;
             tier_ = ops_.expert_tier(terr);
             if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
+        }
+        if (layer_is_exl3(el)) {
+            ahead_primed_ = false;
+            return routed_stq(il, T, x, ids, w, out, st, err);
+        }
+        const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+        if (L.bytes != el.blob_bytes) {
+            err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
+            return false;
         }
         if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
             stop_prefetch();
@@ -433,6 +506,11 @@ public:
         return true;
     }
 
+    void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override {
+        split_share_ = share;
+        split_rates_ = rates;
+    }
+
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override {
         core::OnDevice here(device_);
         namespace mmq = basalt::prefill::mmq;
@@ -462,6 +540,262 @@ public:
     }
 
 private:
+    // STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
+    // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
+    bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
+                    std::string& err) {
+        const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
+        const ExpertLayer& el = m_.pack().experts[(size_t) il];
+        const int tl = il - tier_lo_;
+        if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
+            cudaEventSynchronize(ids_ev_out_);
+            ids_staged_layer_ = -1;
+        } else {
+            cudaStreamSynchronize(st);
+            basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
+        }
+        const int buf = il & 1;
+        cudaEventSynchronize(h_done_[buf]);
+        int32_t* const map_h = h_map_[buf];
+        int32_t* const tok_h = h_tok_[buf];
+        std::vector<std::vector<int32_t>> by((size_t) NE);   // pair = t * K + slot
+        for (int p = 0; p < T * K; ++p) {
+            if (h_ids_[p] < 0 || h_ids_[p] >= NE) {
+                err = "deepseek41: router returned a bad expert id";
+                return false;
+            }
+            by[(size_t) h_ids_[p]].push_back(p);
+        }
+        struct ActiveExp {
+            int e = 0;
+            int64_t pos = 0;
+            int64_t ne = 0;
+            uint64_t ebytes = 0;
+            kernels::NativeExpertLayout L{};
+            core::ExpertTier::Source src{};
+        };
+        std::vector<ActiveExp> res_small, other;
+        for (int e = 0; e < NE; ++e) {
+            if (by[(size_t) e].empty()) continue;
+            ActiveExp ae;
+            ae.e = e;
+            ae.ne = (int64_t) by[(size_t) e].size();
+            ae.L = kernels::exl3_expert_layout(el.gu_type_of(e), el.d_type_of(e), n, ff);
+            ae.ebytes = el.blob_size(e);
+            if (ae.L.bytes != ae.ebytes) {
+                err = "deepseek41: layer " + std::to_string(il) + " expert " + std::to_string(e) +
+                      " blob size does not match STQ layout";
+                return false;
+            }
+            if (tier_) ae.src = tier_->locate(tl, e);
+            if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+                res_small.push_back(ae);
+            else
+                other.push_back(ae);
+        }
+        int32_t tok_n = 0;
+        auto assign_rows = [&](std::vector<ActiveExp>& list) {
+            for (ActiveExp& ae : list) {
+                ae.pos = tok_n;
+                for (int32_t p : by[(size_t) ae.e]) {
+                    map_h[(size_t) p] = tok_n;
+                    tok_h[tok_n++] = p / K;
+                }
+            }
+        };
+        assign_rows(res_small);
+        assign_rows(other);
+        if (tok_n > 0) {
+            cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
+        }
+        if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
+            err = "deepseek41: cublasSetStream failed in STQ prefill";
+            return false;
+        }
+        const float one = 1.0f, zero = 0.0f;
+        const float limit = g_.clamp_exp[(size_t) il];
+        auto* const x_f16 = (uint16_t*) xq1_;
+        auto* const h_f16 = (uint16_t*) xq2_;
+
+        // Phase 1: batch all VRAM-resident small experts (ne <= kStqFusedRows) into chunked exl3_expert_grouped_v8
+        // launches using `gu_` as zero-extra-VRAM scratch (strictly ordered on `st` before Phase 2 touches `gu_`).
+        if (!res_small.empty()) {
+            const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, ff);
+            uint32_t* const h_base = h_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
+            uint32_t* const d_base = stq_v8_plan_ + (size_t) buf * stq_v8_plan_words_;
+            size_t plan_off = 0;
+            for (size_t b0 = 0; b0 < res_small.size();) {
+                size_t b1 = b0;
+                int64_t batch_rows = 0;
+                while (b1 < res_small.size() && batch_rows + res_small[b1].ne <= stq_v8_max_rows_) {
+                    batch_rows += res_small[b1].ne;
+                    ++b1;
+                }
+                const int ng = (int) (b1 - b0);
+                const int64_t batch_pos = res_small[b0].pos;
+                std::vector<unsigned long long> ptr((size_t) ng);
+                std::vector<int32_t> gstart((size_t) ng + 1);
+                std::vector<uint32_t> vec_off((size_t) ng), dn_off((size_t) ng);
+                std::vector<int32_t> gu_idx((size_t) ng), d_idx((size_t) ng);
+                std::vector<uint8_t> gdone((size_t) ng, 0), ddone((size_t) ng, 0);
+                int32_t row_cur = 0;
+                for (int g = 0; g < ng; ++g) {
+                    const ActiveExp& ae = res_small[b0 + (size_t) g];
+                    ptr[(size_t) g] = (unsigned long long) ae.src.dev;
+                    gstart[(size_t) g] = row_cur;
+                    row_cur += (int32_t) ae.ne;
+                    vec_off[(size_t) g] = (uint32_t) (ae.L.bytes - vec_bytes);
+                    dn_off[(size_t) g] = (uint32_t) ae.L.down_off;
+                }
+                gstart[(size_t) ng] = row_cur;
+                kernels::Exl3RateBucket gu_b[32], d_b[32];
+                int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+                for (int g0 = 0; g0 < ng; ++g0) {
+                    if (!gdone[(size_t) g0]) {
+                        if (n_gu >= 32) {
+                            err = "deepseek41: too many distinct STQ gate/up rates in prefill batch";
+                            return false;
+                        }
+                        const int t = res_small[b0 + (size_t) g0].L.gu_type;
+                        const int off = gpos;
+                        for (int g = g0; g < ng; ++g)
+                            if (!gdone[(size_t) g] && res_small[b0 + (size_t) g].L.gu_type == t) {
+                                gdone[(size_t) g] = 1;
+                                gu_idx[(size_t) gpos++] = g;
+                            }
+                        gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
+                    }
+                    if (!ddone[(size_t) g0]) {
+                        if (n_d >= 32) {
+                            err = "deepseek41: too many distinct STQ down rates in prefill batch";
+                            return false;
+                        }
+                        const int t = res_small[b0 + (size_t) g0].L.d_type;
+                        const int off = dpos;
+                        for (int g = g0; g < ng; ++g)
+                            if (!ddone[(size_t) g] && res_small[b0 + (size_t) g].L.d_type == t) {
+                                ddone[(size_t) g] = 1;
+                                d_idx[(size_t) dpos++] = g;
+                            }
+                        d_b[n_d++] = {t, off, dpos - off, 0};
+                    }
+                }
+                // Layout: [ptr(2*ng) | gstart(ng+1) | ng(1) | vec_off(ng) | dn_off(ng) | gu_idx(ng) | d_idx(ng)]
+                const size_t off_start = 2 * (size_t) ng;
+                const size_t off_ng = off_start + (size_t) ng + 1;
+                const size_t off_vec = off_ng + 1;
+                const size_t off_dn = off_vec + (size_t) ng;
+                const size_t off_gui = off_dn + (size_t) ng;
+                const size_t off_di = off_gui + (size_t) ng;
+                const size_t total_words = off_di + (size_t) ng;
+                uint32_t* const hp = h_base + plan_off;
+                uint32_t* const dp = d_base + plan_off;
+                std::memcpy(hp, ptr.data(), (size_t) ng * sizeof(unsigned long long));
+                std::memcpy(hp + off_start, gstart.data(), ((size_t) ng + 1) * sizeof(int32_t));
+                hp[off_ng] = (uint32_t) ng;
+                std::memcpy(hp + off_vec, vec_off.data(), (size_t) ng * sizeof(uint32_t));
+                std::memcpy(hp + off_dn, dn_off.data(), (size_t) ng * sizeof(uint32_t));
+                std::memcpy(hp + off_gui, gu_idx.data(), (size_t) ng * sizeof(int32_t));
+                std::memcpy(hp + off_di, d_idx.data(), (size_t) ng * sizeof(int32_t));
+                cudaMemcpyAsync(dp, hp, total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+                kernels::exl3_expert_grouped_v8(n, ff, (const unsigned long long*) dp,
+                                                (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                                                ident_ + batch_pos, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
+                                                (const int32_t*) (dp + off_gui), gu_b, n_gu,
+                                                (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, x, gu_, rows_, st,
+                                                limit);
+                plan_off = (plan_off + total_words + 1) & ~size_t(1);
+                b0 = b1;
+            }
+        }
+
+        // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM).
+        for (size_t i = 0; i < other.size(); ++i) {
+            const ActiveExp& ae = other[i];
+            const int e = ae.e;
+            const int64_t pos = ae.pos;
+            const int64_t ne = ae.ne;
+            const kernels::NativeExpertLayout& L = ae.L;
+            const uint64_t ebytes = ae.ebytes;
+            const core::ExpertTier::Source& src = ae.src;
+            const void* blob_dev = nullptr;
+            Stage* staged = nullptr;
+            if (src.dev) {
+                blob_dev = src.dev;
+            } else {
+                Stage& B = stage_[stq_stage_seq_++ & 1];
+                staged = &B;
+                cudaStreamWaitEvent(copy_, B.done, 0);
+                if (src.pinned) {
+                    cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                } else {
+                    cudaEventSynchronize(B.copied);
+                    const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
+                    if (!platform::pread_all(m_.experts_fd(), B.host, (size_t) ebytes, off)) {
+                        err = "deepseek41: short read of an STQ expert blob";
+                        return false;
+                    }
+                    cudaMemcpyAsync(B.blobs, B.host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                }
+                cudaEventRecord(B.copied, copy_);
+                blob_dev = B.blobs;
+            }
+            // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
+            // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
+            if (ne <= kStqFusedRows) {
+                if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
+                const size_t pslot = (size_t) buf * (size_t) NE + i;
+                StqFusedPlan& hp = h_fused_plan_[pslot];
+                hp.ptr = (unsigned long long) blob_dev;
+                hp.start[0] = 0;
+                hp.start[1] = (int32_t) ne;
+                hp.ng = 1;
+                StqFusedPlan* dp = stq_fused_plan_ + pslot;
+                cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
+                kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
+                                             stq_fused_scr_, rows_, st, 1, limit);
+                if (staged) cudaEventRecord(staged->done, st);
+                continue;
+            }
+            const int d = (int) (stq_dq_seq_++ & 1);
+            if (staged) cudaStreamWaitEvent(dq_st_, staged->copied, 0);
+            cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
+            kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
+            kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+            cudaEventRecord(dq_done_[d], dq_st_);
+            if (staged) cudaEventRecord(staged->done, dq_st_);
+
+            cudaStreamWaitEvent(st, dq_done_[d], 0);
+            const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
+            for (int64_t r0 = 0; r0 < ne; r0 += chunk_rows) {
+                const int nc = (int) std::min<int64_t>(chunk_rows, ne - r0);
+                gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
+                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[d], CUDA_R_16F, n,
+                                 x_f16, CUDA_R_16F, n, &zero, gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
+                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    err = "deepseek41: STQ prefill gate/up GEMM failed";
+                    return false;
+                }
+                swiglu_interleaved_clamped_f16(gu_, h_f16, nc, ff, limit, st);
+                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[d], CUDA_R_16F, ff,
+                                 h_f16, CUDA_R_16F, ff, &zero, rows_ + (size_t) (pos + r0) * (size_t) n, CUDA_R_32F, n,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    err = "deepseek41: STQ prefill down GEMM failed";
+                    return false;
+                }
+            }
+            cudaEventRecord(dq_free_[d], st);
+        }
+        cudaEventRecord(h_done_[buf], st);
+        if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
+            cudaStreamSynchronize(copy_);
+            cudaStreamSynchronize(dq_st_);
+        }
+        weighted_sum_tokens(rows_, map_, w, T, K, n, out, st);
+        return true;
+    }
+
     struct Share {
         std::vector<kernels::cpu::ExpertJobMulti> jobs;
         std::vector<int32_t> act_tokens, pair;   // tokens whose activations the CPU needs; each CPU row's (token, slot) pair
@@ -469,12 +803,29 @@ private:
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         int layer = -1;                          // whose (the tier's layer): the share of that card joins it
+        prefill::PeerShare* peer_share = nullptr;
+        void* peer_stream = nullptr;
         std::thread cpu_thread;
         void join() {
             if (cpu_thread.joinable()) cpu_thread.join();
         }
-        ~Share() { join(); }
+        ~Share() {
+            join();
+            if (peer && peer_share) {
+                std::string ignored;
+                (void) peer_share->join(peer_stream, ignored);
+                peer = false;
+            }
+        }
     };
+
+    prefill::PeerShare* active_share(int tl) const {
+        if (tier_)
+            if (prefill::PeerShare* s = tier_->share_for(tl)) return s;
+        return split_share_;
+    }
+
+    bool has_share() const { return (tier_ && tier_->peer_share()) || split_share_ != nullptr; }
 
     // A layer's formats and its clamped SwiGLU, for the second card.
     prefill::PeerShare::Layer share_layer(int il) const {
@@ -503,6 +854,11 @@ private:
                     int64_t at, int64_t& end, int32_t* map_h, void* stream, std::string& err) {
         const int K = g_.n_used;
         const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
+        prefill::PeerShare* sh = active_share(tl);
+        if (!sh) {
+            err = "deepseek41: missing peer share";
+            return false;
+        }
         std::vector<std::vector<int32_t>> tok(peer.size());
         std::vector<prefill::PeerShare::Expert> ex;
         end = at;
@@ -520,13 +876,14 @@ private:
             x1.n = (int) tok[i].size();
             ex.push_back(x1);
         }
-        return tier_->share_for(tl)->run(share_layer(il), x, T, ex, rows_ + (size_t) at * (size_t) g_.n_embd, stream, err);
+        return sh->run(share_layer(il), x, T, ex, rows_ + (size_t) at * (size_t) g_.n_embd, stream, err);
     }
 
     // The second card's experts of layer `il` in a long chunk start their staging before its routing.
     void prepare_peer(int il) {
         const int tl = il - tier_lo_;   // the tier's and this card's own layer index
-        if (!tier_->share_for(tl)) return;
+        prefill::PeerShare* sh = active_share(tl);
+        if (!sh) return;
         std::vector<prefill::PeerShare::Expert> ex;
         for (int e = 0; e < g_.n_expert; ++e) {
             if (!on_peer_[(size_t) tl][(size_t) e]) continue;
@@ -536,14 +893,23 @@ private:
             x1.on_peer = src.peer != nullptr;
             ex.push_back(x1);
         }
-        if (!ex.empty()) tier_->share_for(tl)->prepare(share_layer(il), ex);
+        if (!ex.empty()) sh->prepare(share_layer(il), ex);
     }
 
     // Of the RAM experts `ram` (highest ids first, `rows` each), how many the second card takes beside its own experts. In a
     // long chunk (`tokens` > 0) the main card's link reads ahead while the layer's attention runs. `layer` is the tier's.
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0) const {
-        return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, prefillp::kPreRouteCycles);
+        if (tier_ && tier_->share_for(layer))
+            return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, prefillp::kPreRouteCycles);
+        if (!split_share_) return 0;
+        const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
+        const double lead = split_rates_.sm_hz0 > 0 ? (double) tokens * prefillp::kPreRouteCycles / split_rates_.sm_hz0 : 0.0;
+        const double in_row =
+            (double) (basalt::prefill::mmq::q8_bytes(2, g_.n_embd) - basalt::prefill::mmq::q8_bytes(1, g_.n_embd));
+        const double out_row = 4.0 * (double) g_.n_embd;
+        return prefill::peer_take(split_rates_, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row,
+                                  out_row, lead);
     }
 
     bool share_buffers(std::string& err) {
@@ -569,9 +935,12 @@ private:
         const size_t n = (size_t) g_.n_embd;
         std::vector<uint8_t> stays((size_t) g_.n_expert, 0);
         int rows = 0;
-        // the CPU's: one-row experts, then two-row ones, while the bus would still carry as many experts as it has rows
+        // the CPU's: one-row experts, then two-row ones, while the bus would still carry as many experts as it has rows.
+        // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
+        // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
+        const bool skip_cpu = split_share_ != nullptr && T >= 512;
         std::vector<int32_t> tok_row((size_t) T, -1);
-        for (int c = 1; c <= kCpuRows; ++c) {
+        for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
             for (int e : used) {
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
                 if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
@@ -597,7 +966,7 @@ private:
         }
         // the second card's: its own experts, and the RAM ones it reads over its own link where that prices lower
         std::vector<int> peer;
-        if (tier_->peer_share()) {
+        if (active_share(tl)) {
             const ExpertLayer& el = m_.pack().experts[(size_t) il];
             std::vector<int> ram;
             int64_t main_rows = 0, peer_rows = 0;
@@ -631,6 +1000,8 @@ private:
             if (!start_peer(il, T, x, by, peer, at, at, map_h, stream, err)) return false;
             s.peer = true;
             s.layer = tl;
+            s.peer_share = active_share(tl);
+            s.peer_stream = stream;
         }
         s.cpu_at = at;
         for (size_t i = 0; i < s.pair.size(); ++i) map_h[(size_t) s.pair[i]] = (int32_t) (at + (int64_t) i);
@@ -652,7 +1023,10 @@ private:
     // The rows of the CPU and the second card join the others'.
     bool finish_share(Share& s, void* stream, std::string& err) {
         s.join();
-        if (s.peer && !tier_->share_for(s.layer)->join(stream, err)) return false;
+        if (s.peer) {
+            s.peer = false;
+            if (!active_share(s.layer)->join(stream, err)) return false;
+        }
         if (s.pair.empty()) return true;
         const size_t rows = s.pair.size(), n = (size_t) g_.n_embd;
         cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, hrows_, rows * n * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
@@ -665,7 +1039,7 @@ private:
     void plan_peer() {
         const int nl = run_layers_, K = g_.n_used, NE = g_.n_expert;
         on_peer_.assign((size_t) nl, std::vector<uint8_t>((size_t) NE, 0));
-        if (!tier_->peer_share()) return;
+        if (!has_share()) return;
         for (int l = 0; l < run_layers_; ++l) {
             const int64_t each = (int64_t) layer_tokens_[(size_t) l] * K / NE;
             std::vector<int> ram;
@@ -993,7 +1367,7 @@ private:
             while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
                 if (!issue_next(err)) return false;
         }
-        if (!peer.empty() && !tier_->share_for(il - tier_lo_)->join(st, err)) return false;
+        if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
         cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
         cudaEventRecord(h_done_[buf], st);
         weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st);
@@ -1094,6 +1468,8 @@ private:
     LayerOps& ops_;
     core::ExpertTier* tier_ = nullptr;
     bool tier_tried_ = false;
+    prefill::PeerShare* split_share_ = nullptr;
+    prefill::ShareRates split_rates_{};
     struct Stage {
         uint8_t *blobs = nullptr, *host = nullptr;
         int32_t* tok = nullptr;
@@ -1141,6 +1517,17 @@ private:
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     uint8_t* act_ = nullptr;
     basalt::prefill::mmq::Context ctx_;
+    bool has_stq_ = false, all_stq_ = false;
+    cublasHandle_t blas_ = nullptr;
+    cudaStream_t dq_st_ = nullptr;
+    uint16_t *dq_gu_[2] = {nullptr, nullptr}, *dq_dn_[2] = {nullptr, nullptr};
+    cudaEvent_t dq_done_[2] = {nullptr, nullptr}, dq_free_[2] = {nullptr, nullptr};
+    void* stq_fused_scr_ = nullptr;
+    StqFusedPlan *stq_fused_plan_ = nullptr, *h_fused_plan_ = nullptr;
+    uint32_t *stq_v8_plan_ = nullptr, *h_v8_plan_ = nullptr;
+    size_t stq_v8_plan_words_ = 0;
+    int64_t stq_v8_max_rows_ = 0;
+    uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
 };
 
 }  // namespace

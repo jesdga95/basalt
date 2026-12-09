@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from model_file import ModelFile  # noqa: E402
-from serve.models import CHAT_PROTOCOL_KEY, dialect_for  # noqa: E402
+from serve.models import chat_protocol, dialect_for  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
 VISION_EXE = "basalt-vision"
@@ -69,11 +69,14 @@ def tokenizer_files(mf: ModelFile) -> dict[str, bytes]:
     return {n: mf.read("tokenizer/" + n) for n in TOKENIZER_SECTIONS if "tokenizer/" + n in mf.sections}
 
 
-def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
+def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True, vision_exe: str | None = None) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
     ValueError names what is missing."""
     engine = Path(engine_bin).resolve()
-    side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
+    if vision_exe:
+        side = Path(vision_exe).resolve()
+    else:
+        side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: basalt-vision.exe on Windows
     if "vision/mmproj" not in mf.sections:
         raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
     if sidecar and not side.is_file():
@@ -84,12 +87,13 @@ def vision_config(mf: ModelFile, engine_bin: str, sidecar: bool = True) -> dict:
 @dataclass(frozen=True)
 class ModelSpec:
     """One model the server runs. `engine_words` are its engine flags as given. `vision`: a GPU number as a string, "cpu"
-    or "dynamic". `gpu`: as --gpu."""
+    or "dynamic". `gpu`: as --gpu. `vision_exe`: optional custom path to the vision executable (for --vision cpu)."""
     path: str
     alias: str | None = None
     gpu: object = None
     vision: bool | str = False
     engine_words: tuple[str, ...] = ()
+    vision_exe: str | None = None
 
 
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
@@ -108,7 +112,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
-           "chat_protocol": (meta.get("gguf_kv") or {}).get(CHAT_PROTOCOL_KEY), "log": str(cdir / "engine.log"),
+           "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
            "tokenizer": tokenizer_files(mf)}
     if vision and dialect_for(cfg["arch"]).in_engine_vision:
         if vision != "dynamic":
@@ -118,7 +122,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}
         return cfg
-    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic") if vision else None
+    v = vision_config(mf, engine_bin, sidecar=vision != "dynamic", vision_exe=spec.vision_exe) if vision else None
     if v:
         v["mode"] = vision
         v["gpu"] = vision != "cpu"

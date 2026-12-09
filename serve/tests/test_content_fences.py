@@ -107,6 +107,50 @@ class FenceTheThinkingEndedInside(unittest.TestCase):
             with self.subTest(width=width):
                 self.assertEqual(calls(parse(text, width)), [])
 
+    def test_a_call_right_after_it_is_a_call(self):
+        # the thinking is cut inside a code block (its budget, or the model moving on) and the answer is the call,
+        # alone or behind a sentence: the block the thinking left open quotes nothing
+        cut = "the check becomes\n```python\nif is_scalar(other):\n   \n\nI have thought about this long enough."
+        for lead in ("", "\n\n", "No network, so I build it by hand.", "A cleaner design:\n\n"):
+            for width in WIDTHS:
+                for st in (True, False):
+                    with self.subTest(lead=lead, width=width, stream_tools=st):
+                        evs = parse(cut + THINK_END + lead + CALL, width, SCHEMA, st)
+                        self.assertEqual(calls(evs), ["write"])
+                        self.assertNotIn("<tool_call>", "".join(e.text or "" for e in evs if e.kind == "content"))
+
+    def test_a_block_of_the_answer_then_a_call(self):
+        # the answer does not go on in the thinking's block: it writes one of its own, whole, then calls
+        text = ("so far\n```python\nx = 1\n" + THINK_END + "\n\nThe plan:\n```\nstep one\n```\n\n" + CALL)
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.assertEqual(calls(parse(text, width)), ["write"])
+
+    def test_a_closing_fence_on_the_last_line_closes_it(self):
+        # the thinking's last line is its block's closing fence, with no newline before the tag: nothing is left
+        # open, so a call the answer quotes in a block of its own is still an example
+        thinking = "the loop\n```python\nbreak\n```"
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.assertEqual(calls(parse(thinking + THINK_END + "\n\n" + CALL, width)), ["write"])
+                self.assertEqual(calls(parse(thinking + THINK_END + "\n\nFor example:\n```\n" + RM + "\n```\n", width)), [])
+
+    def test_a_call_quoted_in_a_block_of_the_answer_stays_text(self):
+        # the thinking ends inside a block it never closes; the answer opens a block of its own and quotes a call in
+        # it: that call is an example, as it is when the thinking closed its block
+        open_backticks = "so far\n```\nx = 1\n" + THINK_END + "\n\n"
+        open_tildes = "so far\n~~~\nx = 1\n" + THINK_END + "\n\n"
+        for text in (open_backticks + "Example:\n~~~text\n" + RM + "\n~~~\nDone.",
+                     open_backticks + "Example:\n```\n" + RM + "\n```\nDone.",
+                     open_backticks + "Example:\n\n```\n" + RM + "\n```\nok",
+                     open_tildes + "```python\n" + RM + "\n```\nok"):
+            for width in WIDTHS:
+                for st in (True, False):
+                    with self.subTest(text=text[-40:], width=width, stream_tools=st):
+                        evs = parse(text, width, SCHEMA, st)
+                        self.assertEqual(calls(evs), [])
+                        self.assertIn(RM, "".join(e.text or "" for e in evs if e.kind == "content"))
+
 
 class OverHttp(unittest.TestCase):
     """The same rules through the real server: OpenAI chat (whole and streamed), Anthropic and Responses."""
