@@ -58,6 +58,7 @@ int Engine::init_verify() {
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
+    pipe_batch_on = pipe_batch_want && n_stages == 2;
 
     if (n_stages > 1) {
         const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
@@ -114,12 +115,12 @@ int Engine::init_verify() {
             }
         }
         for (int st = 0; st + 1 < n_stages; ++st) stage_ver(st).set_next(&stage_ver(st + 1), &split_drive);
-        if (pipe_on) {
+        if (pipe_on || pipe_batch_on) {
             GpuStage& gs = *stages[0];
             float* hand_b = nullptr;
             if (cudaHostAlloc((void**) &hb_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                 cudaHostGetDevicePointer((void**) &hand_b, hb_host, 0) != cudaSuccess ||
-                cudaMalloc(&pair_snap, basalt::core::Verifier::pair_snapshot_bytes(g, ss, 0, split_at[0])) != cudaSuccess) {
+                (pipe_on && cudaMalloc(&pair_snap, basalt::core::Verifier::pair_snapshot_bytes(g, ss, 0, split_at[0])) != cudaSuccess)) {
                 basalt::log::error("basalt serve", "the pipelined windows' buffers failed");
                 return 1;
             }
@@ -130,8 +131,10 @@ int Engine::init_verify() {
             gs.ver_b.set_route_prior(o.route.prior);
             ver_b.set_stage(0, split_at[0], nullptr, hand_b);
             gs.ver_b.set_stage(split_at[0], -1, hand_b, nullptr);
-            ver.set_pipelined(pair_snap);
-            ver_b.set_pipelined(pair_snap);
+            if (pipe_on) {
+                ver.set_pipelined(pair_snap);
+                ver_b.set_pipelined(pair_snap);
+            }
             const basalt::core::OnDevice on(gs.dev);
             basalt::core::VerifyHits vs;
             vs.d_res = gs.d_res;
@@ -188,7 +191,7 @@ int Engine::init_verify() {
         basalt::log::info("basalt serve", "dmtp drafter: MTP first token + DFlash2 block, %d proposals, windows of %d rows",
                           1 + dmtp.drafts(), o.spec);
     }
-    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
+    if ((pipe_on || pipe_batch_on) && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
@@ -209,9 +212,21 @@ int Engine::init_verify() {
             }
         }
     }
+    if (pipe_batch_on && o.batch > 0 && !turns) {   // chain B's slot windows: the same slot sessions on each stage
+        for (size_t k = 0; k < 2; ++k) {
+            std::vector<basalt::core::SessionState*> ptrs;
+            for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
+            basalt::core::Verifier& vk = stage_verb((int) k);
+            const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+            if (!vk.init_slots(ptrs, err)) {
+                basalt::log::error("basalt serve", "slots, chain B stage %zu: %s", k + 1, err.c_str());
+                return 1;
+            }
+        }
+    }
     for (int st = 0; st < n_stages && n_stages > 1; ++st) {
         split_drive.plan[st] = stage_ver(st).plan_sink();
-        if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
+        if (pipe_on || pipe_batch_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
     }
     // each stage's verifier takes its own side's graph room (side st = stage st, its card's cache); kv_side() hands out
     // pointers into stage_evicted, so it is sized here before the lambdas can call it
