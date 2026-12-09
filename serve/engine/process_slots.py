@@ -95,7 +95,13 @@ class EngineSlots:
     def _note_bdone(self, slot: int, f: list[str]):
         """Keep a slot's draft counts from its BDONE line (optional trailing accepted, offered; None when absent)."""
         known = len(f) >= 7 and f[5].isdigit() and f[6].isdigit()
-        self.slot_drafts[slot] = (int(f[5]) if known else None, int(f[6]) if known else None, time.time())
+        counts = (int(f[5]) if known else None, int(f[6]) if known else None, time.time())
+        lock = getattr(self, "_slot_drafts_lock", None)
+        if lock is not None:
+            with lock:
+                self.slot_drafts[slot] = counts
+        else:
+            self.slot_drafts[slot] = counts
 
     def _bdone_last(self, f: list[str]):
         """This thread's `last` after a BDONE: finish, decode ms and the request's own draft counts and windows
