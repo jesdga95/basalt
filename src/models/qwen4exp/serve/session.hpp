@@ -119,6 +119,14 @@ protected:
     bool batch_captured() const override { return false; }
     void batch_take(const basalt::model::BatchView& v, int i) override;
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
+    // the 2-card split-pipeline hooks: used only by the batch check's staged pass (serve never pipelines yet)
+    bool batch_stage0_capable() const override;
+    cudaStream_t batch_stream_stage0() const override;
+    cudaStream_t batch_stream_stage1() const override;
+    bool batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage1(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_forward_stage0(const basalt::model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage1(const basalt::model::BatchView& v, std::string& err) override;
 
 private:
     friend class Engine;
