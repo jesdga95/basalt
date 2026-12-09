@@ -19,9 +19,9 @@ bool MtpDrafter::draft_seq(int id, const float* R_rows, int T, const int32_t* to
                            std::string& err, float* probs, int* n_drafts) {
     // in place when the working K/V holds another sequence and the store holds this one's cells below its kept rows (or
     // the window) and has backed every cell the round writes; through the working K/V otherwise
-    const int64_t kept = kept_end(id) >= 0 ? pend_cell0_[(size_t) id] : p;
-    const bool here = in_place(id) && !work_holds(id) && view_ok(id, std::min(kept, p), p + T + max_t_ + 1);
-    if (in_place(id)) ++view_count_[here ? 0 : 1];
+    const int64_t lo = std::min(kept_end(id) >= 0 ? pend_cell0_[(size_t) id] : p, p);
+    const bool here = in_place(id) && !work_holds(id) && view_ok(id, lo, p + T + max_t_ + 1);
+    if (in_place(id)) ++view_count_[here ? 0 : work_holds(id) ? 1 : !view_holds(id, lo) ? 2 : 3];
     if (here ? !enter_view(id, err) || !flush(id, err) : !flush(id, err) || !use_store(id, err)) return false;
     const OnDevice on_device(device_);
     const size_t bytes = (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float);

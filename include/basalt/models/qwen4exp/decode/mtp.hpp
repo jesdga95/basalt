@@ -387,7 +387,7 @@ private:
     }
     uint64_t store_pitch(int id, int i) const { return in_place(id) ? view_pb_[i] : store_ps_; }
     // In place (INT8 K/V whole in VRAM, two or more slots): the working K/V (the first `view_pages_` pages) and each
-    // slot's store (`view_step_` pages from view_at(id)) are pages of one range per array, so the draft graphs read and
+    // slot's store (`view_pages_` pages from view_at(id)) are pages of one range per array, so the draft graphs read and
     // write a slot's store through st_'s page table (view_tabs_: the working K/V's table, then each store's) instead of a
     // copy into the working K/V.  Every segment of the codes starts on an allocation granule.  The main store keeps its
     // own range and goes through the working K/V.
@@ -395,18 +395,20 @@ private:
     KvArena* view_scales_ = nullptr;   ///< the K and V scales' ranges, backed whole
     KvArena* view_work_ = nullptr;     ///< segment 0 of the codes: the working K/V's, backed whole
     int32_t* view_tabs_ = nullptr;     ///< per segment, st_'s page table holding it
-    int64_t view_pages_ = 0;           ///< the working K/V's pages, rounded to granules of the codes; 0: none in place
-    int64_t view_step_ = 0;            ///< pages a store's segment
-    int64_t view_at(int id) const { return view_pages_ + (int64_t) id * view_step_; }
+    int32_t* view_live_ = nullptr;     ///< st_'s own page table (a copy of one of view_tabs_)
+    int64_t view_pages_ = 0;           ///< pages a segment, whole granules of the codes; 0: none in place
+    int64_t view_at(int id) const { return (int64_t) (id + 1) * view_pages_; }
     uint64_t view_pb_[4] = {};
     bool view_ = false;                ///< st_'s table holds store cur_ in place; the working K/V holds no sequence
-    uint64_t view_count_[2] = {};      ///< draft_seq calls in place, and through the working K/V
+    uint64_t view_count_[4] = {};      ///< draft_seq calls: in place; through the working K/V holding the sequence, the
+                                       ///< store lacking cells the round reads, or its pages not backed for its writes
     uint8_t* view_base(int i) const { return i < 2 ? view_codes_->array((size_t) i) : view_scales_->array((size_t) i - 2); }
     bool in_place(int id) const { return view_pages_ > 0 && id >= 0 && id < n_stores_; }
     /// the working K/V holds sequence `id` (its bytes there are the sequence's latest)
     bool work_holds(int id) const { return !view_ && id == cur_; }
-    /// store `id` holds every cell below `lo` and has cells [lo, hi) backed: reads below `hi` and writes in [lo, hi) can
-    /// go to it in place
+    /// store `id` holds every cell below `lo`
+    bool view_holds(int id, int64_t lo) const;
+    /// ... and has cells [lo, hi) backed: reads below `hi` and writes in [lo, hi) can go to it in place
     bool view_ok(int id, int64_t lo, int64_t hi) const;
     /// st_'s table to store `id` in place, its working pages put back first
     bool enter_view(int id, std::string& err);

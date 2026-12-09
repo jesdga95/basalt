@@ -92,15 +92,17 @@ void MtpDrafter::spill() {
     dirty_lo_ = dirty_hi_ = 0;
 }
 
+bool MtpDrafter::view_holds(int id, int64_t lo) const {
+    // the store's own cells reach `lo`: none below it left to another sequence's bytes
+    return in_place(id) && store_lo_[(size_t) id] <= 0 && store_hi_[(size_t) id] >= lo;
+}
+
 bool MtpDrafter::view_ok(int id, int64_t lo, int64_t hi) const {
-    if (!in_place(id)) return false;
-    const size_t c = (size_t) id;
+    if (!view_holds(id, lo)) return false;
     const int64_t ps = shapes_of(*g_).page_size;
     hi = std::min(hi, st_.max_cells);
-    // the cells the call reads below `lo` (every one, or with a window its last cells) are the store's own, none left to
-    // another sequence's bytes; what it writes is backed and does not wrap the store's ring onto a cell it reads
-    const int64_t from = window_ > 0 ? std::max<int64_t>(0, lo - window_ - 64) : 0, ring = store_ring_[c] * ps;
-    return store_lo_[c] <= from && store_hi_[c] >= lo && hi - ring <= from && store_mapped(id) * ps >= std::min(hi, ring);
+    // what the call writes is backed and inside the store's pages (a page past them would wrap onto its first)
+    return hi <= store_ring_[(size_t) id] * ps && store_mapped(id) * ps >= hi;
 }
 
 bool MtpDrafter::enter_view(int id, std::string& err) {

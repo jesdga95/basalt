@@ -163,8 +163,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         // the draft K/V is elastic like the layers' (its arena grows and shrinks with the session's), except where a
         // store per batch slot copies whole pools
         if (n_stores_ > 0) qsa_set_kv_elastic(0);
-        // a ring of the window is whole in VRAM too unless KV streaming keeps its host copy (qsa_set_kv_resident)
-        in_place = n_stores_ >= 2 && (ring < 0 || qsa_kv_resident() <= 0) && qsa_kv_int8() && !qsa_kv_rotated() && basalt::core::vmm::supported();
+        // whole INT8 pools (no window ring) and a usable allocation granule
+        in_place = n_stores_ >= 2 && ring < 0 && qsa_kv_int8() && !qsa_kv_rotated() && basalt::core::vmm::supported() &&
+                   basalt::core::vmm::granularity() > 0;
         qsa_set_kv_external(in_place);   // the pools come from the stores' ranges (below)
         sb = qsa_state_bytes(g, max_cells, false, ring);
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
@@ -205,8 +206,6 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         const uint64_t per = gran / std::gcd(code, gran);   // the fewest pages of codes that fill whole granules
         const auto whole = [&](int64_t pages) { return (pages + (int64_t) per - 1) / (int64_t) per * (int64_t) per; };
         view_pages_ = whole(st_.n_pages);
-        // a store keeps at most its window's ring of pages (store_ring, below), or every page
-        view_step_ = whole(windowed ? std::min<int64_t>(store_ring, st_.n_pages) : st_.n_pages);
         view_pb_[0] = view_pb_[1] = code;
         view_pb_[2] = view_pb_[3] = scale;
         const int64_t all = view_at(n_stores_);
@@ -215,7 +214,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         view_work_ = new KvArena();
         if (!view_codes_->open({code, code}, all, s.page_size, err) || !view_scales_->open({scale, scale}, all, s.page_size, err) ||
             !view_scales_->map(all * s.page_size, err) ||
-            !view_work_->open_at({view_codes_->array(0), view_codes_->array(1)}, {code, code}, st_.n_pages, s.page_size, false, err) ||
+            !view_work_->open_at({view_codes_->array(0), view_codes_->array(1)}, {code, code}, st_.n_pages, s.page_size, err) ||
             !view_work_->map(max_cells, err))
             return false;
         st_.k_q = (int8_t*) view_codes_->array(0);
@@ -257,7 +256,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 const uint64_t at = (uint64_t) view_at((int) id);   // in place: its segment of the codes
                 if (in_place && (int) id < n_stores_
                         ? !a->open_at({view_codes_->array(0) + at * view_pb_[0], view_codes_->array(1) + at * view_pb_[1]},
-                                      {view_pb_[0], view_pb_[1]}, store_ring_[id], ps0, false, err)
+                                      {view_pb_[0], view_pb_[1]}, store_ring_[id], ps0, err)
                         : !a->open({store_ps_}, store_ring_[id], ps0, err)) {
                     delete a;
                     return false;
@@ -274,19 +273,20 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 for (int64_t sg = 0; sg < segs; ++sg)
                     for (int64_t pg = 0; pg < np; ++pg)
                         tab[(size_t) (sg * np + pg)] = (int32_t) (sg == 0 ? pg : view_at((int) sg - 1) + pg % store_ring_[(size_t) sg - 1]);
-                int32_t* live = nullptr;
-                if (cudaMalloc((void**) &view_tabs_, tab.size() * 4) != cudaSuccess || cudaMalloc((void**) &live, (size_t) np * 4) != cudaSuccess) {
+                if (cudaMalloc((void**) &view_tabs_, tab.size() * 4) != cudaSuccess ||
+                    cudaMalloc((void**) &view_live_, (size_t) np * 4) != cudaSuccess ||
+                    !device_copy(view_tabs_, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) ||
+                    !device_copy(view_live_, tab.data(), (size_t) np * 4, cudaMemcpyHostToDevice)) {
                     err = "mtp: the stores' page tables do not fit";
                     return false;
                 }
-                device_copy(view_tabs_, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
-                device_copy(live, tab.data(), (size_t) np * 4, cudaMemcpyHostToDevice);
-                st_.page_table = st_.map.page_table = live;
-                const uint64_t vb = view_scales_->mapped_bytes() + view_work_->mapped_bytes() + (tab.size() + (size_t) np) * 4;
-                draft_kv_bytes += vb;
-                vram_ += (tab.size() + (size_t) np) * 4;
+                st_.page_table = st_.map.page_table = view_live_;
+                const uint64_t tb = (tab.size() + (size_t) np) * 4, vb = view_scales_->mapped_bytes() + view_work_->mapped_bytes();
+                draft_kv_bytes += vb + tb;
+                vram_ += tb;
                 basalt::log::info("basalt mtp", "draft K/V: %d slot stores in place, %lld pages apart; %.1f MiB of scales and "
-                                  "working codes backed whole", n_stores_, (long long) view_step_, (double) vb / 1048576.0);
+                                  "working codes backed whole, %.1f MiB of page tables", n_stores_, (long long) view_pages_,
+                                  (double) vb / 1048576.0, (double) tb / 1048576.0);
             }
         }
     }
