@@ -33,6 +33,7 @@ class PhaseEngine(MockEngine):
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
         self.temps.append((sampling or {}).get("temperature"))
+        self.requests.append((list(ids), dict(sampling or {})))
         text = self.tok.decode(list(ids))
         if text.endswith("</think>\n\n"):
             out = self.ANSWER
@@ -56,6 +57,50 @@ class HardEngine(PhaseEngine):
     """The same engine without `stop_soon`: the server stops the pass itself."""
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
         yield from PhaseEngine.generate(self, ids, max_new, sampling, cancel, embeddings, session)
+
+
+class ShortEngine(HardEngine):
+    """A short reply, so the answer's first token can land on the output cap."""
+    THOUGHT = "Think. "
+    ANSWER = "Done."
+
+
+class SplitEngine(HardEngine):
+    """A thinking budget that cuts a multibyte character in half: the pass resumes still thinking."""
+    THOUGHT = "Think. あ"
+    ANSWER = "Done."
+
+
+class ReopenEngine(PhaseEngine):
+    """Reopens a thinking block after the answer, while the soft stop drains the window."""
+    WINDOW = 100
+    THOUGHT = "Think. "
+    ANSWER = "Done."
+    REOPEN = "Reconsider."
+
+    def __init__(self, tok):
+        super().__init__(tok)
+        self.prompts = []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
+        self.temps.append((sampling or {}).get("temperature"))
+        text = self.tok.decode(list(ids))
+        self.prompts.append(text)
+        if text.endswith("<think>\n" + self.REOPEN):
+            toks = self.tok.encode("</think>\n\n" + self.ANSWER, parse_special=True) + \
+                   self.tok.encode("<|im_end|>", parse_special=True)
+        else:
+            toks = self.tok.encode(self.THOUGHT + "</think>\n\n" + self.ANSWER +
+                                   "<think>\n" + self.REOPEN)
+        toks = toks[:max_new]
+        soft = stop_soon
+        for w in range(0, len(toks), self.WINDOW):
+            for t in toks[w:w + self.WINDOW]:
+                if cancel.is_set():
+                    return
+                yield t
+            if soft is not None and soft.is_set():
+                return
 
 
 class ThinkingTemperature(unittest.TestCase):
@@ -150,11 +195,51 @@ class ThinkingTemperature(unittest.TestCase):
         a = model_settings(build_parser(), ["--thinking-temperature", "1.2"])[0][0]
         self.assertEqual(a.sampling_launch["thinking_temperature"], 1.2)
         import tempfile
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump({"version": 2, "models": [{"model": "m.basalt", "thinking-temperature": 1.2}]}, f)
-            f.flush()
-            a = model_settings(build_parser(), ["--config", f.name])[0][0]
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d) / "basalt.json"
+            config.write_text(json.dumps({"version": 2, "models": [
+                {"model": "m.basalt", "thinking-temperature": 1.2}]}))
+            a = model_settings(build_parser(), ["--config", str(config)])[0][0]
         self.assertEqual(a.sampling_launch["thinking_temperature"], 1.2)
+
+    def test_the_last_answer_token_does_not_start_an_empty_pass(self):
+        self.start(ShortEngine)
+        self.svc.answer_room = 0
+        code, b = self.chat(max_tokens=18, temperature=0.3, thinking_temperature=1.2)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.temps, [1.2], "no pass with no output room left")
+
+    def test_a_pass_resuming_inside_thinking_keeps_the_thinking_temperature(self):
+        self.start(SplitEngine)
+        code, b = self.chat(max_tokens=40, temperature=0.3, thinking_temperature=1.2,
+                            reasoning_budget_tokens=8)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.temps, [1.2, 1.2, 0.3], "the split-character pass stays in thinking")
+        self.assertEqual(b["choices"][0]["message"]["content"], SplitEngine.ANSWER)
+
+    def test_a_reopened_thinking_block_is_not_closed_by_the_switch(self):
+        self.start(ReopenEngine)
+        self.svc.answer_room = 0
+        code, b = self.chat(max_tokens=100, temperature=0.3, thinking_temperature=1.2)
+        self.assertEqual(code, 200, b)
+        self.assertGreaterEqual(len(self.engine.prompts), 2)
+        self.assertTrue(self.engine.prompts[1].endswith("<think>\n" + ReopenEngine.REOPEN),
+                        "the temperature stop must not inject a close into a reopened block")
+        self.assertEqual(self.engine.temps, [1.2, 0.3])
+
+    def test_each_phase_resolves_its_own_greedy_penalties(self):
+        tok = ByteTokenizer()
+        engine = PhaseEngine(tok)
+        svc = Service(engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
+                      sampling_defaults={"temperature": 0.7, "presence_penalty": 1.5,
+                                         "repetition_penalty": 1.1})
+        svc.answer_room = 0
+        list(svc.run(tok.encode("two plus two?"), True, None, 300,
+                     {"temperature": 0.3, "thinking_temperature": 0}, threading.Event()))
+        self.assertEqual(engine.temps, [0, 0.3])
+        thinking, answer = [s for _, s in engine.requests]
+        self.assertNotIn("presence_penalty", thinking, "greedy thinking skips the default penalties")
+        self.assertEqual(answer["presence_penalty"], 1.5, "the sampled answer keeps them")
 
 
 if __name__ == "__main__":
