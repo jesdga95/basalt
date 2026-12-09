@@ -816,7 +816,7 @@ int main(int argc, char** argv) {
                            vc = down<float>(d_c, (size_t) nq * maxb);
                 long long d1 = ndiff(va, vb), d2 = ndiff(va, vc), nz = 0;
                 for (const float v : va) nz += v != 0.0f;
-                char label[96];
+                char label[128];
                 std::snprintf(label, sizeof label, "read-back ps=%lld %s: writer bytes = oracle bytes = decoded fp32",
                               (long long) ps,
                               cfg == 0 ? "(blocks)" : cfg == 1 ? "(the spare row scored as a block)" : "(rg decode entry)");
