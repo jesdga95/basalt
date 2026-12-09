@@ -9,6 +9,7 @@
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/flags.hpp"
@@ -261,32 +262,25 @@ private:
         embd_it.file = plan_file_;
         embd_it.off = gg.data_start() + te->offset;
         embd_it.bytes = embd_bytes;
-        void* dev_embd = nullptr;
-        if (cudaHostAlloc(&embd_, embd_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
-            embd_ = nullptr;
-            if (cudaMalloc(&embd_dev_, embd_bytes) != cudaSuccess) {
-                (void) cudaGetLastError();
-                embd_dev_ = nullptr;
-                err = "out of page-locked memory for the token embedding, and out of device memory for the VRAM fallback";
+        core::MappedTable embd;
+        {
+            int main_dev = 0;
+            if (!req.gpus.cards.empty()) main_dev = req.gpus.cards[0].device;
+            else (void) cudaGetDevice(&main_dev);
+            const core::OnDevice on(main_dev);
+            auto alloc_embd = [&](uint64_t b) -> void* {
+                void* p = nullptr;
+                if (cudaMalloc(&p, b) != cudaSuccess) return nullptr;
+                embd_dev_ = p;
+                return p;
+            };
+            if (!core::alloc_mapped_or_vram(embd_bytes, embd_it, "basalt qwen35", "the token embedding", alloc_embd, embd, err))
                 return false;
-            }
-            cudaGetDevice(&embd_dev_id_);
-            embd_it.dev = embd_dev_;
-            embd_it.device = embd_dev_id_;
-            dev_embd = embd_dev_;
-            basalt::log::warn("basalt qwen35", "cannot pin %llu MiB for the token embedding, kept in VRAM instead",
-                              (unsigned long long) (embd_bytes >> 20));
-        } else {
-            if (cudaHostGetDevicePointer(&dev_embd, embd_, 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                err = "cannot map page-locked memory for the token embedding";
-                return false;
-            }
-            embd_it.host = (uint8_t*) embd_;
         }
+        embd_ = embd.host;
+        embd_dev_id_ = embd.device;
         plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
-        w.embd = (const uint16_t*) dev_embd;
+        w.embd = static_cast<const uint16_t*>(embd.dev);
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         stage_file_ = stage_plan_.file(path);
         // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
