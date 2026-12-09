@@ -195,7 +195,8 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
            ok ? se : ze);
 
     // a slot that kept rows waits while the other slot runs; its pending rows must then settle to its shadow's state.
-    // The other slot runs (1) windows alone, then (2) a prompt read from position 0 (a zero and the prompt path)
+    // The other slot runs (1) windows alone, (2) a prompt read from position 0 (a zero and the prompt path), (3) solo
+    // windows; then (4) the kept slot's conversation leaves
     const auto pend_both = [&] {
         if (!window(3) || !keep(win_ticket, ord, gens, k32)) return false;
         pos[0] += 3;
@@ -247,6 +248,62 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
     gens[0] = pair[0]->gen_;
     ok = ok && rr.ok() && settle_one(1, kept1, note);
     report("a kept slot settles to its shadow after a prompt read into the other slot", ok, rr.ok() ? note : rr.message);
+
+    // (3) the other slot runs solo windows (its own graphs on a view of its state); the kept slot's live state, shadow and
+    // P hashed after each step, the first step that moved one named
+    std::string moved_at;
+    const auto watch = [&](const std::string& step) {
+        uint64_t now[3] = {};
+        if (!ver.fold_digest(ord[1], now, e)) return false;
+        const char* part[3] = {"live", "shadow", "P"};
+        for (int j = 0; j < 3 && moved_at.empty(); ++j)
+            if (now[j] != kept1[j]) moved_at = std::string(part[j]) + " moved at " + step;
+        return true;
+    };
+    ok = pend_both() && ver.fold_digest(ord[1], kept1, e);
+    for (int w = 0; w < 3 && ok; ++w) {
+        basalt::model::DecodeRequest r0;
+        r0.tokens = toks.data();
+        r0.n_tokens = 3;
+        r0.pos = pos[0];
+        const basalt::model::Result wr = pair[0]->decode_window(r0);
+        if (!wr.ok()) e = wr.message;
+        else if (!pair[0]->solo_now()) e = "slot " + std::to_string(ord[0]) + "'s window did not run solo";
+        ok = wr.ok() && pair[0]->solo_now() && watch("solo window " + std::to_string(w));
+        basalt::model::ModelSession* s0 = pair[0];
+        const int kk[1] = {2};
+        const basalt::model::Result kr = ok ? pair[0]->decode_kept(&s0, kk, 1) : basalt::model::Result{};
+        if (!kr.ok()) e = kr.message;
+        ok = ok && kr.ok() && watch("solo keep " + std::to_string(w));
+        if (ok) pos[0] += 2;
+    }
+    std::string le;
+    solo_leave(le);
+    ok = ok && watch("leaving solo") && settle_one(1, kept1, note);
+    if (!moved_at.empty()) note += "; " + moved_at;
+    report("a kept slot settles to its shadow after the other slot's solo windows", ok, ok ? note : e + "; " + note);
+
+    // (4) the kept slot's own conversation leaves (its request ends, its cells and state go back): its outgoing state is
+    // compared with its shadow, its pending rows go with it, nothing settles it, and a zero takes the slot back
+    Counts rb{}, ra{};
+    ok = pend_both() && counts(rb);
+    pair[1]->kv_trim(0);
+    ok = ok && counts(ra) && ver.fold_pending(ord[1]) == 0;
+    std::string why;
+    const bool refused = !gdn_current(ord[1], "selftest", false, why);
+    note = std::to_string(ra[1][2] - rb[1][2]) + " boundary comparisons (" + std::to_string(ra[1][3] - rb[1][3]) +
+           " words differ); a settle after it: " + (refused ? why : std::string("not refused"));
+    ok = ok && ra[1][2] == rb[1][2] + 1 && ra[1][3] == rb[1][3] && refused && why.find("released") != std::string::npos &&
+         !ver.fold_check_failed();
+    if (const basalt::model::Result kb = slot_kv_back(ord[1], 64); !kb.ok()) {
+        ok = false;
+        note += "; " + kb.message;
+    } else if (!zero_slot(ord[1], e)) {
+        ok = false;
+        note += "; " + e;
+    }
+    rebind(1);
+    report("a kept slot's conversation leaves: its outgoing state matches its shadow and its rows go with it", ok, ok ? note : e + "; " + note);
 
     ok = true;
     for (int w = 0; w < 6 && ok; ++w) {
