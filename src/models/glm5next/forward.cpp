@@ -18,6 +18,8 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"   // add_inplace, the drafter block's residual adds
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -65,6 +67,21 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+
+bool is_exl3_type(int t) {
+    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+}
+
+size_t expert_scratch_bytes(const Pack& p, int n_embd, int n_ff_exp) {
+    size_t b = kernels::native_expert_scratch_bytes(kMaxSumRows, n_ff_exp);
+    for (const ExpertLayer& e : p.experts)
+        if (e.blob_bytes && is_exl3_type(e.gu_type))
+            b = std::max(b, kernels::exl3_expert_scratch_bytes(kMaxSumRows, n_embd, n_ff_exp));
+    for (const ExpertLayer& e : p.mtp_experts)
+        if (e.blob_bytes && is_exl3_type(e.gu_type))
+            b = std::max(b, kernels::exl3_expert_scratch_bytes(kMaxSumRows, n_embd, n_ff_exp));
+    return b;
+}
 }  // namespace
 
 /// One KDA layer's saved state and conv window, as kda_first_ keeps them.
@@ -240,16 +257,16 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
     // its link is still copying in). A block is the tier's window, not the prompt chunk's, so these do not grow with
     // the window: they are not part of what grow() allocates and prefillp::window_units bounds.
     if (model_.tier()) {
+        const size_t ex_scr_bytes = expert_scratch_bytes(model_.pack(), E, geo_.n_ff_exp);
         if (!ck(cudaMalloc(&x_q8_, kernels::native_q8_1_bytes(E, kExpertRows)), "expert activations", err) ||
-            !ck(cudaMalloc(&ex_scr_, kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp)),
-                "expert scratch", err) ||
+            !ck(cudaMalloc(&ex_scr_, ex_scr_bytes), "expert scratch", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&ex_rows_), (size_t) kMaxSumRows * E * sizeof(float)),
                 "expert rows", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[0]), sizeof(ExpertPlan)), "expert plan", err) ||
             !ck(cudaMalloc(reinterpret_cast<void**>(&plan_dev_[1]), sizeof(ExpertPlan)), "expert plan 2", err))
             return;
         held_bytes_ += kernels::native_q8_1_bytes(E, kExpertRows) +
-                       kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp) +
+                       ex_scr_bytes +
                        (uint64_t) kMaxSumRows * E * sizeof(float) + 2 * sizeof(ExpertPlan);
         // The word the sums of blocks whose rows the CPU pool or a second card fill queue behind. The card spins on
         // it in host memory, mapped like the rows those writers land.
@@ -1441,8 +1458,9 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         }
         // what this layer's head left the bus of the promotions queued before it
         tier->pump(tlayer, 2 + nt);
-        // one q8_1 activation per token of the block, for every expert the card computes
-        kernels::native_quantize_q8_1(normed + (size_t) t0 * E, x_q8_, E, nt, session_.stream());
+        // one q8_1 activation per token of the block, for native-quantized experts (EXL3 reads fp32 directly)
+        if (!is_exl3_type(L.gu_type))
+            kernels::native_quantize_q8_1(normed + (size_t) t0 * E, x_q8_, E, nt, session_.stream());
         // the block's distinct picks, and which of its rows each one covers
         int32_t uniq[kMaxSumRows];
         int uidx[kMaxSumRows];   // [t * K + k] -> index into uniq
@@ -1500,8 +1518,14 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         const auto gpu_share = [&](ExpertPlan& pl, int ngroups, int nentries, void* dev_plan) {
             put_words(&pl, dev_plan, kPlanWords, session_.stream());
             const ExpertPlan* dp = (const ExpertPlan*) dev_plan;
-            kernels::native_expert_grouped_clamped(L, clamp_exp, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ngroups,
-                                                   nentries, x_q8_, ex_scr_, ex_rows_, session_.stream());
+            if (is_exl3_type(L.gu_type)) {
+                kernels::exl3_expert_grouped(L, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok, ngroups, nentries,
+                                             normed + (size_t) t0 * E, ex_scr_, ex_rows_, session_.stream(), 0,
+                                             clamp_exp);
+            } else {
+                kernels::native_expert_grouped_clamped(L, clamp_exp, dp->ptr, dp->start, dp->ng, dp->dst, dp->tok,
+                                                       ngroups, nentries, x_q8_, ex_scr_, ex_rows_, session_.stream());
+            }
         };
         ExpertPlan held{}, fetched{};
         int ngh = 0, neh = 0, ngf = 0, nef = 0;
@@ -1630,6 +1654,16 @@ void GlmForward::restored(int64_t pos) {
 }
 
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
+    return run_impl(seq, tokens, nullptr, n_tokens, pos, err, logit_rows);
+}
+
+bool GlmForward::run_embeddings(int seq, const float* emb_rows, int n_tokens, int64_t pos, std::string& err,
+                                int logit_rows) {
+    return run_impl(seq, nullptr, emb_rows, n_tokens, pos, err, logit_rows);
+}
+
+bool GlmForward::run_impl(int seq, const int32_t* tokens, const float* emb_rows, int n_tokens, int64_t pos,
+                          std::string& err, int logit_rows) {
     logit_rows_ = 1;
     if (!ok_) { err = "glm5next forward: this pack is not usable"; return false; }
     if (n_tokens <= 0) { err = "glm5next forward: an empty window"; return false; }
@@ -1672,7 +1706,13 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
                             cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
         return false;
 
-    if (!embed(tokens, n_tokens, s->normed, err)) return false;
+    if (emb_rows) {
+        if (!ck(cudaMemcpyAsync(s->normed, emb_rows, (size_t) n_tokens * E * sizeof(float), cudaMemcpyHostToDevice,
+                                session_.stream()), "image embeddings", err))
+            return false;
+    } else {
+        if (!embed(tokens, n_tokens, s->normed, err)) return false;
+    }
     // The embedding seeds every stream, so the head of layer 0 (stream 0 of the row) sees the embedding itself. The
     // streams are [T][4][E], so each stream i is one strided copy of the [T][E] embedding.
     for (int i = 0; i < kHcMult; ++i) {
@@ -1761,7 +1801,14 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     }
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it
     // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window.
-    if (drafts_ && !mtp_rows(tokens, n_tokens, pos, err)) return false;
+    if (drafts_) {
+        if (tokens) {
+            if (!mtp_rows(tokens, n_tokens, pos, err)) return false;
+        } else {
+            mtp_keep_ = 0;
+            mtp_prev_pos_ = -1;
+        }
+    }
     return ck(core::window_sync::host_sync(session_.stream()), "the forward pass", err);
 }
 
@@ -1795,7 +1842,7 @@ uint64_t forward_footprint_bytes(const Geometry& g, const Pack& p, bool wide) {
     uint64_t bytes = kQ8Slack;
     if (kqmax > 0) bytes += kernels::native_q8_1_bytes(kqmax, kMmvqCols);
     bytes += kernels::native_q8_1_bytes(g.n_embd, kExpertRows);
-    bytes += kernels::native_expert_scratch_bytes(kMaxSumRows, g.n_ff_exp);
+    bytes += expert_scratch_bytes(p, g.n_embd, g.n_ff_exp);
     bytes += (uint64_t) kMaxSumRows * g.n_embd * sizeof(float);
     bytes += 2 * sizeof(ExpertPlan);
     bytes += prompt_moe_fixed_bytes(p);
