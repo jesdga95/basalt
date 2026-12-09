@@ -1,10 +1,15 @@
 /* Web UI language support.
 
    Each locale is a dictionary file (web/i18n-<code>.js) in the
-   BASALT_LOCALES shape, loaded with a classic <script> tag before this
-   file; both run before the deferred app/monitor scripts, so BTI18N is
-   ready when they start. This file selects the locale and builds BTI18N
-   from its dictionary.
+   BASALT_LOCALES shape. Every dictionary is loaded with a classic
+   <script> tag before this file; all of them run before the deferred
+   app/monitor scripts, so BTI18N is ready when they start. This file
+   selects the locale and builds BTI18N from its dictionary.
+
+   The locale is the one stored in localStorage under basalt-lang, else
+   the browser's language when a dictionary exists for it, else English.
+   The <select id="lang"> in the page header stores the choice and
+   reloads the page.
 
    Static labels opt in with data-i18n (text) or data-i18n-title /
    data-i18n-placeholder / data-i18n-aria-label (attributes). Dynamic
@@ -15,11 +20,16 @@
    can reorder words freely. */
 'use strict';
 (function () {
-  var dict = (window.BASALT_LOCALES || {}).en || { strings: {}, states: {} };
+  var locales = window.BASALT_LOCALES || {};
+  var tags = { en: 'en-US', es: 'es-ES' };
+  var stored = localStorage.getItem('basalt-lang');
+  var browser = (navigator.language || '').toLowerCase().split('-')[0];
+  var lang = locales[stored] ? stored : locales[browser] ? browser : 'en';
+  var dict = locales[lang];
 
   window.BTI18N = {
-    lang: 'en',
-    tag: 'en-US',
+    lang: lang,
+    tag: tags[lang],
     t: function (key, params) {
       var s = (dict.strings && dict.strings[key]) || key;
       if (params) s = s.replace(/\{(\w+)\}/g, function (m, k) { return params[k] != null ? params[k] : m; });
@@ -48,9 +58,17 @@
         el.setAttribute(attr, window.BTI18N.t(el.getAttribute('data-i18n-' + attr)));
       });
     });
+    var select = document.getElementById('lang');
+    if (select) {
+      select.value = lang;
+      select.addEventListener('change', function () {
+        localStorage.setItem('basalt-lang', select.value);
+        location.reload();
+      });
+    }
   }
 
-  document.documentElement.lang = 'en';
+  document.documentElement.lang = lang;
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', applyStatic);
   else applyStatic();
 })();
