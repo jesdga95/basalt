@@ -21,10 +21,10 @@ MtpDrafter::~MtpDrafter() {
                           (unsigned long long) view_count_[2], (unsigned long long) view_count_[3]);
     if (pass_count_[0] + pass_count_[2] + pass_count_[3] + pass_count_[4] > 0)
         basalt::log::info("basalt mtp", "slot drafts in one pass: %llu rounds, %llu drafts; rounds slot by slot: %llu the "
-                          "layer's paths, %llu a slot not in place, %llu a chain past a first draft",
+                          "layer's paths, %llu a slot not in place, %llu a chain past a first draft; %.1f ms of rounds put back",
                           (unsigned long long) pass_count_[0], (unsigned long long) pass_count_[1],
                           (unsigned long long) pass_count_[2], (unsigned long long) pass_count_[3],
-                          (unsigned long long) pass_count_[4]);
+                          (unsigned long long) pass_count_[4], ms_put_back_);
     if (check_count_[0] > 0) slot_check_line();
     if (pass_arena_) cudaFree(pass_arena_);
     for (KvArena* a : store_arena_) delete a;   // the stores in place before the ranges they borrow

@@ -67,6 +67,7 @@ bool MtpDrafter::pass_alloc(std::string& err) {
 
 bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
     if (n < 2) return false;
+    if (pass_off_) { ++pass_count_[2]; return false; }
     const basalt::kernels::QsaShapes sh = shapes_of(*g_);
     // the round graph's paths this pass repeats: the per-row hyper-connection reads, the fused K/V and query posts,
     // the one-launch attention, and the W8A8 head over the subset's rows read through the map
@@ -76,12 +77,7 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
                        head_->i8() != nullptr && head_->type() != 13 && dvocab_ != nullptr && rows_mapped_ &&
                        screen_ == nullptr && proxy_ == nullptr && q4_ == nullptr && diag_ == nullptr && !capture_h_ &&
                        gstamp_ == nullptr && !async_ && window_ == 0 && std::min(max_t_ - 1, max_drafts_) >= 1;
-    if (layer && pass_arena_ == nullptr && !pass_tried_) {   // the buffers on the first round that can use them
-        pass_tried_ = true;
-        std::string e;
-        if (!pass_alloc(e)) basalt::log::warn("basalt mtp", "%s; slots draft one by one", e.c_str());
-    }
-    if (!layer || pass_arena_ == nullptr) { ++pass_count_[2]; return false; }
+    if (!layer) { ++pass_count_[2]; return false; }
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
         const int64_t lo = std::min(kept_end(d.id) >= 0 ? pend_cell0_[(size_t) d.id] : d.p, d.p);
@@ -93,6 +89,13 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
         for (int j = 0; j < i; ++j)
             if (s[j].id == d.id) { ++pass_count_[3]; return false; }
     }
+    if (pass_arena_ == nullptr && !pass_tried_) {   // the buffers on the first round that can use them
+        pass_tried_ = true;
+        const OnDevice on_device(device_);
+        std::string e;
+        if (!pass_alloc(e)) basalt::log::warn("basalt mtp", "%s; slots draft one by one", e.c_str());
+    }
+    if (pass_arena_ == nullptr) { ++pass_count_[2]; return false; }
     return true;
 }
 
@@ -102,6 +105,8 @@ void MtpDrafter::round_take(RoundState& r) const {
     r.xlist = xlist_; r.xpend = xpend_; r.n_xused = n_xused_; r.tier = tier_; r.tier2_recent = tier2_recent_;
     std::memcpy(r.view_count, view_count_, sizeof view_count_);
     r.rounds = rounds;
+    r.ms_draft = ms_draft;
+    r.ms_prefill = ms_prefill;
 }
 
 bool MtpDrafter::round_same(const RoundState& a, const RoundState& b) {
@@ -112,24 +117,30 @@ bool MtpDrafter::round_same(const RoundState& a, const RoundState& b) {
            a.rounds == b.rounds;
 }
 
-void MtpDrafter::round_put(const RoundState& r) {
+bool MtpDrafter::round_put(const RoundState& r) {
     // the context rows filled since: unfilled again (their ids -1), their tokens out of the subset
     for (size_t i = r.xlist.size(); i < xlist_.size(); ++i) in_sub_[(size_t) xlist_[i]] = 0;
     for (int32_t t : xpend_) in_sub_[(size_t) t] = 0;
     for (int32_t t : r.xpend) in_sub_[(size_t) t] = 1;
-    if (n_xused_ > r.n_xused) cudaMemsetAsync(dvocab_ + xbase_ + r.n_xused, 0xff, (size_t) (n_xused_ - r.n_xused) * 4, cs_);
+    bool ok = n_xused_ <= r.n_xused ||
+              cudaMemsetAsync(dvocab_ + xbase_ + r.n_xused, 0xff, (size_t) (n_xused_ - r.n_xused) * 4, cs_) == cudaSuccess;
     // st_'s table: the store held in place, or the working K/V's own
-    cudaMemcpyAsync(st_.page_table, view_tabs_ + (size_t) (r.view ? r.cur + 1 : 0) * (size_t) st_.n_pages,
-                    (size_t) st_.n_pages * 4, cudaMemcpyDeviceToDevice, cs_);
+    ok = ok && cudaMemcpyAsync(st_.page_table, view_tabs_ + (size_t) (r.view ? r.cur + 1 : 0) * (size_t) st_.n_pages,
+                               (size_t) st_.n_pages * 4, cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
+    ok = ok && cudaStreamSynchronize(cs_) == cudaSuccess;
     view_ = r.view; cur_ = r.cur; dirty_lo_ = r.dirty_lo; dirty_hi_ = r.dirty_hi;
     store_hi_ = r.store_hi; store_lo_ = r.store_lo; pend_tok_ = r.pend_tok; pend_cell0_ = r.pend_cell0;
     xlist_ = r.xlist; xpend_ = r.xpend; n_xused_ = r.n_xused; tier_ = r.tier; tier2_recent_ = r.tier2_recent;
     std::memcpy(view_count_, r.view_count, sizeof view_count_);
     rounds = r.rounds;
+    ms_put_back_ += (ms_draft - r.ms_draft) + (ms_prefill - r.ms_prefill);   // the discarded work, apart
+    ms_draft = r.ms_draft;
+    ms_prefill = r.ms_prefill;
+    return ok;
 }
 
 int MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs, int64_t* lim, int* tier,
-                          std::string& err, int fault) {
+                          std::string& err, int fault, bool shadow) {
     // draft_seq's and draft_rows's host steps, slot by slot: the store in place and its deferred rows, the cells, the
     // head's context rows the slot's picks add (the slot sees those filled so far) and the tier
     for (int i = 0; i < n; ++i) {
@@ -150,6 +161,7 @@ int MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs
         }
         tier[i] = tier_;
     }
+    if (fault == 4) lim[0] = 0;   // the check's planted fault: slot 0 sees no context row
     const Clock::time_point t0 = Clock::now();
     int32_t* out = h_pout_;
     float* prob = (float*) (h_pout_ + kPassSlots);
@@ -157,7 +169,7 @@ int MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs
         int i1 = i0, rows = 0;
         while (i1 < n && i1 - i0 < kPassSlots && rows + s[i1].T <= kPassRows) rows += s[i1++].T;
         if (!slot_pass(s + i0, i1 - i0, lim + i0, tier + i0, out, prob, err, i0 == 0 ? fault : 0)) return -1;
-        if (i0 == 0) run_launch_hook();
+        if (i0 == 0 && !shadow) run_launch_hook();
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
@@ -170,26 +182,28 @@ int MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs
     }
     ms_draft += ms_since(t0);
     rounds += n;
-    // a slot whose chain goes past its first draft (the host's rule, or the conditional graph's with the slot's own
-    // threshold) needs draft_seq's chain, which sees only the context rows of the slots before it: the round goes
-    // slot by slot
+    // A slot whose chain goes on past its first draft needs draft_seq's chain (which sees only the context rows of the
+    // slots before it): the round goes slot by slot.  The chain goes on when the host's rule keeps the draft, or when
+    // the conditional graph's does (the slot's own threshold; the graph may still be built on this call).  The cost
+    // rule's arithmetic is not certified bitwise between host and device, so a capped-above-one chain under it always
+    // goes slot by slot.
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
     for (int i = 0; i < n; ++i) {
         const int lim_i = s[i].cap > 0 ? std::min(max_steps, s[i].cap) : max_steps;
         if (lim_i <= 1) continue;
+        if (rule_.on > 0.5f) return 0;
         const float cum_th = s[i].cum_th >= 0.0f ? s[i].cum_th : draft_cum_base();
         const float host_th = host_th_ >= 0.0f ? host_th_ : cum_th;
         const float pr[1] = {probs[i]};
-        const bool on = rule_.on > 0.5f;
-        if (on ? draft_rule_keep(pr, 0, rule_)
-               : draft_keep(DraftCumTable::Mtp, pr, 0, host_th) || draft_keep(DraftCumTable::Mtp, pr, 0, cum_th))
+        if (draft_keep(DraftCumTable::Mtp, pr, 0, host_th) || (!cond_off_ && draft_keep(DraftCumTable::Mtp, pr, 0, cum_th)))
             return 0;
     }
     return 1;
 }
 
 bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, std::string& err) {
-    // draft_seq per slot with the setters the session's loop gives it; they are left as that loop leaves them
+    // draft_seq per slot with the setters the session's loop gives it; they are left as that loop leaves them.  A
+    // failure leaves the slots before it drafted.
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
         cum_th_ = d.cum_th;
@@ -205,10 +219,20 @@ bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* 
     return true;
 }
 
-bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, const float* probs, std::string& err) {
+bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, const float* probs, std::string& err,
+                               bool shadow) {
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    const SlotDraft& z = s[n - 1];
+    // the device copies first: nothing is published unless they land
+    if (cudaMemcpyAsync(tok_, &outs[n - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        cudaMemcpyAsync(out_ids_, &outs[n - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        cudaMemcpyAsync(probs_, &probs[n - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "mtp: publishing the last slot's draft failed";
+        return false;
+    }
     // per slot as its draft_rows: the drafts, then the PLE rows of its window pick and of its draft when the rule keeps
-    // it (each slot's own two-token history)
+    // it (each slot's own two-token history); none for the check's shadow pass
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
         d.drafts[0] = outs[i];
@@ -216,7 +240,7 @@ bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, c
         for (int j = 1; j < max_t_ - 1; ++j) { d.drafts[j] = 0; if (d.probs) d.probs[j] = 0.0f; }
         if (d.n_drafts) *d.n_drafts = 1;
         SessionState* const pss = d.ple ? d.ple : ss_;
-        if (pss == nullptr || !pss->ple.ready() || pss->ple.table == nullptr) continue;
+        if (shadow || pss == nullptr || !pss->ple.ready() || pss->ple.table == nullptr) continue;
         int32_t prev[2] = {pss->ple_prev[0], pss->ple_prev[1]};
         auto prefetch = [&](int32_t tok) {
             if (tok < 0) return;
@@ -233,8 +257,7 @@ bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, c
         if (rule_.on > 0.5f ? draft_rule_keep(pr, 0, rule_) : draft_keep(DraftCumTable::Mtp, pr, 0, host_th)) prefetch(outs[i]);
     }
     // what the last slot's draft_rows leaves for the readers of the drafter's outputs: its round records, its pick in
-    // tok_ and the mapped outputs, a chain of one step
-    const SlotDraft& z = s[n - 1];
+    // the mapped outputs (the later ones not made), a chain of its cap's steps
     h_row_[0] = z.a;
     h_row_[1] = 0;
     const float zth = z.cum_th >= 0.0f ? z.cum_th : draft_cum_base();
@@ -246,14 +269,22 @@ bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, c
     std::atomic_thread_fence(std::memory_order_seq_cst);
     ((volatile int32_t*) h_out_)[0] = outs[n - 1];
     chain_steps_ = z.cap > 0 ? std::min(max_steps, z.cap) : max_steps;
-    if (cudaMemcpyAsync(tok_, &outs[n - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(out_ids_, &outs[n - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(probs_, &probs[n - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) {
-        err = "mtp: publishing the last slot's draft failed";
-        return false;
-    }
     return true;
+}
+
+void MtpDrafter::slots_lost(const SlotDraft* s, int n, const RoundState& before) {
+    // what the pass wrote into the slots' stores is not known: the host state as before, the stores holding no cell
+    (void) cudaStreamSynchronize(cs_);
+    cudaGetLastError();
+    (void) round_put(before);
+    for (int i = 0; i < n; ++i) {
+        store_lo_[(size_t) s[i].id] = st_.max_cells;
+        store_hi_[(size_t) s[i].id] = 0;
+    }
+    for (int j = 0; j < kMtpChainMax; ++j) ((volatile int32_t*) h_out_)[j] = -1;
+    chain_steps_ = 0;
+    pass_off_ = true;
+    basalt::log::warn("basalt mtp", "a slot pass failed: %d slots' stores dropped; slots draft one by one", n);
 }
 
 bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int check) {
@@ -272,19 +303,21 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
     std::vector<float> probs((size_t) n);
     std::vector<int64_t> lim((size_t) n);
     std::vector<int> tier((size_t) n);
-    const int run = slots_run(s, n, outs.data(), probs.data(), lim.data(), tier.data(), err, 0);
-    if (run <= 0 || !slots_publish(s, n, outs.data(), probs.data(), err)) {
-        // no slot's cells, deferred rows or context advance: the stores as they were (what the pass wrote is past
-        // their written ends, and draft_seq writes the same bytes again)
-        (void) cudaStreamSynchronize(cs_);
-        round_put(before);
-        if (run != 0) return false;
-        ++pass_count_[4];
-        return slots_one_by_one(s, n, nullptr, nullptr, err);
+    const int run = slots_run(s, n, outs.data(), probs.data(), lim.data(), tier.data(), err, 0, false);
+    if (run == 1 && slots_publish(s, n, outs.data(), probs.data(), err, false)) {
+        ++pass_count_[0];
+        pass_count_[1] += (uint64_t) n;
+        return true;
     }
-    ++pass_count_[0];
-    pass_count_[1] += (uint64_t) n;
-    return true;
+    if (run == 0) {
+        // a chain: the round slot by slot from the state before it; draft_seq writes the pass's cells again before
+        // anything reads them
+        ++pass_count_[4];
+        if (round_put(before)) return slots_one_by_one(s, n, nullptr, nullptr, err);
+        err = "mtp: putting a slot pass back failed";
+    }
+    slots_lost(s, n, before);
+    return false;
 }
 
 bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int64_t* lim, const int* tier, int32_t* out, float* prob,
@@ -505,7 +538,7 @@ bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int64_t* lim, const 
                         float* y = head_logits_ + (size_t) t * (size_t) nv + (size_t) xbase_;
                         q5k_head_mask_unmapped(y, dvocab_ + xbase_, (int) n_xcap_, cs);
                         const int row_slot = rows[(size_t) (c0 + t)];
-                        const int64_t seen = fault == 4 && row_slot == 0 ? 0 : lim[row_slot];   // planted: a wrong limit
+                        const int64_t seen = lim[row_slot];
                         if (seen < n_xused_) q5k_head_mask_unmapped(y + seen, neg_ids_, (int) (n_xused_ - seen), cs);
                     }
                 // one tier's picks (rows not in slot order) land past the slots and are put in place below
@@ -541,109 +574,151 @@ bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int64_t* lim, const 
 }
 
 bool MtpDrafter::slot_check(const SlotDraft* s, int n, std::string& err, int mode) {
-    // Both paths from the same start: the pass first (its drafts, the pages and state it leaves), then the stores'
-    // pages, the drafter state and the context rows put back, then draft_seq slot by slot (the run goes on from it).
-    // mode 2: every other round on the head's tier 1 (both paths); 3, 4: the pass with a planted fault (a slot's K/V
-    // appends left out; a slot's context limit 0), which the check must count.
+    // The pass (the shadow: its outputs into copies, no PLE rows, no launch hook) and then draft_seq slot by slot (the
+    // reference, which the run goes on from), both from the same start, in which every cell either path writes holds a
+    // pattern: a cell one path leaves unwritten differs.  mode 2: every other round on the head's tier 1 (forced before
+    // both paths); 3, 4: the pass with a planted fault, counted with the ones the check catches.
     static uint64_t checked = 0;
     if (mode == 2 && (checked++ & 1) != 0) tier2_recent_ = std::max(tier2_recent_, n);
-    const int64_t ps = shapes_of(*g_).page_size;
-    struct Pg { int id; int64_t page; };
-    std::vector<Pg> pgs;   // every page either path writes: each slot's deferred rows and window
+    const basalt::kernels::QsaShapes sh = shapes_of(*g_);
+    const int64_t ps = sh.page_size, heads = sh.n_head_kv;
+    struct Pg { int id; int64_t page; };   // a store's page by its cell index / ps
+    struct Span { int id; int64_t lo, hi, upto; };   // cells [lo, hi) written; [lo, upto) the same in a chain round
+    std::vector<Pg> pgs;
+    std::vector<Span> spans;
     for (int i = 0; i < n; ++i) {
-        const int64_t lo = std::min(kept_end(s[i].id) >= 0 ? pend_cell0_[(size_t) s[i].id] : s[i].p, s[i].p);
-        for (int64_t pg = lo / ps; pg <= (s[i].p + s[i].T - 1) / ps; ++pg)
-            pgs.push_back({s[i].id, pg % store_ring_[(size_t) s[i].id]});
+        const SlotDraft& d = s[i];
+        const int64_t ke = kept_end(d.id), c0 = ke >= 0 ? pend_cell0_[(size_t) d.id] : d.p;
+        if (ke >= 0) spans.push_back({d.id, c0, ke, std::min(ke, d.p + d.a + 1)});
+        spans.push_back({d.id, d.p, d.p + d.T, d.p + d.a + 1});
+        for (int64_t pg = std::min(c0, d.p) / ps; pg <= (std::max(ke, d.p + d.T) - 1) / ps; ++pg) pgs.push_back({d.id, pg});
     }
-    auto pages = [&](std::vector<uint8_t>& into, bool write) {
-        if (!write) into.clear();
-        size_t at = 0;
-        for (const Pg& q : pgs)
-            for (int a = 0; a < 4; ++a) {
-                const size_t b = (size_t) view_pb_[a];
-                if (!write) into.resize(at + b);
-                uint8_t* dev = store_at(q.id, a, q.page);
-                if ((write ? basalt::core::device_copy(dev, into.data() + at, b, cudaMemcpyHostToDevice)
-                           : basalt::core::device_copy(into.data() + at, dev, b, cudaMemcpyDeviceToHost)) != cudaSuccess)
-                    return false;
-                at += b;
-            }
-        return true;
+    size_t pb = 0, at_arr[4] = {};
+    for (int a = 0; a < 4; ++a) { at_arr[a] = pb; pb += (size_t) view_pb_[a]; }
+    auto page_of = [&](int id, int64_t pg) {
+        for (size_t k = 0; k < pgs.size(); ++k)
+            if (pgs[k].id == id && pgs[k].page == pg) return k;
+        return pgs.size();
     };
-    // the published outputs a reader of the drafter sees after the round
-    struct Pub { int32_t out0 = 0, tok = 0, chain = 0; float prob0 = 0.0f; int32_t row[8] = {}; };
-    auto pub = [&](Pub& p) {
-        p.out0 = ((volatile int32_t*) h_out_)[0];
-        p.prob0 = ((volatile float*) h_prob_)[0];
-        p.chain = chain_steps_;
-        for (int i = 0; i < 8 && i < 5 + kDraftRuleWords; ++i) p.row[i] = h_row_[i];
-        return basalt::core::device_copy(&p.tok, tok_, 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    // a cell's bytes in a page image: array-major, then head, then the page's cells
+    auto each_cell = [&](const Span& sp, int64_t hi, auto&& f) {
+        for (int64_t c = sp.lo; c < hi; ++c) {
+            const size_t k = page_of(sp.id, c / ps);
+            for (int a = 0; a < 4; ++a) {
+                const size_t per = (size_t) view_pb_[a] / (size_t) (heads * ps);
+                for (int64_t h = 0; h < heads; ++h) f(k * pb + at_arr[a] + (size_t) (h * ps + c % ps) * per, per);
+            }
+        }
+    };
+    auto pages = [&](std::vector<uint8_t>& img, bool write) {   // on cs_, drained before anything reads them
+        img.resize(pgs.size() * pb);
+        for (size_t k = 0; k < pgs.size(); ++k)
+            for (int a = 0; a < 4; ++a) {
+                uint8_t* dev = store_at(pgs[k].id, a, pgs[k].page % store_ring_[(size_t) pgs[k].id]);
+                uint8_t* host = img.data() + k * pb + at_arr[a];
+                if (cudaMemcpyAsync(write ? dev : host, write ? host : dev, (size_t) view_pb_[a],
+                                    write ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, cs_) != cudaSuccess)
+                    return false;
+            }
+        return cudaStreamSynchronize(cs_) == cudaSuccess;
+    };
+    // what a reader of the drafter sees after the round: the mapped picks and the first probability, the round record
+    // with its rule and cap, the chain's steps, where draft_more stops, the device's pick
+    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    auto pub = [&](std::vector<int32_t>& v) {
+        v.clear();
+        for (int j = 0; j < max_steps; ++j) v.push_back((int32_t) ((volatile int32_t*) h_out_)[j]);
+        float p0 = ((volatile float*) h_prob_)[0];
+        int32_t w = 0;
+        std::memcpy(&w, &p0, 4);
+        v.push_back(w);
+        for (int j = 0; j < 5 + kDraftRuleWords; ++j) v.push_back(h_row_[j]);
+        v.push_back(chain_steps_);
+        int32_t more[kMtpChainMax + 1] = {};
+        float mp[kMtpChainMax + 1] = {};
+        v.push_back(draft_more(1, more, mp));
+        int32_t tok = 0;
+        const bool ok = cudaMemcpyAsync(&tok, tok_, 4, cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
+                        cudaStreamSynchronize(cs_) == cudaSuccess;
+        v.push_back(tok);
+        return ok;
     };
     RoundState start;
     round_take(start);
     std::vector<uint8_t> p0, pc, pr;
-    if (!pages(p0, false)) { err = "mtp: reading the slots' K/V failed"; return false; }
-    // the pass, into the session's arrays' copies
+    if (!pages(p0, false)) { err = "mtp: reading the slots' K/V failed"; slots_lost(s, n, start); return false; }
+    for (const Span& sp : spans) each_cell(sp, sp.hi, [&](size_t o, size_t b) { std::memset(p0.data() + o, 0x5a, b); });
+    if (!pages(p0, true)) { err = "mtp: writing the slots' K/V failed"; slots_lost(s, n, start); return false; }
+    // the shadow, into copies of the session's arrays
     const int D = max_t_;
     std::vector<SlotDraft> c(s, s + n);
     std::vector<int32_t> cd((size_t) n * D);
     std::vector<float> cp((size_t) n * D);
     std::vector<int> cn((size_t) n);
     for (int i = 0; i < n; ++i) { c[i].drafts = cd.data() + (size_t) i * D; c[i].probs = cp.data() + (size_t) i * D; c[i].n_drafts = &cn[i]; }
-    std::vector<int32_t> outs((size_t) n);
+    std::vector<int32_t> outs((size_t) n), pub_c, pub_r;
     std::vector<float> probs((size_t) n);
     std::vector<int64_t> lim_c((size_t) n), lim_r((size_t) n);
     std::vector<int> tier_c((size_t) n), tier_r((size_t) n);
     const int fault = mode >= 3 ? mode : 0;
+    const int run = slots_run(c.data(), n, outs.data(), probs.data(), lim_c.data(), tier_c.data(), err, fault, true);
+    const bool ok_c = run == 0 || (run == 1 && slots_publish(c.data(), n, outs.data(), probs.data(), err, true) && pub(pub_c));
+    if (!ok_c || !pages(pc, false)) {
+        if (err.empty()) err = "mtp: the slot pass failed";
+        slots_lost(s, n, start);
+        return false;
+    }
+    if (run == 0) {   // the chain test's draft, as the pass gives it
+        for (int i = 0; i < n; ++i) { c[i].drafts[0] = outs[i]; c[i].probs[0] = probs[i]; }
+    }
     RoundState after_c;
-    Pub pub_c, pub_r;
-    const int run = slots_run(c.data(), n, outs.data(), probs.data(), lim_c.data(), tier_c.data(), err, fault);
-    const bool ok_c = run == 1 && slots_publish(c.data(), n, outs.data(), probs.data(), err) && pub(pub_c) && pages(pc, false);
     round_take(after_c);
     // back to the start, then the reference
-    (void) cudaStreamSynchronize(cs_);
-    round_put(start);
-    if (!pages(p0, true) || cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: putting the slots' K/V back failed"; return false; }
-    if (run < 0 || (run == 1 && !ok_c)) return false;
-    if (!slots_one_by_one(s, n, lim_r.data(), tier_r.data(), err)) return false;
-    if (run == 0) {   // a chain: the pass's round went slot by slot, as in a run
-        ++check_count_[7];
-        if (cs_busy_) {
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
-            cs_busy_ = false;
-        }
-        return true;
-    }
+    if (!round_put(start) || !pages(p0, true)) { err = "mtp: putting the slots' K/V back failed"; slots_lost(s, n, start); return false; }
+    if (!slots_one_by_one(s, n, lim_r.data(), tier_r.data(), err)) { slots_lost(s, n, start); return false; }
     if (cs_busy_) {
         if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
         cs_busy_ = false;
     }
     RoundState after_r;
     round_take(after_r);
-    if (!pub(pub_r) || !pages(pr, false)) { err = "mtp: reading the slots' K/V failed"; return false; }
-    // the counts
+    if ((run == 1 && !pub(pub_r)) || !pages(pr, false)) { err = "mtp: reading the slots' K/V failed"; return false; }
+    // the comparison: a chain round up to its first draft and the cells before the chain's
     int rows_all = 0;
     for (int i = 0; i < n; ++i) rows_all += s[i].T;
     ++check_count_[0];
     check_count_[1] += (uint64_t) n;
+    if (run == 0) ++check_count_[7];
     ++check_rows_[rows_all <= 4 ? 0 : rows_all <= 16 ? 1 : rows_all <= 31 ? 2 : 3];
-    bool state = round_same(after_c, after_r);
+    const size_t words = run == 1 ? (size_t) (D - 1) : 1;
+    uint64_t d_drafts = 0, d_probs = 0, d_cells = 0;
+    bool state = run == 0 || round_same(after_c, after_r);
     for (int i = 0; i < n; ++i) {
         ++check_tier_[tier_r[i] != 0];
-        int nr = 0;
-        if (s[i].n_drafts) nr = *s[i].n_drafts;
-        check_count_[2] += std::memcmp(c[i].drafts, s[i].drafts, (size_t) (D - 1) * 4) != 0 || (s[i].n_drafts && cn[i] != nr);
-        check_count_[3] += s[i].probs && std::memcmp(c[i].probs, s[i].probs, (size_t) (D - 1) * 4) != 0;
+        d_drafts += std::memcmp(c[i].drafts, s[i].drafts, words * 4) != 0 ||
+                    (run == 1 && s[i].n_drafts && cn[i] != *s[i].n_drafts);
+        d_probs += s[i].probs && std::memcmp(c[i].probs, s[i].probs, words * 4) != 0;
         state = state && lim_c[i] == lim_r[i] && tier_c[i] == tier_r[i];
     }
-    const size_t pb = (size_t) (view_pb_[0] + view_pb_[1] + view_pb_[2] + view_pb_[3]);
-    for (size_t k = 0; pb > 0 && k < pgs.size(); ++k)
-        check_count_[4] += std::memcmp(pc.data() + k * pb, pr.data() + k * pb, pb) != 0;
+    if (run == 1) {
+        for (size_t k = 0; k < pgs.size(); ++k) d_cells += std::memcmp(pc.data() + k * pb, pr.data() + k * pb, pb) != 0;
+    } else {
+        for (const Span& sp : spans)
+            each_cell(sp, sp.upto, [&](size_t o, size_t b) { d_cells += std::memcmp(pc.data() + o, pr.data() + o, b) != 0; });
+    }
+    const bool d_pub = run == 1 && pub_c != pub_r;
+    check_count_[2] += d_drafts;
+    check_count_[3] += d_probs;
+    check_count_[4] += d_cells;
     check_count_[5] += !state;
-    check_count_[6] += std::memcmp(&pub_c, &pub_r, sizeof(Pub)) != 0;
+    check_count_[6] += d_pub;
+    const bool differs = d_drafts + d_probs + d_cells > 0 || !state || d_pub;
+    // a planted fault: the appends always (their cells keep the pattern); the limit when the slot saw a context row
+    const bool planted = fault == 3 || (fault == 4 && lim_r[0] > 0);
+    check_count_[8] += planted;
+    check_count_[9] += planted && differs;
     static bool told = false;   // the first round that differs, then every 256 rounds
-    const bool differs = check_count_[2] + check_count_[3] + check_count_[4] + check_count_[5] + check_count_[6] > 0;
-    if (check_count_[0] % 256 == 0 || (differs && !told)) {
+    if (check_count_[0] % 256 == 0 || (differs && !told && fault == 0)) {
         told = told || differs;
         slot_check_line();
     }
@@ -652,15 +727,17 @@ bool MtpDrafter::slot_check(const SlotDraft* s, int n, std::string& err, int mod
 
 void MtpDrafter::slot_check_line() const {
     basalt::log::info("basalt mtp", "slot pass check: %llu rounds, %llu slot drafts (tier 0 %llu, tier 1 %llu; rounds of "
-                      "1-4 rows %llu, 5-16 %llu, 17-31 %llu, 32+ %llu): drafts differ %llu, probabilities %llu, K/V pages "
-                      "%llu, drafter state %llu, published outputs %llu; %llu rounds slot by slot for a chain",
+                      "1-4 rows %llu, 5-16 %llu, 17-31 %llu, 32+ %llu): drafts differ %llu, probabilities %llu, K/V cells "
+                      "%llu, drafter state %llu, published outputs %llu; %llu rounds slot by slot for a chain; planted "
+                      "faults %llu, caught %llu",
                       (unsigned long long) check_count_[0], (unsigned long long) check_count_[1],
                       (unsigned long long) check_tier_[0], (unsigned long long) check_tier_[1],
                       (unsigned long long) check_rows_[0], (unsigned long long) check_rows_[1],
                       (unsigned long long) check_rows_[2], (unsigned long long) check_rows_[3],
                       (unsigned long long) check_count_[2], (unsigned long long) check_count_[3],
                       (unsigned long long) check_count_[4], (unsigned long long) check_count_[5],
-                      (unsigned long long) check_count_[6], (unsigned long long) check_count_[7]);
+                      (unsigned long long) check_count_[6], (unsigned long long) check_count_[7],
+                      (unsigned long long) check_count_[8], (unsigned long long) check_count_[9]);
 }
 
 }  // namespace basalt::core
