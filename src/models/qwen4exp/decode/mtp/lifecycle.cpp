@@ -14,7 +14,17 @@ MtpDrafter::~MtpDrafter() {
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
-    for (KvArena* a : store_arena_) delete a;
+    if (view_pages_ > 0 && view_count_[0] + view_count_[1] > 0)
+        basalt::log::info("basalt mtp", "slot drafts with the store in place: %llu, through the working K/V: %llu",
+                          (unsigned long long) view_count_[0], (unsigned long long) view_count_[1]);
+    for (KvArena* a : store_arena_) delete a;   // the stores in place before the ranges they borrow
+    delete view_work_;
+    delete view_scales_;
+    delete view_codes_;
+    if (view_tabs_) {
+        cudaFree(view_tabs_);
+        cudaFree(st_.page_table);
+    }
     if (rstage_) cudaFree(rstage_);
     if (rkeep_) cudaFree(rkeep_);
     if (own_R_) cudaFree(own_R_);

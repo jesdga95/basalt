@@ -379,8 +379,39 @@ private:
     // written, and the range of st_ not yet saved to its store
     struct KvArr { void* p = nullptr; uint64_t page_bytes = 0; };
     int kv_layout(KvArr* out) const;
-    /// A store's pages: `store_ps_` bytes a page, array i at `store_off_[i]` into it (page p of the ring at p % ring)
-    uint8_t* store_at(int id, int i, int64_t page) const { return store_arena_[(size_t) id]->array(0) + (uint64_t) page * store_ps_ + store_off_[i]; }
+    /// A store's pages: `store_ps_` bytes a page, array i at `store_off_[i]` into it (page p of the ring at p % ring); a
+    /// store in place (in_place) has array i's pages `view_pb_[i]` apart in its segment of that array's range
+    uint8_t* store_at(int id, int i, int64_t page) const {
+        if (in_place(id)) return view_base(i) + (uint64_t) (view_at(id) + page) * view_pb_[i];
+        return store_arena_[(size_t) id]->array(0) + (uint64_t) page * store_ps_ + store_off_[i];
+    }
+    uint64_t store_pitch(int id, int i) const { return in_place(id) ? view_pb_[i] : store_ps_; }
+    // In place (INT8 K/V whole in VRAM, two or more slots): the working K/V (the first `view_pages_` pages) and each
+    // slot's store (`view_step_` pages from view_at(id)) are pages of one range per array, so the draft graphs read and
+    // write a slot's store through st_'s page table (view_tabs_: the working K/V's table, then each store's) instead of a
+    // copy into the working K/V.  Every segment of the codes starts on an allocation granule.  The main store keeps its
+    // own range and goes through the working K/V.
+    KvArena* view_codes_ = nullptr;    ///< the K and V codes' ranges (segments backed by the arenas that borrow them)
+    KvArena* view_scales_ = nullptr;   ///< the K and V scales' ranges, backed whole
+    KvArena* view_work_ = nullptr;     ///< segment 0 of the codes: the working K/V's, backed whole
+    int32_t* view_tabs_ = nullptr;     ///< per segment, st_'s page table holding it
+    int64_t view_pages_ = 0;           ///< the working K/V's pages, rounded to granules of the codes; 0: none in place
+    int64_t view_step_ = 0;            ///< pages a store's segment
+    int64_t view_at(int id) const { return view_pages_ + (int64_t) id * view_step_; }
+    uint64_t view_pb_[4] = {};
+    bool view_ = false;                ///< st_'s table holds store cur_ in place; the working K/V holds no sequence
+    uint64_t view_count_[2] = {};      ///< draft_seq calls in place, and through the working K/V
+    uint8_t* view_base(int i) const { return i < 2 ? view_codes_->array((size_t) i) : view_scales_->array((size_t) i - 2); }
+    bool in_place(int id) const { return view_pages_ > 0 && id >= 0 && id < n_stores_; }
+    /// the working K/V holds sequence `id` (its bytes there are the sequence's latest)
+    bool work_holds(int id) const { return !view_ && id == cur_; }
+    /// store `id` holds every cell below `lo` and has cells [lo, hi) backed: reads below `hi` and writes in [lo, hi) can
+    /// go to it in place
+    bool view_ok(int id, int64_t lo, int64_t hi) const;
+    /// st_'s table to store `id` in place, its working pages put back first
+    bool enter_view(int id, std::string& err);
+    /// the working K/V's written pages back to the sequence it holds
+    void spill();
     std::vector<KvArena*> store_arena_;
     /// the pages a store has backed now (a lazy store's range maps with its slot's cells); every page when all are
     int64_t store_mapped(int id) const;
