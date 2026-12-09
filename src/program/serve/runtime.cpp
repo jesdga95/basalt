@@ -322,11 +322,16 @@ bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admiss
             return capture_admit(need, floor, verdict);
         },
         beat);
-    if (moved.left > 0)
+    if (moved.left > 0) {
         basalt::log::info("basalt serve", "conversation cache: %zu parked conversations (%zu MiB) leave RAM to admit "
                           "%llu MiB above the %llu MiB floor, %zu of them written to disk in %.0f ms", moved.left,
                           moved.bytes >> 20, (unsigned long long) (need >> 20), (unsigned long long) (floor >> 20),
                           moved.written, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        // Conversations this wrote to disk are counted in the store, and the store's figures leave the engine only on
+        // report_conversations()'s line: without this the RAM tier's pressure emptying itself onto the disk tier is
+        // a write the disk tier never tells anyone about.
+        if (moved.written > 0) report_conversations();
+    }
     return moved.admitted;
 }
 
