@@ -380,7 +380,8 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
                 err = "deepseek41: cannot query the free device memory: " + why;
                 return false;
             }
-            const ctxp::Plan p = ctxp::plan_context(requested, g.context_length, free_b, ratios, cache_format_);
+            const ctxp::Plan p = ctxp::plan_context(requested, g.context_length, free_b, ratios, cache_format_, tiers_.kv_resident,
+                                                    core::ElasticArray::host_granule());
             if (!p.error.empty()) {
                 err = "deepseek41: card " + std::to_string(c) + ": " + p.error;
                 return false;
@@ -397,7 +398,8 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
             err = "deepseek41: cannot query the free device memory: " + why;
             return false;
         }
-        const ctxp::Plan p = ctxp::plan_context(requested, g.context_length, free_b, ratios, cache_format_);
+        const ctxp::Plan p = ctxp::plan_context(requested, g.context_length, free_b, ratios, cache_format_, tiers_.kv_resident,
+                                                core::ElasticArray::host_granule());
         if (!p.error.empty()) {
             err = "deepseek41: " + p.error;
             return false;
@@ -417,6 +419,10 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
                  (double) full / (1024.0 * 1024.0 * 1024.0), cache_format_ == CacheFormat::Fp8 ? "fp8" : "fp16",
                  cards() > 1 ? " (per card where they stand)" : "",
                  note.empty() ? "" : "; ", note.c_str());
+    if (const uint64_t host_b = ctxp::host_cache_bytes(ctx_, cache_ratios(g), cache_format_, tiers_.kv_resident,
+                                                       core::ElasticArray::host_granule()))
+        basalt::log::info("basalt deepseek41", "K/V streaming: each slot keeps %.2f GiB of compressed latents in page-locked RAM "
+                          "(--kv-resident %lld)", (double) host_b / (1024.0 * 1024.0 * 1024.0), (long long) tiers_.kv_resident);
     return true;
 }
 
