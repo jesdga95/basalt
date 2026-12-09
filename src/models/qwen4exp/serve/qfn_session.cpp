@@ -74,8 +74,13 @@ cudaStream_t QfnSession::batch_stream() const { return e_.ver.stream(); }
 // the last window's commit lands before this window's rows are staged
 bool QfnSession::batch_reserve(const basalt::model::DecodeRequest& r, std::string& err) {
     if (!e_.commit_settle(err)) return false;
-    return r.pos > 0 || e_.zero_slot(b_, err);
+    if (r.pos > 0) return true;
+    if (!e_.zero_slot(b_, err)) return false;
+    bind_gen();
+    return true;
 }
+
+void QfnSession::bind_gen() { gen_ = e_.ver.fold_gen(b_); }
 
 bool QfnSession::batch_forward(const basalt::model::BatchView& v, std::string& err) {
     QfnSession* ss[basalt::kernels::kVerifyMaxT] = {};
@@ -101,11 +106,18 @@ Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     QfnSession* self = this;
     std::string err;
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
+    e_.solo_err_.clear();
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
-    if (solo_win_) return e_.solo_window(b_, r);
+    if (!e_.solo_err_.empty()) return {Status::Error, e_.solo_err_};
+    if (solo_win_) {
+        const Result res = e_.solo_window(b_, r);
+        if (r.pos == 0) bind_gen();
+        return res;
+    }
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (r.pos == 0) bind_gen();
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.win_out, e_.win_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.win_out[r.n_tokens - 1];
@@ -154,11 +166,24 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         }
         if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
     }
+    // the GDN fold: the keep names the window's ticket and each slot as its session took it
+    int kb[basalt::kernels::kVerifyMaxT];
+    uint32_t kg[basalt::kernels::kVerifyMaxT];
+    const basalt::core::Verifier::FoldKeep fk{rt.win_ticket, kb, kg, n};
+    const basalt::core::Verifier::FoldKeep* keep = nullptr;
+    if (rt.ver.fold_on()) {
+        for (int i = 0; i < n; ++i) {
+            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            kb[i] = s.b_;
+            kg[i] = s.gen_;
+        }
+        keep = &fk;
+    }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
-        if (!rt.ver.commit_slots_begin(nk, err)) return {Status::Error, err};
+        if (!rt.ver.commit_slots_begin(nk, err, keep)) return {Status::Error, err};
         rt.commit_open = true;
-    } else if (!rt.ver.commit_slots(nk, err)) {
+    } else if (!rt.ver.commit_slots(nk, err, keep)) {
         return {Status::Error, err};
     }
     rt.bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
@@ -433,6 +458,13 @@ Result QfnSession::running_state(int64_t pos, bool save, basalt::core::RunningSt
 Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
     std::string err;
     if (!e_.slot_running_restored(b_, pos, head, err)) return {Status::Error, err};
+    bind_gen();
+    return {};
+}
+
+Result QfnSession::running_restore_begin(int64_t) {
+    std::string err;
+    if (!e_.slot_restore_begin(b_, err)) return {Status::Error, err};
     return {};
 }
 
@@ -551,10 +583,13 @@ int QfnSession::prefill_window_rows() const {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     std::string err;
+    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};   // reads run between rounds
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (r.pos == 0) bind_gen();
+    else if (!e_.gdn_current(b_, "prompt", true, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
