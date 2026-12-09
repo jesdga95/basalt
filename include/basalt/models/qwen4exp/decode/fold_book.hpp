@@ -97,7 +97,8 @@ public:
             if (o.pend == Pend::Inflight) { o.pend = Pend::None; o.k = 0; }
         }
     }
-    /// The window failed after its launch: any of its slots may hold some layers' replay and not others'.
+    /// The window failed after its launch, or after its confirmation outside the verifier: any of its slots may hold some
+    /// layers' replay and not others'.
     void window_failed() {
         if (tk_.st != Tk::Launched && tk_.st != Tk::Confirmed) return;
         tk_.st = Tk::Dead;
@@ -114,6 +115,10 @@ public:
             if (slots[i] != tk_.slot[i]) { why = "the kept slots are not the window's, in its order"; return false; }
             if (gens[i] != tk_.gen[i] || own_[(size_t) slots[i]].gen != tk_.gen[i]) {
                 why = "slot " + std::to_string(slots[i]) + " changed hands since its window";
+                return false;
+            }
+            if (const Pend p = own_[(size_t) slots[i]].pend; p != Pend::None) {
+                why = "slot " + std::to_string(slots[i]) + "'s GDN state is " + name(p);
                 return false;
             }
             if (n_keep[i] < 1 || n_keep[i] > tk_.len[i]) { why = "a kept row count out of range"; return false; }
@@ -186,7 +191,11 @@ public:
         ++o.gen;
         kill_ticket(slot);
     }
-    void zero_failed(int slot) { indet(slot); }
+    /// The zero failed: the state is neither the old sequence's nor a new one's, and the window that named it is dead.
+    void zero_failed(int slot) {
+        indet(slot);
+        kill_ticket(slot);
+    }
 
 private:
     std::vector<Owner> own_;

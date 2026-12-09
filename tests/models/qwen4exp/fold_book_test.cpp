@@ -159,6 +159,32 @@ void restores() {
     CHECK(b.restore_begin(0, why) && b.restored(0, why) && b.exposable(0, why));   // a complete restore recovers it
 }
 
+void failed_zero_and_revoked_window() {
+    FoldBook b(2);
+    std::string why;
+    const int slots[2] = {0, 1}, lens[2] = {3, 2}, nk[2] = {2, 1};
+    // a zero of one of a confirmed window's slots fails: the window cannot be kept, under its own view either
+    uint64_t a = window(b, slots, lens, 2);
+    uint32_t gens[2] = {b.owner(0).gen, b.owner(1).gen};
+    b.zero_failed(1);
+    CHECK(b.owner(1).pend == Pend::Indet && b.owner(1).gen == gens[1]);
+    CHECK(!b.keep_ok(a, slots, gens, 2, nk, why));
+    CHECK(!b.usable(slots, 2, why) && !b.exposable(1, why));
+    b.zeroed(1);
+    gens[1] = b.owner(1).gen;
+    // a settle that fails between a window and its keep: the indeterminate owner is refused under the live ticket
+    a = window(b, slots, lens, 2);
+    b.settle_failed(0);
+    CHECK(!b.keep_ok(a, slots, gens, 2, nk, why) && why == "slot 0's GDN state is indeterminate");
+    b.zeroed(0);
+    gens[0] = b.owner(0).gen;
+    // a window the verifier confirmed and its caller then failed: every slot indeterminate, its keep refused
+    a = window(b, slots, lens, 2);
+    b.window_failed();
+    CHECK(b.owner(0).pend == Pend::Indet && b.owner(1).pend == Pend::Indet);
+    CHECK(!b.keep_ok(a, slots, gens, 2, nk, why));
+}
+
 }  // namespace
 
 int main() {
@@ -169,6 +195,7 @@ int main() {
     failures_after_the_launch();
     stale_views();
     restores();
+    failed_zero_and_revoked_window();
     std::printf("fold_book_test: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
 }
