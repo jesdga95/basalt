@@ -641,7 +641,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     sp.should_stop = [&] { return r.stop && r.stop(); };
     sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
     struct Others {
-        bool& f;
+        std::atomic<bool>& f;
         ~Others() { f = false; }
     } others{read_others_};
     read_others_ = r.others;
