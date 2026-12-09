@@ -50,11 +50,14 @@ int QfnSession::round_rows(int slots) const {
     return std::min(batch_rows(), std::max(slots, dm));
 }
 
-// the batch windows' row counts captured at the start (QfnEngine::warm_batch_graphs): every count up to
-// kBatchGraphDense, then multiples of kBatchGraphStep
+// the batch windows' bucketed row counts captured at the start (Verifier::batch_graph_bucket): trim speculative
+// drafts down to a warmed count so decode avoids padding, while un-trimmable windows (prompt folding, C > 32)
+// pad up in Verifier::stage_batch with zero mid-run captures
 int QfnSession::window_rows_class(int rows) const {
-    if (!e_.batch_graphs_warm || rows <= QfnEngine::kBatchGraphDense) return rows;
-    return std::max(QfnEngine::kBatchGraphDense, rows / QfnEngine::kBatchGraphStep * QfnEngine::kBatchGraphStep);
+    if (!e_.batch_graphs_warm || rows <= basalt::core::Verifier::kBatchGraphDense) return rows;
+    const int step = rows <= basalt::core::Verifier::kBatchGraphMid ? basalt::core::Verifier::kBatchGraphMidStep
+                                                                    : basalt::core::Verifier::kBatchGraphStep;
+    return rows / step * step;
 }
 
 std::pair<int, int> QfnSession::routed_experts() const {

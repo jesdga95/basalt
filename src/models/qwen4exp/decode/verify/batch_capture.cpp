@@ -150,7 +150,7 @@ bool Verifier::evict_batch_graph(int keep) {
     uint64_t at = UINT64_MAX;
     for (const auto& kv : exec_bm_) {
         const int r = (int) ((kv.first >> 32) & 0x7fffffffu);
-        if (kv.second == nullptr || r == keep || r == last_t_) continue;
+        if (kv.second == nullptr || r == keep || r == last_cap_ || r == last_t_) continue;
         const auto u = bm_used_.find(r);
         const uint64_t used = u == bm_used_.end() ? 0 : u->second;
         if (used < at) { at = used; victim = r; }
