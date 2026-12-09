@@ -154,6 +154,8 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     // a conversation that leaves its slot leaves its state too (a lazily backed slot's memory goes back with its cells):
     // the fold lets go of the slot first, and nothing replays its pending rows into memory that is gone
     if (positions <= 0 && ver.fold_on()) {
+        if (solo_bound_ != nullptr && solo_b_ == b) solo_leave(e);   // its solo windows end with it
+        e.clear();
         if (!commit_settle(e) || !ver.wait_commit(e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
         e.clear();
         if (!ver.fold_release(b, e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());

@@ -175,12 +175,19 @@ uint64_t Verifier::fold_ticket() const { return fold_ ? fold_->book.ticket().id 
 int Verifier::fold_pending(int slot) const {
     return fold_ && slot >= 0 && slot < fold_->book.n_slots() ? fold_->book.fold_k(slot) : 0;
 }
+bool Verifier::fold_current(int slot) const {
+    return fold_ == nullptr || slot < 0 || slot >= fold_->book.n_slots() || fold_->book.owner(slot).pend == FoldBook::Pend::None;
+}
 bool Verifier::fold_digest(int slot, uint64_t d[3], std::string& err) {
     if (fold_ == nullptr || fold_->mode < 2) { err = "gdn fold: not in check mode"; return false; }
     GdnFold& f = *fold_;
     int i = 0;
     while (i < GdnFold::kShadow && f.sample[i] != slot) ++i;
     if (slot < 0 || i == GdnFold::kShadow) { err = "gdn fold: slot " + std::to_string(slot) + " is not sampled"; return false; }
+    if (const FoldBook::Pend p = f.book.owner(slot).pend; p == FoldBook::Pend::Released) {   // its memory may be gone
+        err = "gdn fold: slot " + std::to_string(slot) + "'s GDN state is " + FoldBook::name(p);
+        return false;
+    }
     const OnDevice on_device(device_);
     const size_t words[3] = {(size_t) f.n_gdn * f.gdn_floats, (size_t) f.n_gdn * f.gdn_floats, f.p_slot};
     const float* src[3] = {fold_gdn_base(slot), f.sh_state[i], f.P + (size_t) slot * f.p_slot};

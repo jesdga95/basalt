@@ -279,7 +279,7 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
     }
     std::string le;
     solo_leave(le);
-    ok = ok && watch("leaving solo") && settle_one(1, kept1, note);
+    ok = ok && watch("leaving solo") && settle_one(1, kept1, note) && moved_at.empty();
     if (!moved_at.empty()) note += "; " + moved_at;
     report("a kept slot settles to its shadow after the other slot's solo windows", ok, ok ? note : e + "; " + note);
 
@@ -304,6 +304,47 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
     }
     rebind(1);
     report("a kept slot's conversation leaves: its outgoing state matches its shadow and its rows go with it", ok, ok ? note : e + "; " + note);
+
+    // (5) the slot runs solo windows, its conversation leaves, its cells come back: a window past position 0 is refused
+    // (the solo binding went with the release), and a zero takes the slot back
+    ok = true;
+    for (int w = 0; w < 2 && ok; ++w) {
+        basalt::model::DecodeRequest r1;
+        r1.tokens = toks.data() + 8;
+        r1.n_tokens = 3;
+        r1.pos = pos[1];
+        const basalt::model::Result wr = pair[1]->decode_window(r1);
+        if (!wr.ok()) e = wr.message;
+        else if (!pair[1]->solo_now()) e = "slot " + std::to_string(ord[1]) + "'s window did not run solo";
+        ok = wr.ok() && pair[1]->solo_now();
+        basalt::model::ModelSession* s1 = pair[1];
+        const int kk[1] = {2};
+        const basalt::model::Result kr = ok ? pair[1]->decode_kept(&s1, kk, 1) : basalt::model::Result{};
+        if (!kr.ok()) e = kr.message;
+        ok = ok && kr.ok();
+        if (ok) pos[1] += 2;
+    }
+    pair[1]->kv_trim(0);
+    if (const basalt::model::Result kb = slot_kv_back(ord[1], 64); ok && !kb.ok()) {
+        ok = false;
+        e = kb.message;
+    }
+    std::string got;
+    if (ok) {
+        basalt::model::DecodeRequest r1;
+        r1.tokens = toks.data() + 8;
+        r1.n_tokens = 3;
+        r1.pos = pos[1];
+        const basalt::model::Result wr = pair[1]->decode_window(r1);
+        got = wr.ok() ? std::string("accepted") : wr.message;
+        ok = !wr.ok() && got.find("released") != std::string::npos;
+    }
+    std::string le;
+    solo_leave(le);
+    if (!zero_slot(ord[1], e)) ok = false;
+    rebind(1);
+    report("a solo slot's conversation leaves: a window past position 0 after its cells return is refused", ok,
+           got.empty() ? e : got);
 
     ok = true;
     for (int w = 0; w < 6 && ok; ++w) {

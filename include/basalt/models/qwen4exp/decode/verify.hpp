@@ -405,6 +405,8 @@ public:
     bool fold_check_failed() const;   ///< check mode's verdict is not a pass (fold_summary reads the counts first)
     /// The slot's pending rows (0 when its state is current), for the fold self-test.
     int fold_pending(int slot) const;
+    /// The slot's state is current: no pending rows, nothing released or indeterminate (true with the fold off).
+    bool fold_current(int slot) const;
     /// Check mode, the fold self-test: hashes of a sampled slot's live GDN state, its shadow and its rows of P (the
     /// device idle).
     bool fold_digest(int slot, uint64_t d[3], std::string& err);

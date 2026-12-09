@@ -19,7 +19,7 @@ using basalt::model::Status;
 bool QfnEngine::solo_enter(int b, int64_t pos) {
     if (solo_off_ || bslot_ss.empty() || !stages.empty() || ((slots_running_ > 1 || read_others_) && !turns)) return false;
     std::string e;
-    if (solo_bound_ != nullptr && solo_b_ == b) return true;
+    if (solo_bound_ != nullptr && solo_b_ == b && ver.fold_current(b)) return true;   // else settled or refused below
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
     // the solo windows read the state unfused: an error, not a routing decision (at position 0 the window zeroes it first)
     if (pos > 0 && !gdn_current(b, "solo", true, e)) {
