@@ -209,11 +209,21 @@ static void test_text_unions() {
         CHECK(call_ok(g, head + "nope\nline 2 <b>" + tail));
         CHECK(!pre(g, head + "a</parameter>\n<parameter=q>"));      // the closing tag still ends the value
     }
+    // A finite union of text choices uses the same raw literals as a string enum, not free text.
+    for (const char* form : {
+             R"({"anyOf":[{"type":"string","enum":["pending","completed"]},{"type":"string","const":"deleted"}]})",
+             R"({"oneOf":[{"enum":["pending","completed"]},{"const":"deleted"}]})"}) {
+        auto choices = tool(form);
+        CHECK(choices && call_ok(choices, head + "pending" + tail) && call_ok(choices, head + "deleted" + tail) &&
+              !call_ok(choices, head + "\"deleted\"" + tail) && !call_ok(choices, head + "other" + tail));
+    }
     // not a plain string: stays the JSON value
     for (const char* form : {R"({"anyOf":[{"type":"string"},{"type":"integer"}]})",
                              R"({"anyOf":[{"type":"integer"},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string","enum":["a","b"]},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]})",
+                             R"({"anyOf":[{"const":7},{"const":"notes/x.txt"}]})",
+                             R"({"oneOf":[{"const":"notes/x.txt"},{"enum":["notes/x.txt","x"]}]})",
                              R"({"allOf":[{"type":"string"},{"minLength":1}]})"}) {
         auto g = tool(form);
         CHECK(g);
