@@ -50,6 +50,22 @@ template <typename T> T* up(const std::vector<T>& h) {
 }
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
+// AUDIT: NaN-blind-spot fix. std::max(err, fabs(diff)) silently skips NaN samples
+// (a < NaN is false, so max returns a); count non-finite samples explicitly instead.
+long g_nonfinite = 0;
+// AUDIT: optional raw-output dump for cross-build bitwise comparison (QSA_DUMP=path).
+struct Dump {
+    FILE* f = nullptr;
+    ~Dump() { if (f) std::fclose(f); }
+    void put(const char* tag, int fmt, long long ctx, long long nq, const std::vector<float>& a, const std::vector<float>& b) {
+        if (!f) { const char* path = std::getenv("QSA_DUMP"); if (!path) return; f = std::fopen(path, "ab"); if (!f) return; }
+        std::fwrite(tag, 1, 8, f);
+        int hdr[4] = {fmt, (int) ctx, (int) nq, (int) a.size()};
+        std::fwrite(hdr, sizeof(int), 4, f);
+        std::fwrite(a.data(), sizeof(float), a.size(), f);
+        std::fwrite(b.data(), sizeof(float), b.size(), f);
+    }
+} g_dump;
 
 // 64-bit FNV-1a over the buffer's bytes: the output must survive kernel changes bit-identically
 uint64_t fnv1a(const void* p, size_t bytes) {
@@ -268,18 +284,24 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 }
                 const double r = a / l;
                 const size_t at = (size_t) ((i * NH + h) * HD + d);
+                if (!std::isfinite(r) || !std::isfinite(o[at]) || !std::isfinite(nw[at])) {
+                    ++g_nonfinite;   // AUDIT: a NaN kernel output (or reference) must FAIL, not vanish into std::max
+                    continue;
+                }
                 ref_scale = std::max(ref_scale, std::fabs(r));
                 err_old = std::max(err_old, std::fabs(o[at] - r));
                 err_new = std::max(err_new, std::fabs(nw[at] - r));
             }
         }
     }
-    // 2. new vs old everywhere
+    // 2. new vs old everywhere (AUDIT: non-finite samples counted, not skipped by std::max)
     double diff = 0, scale = 0;
     for (size_t i = 0; i < o.size(); ++i) {
+        if (!std::isfinite(o[i]) || !std::isfinite(nw[i])) { ++g_nonfinite; continue; }
         diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
         scale = std::max(scale, (double) std::fabs(o[i]));
     }
+    g_dump.put(fmt == 4 ? "nfp4direct" : fmt == 3 ? "nvfp4   " : fmt == 2 ? "q40     " : fmt == 1 ? "int8    " : "fp16    ", fmt, ctx, nq, o, nw);
     // 3. speed
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
@@ -309,6 +331,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
             std::exit(2);
         std::vector<float> sub((size_t) (m * NH * HD));
         ck(cudaMemcpy(sub.data(), d_sub, sub.size() * 4, cudaMemcpyDeviceToHost), "down");
+        for (float x : sub) if (!std::isfinite(x)) { ++g_nonfinite; break; }   // AUDIT
         const bool eq = std::memcmp(sub.data(), nw.data() + at * NH * HD, sub.size() * 4) == 0;
         if (!eq) std::printf("  batch of %lld queries from %lld differs from the full chunk\n", (long long) m, (long long) at);
         same &= eq;
@@ -356,6 +379,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         std::vector<uint16_t> ga((size_t) (nq * NH * HD)), gb(ga.size());
         ck(cudaMemcpy(ga.data(), d_a, ga.size() * 2, cudaMemcpyDeviceToHost), "down");
         ck(cudaMemcpy(gb.data(), d_b, gb.size() * 2, cudaMemcpyDeviceToHost), "down");
+        for (uint16_t bits : ga) if ((bits & 0x7c00u) == 0x7c00u && (bits & 0x03ffu)) ++g_nonfinite;   // AUDIT: fp16 NaN
+        for (uint16_t bits : gb) if ((bits & 0x7c00u) == 0x7c00u && (bits & 0x03ffu)) ++g_nonfinite;   // AUDIT
         const bool eq = ga == gb;
         if (!eq) std::printf("  the gated entry differs from attention + gate_attn\n");
         gate_same = eq;
@@ -389,20 +414,23 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                                                    // q4_0 and nvfp4-direct's mode 5 the looser 4-bit ones
     const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
     const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+    const bool ok3 = g_nonfinite == 0;   // AUDIT: any non-finite sample fails the subtest
     const uint64_t hash = fnv1a(nw.data(), nw.size() * sizeof(float));
     const char* name = fmt == 4 ? "nvfp4-direct" : fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
-                "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx\n",
-                ok1 && ok2 ? "PASS" : "FAIL", name,
+                "scale); batch-independent %s; nonfinite %ld; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx\n",
+                ok1 && ok2 && ok3 ? "PASS" : "FAIL", name,
                 (long long) ctx, (long long) nq, err_old,
-                err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new,
-                (unsigned long long) hash);
+                err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", g_nonfinite, ms_old / reps, ms_new / reps,
+                ms_old / ms_new, (unsigned long long) hash);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
-    return ok1 && ok2 ? 0 : 1;
+    const long nf = g_nonfinite;
+    g_nonfinite = 0;
+    return ok1 && ok2 && ok3 ? 0 : (std::printf("  subtest failed: nonfinite %ld\n", nf), 1);
 }
 }  // namespace
 
