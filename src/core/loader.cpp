@@ -303,6 +303,7 @@ struct Loader::Impl {
     std::vector<std::unique_ptr<Worker>> workers;
     bool pinned = false;
     bool pinned_unavailable = false;
+    bool fail_pinned = false;
     uint64_t cap = 0, out_cap = 0;   // the largest piece a slot reads, and what a conversion makes of one
     bool all_direct = true;                  // every file opened unbuffered
     std::atomic<uint64_t> buffered_bytes{0};   // bytes that were read the ordinary way after all
@@ -366,7 +367,7 @@ struct Loader::Impl {
 
     bool alloc(uint8_t*& alloc, uint8_t*& aligned, uint64_t bytes) {
         if (pinned) {
-            if (cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable) != cudaSuccess) {
+            if (fail_pinned || cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable) != cudaSuccess) {
                 (void) cudaGetLastError();
                 alloc = nullptr;
                 return false;
@@ -388,11 +389,12 @@ struct Loader::Impl {
         if (pinned != try_pinned || piece > cap || out_piece > out_cap) free_staging();
         const uint64_t want_cap = std::max(cap, piece);
         const uint64_t want_out = std::max(out_cap, out_piece);
+        const size_t want_workers = std::max(workers.size(), (size_t) n);
         auto populate = [&](bool use_pinned) -> bool {
             pinned = use_pinned;
             cap = want_cap;
             out_cap = want_out;
-            while ((int) workers.size() < n) workers.push_back(std::make_unique<Worker>());
+            while (workers.size() < want_workers) workers.push_back(std::make_unique<Worker>());
             for (auto& w : workers)
                 for (Slot& s : w->slot) {
                     if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign)) {
@@ -407,7 +409,7 @@ struct Loader::Impl {
             return true;
         };
         if (populate(try_pinned)) return true;
-        const uint64_t mib = (((uint64_t) n * 2 * (want_cap + 2 * kAlign + want_out)) + (1ull << 20) - 1) >> 20;
+        const uint64_t mib = (((uint64_t) want_workers * 2 * (want_cap + 2 * kAlign + want_out)) + (1ull << 20) - 1) >> 20;
         if (try_pinned) {
             // Under WSL2's ~1 GiB per-process pinned-memory ceiling, prior host allocations (embeddings, checkpoints)
             // can leave too little pinned headroom for staging; fall back to aligned pageable staging instead of failing.
@@ -468,6 +470,8 @@ void Loader::release_staging() {
     impl_->pinned_unavailable = false;
 }
 bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_bytes.load() == 0; }
+bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
+void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
 
 namespace {
 

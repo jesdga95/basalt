@@ -10,6 +10,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/ggml/ggml.h"
@@ -285,26 +286,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
-        if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
-            embd_host_ = nullptr;
-            uint8_t* d = device_buf(t->bytes);
-            if (!d) {
-                (void) cudaGetLastError();
-                return fail("cannot pin the token embedding's host memory, nor place it in VRAM");
-            }
-            embd_dev_ = reinterpret_cast<uint16_t*>(d);
-            it.dev = d;
-            it.device = device_;
-            basalt::log::warn("basalt inkling2", "cannot pin %llu MiB for the token embedding, kept in VRAM instead",
-                              (unsigned long long) (t->bytes >> 20));
-        } else {
-            if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return fail("cannot map the token embedding");
-            }
-            it.host = reinterpret_cast<uint8_t*>(embd_host_);
-        }
+        core::MappedTable embd;
+        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt inkling2", "the token embedding",
+                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
+            return fail(err);
+        embd_host_ = static_cast<uint16_t*>(embd.host);
+        embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
     // the head: the pack's BF16 rows rounded to Q8_0 as they load
