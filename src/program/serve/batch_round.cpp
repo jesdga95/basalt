@@ -1230,8 +1230,7 @@ bool Runtime::batch_round() {
                 dpos.push_back(sl.p);
                 // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
                 // window) the most a window takes
-                dn.push_back(full_windows && draft_cost_on() ? std::max(wins[i].want, slot_session(act[i]).max_window() - 1)
-                                                             : wins[i].want);
+                dn.push_back(full_windows && draft_cost_on() ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
         const Clock::time_point kept0 = Clock::now();
