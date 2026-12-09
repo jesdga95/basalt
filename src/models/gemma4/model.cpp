@@ -268,18 +268,35 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card
+    // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
+    // e.g. under WSL2's ~1 GiB pinned budget)
     {
         const TensorRef* t = pack_.find("token_embd.weight");
         if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
-        if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
-            return fail("cannot pin the token embedding's host memory");
-        if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess) return fail("cannot map the token embedding");
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
-        it.host = reinterpret_cast<uint8_t*>(embd_host_);
+        if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            embd_host_ = nullptr;
+            void* d = device_buf(t->bytes);
+            if (!d) {
+                (void) cudaGetLastError();
+                return fail("cannot pin the token embedding's host memory, nor place it in VRAM");
+            }
+            embd_dev_ = static_cast<uint16_t*>(d);
+            it.dev = d;
+            it.device = device_;
+            basalt::log::warn("basalt gemma4", "cannot pin %llu MiB for the token embedding, kept in VRAM instead",
+                              (unsigned long long) (t->bytes >> 20));
+        } else {
+            if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return fail("cannot map the token embedding");
+            }
+            it.host = reinterpret_cast<uint8_t*>(embd_host_);
+        }
         reads.add(it);
     }
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
@@ -464,10 +481,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         std::snprintf(ex, sizeof ex, ", experts (%s) %.2f GiB on the card (%lld of %d a layer), %.2f GiB in RAM", fmt.c_str(),
                       (double) experts / (double) kGiB, (long long) (tier_->gpu_slots() / g.n_layers), g.n_expert,
                       (double) tier_->ram_bytes() / (double) kGiB);
-    basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in RAM; context "
+    basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
                       "%lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
-                      (double) V * E * 2 / (double) kGiB,
+                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_ == KvType::F8 ? "fp8" : "fp16");
     return {};
 }
