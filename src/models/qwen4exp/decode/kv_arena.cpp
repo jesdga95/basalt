@@ -50,6 +50,34 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
     return true;
 }
 
+bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                      int64_t page_cells, bool flat, std::string& err) {
+    close();
+    if (pages <= 0 || page_cells <= 0 || page_bytes.empty() || bases.size() != page_bytes.size()) {
+        err = "KvArena: empty layout";
+        return false;
+    }
+    flat_ = flat;
+    gran_ = flat ? 2ull << 20 : vmm::granularity();
+    if (gran_ == 0) { err = "KvArena: no address granularity"; return false; }
+    pages_ = pages;
+    page_cells_ = page_cells;
+    for (size_t i = 0; i < page_bytes.size(); ++i) {
+        Array a;
+        a.base = bases[i];
+        a.page_bytes = page_bytes[i];
+        a.reserved = (page_bytes[i] * (uint64_t) pages + gran_ - 1) / gran_ * gran_;
+        a.own = false;
+        if (a.base == nullptr || (uint64_t) (uintptr_t) a.base % gran_ != 0) {
+            err = "KvArena: a borrowed range does not start on a granule";
+            close();
+            return false;
+        }
+        arrays_.push_back(a);
+    }
+    return true;
+}
+
 void KvArena::set_contents(size_t i, std::vector<uint8_t> bytes) {
     if (i < arrays_.size()) arrays_[i].contents = std::move(bytes);
 }
@@ -58,11 +86,11 @@ void KvArena::close() {
     if (!arrays_.empty()) cudaDeviceSynchronize();
     for (Array& a : arrays_) {
         if (flat_) {
-            cudaFree(a.base);
+            if (a.own) cudaFree(a.base);
             continue;
         }
         for (const Extent& x : a.extents) vmm::unmap(a.base + x.off, x.bytes, x.handle);
-        vmm::release_range(a.base, a.reserved);
+        if (a.own) vmm::release_range(a.base, a.reserved);
     }
     arrays_.clear();
     cells_ = 0;

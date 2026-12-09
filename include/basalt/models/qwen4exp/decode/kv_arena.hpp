@@ -29,6 +29,11 @@ public:
     /// allocated whole instead (flat): `map` then only zeroes, `unmap` gives nothing back, and `grow_bytes` is 0.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
               const std::vector<uint64_t>& tail_bytes = {});
+    /// The same arrays on ranges another arena reserved (`bases`, each `page_bytes[i] * pages` bytes rounded up to the
+    /// granularity, starting on a granule): this arena backs and gives back pages there, and never releases the ranges.
+    /// On a flat owner the ranges are backed already (`map` only zeroes).
+    bool open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                 int64_t page_cells, bool flat, std::string& err);
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
     /// instead of zeroed, as far as `bytes` reaches.
     void set_contents(size_t i, std::vector<uint8_t> bytes);
@@ -52,6 +57,10 @@ public:
     int64_t cells() const { return cells_; }
     /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
+    /// The bytes array `i` has backed now.
+    uint64_t mapped_bytes(size_t i) const { return i < arrays_.size() ? arrays_[i].mapped() : 0; }
+    /// The address granularity ranges are reserved and backed in.
+    uint64_t granularity() const { return gran_; }
     uint64_t bytes_for(int64_t cells) const;
     /// The VRAM `map(cells)` would add (0 when `cells` is covered already).
     uint64_t grow_bytes(int64_t cells) const;
@@ -71,6 +80,7 @@ private:
         uint64_t page_bytes = 0;
         uint64_t tail_bytes = 0;
         uint64_t reserved = 0;
+        bool own = true;   // the range is this arena's (open), not another's (open_at)
         std::vector<uint8_t> contents;
         std::vector<Extent> extents;   // back to back from offset 0
         uint64_t mapped() const { return extents.empty() ? 0 : extents.back().off + extents.back().bytes; }
