@@ -933,23 +933,21 @@ __global__ void kv_append_kernel(const KT* __restrict__ K, const KT* __restrict_
     if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(wm[0], wm[1]);
-    const uint16_t sb = amax > 0.0f ? basalt::kernels::f16_from_f32(amax / 127.0f) : 0;
-    const float sf = basalt::kernels::f32_from_f16(sb);
-    // a scale that rounds up makes 127 * scale round back to inf: cap the code
-    const int qcap = sf > 0.0f ? (int) fminf(127.0f, floorf(basalt::kernels::kHalfMax / sf)) : 0;
+    // the shared finite-scale quantization, as kv_q8's append
+    const basalt::kernels::q8_group gs = basalt::kernels::q8_group_quant(amax);
     int q = 0;
-    if (sf > 0.0f) { q = __float2int_rn(xq / sf); q = q < -qcap ? -qcap : (q > qcap ? qcap : q); }
+    if (gs.sf > 0.0f) { q = __float2int_rn(xq / gs.sf); q = q < -gs.qcap ? -gs.qcap : (q > gs.qcap ? gs.qcap : q); }
     if (page >= 0) {
         (is_v ? v_q : k_q)[row * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = sb;
+        if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = gs.sbits;
     }
     if (host.k_q != nullptr) {
         (is_v ? host.v_q : host.k_q)[row_id * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[row_id * 4 + g] = sb;
+        if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[row_id * 4 + g] = gs.sbits;
     }
     if (stage.k_q != nullptr) {
         (is_v ? stage.v_q : stage.k_q)[row_id * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? stage.v_scale : stage.k_scale)[row_id * 4 + g] = sb;
+        if (threadIdx.x == 0) (is_v ? stage.v_scale : stage.k_scale)[row_id * 4 + g] = gs.sbits;
     }
 }
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {

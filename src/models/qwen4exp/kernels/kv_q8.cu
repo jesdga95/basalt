@@ -46,27 +46,24 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     if ((t & 31) == 0) warp_max[t >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(warp_max[0], warp_max[1]);
-    // amax past 8.32M stores an inf scale, whose read is 0 * inf = NaN: hold the value to the finite half range
-    const uint16_t sbits = amax > 0.0f ? f16_from_f32(fminf(amax / 127.0f, kHalfMax)) : 0;
-    const float sf = f32_from_f16(sbits);                          // quantize against the STORED scale
-    // a scale that rounds up (65504 / 127 -> 516) makes 127 * scale round back to inf: cap the code
-    const int qcap = sf > 0.0f ? (int) fminf(127.0f, floorf(kHalfMax / sf)) : 0;
+    // the shared finite-scale quantization: the stored scale and every dequantized value stay inside fp16's range
+    const q8_group gs = q8_group_quant(amax);
     int q = 0;
-    if (sf > 0.0f) {
-        q = __float2int_rn(x / sf);
-        q = q < -qcap ? -qcap : (q > qcap ? qcap : q);
+    if (gs.sf > 0.0f) {
+        q = __float2int_rn(x / gs.sf);
+        q = q < -gs.qcap ? -gs.qcap : (q > gs.qcap ? gs.qcap : q);
     }
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? v_q : k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = sbits;
+        if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = gs.sbits;
     }
     if (host.k_q != nullptr) {
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+        if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = gs.sbits;
     }
 }
 
