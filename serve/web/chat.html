@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Chat | Basalt</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/chat.css">
+<script defer src="web/sse.js"></script>
+<script defer src="web/chat.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></div>
+  <span aria-current="page">Chat</span>
+  <span class="grow"></span>
+  <a class="page-link" href="./">Stats</a>
+</header>
+
+<main class="chat">
+  <div class="chat-toolbar">
+    <label for="model">Model</label>
+    <select id="model"></select>
+    <span class="grow"></span>
+    <button type="button" id="new-chat" disabled>New chat</button>
+  </div>
+  <form class="auth" id="auth" hidden>
+    <label for="key">API key</label>
+    <input id="key" type="password" autocomplete="off" required>
+    <button>Connect</button>
+  </form>
+  <section class="chat-log" id="messages" aria-label="Conversation" tabindex="0"></section>
+  <form class="chat-composer" id="composer">
+    <label for="message">Message</label>
+    <textarea id="message" rows="3" required></textarea>
+    <div class="chat-toolbar">
+      <p id="status" class="dim" role="status">Connecting</p>
+      <span class="grow"></span>
+      <button type="button" id="stop" hidden>Stop</button>
+      <button id="send" disabled>Send</button>
+    </div>
+  </form>
+</main>
+</body>
+</html>

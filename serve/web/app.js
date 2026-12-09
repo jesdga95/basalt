@@ -950,7 +950,7 @@ function stream(path, receive, status) {
       if (r.status === 401) { status("locked"); return; }
       if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
       reader = r.body.getReader();
-      const decoder = new TextDecoder(), parse = createLogParser(data => { receive(data); status("live"); });
+      const decoder = new TextDecoder(), parse = createSseParser(data => { receive(JSON.parse(data)); status("live"); });
       while (!own.signal.aborted) {
         const { value, done } = await reader.read();
         if (done) throw new Error("Connection closed");

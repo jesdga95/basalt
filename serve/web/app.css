@@ -51,6 +51,8 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .brand { display: flex; align-items: center; gap: 11px; flex: none; }
 .brand img { width: 28px; height: 28px; display: block; }
 .wordmark { font: 700 22px/1 var(--font-sans); letter-spacing: -.035em; }
+.page-link { color: var(--accent); font-weight: 500; text-decoration: none; }
+.page-link:hover { text-decoration: underline; }
 .crumb { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 0 1 auto; }
 
 .crumb-sep { color: var(--raised); font: 300 24px/1 var(--font-sans); flex: none; }

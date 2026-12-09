@@ -172,6 +172,13 @@ The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) whil
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
 no line when it parks (DeepSeek) shows them after its first restore, without evictions.
 
+## Chat
+
+Open **Chat** from the stats page, or visit `/chat` on the same server. Select a model and send a message to stream a
+reply. **Stop** cancels the current reply and keeps any text already received. **New chat** clears the conversation.
+The page sends the current conversation with each request and does not save it after a reload. It uses the same API
+key as the stats page when one is configured.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave

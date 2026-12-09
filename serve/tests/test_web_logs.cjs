@@ -3,9 +3,9 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { createLogParser } = require("../web/logs.js");
+const { createSseParser } = require("../web/sse.js");
 
-const received = [], parse = createLogParser(x => received.push(x));
+const received = [], parse = createSseParser(x => received.push(JSON.parse(x)));
 const frame = 'event: logs\ndata: {"lines":[{"msg":"Привет <script>"}],"next":1}\n\n';
 const bytes = new TextEncoder().encode(frame), decoder = new TextDecoder();
 for (const byte of bytes) parse(decoder.decode(new Uint8Array([byte]), { stream: true }));
@@ -13,7 +13,11 @@ parse(': heartbeat\n\nevent: logs\ndata: {"lines":[],"next":2}\n\n');
 assert.equal(received.length, 2);
 assert.equal(received[0].lines[0].msg, "Привет <script>");
 assert.equal(received[1].next, 2);
-assert.throws(() => createLogParser(() => {})("x".repeat(8 * 1024 * 1024 + 1)), /Oversized/);
+assert.throws(() => createSseParser(() => {})("x".repeat(8 * 1024 * 1024 + 1)), /Oversized/);
+const chatEvents = [], parseChat = createSseParser(x => chatEvents.push(x));
+parseChat(': keep-alive\n\ndata: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DO');
+parseChat('NE]\n\n');
+assert.deepEqual(chatEvents, ['{"choices":[{"delta":{"content":"hello"}}]}', '[DONE]']);
 
 // Verify app.js append() tolerates empty frames and tracks "err" lines without throwing.
 function makeEl(tag = "div") {
@@ -55,7 +59,7 @@ const ctx = {
   requestAnimationFrame() {}, setTimeout() { return 1; }, clearTimeout() {}, performance: { now: () => 0 },
   devicePixelRatio: 1, window: { addEventListener() {} }, console,
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
-  TextDecoder, createLogParser,
+  TextDecoder, createSseParser,
 };
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8") + `
   clearLog("No log lines yet.");

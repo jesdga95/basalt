@@ -2577,7 +2577,7 @@ class OwnPage(unittest.TestCase):
 
 
 class WebApp(unittest.TestCase):
-    """The stats page and its files, GET /metrics and the llama.cpp-style discovery endpoints."""
+    """The web pages and their files, GET /metrics and the llama.cpp-style discovery endpoints."""
 
     @classmethod
     def setUpClass(cls):
@@ -2621,6 +2621,39 @@ class WebApp(unittest.TestCase):
                      "/fonts/missing.woff2", "/fonts/x.ttf"):
             with self.subTest(path=path):
                 self.assertEqual(self.get(path)[0], 404)
+
+    def test_chat_page_uses_the_existing_authenticated_api(self):
+        self.svc.api_key = "secret"
+        try:
+            self.assertIn(b'href="chat"', self.get("/")[2])
+            status, content_type, body = self.get("/chat")
+            self.assertEqual(status, 200)   # the client can load and ask for the key
+            self.assertIn("text/html", content_type)
+            self.assertIn(b'src="web/chat.js"', body)
+            for path, kind in (("/web/chat.js", "javascript"), ("/web/chat.css", "text/css")):
+                status, content_type, _ = self.get(path)
+                self.assertEqual(status, 200)
+                self.assertIn(kind, content_type)
+            self.assertEqual(self.get("/v1/models")[0], 401)
+
+            headers = {"Authorization": "Bearer secret", "Content-Type": "application/json"}
+            status, _, data = self.get("/v1/models", headers)
+            self.assertEqual(status, 200)
+            model = json.loads(data)["data"][0]["id"]
+            turns = []
+            for text in ("hello", "go on"):
+                turns.append({"role": "user", "content": text})
+                data = json.dumps({"model": model, "stream": True, "messages": turns}).encode()
+                req = urllib.request.Request(self.base + "/v1/chat/completions", data=data, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as reply:
+                    self.assertIn("text/event-stream", reply.headers["Content-Type"])
+                    frames = [line[6:] for line in reply if line.startswith(b"data: ")]
+                self.assertEqual(frames.pop().strip(), b"[DONE]")
+                answer = "".join(json.loads(frame)["choices"][0]["delta"].get("content", "") for frame in frames)
+                self.assertEqual(answer, "hello")
+                turns.append({"role": "assistant", "content": answer})
+        finally:
+            self.svc.api_key = ""
 
     def test_metrics(self):
         data = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}).encode()

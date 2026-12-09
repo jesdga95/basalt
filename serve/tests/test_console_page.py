@@ -358,7 +358,7 @@ process.stdout.write(JSON.stringify(ctx.out));
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(script)
         self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "sse.js"), str(ROOT / "serve" / "web" / "app.js")],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
@@ -527,7 +527,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(script)
         self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "sse.js"), str(ROOT / "serve" / "web" / "app.js")],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
@@ -596,7 +596,7 @@ process.stdout.write(JSON.stringify(ctx.out));
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(script)
         self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "sse.js"), str(ROOT / "serve" / "web" / "app.js")],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)

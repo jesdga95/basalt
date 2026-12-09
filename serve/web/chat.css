@@ -1,0 +1,18 @@
+.chat { max-width: 900px; padding: 20px var(--gut); gap: 12px; }
+.chat-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.chat-toolbar label, .chat-composer label { color: var(--fg-2); }
+.chat :is(select, textarea, .chat-toolbar button) {
+  background: var(--surface); color: var(--fg); border: 1px solid var(--raised);
+  border-radius: 8px; padding: 8px 12px; font: inherit;
+}
+.chat select { min-width: 0; max-width: 100%; }
+.chat .auth { margin: 0; padding: 8px 0; }
+.chat-log { flex: 1; min-height: 0; overflow: auto; padding: 4px; }
+.chat-turn { padding: 12px 14px; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.chat-turn[data-role="user"] { background: var(--surface); }
+.chat-turn h2 { color: var(--fg-2); font-size: 12px; margin-bottom: 5px; }
+.chat-turn p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-composer { display: grid; gap: 6px; }
+.chat textarea { width: 100%; resize: vertical; max-height: 30vh; }
+.chat #send { border-color: var(--accent-line); color: var(--accent); }
+.chat-toolbar button:disabled { opacity: .5; cursor: default; }
