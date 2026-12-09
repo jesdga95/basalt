@@ -31,8 +31,9 @@ bool Engine::round_begin(int running, std::string& e) {
     if (bt_windows >= 256) {   // the engine's share of a round and the window's, over the last 256 windows
         const double w = (double) bt_windows;
         basalt::log::info("basalt batch", "%lld windows, %.2f rows each: window %.2f ms (commit %.2f, draft %.2f), between windows %.2f ms, "
-                          "round upkeep %.2f ms", (long long) bt_windows, bt_rows / w, bt_run / w, bt_commit / w, bt_draft / w,
-                          bt_gap / w, bt_up / w);
+                          "round upkeep %.2f ms, stage0 %.2f ms, stage1 %.2f ms", (long long) bt_windows, bt_rows / w, bt_run / w,
+                          bt_commit / w, bt_draft / w, bt_gap / w, bt_up / w, ver.ms_stage_run / w, (n_stages > 1 ? stage_ver(1).ms_stage_run : 0.0) / w);
+        for (int st = 0; st < n_stages; ++st) stage_ver(st).ms_stage_run = 0;
         {   // the windows' host side by section, and the experts the CPU served, a window and a layer
             const auto& d = drive.d;
             const DispSnap n1{ver.ms_wait, ver.ms_pool, ver.ms_host, d.ms_plan, d.ms_actq, d.ms_jobs, d.ms_run, d.multi_misses, d.multi_entries, d.cache_hits, d.pcie_experts, d.peer_entries};
