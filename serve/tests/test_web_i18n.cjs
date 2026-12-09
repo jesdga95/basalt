@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es", "ru"]);
+assert.deepEqual(codes, ["en", "es", "ru", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -32,7 +32,7 @@ for (const [key, value] of Object.entries(en.strings)) {
 
 // Spanish and Russian have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["es", "ru"]) {
+for (const code of ["es", "ru", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
@@ -42,7 +42,7 @@ for (const code of ["es", "ru"]) {
     assert.ok(value.length > 0, `${code}.${key} is empty`);
     assert.ok(!value.includes("<"), `${code}.${key} contains markup: ${value}`);
     assert.equal(value, value.trim(), `${code}.${key} has leading/trailing space: ${JSON.stringify(value)}`);
-    if (code === "es") assert.ok(!value.includes("—"), `${code}.${key} uses an em dash`);   // Russian typography uses the dash
+    if (code !== "ru") assert.ok(!value.includes("—"), `${code}.${key} uses an em dash`);   // Russian typography uses the dash; zh avoids it too
     assert.deepEqual(placeholders(value), placeholders(en.strings[key]), `${code}.${key} placeholders differ from en`);
   }
   for (const [key, value] of Object.entries(dict.states)) assert.ok(value.length > 0, `${code}.states.${key} is empty`);
@@ -123,7 +123,7 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html", "monitor.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-ru") > at("i18n-es") && at("i18n") > at("i18n-ru"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-ru") > at("i18n-es") && at("i18n-zh") > at("i18n-ru") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<div class="ms lang" id="lang"'), `${f}: language picker missing`);
   assert.ok(!src.includes("<select"), `${f}: the language picker is the shared dropdown, not a native select`);
   assert.ok(src.indexOf('<script src="web/picker.js"></script>') >= 0 && src.indexOf("web/picker.js") < at("i18n-en"), `${f}: picker.js must precede the dictionaries`);
@@ -133,6 +133,9 @@ for (const f of ["index.html", "monitor.html"]) {
 for (const [opts, lang, tag] of [
   [{ stored: "es", language: "en-US" }, "es", "es-ES"],
   [{ stored: "ru", language: "en-US" }, "ru", "ru-RU"],
+  [{ stored: "zh", language: "en-US" }, "zh", "zh-CN"],
+  [{ language: "zh-CN" }, "zh", "zh-CN"],
+  [{ language: "zh" }, "zh", "zh-CN"],
   [{ stored: "en", language: "es-ES" }, "en", "en-US"],
   [{ language: "es-MX" }, "es", "es-ES"],
   [{ language: "es" }, "es", "es-ES"],
@@ -158,6 +161,11 @@ assert.equal(russian.BTI18N.t("totals.tip", { generating: "G", reading: "R", reu
   "С S: P промпт-токенов (U из кеша), R чтение, G генерация");
 assert.equal(russian.BTI18N.stateLabel("queued"), "Очередь");
 assert.equal(russian.titleEl.attrs.title, "Цены и итоги");
+const chinese = loadLoader({ language: "zh-CN" });
+assert.equal(chinese.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "自 S 起：P 提示词 token（U 复用），R 读取中，G 生成中");
+assert.equal(chinese.BTI18N.stateLabel("queued"), "排队");
+assert.equal(chinese.titleEl.attrs.title, "定价与总计");
 
 console.log("Web i18n dictionaries and loader: passed");
 
