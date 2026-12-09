@@ -123,7 +123,7 @@ bool Verifier::pl_commit_opt(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     stage_commit(n_keep);
-    const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
+    const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     if (ev_opt_ == nullptr && cudaEventCreateWithFlags(&ev_opt_, cudaEventDisableTiming) != cudaSuccess) {
         err = "verify: event create failed";

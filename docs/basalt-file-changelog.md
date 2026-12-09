@@ -22,12 +22,18 @@ download or any re-quantizing.
 - **EXL3 expert types, no version change:** `experts.layout` v5 types `160 + 2K`
   (K = 1 to 8, 1.5, 2.5, 3.5; [model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them
   refuses such a pack as an expert format it has no kernels for.
+- **`experts.layout` v8 and STQ PAIR1 expert types (`192 + (n - 24) / 2`), no version change:** `# experts v8` stores
+  per-expert `(gu_type, d_type, offset, blob_bytes)` records so mixed-rate packs pack each expert tightly in the file
+  and RAM tier without padding to the widest expert. STQ PAIR1 trellis experts use type ids `192..212` (`192 + (n - 24) / 2`
+  for even `n` in `24..64`, `1.50` to `4.00` bpw in `0.125`-bpw steps) over the same Hadamard-128 rotated 16 x 16 tile
+  layout as EXL3, with a LUT-free bit-arithmetic codebook (`tools/convert/stq_pack.py`). An engine from before v8 / PAIR1
+  refuses such a pack.
 - **EXL3 n-gram row types, no version change:** `per_layer_token_embd.weight` of type `180 + K` (K = 1 to 8, `2 + 20K`
   bytes per 160-value row) with `per_layer_token_embd.head_bias` (F16, 160 x 16) beside it
   ([model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them refuses the table by type.
   The row width is the tensor's `ne0` (`2 + ne0 K / 8` bytes, the bias `ne0` x 16), the model's `n_embd` / 16: Qwen4-35B-A3B's
   rows are 128 values ([model file](model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack)). The file allows any multiple of 16;
-  the engine reads whole 32-value blocks, at most 160. v0.7.0 and v0.7.1 refuse a table of another width than 160 by its block
+  the engine reads whole 32-value blocks, at most 160. v0.7.0 to v0.7.2 refuse a table of another width than 160 by its block
   geometry, an engine before v0.7.0 by its row width.
 - **Tensor type 45, `NVFP4_PLANES`, no version change:** NVFP4 as a code plane and 128 x 4-tiled UE4M3 scales (the TMA
   layout; [model file](model-file/qwen38-27b.md#nvfp4_planes-tensor-type-45)), the FP32 scale a separate `<name>.scale`. The Qwen3.8-27B
@@ -41,6 +47,12 @@ download or any re-quantizing.
   unknown `type_id`.
 - **Added `dspark/gguf`, optional, no version change:** a DeepSeek pack's DSpark drafter. The engine ignores sections it
   does not name, so an engine from before it runs such a pack plain, and a pack without it runs plain on any engine.
+- **Added `dmtp`, optional, no version change:** a qwen4exp pack's DMTP drafter (a DFlash2 draft over hyper-connections
+  with the MTP T1 residual), stored whole with its tensor table in `meta.dmtp`
+  ([tools/convert/dmtp_attach.py](../tools/convert/dmtp_attach.py)). It sits beside the `dflash2` section and needs the
+  pack's `mtp/*` sections and a `gguf_kv.general.name` naming a model a published draft exists for (Qwen4-35B-A3B); the
+  engine ignores sections it does not name, so an engine from before it runs such a pack
+  plain, and a pack without it runs plain on any engine.
 - **Trimmed `meta`:** no `sampling` (the server reads the GGUF metadata's `general.sampling.*` keys), no `profile` or
   `hc8` records and no converter revision, provenance that changed whenever a section was replaced.
 

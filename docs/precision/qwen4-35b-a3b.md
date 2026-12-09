@@ -9,6 +9,13 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   the drafts change, never what verify keeps. When a request starts from another slot's checkpoint, DFlash 2 leaves out
   the draft history that was not copied; a prompt chunk that commits only its tail moves that floor past the gap. One-slot
   serving keeps the usual draft window for checkpoint resumes and conversation restores.
+- **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
+  passes sized to the prompt workspace; a smaller chunk takes the drafter's own decode pass. Where MMQ is built and fits,
+  the batched pass's input branches and K/V projections use the drafter's Q8_0 matrices through MMQ, where the drafter's
+  own decode uses mmvq, so the cells are close to the decode's, not bitwise equal. The attention hyper-connection read uses the
+  pack's E4M3 `hc_fp8` rows through the drafter's own FP8 read, which gives each token the same bits at any window
+  width; a pack with BF16 hc matrices takes its BF16 read. Only the drafts depend on these cells: the target verifies
+  every draft, so the output is unchanged.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
@@ -16,7 +23,8 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Stage | Format |
 | --- | --- |
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
-| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0 |
+| Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
+| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
 | n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0 |
@@ -24,7 +32,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
 | DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
-| KV cache | fp16 (default) or int8 |
+| KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `q4_0`, `k8v4` and `k8v5` are accepted and not measured on this model |
 
 ## Quality against BF16
 
@@ -62,6 +70,30 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 | long | 4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% | 1.0404 |
 | all | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% | 1.0473 |
 
+### 8-bit packs on one ruler
+
+Unsloth quotes KLD 0.0171 for its UD-Q8_K_XL GGUF of this model, as the mean over its own evaluation sets against a reference
+of its own. The same file scored by llama.cpp over the quality suite (each conversation's prompt and assistant turns read in
+ubatches of 2,048, `--kv f16`, experts and n-gram table in host memory, RTX 5060 Ti) lands where the 8-bit Basalt packs do, so
+the difference to the quoted figure is the method, not the weights. Basalt packs as in the table above (`--kv int8`,
+`--ple-io ram`, RTX 5090):
+
+| Pack | Routed experts | Dense projections | Hyper-connections | Output head | KLD mean | Top-1 |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Unsloth UD-Q8_K_XL (llama.cpp) | Q8_0 | BF16 | BF16 up, Q8_0 down | Q8_0 | 0.0330 ± 0.0019 | 95.78 ± 0.17% |
+| Basalt Q8_0 dense | Q8_0 | Q8_0 | int8, an fp16 scale per 32 values | int8 rows | 0.0345 ± 0.0018 | 95.69 ± 0.17% |
+| Basalt int8-row dense | Q8_0 | int8 rows | E4M3 rows | int8 rows | 0.0401 ± 0.0021 | 95.27% |
+| Basalt MXFP8 experts, Q8_0 dense | MXFP8 | Q8_0 | int8, an fp16 scale per 32 values | int8 rows | 0.0390 ± 0.0020 | 95.37 ± 0.19% |
+
+The last row is the 8-bit pack `convert.py --experts-mxfp8 0-39 --dense-q8-0 --ple-q q8_0 --head-i8` builds (docs/model-file/qwen4-35b-a3b.md);
+paired on the same rows against the Q8_0-expert pack above it, the MXFP8 experts cost KLD +0.0046 ± 0.0004 (chat +0.0065,
+multilingual +0.0069, tools +0.0087 ± 0.0036, code +0.0009), in exchange for a prompt read about 16% faster than the Q8_0-expert pack's (21.3K against 18.4K tokens/s at 32,768 tokens, RTX 5090).
+
+Paired on the same rows, int8 rows against Q8_0 blocks for the dense projections alone cost KLD +0.0035 ± 0.0004; the output head
+as int8 rows against Q8_0 +0.0001 ± 0.0002; E4M3 hyper-connections against int8 blocks about +0.002. The suite weighs chat and
+multilingual turns heavily (their KLD runs four to eight times that of code), which is most of the distance to a figure taken
+over another mix of text.
+
 ### Activations
 
 Decode windows feed the routed experts 16-bit activations. Quantizing them to FP4 as well (W4A4, calibrated per-layer scales)
@@ -75,6 +107,20 @@ activations, at about twice the prompt-read speed.
 `--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets: KLD
 +0.0016 ± 0.0012 on chat and +0.0006 ± 0.0015 on multilingual, top-1 +0.05 ± 0.11 and +0.08 ± 0.11 points. The multilingual gap to
 BF16 comes from the NVFP4 weights, not the cache.
+
+`--kv nvfp4` against `--kv int8` on one pack converted from RadixArk's NVFP4 checkpoint before the published pack's format
+(Q6_K and Q8_0 dense projections), over the quality suite's `qwen4-35b-a3b/` reference in
+[jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) (410 conversations of up to 5,120 tokens,
+201,448 assistant rows), through the decode path with each conversation's prompt read by the prompt path, RTX PRO 4500 Blackwell
+at 200 W, all experts in VRAM:
+
+| `--kv` | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| int8 | 0.0773 ± 0.0039 | 0.00045 | 1.265 | 93.24 ± 0.26% | 1.0531 ± 0.0029 |
+| nvfp4 | 0.0836 ± 0.0043 | 0.00051 | 1.354 | 93.02 ± 0.27% | 1.0593 ± 0.0032 |
+
+Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.04 points against int8: the price of its
+half-size cache. nvfp4 is opt-in for that reason.
 
 ### Written conversations in transformers
 

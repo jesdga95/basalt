@@ -61,6 +61,17 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
     return false;
 }
 
+/// The windows during a prompt read, beside a chunk or between two, go on whatever waits behind the read: the next
+/// request's command is taken once the read is done either way, so holding the windows for it stalls the running slots
+/// for the rest of the read. The leading stops apply first; true while a slot runs.
+template <class Slot>
+bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
+    prompt_window_queue(lines, slots);
+    for (const Slot& s : slots)
+        if (s.active) return true;
+    return false;
+}
+
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
@@ -82,10 +93,19 @@ struct PromptGridSlice {
     int next_n = 0;
 };
 
+inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, bool slot_idle, int prompt_cache) {
+    return (batch_on || (admit_slot >= 0 && n_slots > 1 && prompt_cache > 0)) && slot_idle;
+}
+
+inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, int prompt_cache) {
+    return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
+}
+
+/// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
-                                        int window_rows, int alone_rows, int beside_rows) {
+                                        int window_rows, int alone_rows, int beside_rows, bool one_part = false) {
     PromptGridSlice s;
-    s.grid = gridded ? (batch_running ? window_rows : alone_rows) : 0;
+    s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
     s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;

@@ -47,9 +47,9 @@ int open_fd_utf8(const std::string& path);
 /// Closes a descriptor, from `open_fd_utf8` or any other open.
 void close_fd(int fd);
 
-/// The absolute form of `path`, in UTF-8. False when the OS will not answer. The two answers differ as the two
-/// calls they wrap do: Linux resolves against the directory tree and so refuses a path that does not exist,
-/// Windows spells the path out without looking at the tree, and both refuse one too long for their buffer.
+/// The absolute form of `path`, in UTF-8, spelled out against the working directory with no symbolic link followed:
+/// a relative path keeps its own directory when a link in it leads elsewhere. False for an empty path, a working
+/// directory the OS will not name, or a path too long for the OS's buffer.
 bool absolute_path(const std::string& path, std::string& out);
 
 /// Makes `path` the process's working directory. 0 on success, -1 on failure with errno set.

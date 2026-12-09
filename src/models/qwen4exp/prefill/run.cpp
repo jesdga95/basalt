@@ -81,6 +81,7 @@ bool Prefill::Run::Chunk::execute() {
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
+        if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         if (!layer(l)) return false;
     }
     return true;

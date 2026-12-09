@@ -23,8 +23,8 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
-    "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
+    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
@@ -160,6 +160,12 @@ def config_name(key) -> str:
     return str(key).strip().lower().replace("_", "-").removeprefix("--")
 
 
+def config_dir(path: str) -> Path:
+    """The directory a config file's relative paths resolve against: where the file is named, not where a symlink's
+    target lives. A config that is itself a symlink (a Hugging Face cache snapshot, say) finds the files beside it."""
+    return Path(os.path.abspath(path)).parent
+
+
 def read_config(path: str) -> dict:
     """The file's object, of this format and version; ValueError for anything else."""
     try:
@@ -177,7 +183,7 @@ def read_config(path: str) -> dict:
     if version > CONFIG_VERSION:
         raise ValueError(f"this is a v{version} config; this Basalt reads v{CONFIG_VERSION}")
     if version < CONFIG_VERSION or "models" not in raw or "v" in raw:
-        old = Path(path).resolve()
+        old = Path(os.path.abspath(path))
         new = old.with_name(f"{old.stem}.v{CONFIG_VERSION}{old.suffix}")
         raise ValueError(f"Basalt requires v{CONFIG_VERSION} config, please upgrade: "
                          f"python3 {ROOT / 'tools/migrations/config_v1_to_v2.py'} {old} -o {new}")
@@ -203,7 +209,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
                 raise ValueError("api-key can't be set in a config file; pass --api-key on the command line")
-    here = Path(path).resolve().parent
+    here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
     for key, value in server.items():
@@ -427,6 +433,9 @@ SAMPLING_KEYS = {
     "dynatemp_exponent": (float, lambda v: _num(v) and v >= 0, "a number >= 0"),
     "smoothing_factor": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (0 = off)"),
     "smoothing_curve": (float, _num, "a number"),
+    # per-phase sampling: the thinking block's temperature, `temperature` from the closing tag on
+    "thinking_temperature": (float, lambda v: _num(v) and v >= 0,
+                            "a number >= 0 (the thinking block's temperature; temperature applies after </think>)"),
 }
 # the samplers --more-samplers on lets a request set (off: a request that switches one on is refused); the value
 # that switches each one on
@@ -460,6 +469,9 @@ def checked_sampling(req: dict) -> None:
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
+    sf_mode = req.get("script_filter")
+    if sf_mode is not None and sf_mode not in ("off", "auto", "ban-cjk"):
+        raise ValueError(f"script_filter: expected 'off', 'auto', or 'ban-cjk', not {sf_mode!r}")
     m = req.get("mirostat")
     if m is not None and _num(m) and m > 0:
         raise ValueError("mirostat: not supported (its state spans the reply, which the speculative windows "
@@ -522,7 +534,7 @@ def sampling_option(key: str):
 
 
 SAMPLING_NAMES = {"temperature": "temp", "presence_penalty": "pres", "frequency_penalty": "freq",
-                  "repetition_penalty": "rep"}      # the console's short names
+                  "repetition_penalty": "rep", "thinking_temperature": "think_temp"}   # the console's short names
 SAMPLING_OFF = {"min_p": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1, "top_k": -1}
 
 
@@ -636,6 +648,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision-exe", metavar="PATH",
                     help="custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); "
                          "default: basalt-vision beside the engine binary")
+    ap.add_argument("--media-cache", action="store_true", default=False,
+                    help="reuse in-memory image embeddings with --vision dynamic when the engine supports it")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "
@@ -723,7 +737,8 @@ def build_parser() -> argparse.ArgumentParser:
             ("dynatemp-max", "dynamic temperature ceiling >= 0"),
             ("dynatemp-exponent", "dynamic temperature entropy exponent >= 0"),
             ("smoothing-factor", "koboldcpp smoothing strength >= 0 (0 = off)"),
-            ("smoothing-curve", "koboldcpp smoothing curve (a number)")):
+            ("smoothing-curve", "koboldcpp smoothing curve (a number)"),
+            ("thinking-temperature", "the thinking block's temperature; temperature applies after </think>")):
         ap.add_argument(f"--{key}", type=sampling_option(key.replace("-", "_")), metavar="N", default=None,
                         help=f"default {key.replace('-', '_')} for requests that leave it out, over the model file's: {text}")
     ap.add_argument("--min-free-vram-mib", type=int, default=None,
@@ -738,6 +753,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--thinking-loop-tokens", type=budget_count, default=256, metavar="N",
                     help="end the thinking and let the model answer when it repeats one token this many times in a "
                          "row inside the thinking (0 = never)")
+    ap.add_argument("--thinking-max-codeblocks", type=budget_count, default=0, metavar="N",
+                    help="end the thinking and let the model answer once it completes N fenced code blocks inside the "
+                         "thinking (0 = off; e.g. 6-8 stops runaway draft-rewrite loops)")
     ap.add_argument("--force-call-on-reopen", action="store_true", default=False,
                     help="for models that think in blocks: when tools are offered and the model opens a second thinking "
                          "block before saying anything or calling a tool, close it and force a call, as tool_choice "
@@ -755,6 +773,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="file for persistent token counts (default: <config>.totals.json next to the config, and with several "
                          "models <config>.totals.<model>.json, the name lowercased with spaces dropped; "
                          "'none' disables)")
+    ap.add_argument("--health-loading", choices=("200", "503"), default="200",
+                    help="GET /health while a model loads (the start-up load, a swap, a wake): 200 (the default) answers 200 with "
+                         "\"loaded\": false and the load's percent, as the web page reads; 503 answers 503 with the same fields "
+                         "plus \"progress\" (0..1), \"message\" and a Retry-After, for a proxy in front that takes any 200 as ready")
     ap.add_argument("--totals-reset", action="store_true",
                     help="reset the persistent counters: move the current file to .prev.json and start fresh")
     ap.add_argument("--cost-in", type=cost_rate, default=0, metavar="USD",

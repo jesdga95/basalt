@@ -1,0 +1,35 @@
+{
+  "submitter": "GQAQ",
+  "date": "2026-12-10",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 95,
+  "cpu": "Intel Core Ultra 7 265K, 20 cores",
+  "ram_gbps": 77.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 12199.0,
+  "prefill_64k_tps": 16048.4,
+  "decode_tps": 482.6,
+  "decode_conv_tps": 293.5,
+  "decode_struct_tps": 656.4,
+  "decode_prose_tps": 239.4,
+  "accept_conv_pct": 68.7,
+  "accept_struct_pct": 94.2,
+  "accept_prose_pct": 59.4,
+  "draft_len_conv": 2.5,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

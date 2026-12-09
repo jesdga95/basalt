@@ -253,6 +253,75 @@ class VisionCache(unittest.TestCase):
             self.assertEqual(list(v.dir.glob("req-*.sve")), [])   # the partial file was unlinked, not left behind
             self.assertEqual(v.pinned, {})
 
+    def test_engine_manifest_has_opaque_handles_and_lazy_verified_fallback(self):
+        class CachedEng(Eng):
+            info = {"media_cache": 1}
+
+            def encode_images(self, jobs, *, register=False):
+                self.assert_registered = register
+                return [line + f" media=epoch:{i}" for i, line in enumerate(super().encode_images(jobs))]
+
+        v = EngineVision({"media_cache": True})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.attach(CachedEng())
+        combined, counts = v.encode(blobs(["a", "b"]))
+        self.assertTrue(v.engine.assert_registered)
+        self.assertEqual(Path(combined).read_bytes(), b"SVM1\nepoch:0\nepoch:1\n")
+        self.assertEqual(counts, [7, 7])
+        for entry in v.cache.values():
+            entry[0].write_bytes(b"evil")
+        self.assertEqual(combined.legacy_path().read_bytes(), SVE * 2)
+        again, _ = v.encode(blobs(["b", "a"]))
+        self.assertIsInstance(again, Path)
+        self.assertEqual(again.read_bytes(), SVE * 2)
+
+    def test_engine_reattach_discards_handles_but_preserves_verified_bytes(self):
+        class CachedEng(Eng):
+            info = {"media_cache": 1}
+
+            def encode_images(self, jobs, *, register=False):
+                return [line + " media=old:1" for line in super().encode_images(jobs)]
+
+        v = EngineVision({"media_cache": True})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.attach(CachedEng())
+        old, _ = v.encode(blobs(["a"]))
+        self.assertEqual(Path(old).read_bytes(), b"SVM1\nold:1\n")
+        v.attach(Eng())
+        current, _ = v.encode(blobs(["a"]))
+        self.assertIsInstance(current, Path)
+        self.assertEqual(current.read_bytes(), SVE)
+        self.assertEqual(old.legacy_path().read_bytes(), SVE)
+
+    def test_old_engine_uses_verified_legacy_media(self):
+        v = EngineVision({"media_cache": True})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+        v.attach(Eng())
+        combined, _ = v.encode(blobs(["a"]))
+        self.assertIsInstance(combined, Path)
+        self.assertEqual(combined.read_bytes(), SVE)
+
+    def test_memory_cache_retains_verified_publish_bytes_without_reading_disk(self):
+        for v in self.each_path():
+            v.media_cache, v._verified_blobs = True, {}
+            v.encode(blobs(["a"]))
+            (v.dir / f"{key('a')}.sve").write_bytes(b"evil")
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("cache hit read disk")):
+                combined, counts = v.encode(blobs(["a"]))
+            self.assertEqual(combined.read_bytes(), SVE)
+            self.assertEqual(counts, [7])
+
+    def test_memory_cache_is_evicted_and_forgotten_with_disk_entries(self):
+        for v in self.each_path():
+            v.media_cache, v._verified_blobs = True, {}
+            with mock.patch.object(vision, "VISION_CACHE_BYTES", 4 * len(SVE)):
+                v.encode(blobs([str(n) for n in range(10)]))
+            self.assertEqual(set(v._verified_blobs), set(v.cache))
+            self.assertLessEqual(sum(map(len, v._verified_blobs.values())), 4 * len(SVE))
+            for k in list(v.cache):
+                v._forget(k)
+            self.assertEqual(v._verified_blobs, {})
+
     def test_a_cached_file_swapped_after_the_hit_does_not_poison_the_request(self):
         # single-read provenance: the bytes verified at the hit are the bytes written to the combined file, so a
         # same-user process that swaps the cached .sve AFTER the verified read cannot change what the model receives.

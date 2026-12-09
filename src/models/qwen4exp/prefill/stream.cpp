@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/system.hpp"
 #include <algorithm>
 #include <thread>
 #include <utility>
@@ -34,7 +35,18 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
 }
 
 bool Prefill::Run::Chunk::start_stream() {
-    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on) {
+    // Measured on a Windows 11 WDDM box (RTX 5060 Ti 16 GB on PCIe 3.0, CUDA 13.3): every per-layer
+    // host readback of the routing counts costs ~32 ms regardless of the stream it rides on - D2H alone
+    // with no events (6808 ms), events removed or not, on the compute stream or a side stream waiting
+    // only the routing mark (6827 ms). 48 layers = ~1.5 s per chunk: prefill 5131 ms -> 6816 ms, and
+    // the copies the snapshot saves cannot repay that. The same driver model batches submissions
+    // wherever the platform layer reports that device memory pages out to system memory (Windows
+    // and WSL2), so a readback in the middle of a working queue serializes it there and the
+    // snapshot stays off until a cheaper host view of routing exists; elsewhere the flag is false
+    // and the snapshot path runs unchanged.
+    const bool readbacks_stall = basalt::platform::gpu_memory_pages();
+    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on
+        && !readbacks_stall) {
         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
         route_snapshot.stream = cs;
         uint32_t* counts = nullptr;
@@ -104,7 +116,7 @@ bool Prefill::Run::Chunk::start_stream() {
                 const int sl = (int) (idx % (size_t) m.ring);
                 const auto th = Clock::now();
                 const bool skip = pinned_copy.skip(en, route_snapshot.counts != nullptr, m.stage_live[sl],
-                    [&] { cudaEventSynchronize(m.used[m.used_of[sl]]); },
+                    [&] { return cudaEventQuery(m.used[m.used_of[sl]]) == cudaSuccess; },
                     [&] { return route_snapshot.recorded.load(std::memory_order_acquire); },
                     [&](int32_t layer) -> const uint32_t* {
                         if (cudaEventQuery(route_snapshot.ready[(size_t) layer]) != cudaSuccess) return nullptr;

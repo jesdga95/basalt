@@ -780,10 +780,11 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
                                       float* __restrict__ conf, CandidateDraw draw,
                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale,
                                       int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot,
-                                      SelectorRows sel) {
+                                      SelectorRows sel, const CandidateDraw* __restrict__ draws = nullptr) {
     __shared__ float score[64];
     __shared__ int32_t prev_s;
     const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
+    if (draws != nullptr) draw = draws[blockIdx.x];
     lp_rows += (size_t) blockIdx.x * lp_slot;   // a launch of several slots: this block's
     h += (size_t) blockIdx.x * h_slot;
     anchor += (size_t) blockIdx.x * anchor_slot;
@@ -1228,7 +1229,7 @@ size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * to
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel) {
+                          const SelectorRows& sel, const CandidateDraw* draws) {
     if (n <= 0 || nslots <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
@@ -1236,7 +1237,7 @@ void candidate_path_slots(const float* lp_rows, int stride, int top, const float
     }
     candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
         lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, nullptr, lp_slot, h_slot,
-        anchor_slot, out_slot, sel);
+        anchor_slot, out_slot, sel, draws);
     check("candidate_path_slots");
 }
 
