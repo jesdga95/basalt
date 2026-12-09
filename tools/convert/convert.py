@@ -1044,7 +1044,8 @@ def convert(a) -> None:
         vision = True
         with open(a.mmproj, "rb") as f:
             head = f.read(1 << 20)
-        if head[:4] != b"GGUF" or arch.projector_type.encode() not in head:
+        expected_projectors = (arch.projector_type, *getattr(arch, "projector_aliases", ()))
+        if head[:4] != b"GGUF" or not any(p.encode() in head for p in expected_projectors):
             die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
     if a.sections_from:
         base = ModelFile(a.sections_from) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
@@ -1653,6 +1654,10 @@ def from_exl3(a) -> None:
         die(f"missing input: {src}")
     base = ModelFile(str(src)) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
+    if base_meta.get("arch") == "glm5next":
+        import checkpoint_glm5next as G
+        G.build_exl3(a, Job, source_record)
+        return
     q6k = not a.dense_q8_0
     try:
         ck = E.Exl3Checkpoint(a.exl3)

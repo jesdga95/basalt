@@ -218,6 +218,43 @@ class Glm5NextNvfp4CheckpointTest(unittest.TestCase):
                     G._nvfp4_row_bytes(cols)
                 self.assertIn("divisible by 64", str(got.exception))
 
+    def test_compressed_tensors_inverts_global_scale(self):
+        layer = self.layers[0]
+        with tempfile.TemporaryDirectory(prefix="basalt-glm5next-ct-") as td:
+            ck = Path(td) / "ck"
+            ck.mkdir()
+            shard = ck / "model00001-of-00001.safetensors"
+            rng = np.random.default_rng(11)
+            tensors, blobs, off = {}, [], 0
+            def add(name: str, arr: np.ndarray, dtype: str) -> None:
+                nonlocal off
+                raw = arr.tobytes()
+                blobs.append(raw)
+                tensors[name] = {"dtype": dtype, "shape": list(arr.shape), "data_offsets": [off, off + len(raw)]}
+                off += len(raw)
+            p = f"model.language_model.layers.{layer}.mlp.experts.0"
+            shapes = {"gate_proj": (self.n_ff, self.n_embd), "up_proj": (self.n_ff, self.n_embd),
+                      "down_proj": (self.n_embd, self.n_ff)}
+            gscales = {"gate_proj": 100.0, "up_proj": 200.0, "down_proj": 400.0}
+            for role, (rows, cols) in shapes.items():
+                add(f"{p}.{role}.weight_packed", rng.integers(0, 256, (rows, cols // 2), dtype=np.uint8), "U8")
+                add(f"{p}.{role}.weight_scale", rng.integers(8, 120, (rows, cols // 16), dtype=np.uint8), "F8_E4M3")
+                add(f"{p}.{role}.weight_global_scale", np.array([gscales[role]], dtype="<f4"), "F32")
+            header = json.dumps(tensors).encode()
+            pad = (-len(header)) % 8
+            with shard.open("wb") as f:
+                f.write(struct.pack("<Q", len(header) + pad))
+                f.write(header + b" " * pad)
+                for raw in blobs:
+                    f.write(raw)
+            tmap = G._index_safetensors(ck, {shard.name})
+            entries = G._layer_entries(tmap, layer, 1, self.n_embd, self.n_ff)
+            blob = C._expert_job((entries, 1))
+            self.assertIsInstance(blob, bytes)
+            tail = np.frombuffer(blob[-16:], dtype="<f4")
+            np.testing.assert_allclose(tail[:3], [1.0 / 100.0, 1.0 / 200.0, 1.0 / 400.0], rtol=1e-6)
+            self.assertEqual(tail[3], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
