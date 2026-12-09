@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/kv_q8.cu - see include/basalt/models/qwen4exp/kernels/kv_q8.hpp.
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_runtime.h>
 
@@ -37,7 +38,7 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const bool is_v = blockIdx.z == 1;
     const int groups = head_dim / KV_Q8_GROUP;
-    const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
+    const float x = q8_1_finite((is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t]);
     // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
     float a = fabsf(x);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
@@ -45,12 +46,15 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
     if ((t & 31) == 0) warp_max[t >> 5] = a;
     __syncthreads();
     const float amax = fmaxf(warp_max[0], warp_max[1]);
-    const uint16_t sbits = f16_from_f32(amax / 127.0f);
+    // amax past 8.32M stores an inf scale, whose read is 0 * inf = NaN: hold the value to the finite half range
+    const uint16_t sbits = amax > 0.0f ? f16_from_f32(fminf(amax / 127.0f, kHalfMax)) : 0;
     const float sf = f32_from_f16(sbits);                          // quantize against the STORED scale
+    // a scale that rounds up (65504 / 127 -> 516) makes 127 * scale round back to inf: cap the code
+    const int qcap = sf > 0.0f ? (int) fminf(127.0f, floorf(kHalfMax / sf)) : 0;
     int q = 0;
     if (sf > 0.0f) {
         q = __float2int_rn(x / sf);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        q = q < -qcap ? -qcap : (q > qcap ? qcap : q);
     }
     // KV streaming: the host copy (identity layout) always, the VRAM page only if the block is resident
     const long long page = (long long) table[pos / page_size];
@@ -92,8 +96,11 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     const int d = q4 * 4;
     const int groups = head_dim / KV_Q8_GROUP;
-    const float ks = f32_from_f16(k_scale[row * groups + d / KV_Q8_GROUP]);
-    const float vs = f32_from_f16(v_scale[row * groups + d / KV_Q8_GROUP]);
+    const float ksc = f32_from_f16(k_scale[row * groups + d / KV_Q8_GROUP]);
+    const float vsc = f32_from_f16(v_scale[row * groups + d / KV_Q8_GROUP]);
+    // a group written before this clamp holds an inf scale with zero codes: read it as 0, not as 0 * inf = NaN
+    const float ks = isfinite(ksc) ? ksc : 0.0f;
+    const float vs = isfinite(vsc) ? vsc : 0.0f;
     const char4 kc = reinterpret_cast<const char4*>(k_q + row * head_dim)[q4];
     const char4 vc = reinterpret_cast<const char4*>(v_q + row * head_dim)[q4];
     ushort4 ko, vo;

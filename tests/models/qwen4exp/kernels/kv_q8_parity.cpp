@@ -136,6 +136,58 @@ int main() {
     // |x - q*sf| <= sf/2 (the stored scale keeps |x|/sf <= 127.06, so no clamping), plus the fp16 rounding of each
     // side: at most 2^-11 relative of a value up to 127*sf, i.e. 127/2048 = 0.062 steps each -> 0.5 + 0.124
     if (!(worst <= 0.5 + 2.0 * 127.0 / 2048.0 + 1e-3)) { std::fprintf(stderr, "FAIL: INT8 vs FP16 error %.3f steps\n", worst); ++g_fail; }
+    // 4. a group past the range of an fp16 scale (8.32M): amax / 127 overflows to an inf scale with every code 0, and
+    //    every gathered value of the group is 0 * inf = NaN. One NaN in the K/V makes every later attention row NaN and
+    //    ties the logits at 0. A NaN in the input must not poison the group either. Every gathered value must be finite.
+    {
+        int32_t* t1 = dalloc<int32_t>(1);
+        ck(cudaMemset(t1, 0, 4), "t1");
+        int8_t *kq1 = dalloc<int8_t>((size_t) P * H * D), *vq1 = dalloc<int8_t>((size_t) P * H * D);
+        uint16_t *ks1 = dalloc<uint16_t>((size_t) P * H * G), *vs1 = dalloc<uint16_t>((size_t) P * H * G);
+        uint16_t *kg1 = dalloc<uint16_t>((size_t) H * D), *vg1 = dalloc<uint16_t>((size_t) H * D);
+        int32_t* d_id0 = dalloc<int32_t>(1);
+        ck(cudaMemset(d_id0, 0, 4), "id0");
+        for (int variant = 0; variant < 2; ++variant) {
+            std::vector<float> kv(H * D, 1.0f), vv(H * D, 1.0f);
+            for (int h = 0; h < H; ++h) kv[h * D] = variant == 0 ? 1e8f : NAN;   // one value of each head's first group
+            int32_t hstep[k::kStepCount] = {0, 1, 0, 1};
+            ck(cudaMemcpy(step, hstep, sizeof hstep, cudaMemcpyHostToDevice), "step");
+            ck(cudaMemcpy(kcur, kv.data(), kv.size() * 4, cudaMemcpyHostToDevice), "k");
+            ck(cudaMemcpy(vcur, vv.data(), vv.size() * 4, cudaMemcpyHostToDevice), "v");
+            k::kv_append_q8_step(kq1, vq1, ks1, vs1, t1, step, kcur, vcur, s, nullptr);
+            k::kv_gather_q8_step(kq1, vq1, ks1, vs1, t1, d_id0, step, 1, s, kg1, vg1, nullptr);
+            ck(cudaDeviceSynchronize(), "extreme gather");
+            std::vector<uint16_t> g((size_t) H * D);
+            ck(cudaMemcpy(g.data(), kg1, g.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+            long bad = 0;
+            for (uint16_t h : g) bad += std::isfinite(k::f32_from_f16(h)) ? 0 : 1;
+            if (bad) {
+                std::fprintf(stderr, "FAIL: %ld of %d gathered K values are not finite after a group with %s\n", bad,
+                             H * D, variant == 0 ? "amax 1e8" : "a NaN");
+                ++g_fail;
+            }
+        }
+        // a page written before the write clamp (or by another writer): an inf scale with every code 0. The read
+        // must not form 0 * inf: a lost group reads as 0, not as a NaN.
+        ck(cudaMemset(kq1, 0, (size_t) P * H * D), "poison codes");
+        std::vector<uint16_t> inf_scale((size_t) P * H * G, 0x7C00);
+        ck(cudaMemcpy(ks1, inf_scale.data(), inf_scale.size() * 2, cudaMemcpyHostToDevice), "poison scale");
+        int32_t hstep[k::kStepCount] = {0, 1, 0, 1};
+        ck(cudaMemcpy(step, hstep, sizeof hstep, cudaMemcpyHostToDevice), "step");
+        k::kv_gather_q8_step(kq1, vq1, ks1, vs1, t1, d_id0, step, 1, s, kg1, vg1, nullptr);
+        ck(cudaDeviceSynchronize(), "poisoned gather");
+        std::vector<uint16_t> gp((size_t) H * D);
+        ck(cudaMemcpy(gp.data(), kg1, gp.size() * 2, cudaMemcpyDeviceToHost), "d2h");
+        long badp = 0;
+        for (uint16_t h : gp) badp += std::isfinite(k::f32_from_f16(h)) ? 0 : 1;
+        if (badp) {
+            std::fprintf(stderr, "FAIL: %ld of %d gathered K values are not finite from a stored inf scale\n", badp, H * D);
+            ++g_fail;
+        }
+        ck(cudaFree(t1), "free"); ck(cudaFree(kq1), "free"); ck(cudaFree(vq1), "free");
+        ck(cudaFree(ks1), "free"); ck(cudaFree(vs1), "free"); ck(cudaFree(kg1), "free"); ck(cudaFree(vg1), "free");
+        ck(cudaFree(d_id0), "free");
+    }
     std::printf("kv_q8_parity: %s (worst INT8-vs-FP16 error %.3f quantization steps)\n", g_fail ? "FAILED" : "OK", worst);
     return g_fail ? 1 : 0;
 }
