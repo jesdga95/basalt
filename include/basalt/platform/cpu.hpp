@@ -45,8 +45,9 @@ CpuInfo cpu_info();
 std::string arm_cpu_name(const std::string& cpuinfo);
 
 /// The logical processors that share each last-level (L3) cache, one group per cache in the OS's order: an AMD CCD, or an
-/// Intel die. Processors are named as above. Empty when the OS does not say.
-std::vector<std::vector<int>> cpu_l3_groups();
+/// Intel die. On Linux, `respect_affinity` restricts the groups to processors allowed for the calling thread.
+/// Empty when the OS does not provide the requested information.
+std::vector<std::vector<int>> cpu_l3_groups(bool respect_affinity = false);
 
 /// Pins `th` to the listed logical processors. False on failure or where the OS does not expose per-set pinning.
 bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
