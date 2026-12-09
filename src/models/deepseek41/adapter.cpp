@@ -7,6 +7,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
@@ -102,6 +103,11 @@ public:
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
+        if (o.kv_resident < 0) {
+            basalt::log::error("basalt deepseek41", "--kv-resident %lld: positions whose compressed latents stay in VRAM, "
+                               "a whole number, or 0 (all)", (long long) o.kv_resident);
+            return 2;
+        }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
@@ -129,7 +135,8 @@ public:
             return c;
         if (!meta) return std::nullopt;
         const core::Json* native = kv ? kv->get("deepseek41.context_length") : nullptr;
-        const ctxp::Plan p = ctxp::plan_context(o.max_context, native ? (int64_t) native->u64() : 0, UINT64_MAX, {}, fmt);
+        const ctxp::Plan p = ctxp::plan_context(o.max_context, native ? (int64_t) native->u64() : 0, UINT64_MAX, {}, fmt,
+                                                o.kv_resident, core::ElasticArray::host_granule());
         if (p.error.empty()) return std::nullopt;
         basalt::log::error("basalt deepseek41", "%s", p.error.c_str());
         return 2;

@@ -307,6 +307,8 @@ private:
     std::unique_ptr<AttnBatch> batch_;
     std::vector<void*> allocs_;
     std::vector<uint8_t*> ring_, comp_kv_, comp_ik_;
+    std::vector<uint64_t> host_from_;  // [layer] the first byte of its latents in pinned RAM (--kv-resident), else UINT64_MAX
+    uint64_t stage_bytes_ = 0;         // the largest cache with rows in RAM: the range of a prompt's copy of one
     std::vector<core::PooledKv> pk_;   // [layer] a kv-source layer's comp_kv_ and comp_ik_, counted in rows
     core::PooledKv fixed_;             // the conversation's rings, compressor state and positions (and the session's add_fixed)
     std::shared_ptr<CardScratch> sc_;  // the card's scratch every session's ops share
