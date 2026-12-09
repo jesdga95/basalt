@@ -385,17 +385,33 @@ public:
         // RAM does not admit its image: the disk tier takes it from the session
         bool written = false;
         size_t written_bytes = 0;
+        // Why the disk tier was never asked for it. Said with the RAM figure: without it a conversation that stayed
+        // because its model copies its cells, or one under the tier's token floor, reads as a shortage of RAM.
+        std::string why_disk;
+        if (keep && !to_ram && !on_disk) {
+            if (!disk.enabled()) why_disk = "there is no disk tier";
+            else if (positions < disk_min_floor()) why_disk = "its conversation is below the disk tier's token floor";
+            else if (!session().streams_cells())
+                why_disk = "this model copies its cells rather than writing them a piece at a time";
+        }
         if (keep && !to_ram && !on_disk && disk.enabled() && positions >= disk_min_floor() && session().streams_cells()) {
             std::string se;
             written_bytes = least_written(positions);
             written = write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se,
                                      noted != since);
             on_disk = written;
+            if (!written && why_disk.empty()) why_disk = se.empty() ? "the disk tier would not take it" : se;
         }
         if (!to_ram && !on_disk && keep) {
-            if (noted != since)
-                basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
-                                  "the %llu MiB floor", who.c_str(), cell_est >> 20, (unsigned long long) (floor >> 20));
+            if (noted != since) {
+                if (why_disk.empty())
+                    basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
+                                      "the %llu MiB floor", who.c_str(), cell_est >> 20, (unsigned long long) (floor >> 20));
+                else
+                    basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
+                                      "the %llu MiB floor, and the disk tier does not keep it: %s", who.c_str(),
+                                      cell_est >> 20, (unsigned long long) (floor >> 20), why_disk.c_str());
+            }
             noted = since;
             return false;
         }
