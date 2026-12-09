@@ -31,6 +31,8 @@ MtpDrafter::~MtpDrafter() {
                           (unsigned long long) pass_count_[3], (unsigned long long) pass_count_[4],
                           (unsigned long long) pass_count_[5], ms_put_back_);
     if (check_count_[0] > 0) slot_check_line();
+    if (check_mode_ == 6 && !dead_)   // the planted failure ends the drafter: a run it never reached tested nothing
+        basalt::log::error("basalt mtp", "slot pass check: fault 6 was never planted; the failure path is untested");
     if (pass_arena_) cudaFree(pass_arena_);
     for (KvArena* a : store_arena_) delete a;   // the stores in place before the ranges they borrow
     delete view_work_;

@@ -289,15 +289,20 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
         ++run_shape_[0];
         if (np > 1) ++run_shape_[2];
         ++chain_count_[m <= 2 ? 0 : m <= 4 ? 1 : m <= 8 ? 2 : 3];
-        if (fault == 6 && j == 1) {   // m >= 2 slots each hold two drafts: the planted failure
-            err = "mtp: the check's planted failure after a chain depth";
-            fault_planted_ = true;
-            return false;
-        }
         std::vector<int> next;
         for (int i : live) {
             nd[i] = j + 1;
             if (j + 1 < cap_of(i) && keep_draft(probs + (size_t) i * D, j, s[i].cum_th)) next.push_back(i);
+        }
+        if (fault == 6 && j == 1) {   // the planted failure, once two slots of different stores each hold two drafts
+            int held = 0;
+            for (int k = 0; k < m && held < 2; ++k)
+                if (nd[live[(size_t) k]] >= 2 && (held == 0 || s[live[(size_t) k]].id != s[live[0]].id)) ++held;
+            if (held >= 2) {
+                err = "mtp: the check's planted failure after a chain depth";
+                fault_planted_ = true;
+                return false;
+            }
         }
         live.swap(next);
     }
@@ -787,6 +792,7 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     const uint64_t round_no = checked++;
     if (mode == 2 && (round_no & 1) != 0) tier2_recent_ = std::max(tier2_recent_, n);
     int fault = mode >= 3 ? mode : 0;
+    check_mode_ = mode;
     planted_failure_ = false;
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
     // a round in which the fault cannot be planted is counted and said once
@@ -909,7 +915,7 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
         if (round_put(start)) (void) pages(p0, true);
         return false;
     }
-    if (fault == 6) unplanted("no chain depth in a pass");
+    if (fault == 6) unplanted("no two slots past a chain depth in a pass");
     const int shape[4] = {run_shape_[0], run_shape_[1], run_shape_[2], run_shape_[3]};
     // fault 5: planted when the substituted projection differs from slot 0's own and the step consumed one
     const bool planted5 = fault == 5 && fault_planted_ && !probe_used_.empty();
@@ -932,7 +938,7 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
         cond_off_ = true;
     }
     const bool ok_r = slots_one_by_one(rs.data(), n, lim_r.data(), tier_r.data(), err);
-    cond_off_ = cond_was;
+    if (planted5) cond_off_ = cond_was;   // a capture failure's own cond_off_ stays
     probe_id_ = -1;
     if (!ok_r) return false;
     if (cs_busy_) {
@@ -986,11 +992,20 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     // the chain input when slot 0 and another slot with a different residual reached the first chain step
     // fault 5 is judged on the step input itself: the projection the batched step consumed against the reference
     // step's, with slot 0's own projection against the reference's as the control
+    // a round without the reference's projection, or whose control differs, tests nothing: an error, not a catch
     bool caught5 = false;
     if (planted5) {
         const size_t b = probe_used_.size() * 4;
-        caught5 = !probe_ok_ || std::memcmp(probe_used_.data(), probe_ref_.data(), b) != 0;
-        check_fault_[1] += !probe_ok_ || std::memcmp(probe_own_.data(), probe_ref_.data(), b) != 0;
+        const bool control = probe_ok_ && std::memcmp(probe_own_.data(), probe_ref_.data(), b) == 0;
+        caught5 = control && std::memcmp(probe_used_.data(), probe_ref_.data(), b) != 0;
+        if (!control) {
+            ++check_fault_[1];
+            static bool said = false;
+            if (!said)
+                basalt::log::error("basalt mtp", "slot pass check: fault 5 %s",
+                                   probe_ok_ ? "control differs from the reference's" : "has no reference step input");
+            said = true;
+        }
     }
     const bool planted = fault == 3 || (fault == 4 && lim_r[0] > 0) || planted5;
     check_count_[8] += planted;
@@ -1008,8 +1023,8 @@ void MtpDrafter::slot_check_line() const {
                       "1-4 rows %llu, 5-16 %llu, 17-31 %llu, 32+ %llu; with a chain %llu, chain passes %llu, a chain on "
                       "the step graphs %llu (of a slot before the last %llu), a depth in several passes %llu): drafts "
                       "differ %llu, probabilities %llu, K/V cells %llu, drafter state %llu, published outputs %llu; "
-                      "planted faults %llu, caught %llu, rounds the fault was not planted %llu, step-input controls that "
-                      "differ %llu",
+                      "planted faults %llu, caught %llu, rounds the fault was not planted %llu, step-input checks in "
+                      "error %llu",
                       (unsigned long long) check_count_[0], (unsigned long long) check_count_[1],
                       (unsigned long long) check_tier_[0], (unsigned long long) check_tier_[1],
                       (unsigned long long) check_rows_[0], (unsigned long long) check_rows_[1],

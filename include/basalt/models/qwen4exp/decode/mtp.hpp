@@ -277,7 +277,8 @@ public:
     /// step fed another slot's residual, judged on the step's hidden input against the reference step's) that the check
     /// must count; 6: a planted failure after the first chain depth run in a pass, then a check that later calls are
     /// refused.  5 and 6 set every slot's threshold to 0 and cap to the chain's limit on both paths, so every slot
-    /// reaches the first chain step; a round where the fault cannot be planted is counted and said.
+    /// reaches the first chain step; a round where the fault cannot be planted is counted and said, and a 5 round
+    /// without the reference's step input or whose control differs is counted as an error, not a catch.
     bool draft_slots(const SlotDraft* s, int n, std::string& err, int check = 0);
     /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
     bool catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
@@ -654,7 +655,10 @@ private:
     std::vector<float> probe_own_, probe_used_, probe_ref_;
     int probe_id_ = -1;
     bool probe_ok_ = false;
-    uint64_t check_fault_[2] = {};   ///< checked rounds whose fault was not planted; step-input controls that differ
+    /// checked rounds whose fault was not planted; fault 5 rounds without the reference's step input or whose control
+    /// differs
+    uint64_t check_fault_[2] = {};
+    int check_mode_ = 0;   ///< the last slot_check's mode
     /// checked rounds, slot drafts; differing: drafts, probabilities, K/V cells, drafter state, published outputs; rounds
     /// with a chain; planted faults, the ones caught
     uint64_t check_count_[10] = {};
