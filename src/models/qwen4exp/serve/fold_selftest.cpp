@@ -54,7 +54,7 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
     using Counts = uint64_t[2][4];
     const auto counts = [&](Counts& c) { return ver.fold_counts(ord[0], c[0], e) && ver.fold_counts(ord[1], c[1], e); };
     const auto settled = [&](const Counts& before, std::string& note) {
-        Counts after;
+        Counts after{};
         if (!gdn_current(ord[0], "selftest", false, e) || !gdn_current(ord[1], "selftest", false, e) || !counts(after)) {
             note = e;
             return false;
@@ -68,7 +68,7 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
         }
         return ok;
     };
-    Counts c0;
+    Counts c0{};
     std::string note;
     for (int i = 0; i < 2; ++i) {
         if (const basalt::model::Result r = slot_kv_back(ord[i], 64); !r.ok()) {
@@ -93,13 +93,16 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
     if (ok) { pos[0] += 3; pos[1] += 2; }
 
     // both slots hold pending rows; a staging that fails leaves them pending, and a settle puts them in
-    ok = counts(c0);
+    const int p0[2] = {ver.fold_pending(ord[0]), ver.fold_pending(ord[1])};
+    const std::string pend0 = "pending rows " + std::to_string(p0[0]) + " and " + std::to_string(p0[1]);
+    ok = ok && p0[0] > 0 && p0[1] > 0 && counts(c0);
     ver.fold_fail_next_stage();
     const bool restaged0 = window(3);
     const std::string why0 = e;
-    ok = ok && settled(c0, note);
-    refusal("a failed restage keeps both slots' pending rows (settled, against each shadow)", ok, !restaged0, ok ? why0 : note,
-            "the staging failed (planted)");
+    const bool held = ver.fold_pending(ord[0]) == p0[0] && ver.fold_pending(ord[1]) == p0[1];
+    ok = ok && held && settled(c0, note) && ver.fold_pending(ord[0]) == 0 && ver.fold_pending(ord[1]) == 0;
+    refusal("a failed restage keeps both slots' pending rows (settled, against each shadow)", ok, !restaged0,
+            ok ? why0 + "; " + pend0 + "; " + note : pend0 + (held ? "" : ", not held") + "; " + note, "the staging failed (planted)");
 
     // window A confirmed; its restage on the same slots fails: A is no longer keepable, all else about the keep is right
     ok = window(3) && keep(win_ticket, ord, gens, k32);
@@ -107,9 +110,10 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
     ok = ok && window(3);
     const uint64_t t2 = win_ticket;
     ver.fold_fail_next_stage();
-    ok = ok && !window(3);
-    refusal("a failed restage on the same slots refuses the older window's keep", ok, !keep(t2, ord, gens, k32), e,
-            "the window to keep is not the last confirmed one");
+    const bool restaged = window(3);
+    ok = ok && !restaged && e.find("the staging failed (planted)") != std::string::npos;
+    refusal("a failed restage on the same slots refuses the older window's keep", ok, !keep(t2, ord, gens, k32),
+            restaged ? std::string("restaged") : e, "the window to keep is not the last confirmed one");
     ok = counts(c0) && settled(c0, note);
     report("both states intact after it (settled, against each shadow)", ok, note);
 
@@ -141,10 +145,11 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
             "slot " + std::to_string(ord[1]) + " changed hands since its window");
     rebind(1);
 
-    // a restore whose copy failed (begun, never completed): a save is refused until a restore completes
+    // a restore begun and never completed, as a failed copy leaves it (no copy runs: the verifier marks the begin), refuses
+    // a save until a restore completes; this tests the books and the save path, not a device copy's failure
     std::string be, se;
     const bool b1 = ver.fold_restore_begin(ord[0], be);
-    refusal("a partial restore refuses a save", b1, !gdn_current(ord[0], "save", false, se), b1 ? se : be, "GDN state is restoring");
+    refusal("a restore left begun refuses a save", b1, !gdn_current(ord[0], "save", false, se), b1 ? se : be, "GDN state is restoring");
     be.clear();
     se.clear();
     ok = ver.fold_restore_begin(ord[0], be) && ver.fold_restored(ord[0], be);
@@ -155,13 +160,13 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
     be.clear();
     se.clear();
     const bool b3 = ver.fold_restore_begin(ord[1], be);
-    refusal("a partial restore of the other slot refuses a save", b3, !gdn_current(ord[1], "save", false, se), b3 ? se : be,
+    refusal("a restore left begun on the other slot refuses a save", b3, !gdn_current(ord[1], "save", false, se), b3 ? se : be,
             "GDN state is restoring");
     ze.clear();
     se.clear();
     const bool z = zero_slot(ord[1], ze);
     rebind(1);
-    report("a zero clears a partial restore, and a save follows", z && gdn_current(ord[1], "save", false, se), z ? se : ze);
+    report("a zero clears a restore left begun, and a save follows", z && gdn_current(ord[1], "save", false, se), z ? se : ze);
 
     // the window's pool failed after the verifier confirmed it: its keep is refused, its slots held until a zero
     ok = window(3);
@@ -188,16 +193,21 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
         if (ok) { pos[0] += nk[0]; pos[1] += nk[1]; }
     }
     ok = ok && gdn_current(ord[0], "selftest", false, e) && gdn_current(ord[1], "selftest", false, e);
-    Counts c;
-    ok = ok && counts(c);
-    std::string per;
-    for (int i = 0; i < 2; ++i) {
-        ok = ok && c[i][0] > 0 && c[i][2] > 0 && c[i][1] == 0 && c[i][3] == 0;
-        per += std::string(i ? "; " : "") + "slot " + std::to_string(ord[i]) + ": " + std::to_string(c[i][0]) +
-               " window comparisons (" + std::to_string(c[i][1]) + " words differ), " + std::to_string(c[i][2]) +
-               " boundary comparisons (" + std::to_string(c[i][3]) + " words differ)";
+    Counts c{};
+    std::string per = e;   // the failing step, unless both counts are read
+    if (ok && counts(c)) {
+        per.clear();
+        for (int i = 0; i < 2; ++i) {
+            ok = ok && c[i][0] > 0 && c[i][2] > 0 && c[i][1] == 0 && c[i][3] == 0;
+            per += std::string(i ? "; " : "") + "slot " + std::to_string(ord[i]) + ": " + std::to_string(c[i][0]) +
+                   " window comparisons (" + std::to_string(c[i][1]) + " words differ), " + std::to_string(c[i][2]) +
+                   " boundary comparisons (" + std::to_string(c[i][3]) + " words differ)";
+        }
+    } else {
+        ok = false;
+        per = e;
     }
-    report("check mode compared each slot and found no difference", ok && !ver.fold_check_failed(), e.empty() ? per : e + "; " + per);
+    report("check mode compared each slot and found no difference", ok && !ver.fold_check_failed(), per);
     std::printf("fold self-test: %d failed\n", failed);
     return failed > 0 ? 1 : 0;
 }
