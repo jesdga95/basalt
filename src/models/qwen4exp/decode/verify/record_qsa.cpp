@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/pilora_l39.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
@@ -111,8 +112,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             if (qhalf)
                 qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
                                0, cs);
-            else
+            else {
                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
+                pilora_l39_apply_q_f32(l, v_.mixed_, v_.qfull_, N, NH * 2 * HD, n, cs);
+            }
         };
         // --exp qsa_kv_after_q=1: K and V start after the query projection. Their GEMMs cannot share an SM with its
         // tiles; queued beside it they may hold back the selection's small kernels. The same bits.
@@ -137,6 +140,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             PdlScope pz(pdl, true);
             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
                        n, v_.qs_[1]);
+            pilora_l39_apply_v_f32(l, v_.mixed_, v_.vcur_, N, NKV * HD, n, v_.qs_[1]);
         }
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
@@ -205,6 +209,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        pilora_l39_apply_v_f32(l, v_.mixed_, v_.vcur_, N, NKV * HD, n, cs);
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -254,6 +259,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
                    (int) (NH * 2 * HD), n, cs);
+        pilora_l39_apply_q_f32(l, v_.mixed_, v_.qfull_, N, NH * 2 * HD, n, cs);
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);

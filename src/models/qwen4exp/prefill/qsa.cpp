@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/pilora_l39.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
@@ -54,6 +55,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
+        const int64_t l_idx = (qsa_index + 1) * g.qsa_interval - 1;
+        basalt::kernels::pilora_l39_apply_q_f16_to_bf16(l_idx, m.mixed_h, m.Qfb, N, g.n_head * 2 * g.head_dim, T, m.cs);
+        basalt::kernels::pilora_l39_apply_v_f16_to_bf16(l_idx, m.mixed_h, m.Vb, N, g.n_head_kv * g.head_dim, T, m.cs);
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -69,6 +73,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
+        const int64_t l_idx = (qsa_index + 1) * g.qsa_interval - 1;
+        basalt::kernels::pilora_l39_apply_q_f16_to_f32(l_idx, m.mixed_h, m.Qf, N, g.n_head * 2 * g.head_dim, T, m.cs);
+        basalt::kernels::pilora_l39_apply_v_f16_to_f32(l_idx, m.mixed_h, m.Vc, N, g.n_head_kv * g.head_dim, T, m.cs);
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
