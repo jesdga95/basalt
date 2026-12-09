@@ -33,6 +33,18 @@ bool stage_preflight(int device, std::string& err) {
 }
 } // namespace
 
+// The elastic KV's base cells per session, 0 when it is off for this run (see ELASTIC KV in sessions()).  layer_plan's
+// cut counts the sessions at this floor.  Off under --diag-gpu-same (split_same).
+int64_t elastic_kv_floor(Context& context) {
+    auto& o = *context.o;
+    auto& g = *context.g;
+    const bool split_same = *context.split_same;
+    const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
+    // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
+    return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+           o.max_context > kv_base ? kv_base : 0;
+}
+
 int sessions(Context& context) {
     auto& o = *context.o;
     auto& srcs = *context.srcs;
@@ -199,6 +211,30 @@ int sessions(Context& context) {
         }
     }
 
+    // A split with the elastic KV: a slot is a second session on every card.  When a card cannot hold a slot of the
+    // whole context beside one conversation's whole K/V, no slots are made and the requests run on the solo session
+    // (the elastic KV's sizes are whole here: the flag is 0 until qsa_set_kv_elastic below).  A long prompt is then
+    // not copied into slot 0.
+    if (multi_gpu && o.batch > 0 && elastic_kv_floor(context) > 0) {
+        basalt::core::qsa_set_kv_elastic(0);   // qsa_state_bytes drops the K/V pools from an elastic state's size
+        for (size_t k = 0; k <= stages.size() && o.batch > 0; ++k) {
+            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+            const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+            const int64_t hi = k == 0 ? split_at[0] : stages[k - 1]->le;
+            const basalt::core::OnDevice on_k(dev);
+            size_t fb = 0, tb = 0;
+            if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) continue;
+            const uint64_t solo_b = basalt::core::session_bytes(g, o.max_context, K, lo, hi);
+            const uint64_t slot_b = basalt::core::slot_state_bytes(g, o.max_context, lo, hi);
+            if (solo_b + slot_b > (uint64_t) fb) {
+                basalt::log::warn("basalt generate", "split: a slot of the whole context does not fit beside one "
+                                     "conversation on CUDA%d (%lld > %lld MiB): serving one conversation, no batch slots",
+                             dev, (long long) ((solo_b + slot_b) >> 20), (long long) (fb >> 20));
+                o.batch = 0;
+            }
+        }
+    }
+
     uint64_t solo_kv_bytes = 0;   // the solo session's state on CUDA0, reported once it is known to be a session of its own
     // ---- THE ELASTIC KV.  A server on one GPU backs only the first core::kElasticKvBase cells of each session's K/V pools at
     // start; the rest of their VRAM goes to the expert cache as its tail, and a request that needs more cells takes
@@ -206,10 +242,7 @@ int sessions(Context& context) {
     // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
-    const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
-    // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-    const int64_t kv_floor = o.serve && !multi_gpu && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
-                             o.max_context > kv_base ? kv_base : 0;
+    const int64_t kv_floor = elastic_kv_floor(context);
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;
@@ -332,7 +365,7 @@ int sessions(Context& context) {
                 // with the elastic KV a slot past the first costs nothing until it holds a position: its state and its
                 // first cells are ranges the first kv_back maps (and the last kv_trim gives back)
                 basalt::core::KvArena* lazy = nullptr;
-                if (kv_floor > 0 && k == 0) {
+                if (kv_floor > 0) {
                     lazy = new basalt::core::KvArena();
                     std::string ae;
                     if (!lazy->open({bytes}, 1, slot_cap[(size_t) b], ae)) { delete lazy; lazy = nullptr; }
@@ -383,16 +416,17 @@ int sessions(Context& context) {
             slot0_is_solo = false;
         } else {
             o.batch = fit;
-            for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session allocated, solo state included
+            for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session's state, the solo one's included
                 for (int b = 0; b < o.batch; ++b)
                 {
-                    const uint64_t sb = basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
-                                                                       k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
-                    const basalt::core::SessionState& u = *bslot_ss[k][(size_t) b];
+                    // what the slot backs now: its state, unless that is a range its first request maps, and its cells
+                    const SlotSession& u = bslot_ss[k][(size_t) b];
+                    const uint64_t sb = u.get_deleter().arena != nullptr ? 0
+                        : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
+                                                         k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
                     basalt::core::LoadProgress::kv(
                         basalt::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
-                        sb + basalt::core::session_kv_mapped_bytes(u), slot_cap[(size_t) b], "slot",
-                        sb + basalt::core::session_kv_bytes_for(u, u.max_cells));
+                        sb + basalt::core::session_kv_mapped_bytes(*u), slot_cap[(size_t) b], "slot");
                 }
             slot_cap.resize((size_t) fit);
             // the sessions' VRAM is the expert cache's: say what it costs (the slots carved on CUDA0 may be fewer than
@@ -414,8 +448,7 @@ int sessions(Context& context) {
     basalt::core::qsa_set_kv_elastic(kv_floor);
     if (!slot0_is_solo)
         basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(0),
-                                       solo_kv_bytes + basalt::core::session_kv_mapped_bytes(ss), o.max_context, "",
-                                       solo_kv_bytes + basalt::core::session_kv_bytes_for(ss, ss.max_cells));
+                                       solo_kv_bytes + basalt::core::session_kv_mapped_bytes(ss), o.max_context);
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts: the driver can
     // refuse the draft weights after mapping tens of GiB of host pages.
     basalt::core::MtpDrafter mtp;
@@ -460,11 +493,21 @@ int sessions(Context& context) {
     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2 &&
-        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1), err)) {
+        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
+                      basalt::models::qwen4exp::window_rows(o), err)) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
     }
     const bool df_on = dflash2.on();
+    // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
+    basalt::core::DmtpDrafter dmtp;
+    if (!o.dmtp.empty() && o.spec >= 2 &&
+        !dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
+                   std::min(o.max_context, (int64_t) 262144), basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
+        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+        return 1;
+    }
+    const bool dm_on = dmtp.on();
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
     const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
@@ -546,6 +589,8 @@ int sessions(Context& context) {
     context.mtp_head = &mtp_head;
     context.dflash2 = &dflash2;
     context.df_on = &df_on;
+    context.dmtp = &dmtp;
+    context.dm_on = &dm_on;
     context.d_logits = &d_logits;
     return sources(context);
 }

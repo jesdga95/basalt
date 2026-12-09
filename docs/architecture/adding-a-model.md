@@ -75,8 +75,9 @@ Check a real pack with `model_registry_test PACK`, which prints the model and qu
   all. A model whose experts are scattered across every layer has no contiguous peer block. Check it with `--diag-gpu-check` and
   `tools/gpu_identity.py` against one card ([several GPUs](multi-gpu.md)).
 - Slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run the batch
-  check, see [batched decoding](batching.md#adding-batching-to-a-model); then back the caches from a KV pool and return the
-  slots from `ModelAdapter::pool_slots`, see [continuous batching](continuous.md#porting-a-model).
+  check, see [batched decoding](batching.md#adding-batching-to-a-model); then back the caches from a KV pool, say so in
+  `ModelAdapter::pooled_slots` and size the batch windows from `model::batch_window_rows`, see
+  [continuous batching](continuous.md#porting-a-model).
 - A model with its own fast path derives from `serve::Runtime` and `serve::Request`; see `src/models/qwen4exp/`.
 - A dense model of GDN and gated attention layers (the Qwen3.5 family) needs only its pack read into `dense::Geometry` and
   `dense::Weights` (`include/basalt/dense/model.hpp`): the shared dense stack runs the layers, the drafters (MTP layer or DFlash

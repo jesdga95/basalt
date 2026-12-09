@@ -154,6 +154,22 @@ def mxfp8_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return np.concatenate([scales.reshape(rows, cols // 128, 4), codes.reshape(rows, cols // 128, 128)], axis=2).reshape(-1)
 
 
+def mxfp8_matrix(x: np.ndarray) -> bytes:
+    """[rows][K] values (K a multiple of 128) as MXFP8 (type 46): per 32 values the UE8M0 scale, the smallest power of
+    two that brings the largest magnitude within E4M3's 448, then the codes to nearest (ties to even). E4M3's error is
+    relative, so another power of two rounds a block no better short of its subnormal codes."""
+    import checkpoint_qwen35 as Q35      # it imports this module
+    rows, K = x.shape
+    b = x.reshape(rows, K // 32, 32).astype(np.float64)
+    amax = np.abs(b).max(axis=2)
+    e = np.frexp(amax / 448.0)[1].astype(np.int64)   # within one of the answer: settled by exact comparisons
+    e = np.where(amax <= np.ldexp(448.0, e - 1), e - 1, e)
+    e = np.where(amax > np.ldexp(448.0, e), e + 1, e)
+    e = np.clip(np.where(amax > 0, e, -127), -127, 127)
+    codes = Q35.e4m3_round(np.ldexp(b, -e[:, :, None])).reshape(rows, K)
+    return mxfp8_rows(codes, (e + 127).astype(np.uint8)).tobytes()
+
+
 def csf_decode(fixed: np.ndarray, exceptions: np.ndarray) -> np.ndarray:
     """A CSF stream pair (Model Optimizer's compressed block scales) -> the UE4M3 scale bytes [rows, cols] it holds.
 
@@ -499,6 +515,89 @@ class CheckpointExperts:
                 out.append(np.concatenate([nvfp4_rows(q[0], q[1]) for q in got[e]]).tobytes())
                 out.append(t.tobytes())
             yield b"".join(out)
+
+
+MXFP8 = 46
+
+
+def mxfp8_expert_bytes(h: int, ff: int) -> int:
+    """An MXFP8 expert blob [gate | up | down]: 132 bytes per 128 values, no tail (h and ff multiples of 128)."""
+    return 2 * ff * (h // 128 * 132) + h * (ff // 128 * 132)
+
+
+def _mxfp8_expert_job(entries):
+    """MXFP8 blobs of a run of BF16 experts ([expert][role] source entries), or a message on a non-finite value."""
+    out = []
+    for ex in entries:
+        for ent in ex:
+            x = _source_matrix(ent)
+            if isinstance(x, str):
+                return x
+            out.append(mxfp8_matrix(x))
+    return b"".join(out)
+
+
+class ExpertsMxfp8:
+    """The routed experts of `layers` rounded once from a BF16 checkpoint's weights to MXFP8 (mxfp8_matrix), gate, up
+    and down alike; every other layer keeps its blobs in `base` (path, the experts section's offset, its layout lines)."""
+
+    GROUP = 8      # experts a job rounds
+
+    def __init__(self, ck: Checkpoint, layers: list[int], base_layout: list[tuple[int, int, int, int, int]] | None = None,
+                 base: tuple | None = None):
+        """`base_layout` and `base` (see above) are None for a pack whose every layer is MXFP8, with no other pack to keep."""
+        ce = CheckpointExperts(ck)
+        if not ce.quantized or ce.source_form != "bf16":
+            raise S.ConvertError("--experts-mxfp8 rounds a BF16 checkpoint's experts; this checkpoint's are not BF16")
+        tc = ck.text
+        self.h, self.ff = int(tc["hidden_size"]), int(tc["moe_intermediate_size"])
+        if self.h % 128 or self.ff % 128:
+            raise S.ConvertError(f"MXFP8 experts need widths that are multiples of 128, not {self.h} x {self.ff}")
+        self.n_layers, self.n_expert = ce.n_layers, ce.n_expert
+        bad = sorted(set(layers) - set(range(self.n_layers)))
+        if bad:
+            raise S.ConvertError(f"--experts-mxfp8: layers {bad} do not exist (the model has {self.n_layers})")
+        if base_layout is None:
+            if sorted(set(layers)) != list(range(self.n_layers)):
+                raise S.ConvertError(f"--experts-mxfp8 without a base pack names every layer (0-{self.n_layers - 1})")
+            base_layout, base = [(l, MXFP8, MXFP8, 0, 0) for l in range(self.n_layers)], (None, 0)
+        if [x[0] for x in base_layout] != list(range(self.n_layers)):
+            raise S.ConvertError("the base pack's expert layout does not list every layer once, in order")
+        self.layers = frozenset(layers)
+        self.entries = [[[ex[r] for r in range(3)] for ex in layer] for layer in ce.entries]
+        self.base_path, self.base_off = base
+        self.blob = mxfp8_expert_bytes(self.h, self.ff)
+        self.layout, off = [], 0
+        for l, gt, dt, boff, bb in base_layout:
+            if l in self.layers:
+                gt, dt, bb = MXFP8, MXFP8, self.blob
+            self.layout.append((l, gt, dt, off, bb, boff))
+            off += bb * self.n_expert
+        self.total = off
+
+    def layout_text(self) -> bytes:
+        return S.nvfp4_layout_text(self.n_expert, self.total, [x[:5] for x in self.layout])
+
+    def parts(self, pool, depth: int = 16):
+        """The experts section as add_parts parts: a layer's MXFP8 blobs streamed, another layer's base bytes copied."""
+        from model_file import Stream
+        for l, _, _, _, bb, boff in self.layout:
+            if l not in self.layers:
+                yield (self.base_path, self.base_off + boff, bb * self.n_expert)
+                continue
+
+            def chunks(l=l):
+                jobs = (self.entries[l][s:s + self.GROUP] for s in range(0, self.n_expert, self.GROUP))
+                for b in bounded_imap(pool, _mxfp8_expert_job, jobs, depth):
+                    if isinstance(b, str):
+                        raise S.ConvertError(f"layer {l}: {b}")
+                    yield b
+            yield Stream(bb * self.n_expert, chunks())
+
+    def repack_text(self) -> str:
+        return ("layers " + ", ".join(map(str, sorted(self.layers))) + ": rounded once from the BF16 weights to MXFP8 "
+                "(type 46; gate, up and down): per 32 values the UE8M0 scale that brings the largest magnitude within "
+                "448, E4M3 to nearest (ties to even); no tail")
 
 
 # ------------------------------------------------------------------ every other language-model tensor
@@ -1031,15 +1130,16 @@ class HcFp8:
 
     SECTION = "hc_fp8"
 
-    def __init__(self, ck: "Checkpoint"):
-        n_layers = int(ck.text["num_hidden_layers"])
+    def __init__(self, ck: "Checkpoint", draft_only: bool = False):
+        """`draft_only`: the draft layer's matrices alone, the section's last tensors, at offsets from their first byte."""
+        n_layers = 0 if draft_only else int(ck.text["num_hidden_layers"])
         pre = "model.language_model."
         names = []
         for l in range(n_layers):
             for half, hf in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
                 for part in ("down", "up"):
                     names.append((f"blk.{l}.hc_{half}_{part}.weight", f"{pre}layers.{l}.{hf}.input_mix_weight_{part}.weight"))
-        for part in ("down", "up"):
+        for part in () if draft_only else ("down", "up"):
             names.append((f"output_hc_{part}.weight", f"{pre}hyper_connection_mixer.input_mix_weight_{part}.weight"))
         for hf in ("attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer"):   # the draft layer's
             for part in ("down", "up"):
@@ -1533,12 +1633,15 @@ class CheckpointMtp:
     tuned = None
     tuned_sha256 = None
 
-    def __init__(self, ck: Checkpoint):
+    def __init__(self, ck: Checkpoint, held_elsewhere=frozenset()):
+        """`held_elsewhere`: the mtp/dense names of tensors the pack keeps in another section alone (a --one-copy pack's
+        hyper-connection matrices, in hc_fp8); they stay out of mtp/dense."""
         tc = ck.text
         self.ck = ck
         self.h, self.ff, self.ne = int(tc["hidden_size"]), int(tc["moe_intermediate_size"]), int(tc["num_experts"])
         self.names = sorted(n for n in ck.t if n.startswith("mtp.") and not n.endswith("weight_scale_inv")
-                            and not re.match(r"mtp\.layers\.0\.mlp\.experts\.", n))
+                            and not re.match(r"mtp\.layers\.0\.mlp\.experts\.", n)
+                            and self.dense_name(n) not in held_elsewhere)
         if not self.names:
             raise S.ConvertError("the checkpoint has no mtp.* tensors")
         p = "mtp.layers.0.mlp.experts."
@@ -1552,11 +1655,25 @@ class CheckpointMtp:
         self.dense_bytes = 0
 
     def source_sha256(self) -> str:
-        h = hashlib.sha256()
-        for n in sorted(k for k in self.ck.t if k.startswith("mtp.")):
-            p, off, dt, shape, nb = self.ck.t[n]
-            h.update(f"{n} {dt} {shape} {p.name} {off} {nb}\n".encode())
-        return h.hexdigest()
+        """Hash the raw MTP tensors with the same digest format as the fetched manifest."""
+        digests = {}
+        for name, (path, offset, _, _, size) in self.ck.t.items():
+            if not name.startswith("mtp."):
+                continue
+            if offset < 0 or size < 0:
+                raise S.ConvertError(f"{path.name}: invalid byte range for draft tensor {name}")
+            digest = hashlib.sha256()
+            with path.open("rb") as f:
+                f.seek(offset)
+                remaining = size
+                while remaining:
+                    chunk = f.read(min(1 << 24, remaining))
+                    if not chunk:
+                        raise S.ConvertError(f"{path.name}: short read of draft tensor {name}")
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+            digests[name] = digest.hexdigest()
+        return hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
 
     def _bf16(self, name) -> np.ndarray:
         """A tensor's values as BF16 bits (uint16), shaped."""
@@ -1573,11 +1690,16 @@ class CheckpointMtp:
             return _round_bf16(np.fromfile(p, dtype="<f4", count=nb // 4, offset=off).reshape(shape))
         raise S.ConvertError(f"{name} is {dt}; the drafter's tensors are read from BF16, F32 or block FP8")
 
+    @staticmethod
+    def dense_name(name: str) -> str:
+        """A checkpoint tensor's name in mtp/dense.index: without `mtp.` and the layer's `layers.0.`."""
+        short = name[len("mtp."):]
+        return short[len("layers.0."):] if short.startswith("layers.0.") else short
+
     def dense_chunks(self):
         off = 0
         for name in self.names:
-            short = name[len("mtp."):]
-            short = short[len("layers.0."):] if short.startswith("layers.0.") else short
+            short = self.dense_name(name)
             u16 = self._bf16(name)
             if u16.ndim == 1:      # norm weights: the Gemma RMSNorm "+1"
                 arr = S._bf16_to_f32(u16) + 1.0

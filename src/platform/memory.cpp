@@ -1,5 +1,7 @@
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
+#include "basalt/platform/working_set.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +26,7 @@
 #include <malloc.h>   // malloc_trim
 #include <linux/mman.h>   // MAP_HUGE_2MB
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -52,32 +55,75 @@ void enable_privilege(LPCWSTR name) {
 }  // namespace
 #endif
 
+#if defined(_WIN32)
+namespace {
+/// This process's hard working-set minimum as the regions locked through lock_resident need it: one ledger for all of
+/// them, so a region released gives its room back and the minimum follows the bytes locked now.
+struct WorkingSetQuota {
+    std::mutex mu;
+    bool read = false;       // the process's own minimum and maximum were read
+    bool usable = false;     // and the read succeeded
+    std::string read_note;
+    SIZE_T max0 = 0;
+    DWORD flags0 = 0;
+    WorkingSetLedger ledger;
+};
+WorkingSetQuota& working_set_quota() {
+    static WorkingSetQuota* q = new WorkingSetQuota;
+    return *q;
+}
+
+/// Sets the process minimum the ledger says is due. The minimum goes in as the hard limit while any region is held:
+/// only a hard minimum keeps locked pages from being trimmed back out. Once none is held the process's own flags
+/// return. The maximum stays soft, so the process can still grow past it. Returns what went wrong, else empty.
+/// The caller holds `q.mu`.
+std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
+    const uint64_t min = q.ledger.minimum();
+    const SIZE_T max = (std::max)(q.max0, (SIZE_T) (min + WorkingSetLedger::kSlack));
+    const DWORD flags = q.ledger.held() == 0 ? q.flags0 : (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T) min, max, flags)) return {};
+    q.ledger.refused(previous);
+    return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min >> 20)) + " MiB) failed (error " +
+           std::to_string(GetLastError()) + ")";
+}
+
+/// Makes room in the minimum for `bytes` about to be locked. A quota that cannot be raised is reported and the lock
+/// tried anyway: whatever the existing quota covers is still worth having.
+std::string hold_working_set(uint64_t bytes) {
+    WorkingSetQuota& q = working_set_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (!q.read) {
+        q.read = true;
+        enable_privilege(L"SeIncreaseWorkingSetPrivilege");   // to raise this process's working set
+        enable_privilege(L"SeLockMemoryPrivilege");          // and to lock pages in it
+        SIZE_T min = 0;
+        q.usable = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min, &q.max0, &q.flags0) != 0;
+        if (q.usable) q.ledger = WorkingSetLedger((uint64_t) min);
+        else q.read_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
+    }
+    if (!q.usable) return q.read_note;
+    const uint64_t previous = q.ledger.minimum();
+    return q.ledger.hold(bytes) ? apply_working_set(q, previous) : std::string();
+}
+
+/// Gives back the room of `bytes` that were reserved by hold_working_set or locked since.
+void release_working_set(uint64_t bytes) {
+    if (bytes == 0) return;
+    WorkingSetQuota& q = working_set_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (!q.usable) return;
+    const uint64_t previous = q.ledger.minimum();
+    if (q.ledger.release(bytes)) (void) apply_working_set(q, previous);
+}
+}  // namespace
+#endif
+
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
 #if defined(_WIN32)
-    enable_privilege(L"SeIncreaseWorkingSetPrivilege");   // to raise this process's working set
-    enable_privilege(L"SeLockMemoryPrivilege");          // and to lock pages in it
-    HANDLE self = GetCurrentProcess();
-    SIZE_T min_ws = 0, max_ws = 0;
-    DWORD flags = 0;
-    // Locked pages count against the minimum working set, so it has to grow by the region plus room for the rest of
-    // the process first: VirtualLock can lock no more pages than that minimum holds. A quota that cannot be raised
-    // is reported and the lock tried anyway: whatever the existing quota covers is still worth having.
-    std::string quota_note;
-    if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
-        quota_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
-    } else {
-        const SIZE_T margin = (SIZE_T) 512 << 20;
-        const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
-        const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
-        // The minimum goes in as the hard limit: only a hard minimum keeps the locked pages from being trimmed back
-        // out. The maximum stays soft, so the process can still grow past it.
-        if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
-            quota_note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
-                         " MiB) failed (error " + std::to_string(GetLastError()) + ")";
-    }
+    // Locked pages count against the minimum working set: VirtualLock can lock no more pages than it holds.
+    const std::string quota_note = hold_working_set(bytes);
     // Chunked, because one call over the whole region loses everything past the first page that does not fit.
     const uint64_t chunk = progress ? 256ull << 20 : 1ull << 30;
     uint8_t* base = (uint8_t*) p;
@@ -89,6 +135,7 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
                      std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
                      std::to_string(GetLastError()) + ")";
             r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
+            release_working_set(bytes - r.locked_bytes);   // the room of what stayed unlocked
             return r;
         }
         r.locked_bytes = off + n;
@@ -100,26 +147,41 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
                                 : quota_note + "; locked " + locked + " with the quota already in place";
     return r;
 #else
-    if (!progress) {
-        if (mlock(p, bytes) != 0) { r.note = "mlock failed (raise ulimit -l)"; return r; }
-        r.ok = true;
-        r.locked_bytes = bytes;
-        r.note = "mlock";
-        return r;
-    }
+    // Chunked, so a refusal leaves the exact locked size. The soft locked-memory limit is raised to the hard one the
+    // first time it stops a chunk, as other servers do; only a hard limit below the region needs the user.
     const uint64_t chunk = 256ull << 20;
+    bool raised = false;
     for (uint64_t off = 0; off < bytes; off += chunk) {
         const uint64_t n = bytes - off < chunk ? bytes - off : chunk;
-        if (mlock((uint8_t*) p + off, (size_t) n) != 0) {
-            r.note = "mlock failed (raise ulimit -l)";
+        int rc = mlock((uint8_t*) p + off, (size_t) n);
+        if (rc != 0 && (errno == ENOMEM || errno == EPERM) && !raised) {
+            raised = true;
+            struct rlimit rl {};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < rl.rlim_max) {
+                rl.rlim_cur = rl.rlim_max;
+                if (setrlimit(RLIMIT_MEMLOCK, &rl) == 0) rc = mlock((uint8_t*) p + off, (size_t) n);
+            }
+        }
+        if (rc != 0) {
+            const int err = errno;
             r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
+            std::ostringstream o;
+            o << "mlock locked " << (r.locked_bytes >> 20) << " of " << (bytes >> 20) << " MiB: ";
+            struct rlimit rl {};
+            auto mib = [](rlim_t v) { return v == RLIM_INFINITY ? std::string("unlimited") : std::to_string((unsigned long long) (v >> 20)) + " MiB"; };
+            if ((err == ENOMEM || err == EPERM) && getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+                o << "the locked-memory limit is " << mib(rl.rlim_cur) << " (hard " << mib(rl.rlim_max) << "); set it to at least "
+                  << (bytes >> 20) << " MiB plus the engine's other locks: `ulimit -l unlimited`, systemd LimitMEMLOCK=infinity, or memlock in /etc/security/limits.conf";
+            else
+                o << std::strerror(err);
+            r.note = o.str();
             return r;
         }
         r.locked_bytes = off + n;
-        progress(r.locked_bytes);
+        if (progress) progress(r.locked_bytes);
     }
     r.ok = true;
-    r.note = "mlock";
+    r.note = raised ? "mlock, soft limit raised to the hard limit" : "mlock";
     return r;
 #endif
 }
@@ -130,6 +192,7 @@ void unlock_resident(void* p, uint64_t bytes) {
     const uint64_t chunk = 1ull << 30;
     for (uint64_t off = 0; off < bytes; off += chunk)
         VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
+    release_working_set(bytes);   // the room the lock took in the minimum goes back with it
 #else
     munlock(p, bytes);
 #endif
@@ -279,8 +342,22 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
     return true;
 }
 
-bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
-                           const std::string& cgroup_root_arg) {
+namespace {
+struct LoadMemorySample {
+    uint64_t floor;
+    uint64_t host_available = 0;
+    const char* source = "OS";
+    std::filesystem::path group{};
+
+    void limited_by(uint64_t room, uint64_t available, const char* metric, const std::filesystem::path& path) {
+        if (room >= available || room >= floor) return;
+        source = metric;
+        group = path;
+    }
+};
+
+bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
+                                const std::string& cgroup_root_arg, LoadMemorySample* sample = nullptr) {
     m = HostMemory{};
     const std::string meminfo = meminfo_arg.empty() ? basalt::platform::meminfo_path() : meminfo_arg;
     const std::string self_cgroup = self_cgroup_arg.empty() ? basalt::platform::self_cgroup_path() : self_cgroup_arg;
@@ -292,6 +369,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
         if (avail == 0) return false;
         m.available = m.pinnable = avail;
         m.cgroup_limit = ~0ull;
+        if (sample) sample->host_available = avail;
         return true;
     }
     // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
@@ -310,6 +388,10 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
         }
     }
     if (bytes == 0) return false;
+    if (sample) {
+        sample->source = "MemAvailable";
+        sample->host_available = bytes;
+    }
     // A long-term pin moves its pages out of CMA pageblocks, so neither their free pages nor the cache MemAvailable
     // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger (a CmaTotal of 0
     // beside free CMA pages is reported too).
@@ -361,6 +443,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
                 uint64_t room = raw_room;
                 CgroupMemoryStat stat;
                 if (read_cgroup_v1_memory_stat(path, usage, stat) && !cgroup_available_bytes(cap, stat, room)) return false;
+                if (sample) sample->limited_by(room, bytes, "cgroup-v1", path);
                 bytes = std::min(bytes, room);
                 m.cgroup_limit = std::min(m.cgroup_limit, cap);
                 m.cgroup_free = std::min(m.cgroup_free, raw_room);
@@ -384,6 +467,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
                     uint64_t cgroup_available = 0;
                     if (!cgroup_available_bytes(cap, stat, cgroup_available)) return false;
                     const uint64_t raw_room = current < cap ? cap - current : 0;
+                    if (sample) sample->limited_by(cgroup_available, bytes, "cgroup-v2", path);
                     bytes = std::min(bytes, cgroup_available);
                     m.cgroup_limit = std::min(m.cgroup_limit, cap);
                     m.cgroup_free = std::min(m.cgroup_free, raw_room);
@@ -397,10 +481,21 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
     return true;
 }
 
-uint64_t available_memory() {
+uint64_t sample_available_memory(LoadMemorySample* sample = nullptr) {
     HostMemory m;
-    return host_available_memory(m) ? m.available : os_available_memory();
+    if (read_host_available_memory(m, "", "", "", sample)) return m.available;
+    const uint64_t available = os_available_memory();
+    if (sample) *sample = {sample->floor, available, "OS fallback", {}};
+    return available;
 }
+}  // namespace
+
+bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
+                           const std::string& cgroup_root_arg) {
+    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg);
+}
+
+uint64_t available_memory() { return sample_available_memory(); }
 
 uint64_t pinnable_memory() {
     HostMemory m;
@@ -451,12 +546,21 @@ struct MemoryWatchdog {
                     std::lock_guard<std::mutex> lk(wait_mu);
                     if (stop) return;
                 }
-                const uint64_t avail = available_memory();
+                LoadMemorySample sample{floor_bytes};
+                const uint64_t avail = sample_available_memory(&sample);
                 if (avail > 0 && avail < floor_bytes) {
+                    const auto group = sample.group.string();
+                    const uint64_t reserve = ram_reserve();
+                    basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
+                                                "%llu MiB required, %llu MiB reserve",
+                                      (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",
+                                      group.c_str(), (unsigned long long) (sample.host_available >> 20),
+                                      (unsigned long long) (floor_bytes >> 20), (unsigned long long) (reserve >> 20));
                     basalt::log::error("basalt", "%s",
                                        ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
-                                                             ram_reserve()).c_str());
-                    _exit(1);
+                                                             reserve).c_str());
+                    std::fflush(basalt::log::stream());
+                    hard_exit(1);
                 }
                 std::unique_lock<std::mutex> lk(wait_mu);
                 if (cv.wait_for(lk, std::chrono::milliseconds(100), [this] { return stop; })) return;
@@ -653,6 +757,12 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
     g_reclaim_bytes = g_reclaim_base != nullptr ? bytes : 0;
 #else
     (void) base, (void) bytes;   // MemAvailable already counts a view's pages
+#endif
+}
+
+void ram_guard_reclaim_now() {
+#if defined(_WIN32)
+    reclaim_view_now();
 #endif
 }
 
@@ -1194,6 +1304,10 @@ bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint6
 
 // ---------------------------------------------------------------------------------------------------- host regions
 
+#if !defined(_WIN32)
+std::string commit_headroom_note() { return {}; }
+#endif
+
 #if defined(_WIN32)
 namespace {
 // A size in GiB, for the notes that have to say how big something was.
@@ -1203,9 +1317,10 @@ std::string gib_size(uint64_t bytes) {
     return buf;
 }
 
-// What the OS could still commit, for the note that has to say why the arena did not fit.  The commit charge is the
-// sum of RAM and the page file, so its free part is the headroom the arena has to fit into.  Empty when the OS
-// gives no reading.
+}  // namespace
+
+// The commit charge is the sum of RAM and the page file, so its free part is the headroom an allocation has to fit
+// into.
 std::string commit_headroom_note() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
@@ -1214,7 +1329,6 @@ std::string commit_headroom_note() {
            gib_size((uint64_t) ms.ullTotalPageFile) + " (RAM plus page file), " +
            gib_size((uint64_t) ms.ullTotalPhys) + " of RAM";
 }
-}  // namespace
 
 
 static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,

@@ -242,7 +242,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         mode = a.vision
         spec = modelfile.ModelSpec(a.model, alias=a.alias, gpu=a.gpu,
                                    vision=False if a.mock_engine or mode == "off" else mode,
-                                   engine_words=tuple(file_engine + cli_engine))
+                                   engine_words=tuple(file_engine + cli_engine),
+                                   vision_exe=a.vision_exe)
         try:
             cfg.update(modelfile.model_config(spec, a.engine_bin))
         except (OSError, ValueError, KeyError) as e:
@@ -285,6 +286,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
 TOKENIZER_NEEDED = ("vocab.json", "merges.txt", "token_type.json")
 
 
+def merge_lines(raw: bytes) -> list[str]:
+    """The merges of a model file's merges.txt, one per line; a file written with CRLF reads like one written with LF."""
+    return raw.decode("utf-8").replace("\r\n", "\n").split("\n")
+
+
 def tokenizer_of(files: dict):
     """The tokenizer the files describe: the byte one for none."""
     if "vocab.json" not in files:
@@ -294,7 +300,7 @@ def tokenizer_of(files: dict):
     tokens = [None] * len(vocab)
     for t, i in vocab.items():
         tokens[i] = t
-    merges = files["merges.txt"].decode("utf-8").split("\n")
+    merges = merge_lines(files["merges.txt"])
     types = json.loads(files["token_type.json"])
     pre = json.loads(files["tokenizer.json"].decode("utf-8")).get("pre", "qwen35") if "tokenizer.json" in files else "qwen35"
     return ST.Tokenizer(tokens, merges, types, pre=pre)
@@ -382,7 +388,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if cfg.get("vision"):
             mode = cfg["vision"].get("mode")
             if mode == "dynamic":
-                vision = EngineVision(cfg["vision"])
+                vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
             else:
                 vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
@@ -430,6 +436,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
     dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
+    if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
+        print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
     svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
@@ -444,6 +452,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
+    svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
@@ -563,6 +572,7 @@ def main() -> int:
     if a.max_payload_mib < 1:
         fail(f"--max-payload-mib {a.max_payload_mib} must be at least 1")
     shared.max_payload = a.max_payload_mib << 20
+    shared.health_loading_503 = a.health_loading == "503"
     if a.api_key_file:
         if a.api_key:
             print("[server] error: give --api-key or --api-key-file, not both", file=sys.stderr)

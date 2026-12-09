@@ -168,17 +168,58 @@ class RegistryRules(unittest.TestCase):
         r = Registry([("A", "a", 524288), ("B", "b")])
         self.assertEqual(r.placeholder(r.slots[0], 0)["meta"]["n_ctx"], 524288)
         self.assertEqual(r.placeholder(r.slots[1], 0)["meta"]["n_ctx"], 0)
+        # the context also as the top-level field OpenAI-shaped clients read; a model not checked yet says only
+        # what the config knows
+        self.assertEqual(r.placeholder(r.slots[0], 0)["context_length"], 524288)
+        self.assertNotIn("context_length", r.placeholder(r.slots[1], 0))
         svc = service("A")
         svc.loading = True
         svc.engine.max_context = 0
         svc.engine.configured_ctx = 524288
         self.assertEqual(svc.model_entry()["status"]["value"], "loading")
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 524288)
+        self.assertEqual(svc.model_entry()["context_length"], 524288)
         svc.engine.known_ctx = 262144
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
+        self.assertEqual(svc.model_entry()["context_length"], 262144)
+
+    def test_model_entry_names_the_effort_tiers_the_dialect_takes(self):
+        svc = service("A")
+        self.assertEqual(svc.model_entry()["reasoning"]["supported_efforts"],
+                         ["max", "xhigh", "high", "medium", "low", "none"])   # dialect_for(None) is the Qwen one
+
+    def test_model_entry_omits_an_unknown_context(self):
+        svc = service("A")
+        svc.engine.max_context = 0          # the mock engine knows no configured context either
+        row = svc.model_entry()
+        self.assertEqual(row["meta"]["n_ctx"], 0)
+        self.assertNotIn("context_length", row)
 
 
 class BackgroundChecks(unittest.TestCase):
+    def test_missing_template_is_reported_only_when_the_fallback_is_used(self):
+        from serve.models.qwen4 import QWEN4_PROTOCOL
+        a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
+                   gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0)
+        for arch, files, protocol, reported in (("qwen4exp", {}, None, True),
+                                                ("qwen4exp", {"chat_template.jinja": b"custom"}, None, False),
+                                                ("qwen4exp", {}, QWEN4_PROTOCOL, False),
+                                                ("glm5next", {}, None, True),
+                                                ("deepseek41", {}, None, False),
+                                                ("ernie55", {}, None, False)):
+            cfg = {"tokenizer": files, "arch": arch, "chat_protocol": protocol, "model_name": "My model"}
+            with self.subTest(arch=arch, files=files, protocol=protocol), mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), mock.patch("builtins.print") as out:
+                svc = server.build_model(a, cfg, None, False, set())
+                self.assertEqual(out.called, reported)
+                if reported:
+                    self.assertIn("My model", str(out.call_args))
+                    self.assertIn("bundled", str(out.call_args))
+                    self.assertTrue(svc.dialect.uses_template_source)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), mock.patch("builtins.print") as out:
+            a.tokenizer = d
+            server.build_model(a, {"arch": "qwen4exp"}, None, False, set())
+            out.assert_not_called()
+
     def a(self, **kw):
         base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
                     config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False)

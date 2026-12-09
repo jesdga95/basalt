@@ -114,6 +114,15 @@ inline std::vector<int> batch_fair_shares(const std::vector<int>& want, int cap)
     return rows;
 }
 
+/// The rows each slot's whole draft window may take in a round of `cap` rows over `slots` slots (full draft windows): an
+/// even split, and when that leaves every slot a draft (two rows or more), one row more, the windows then fitted to the
+/// round by batch_fair_shares. A split of one row a slot stays one row: a round where only some slots draft pays the
+/// drafting slots' wider window for a few slots' drafts.
+inline int full_window_rows(int cap, int slots) {
+    const int n = std::max(1, slots), even = std::max(1, cap / n);
+    return even >= 2 && cap % n != 0 ? even + 1 : even;
+}
+
 /// The windows of `rows` packed into groups of at most `cap` rows and at most `max_segs` segments, first fit in slot
 /// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window
 /// larger than `cap` runs alone in its own group rather than being dropped.
@@ -367,7 +376,7 @@ public:
     bool draft(int slots) { return first(slots); }
 };
 
-/// How many draft rows a round of full draft windows takes (ModelSession::full_draft_windows), from a calibrated cost of a
+/// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
 /// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
 /// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share
 /// and the round keeps drafting. a, b, c are fitted (non-negative, relative error) over the windows measured, older ones

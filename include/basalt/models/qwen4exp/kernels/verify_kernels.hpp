@@ -16,6 +16,7 @@
 
 #include <cstdint>
 
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 
 namespace basalt::kernels {
@@ -38,15 +39,15 @@ inline constexpr int kVerifyDmMaxT = 12;
 inline constexpr int kVerifyHostMaxT = 64;
 /// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
 /// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).
-inline constexpr int kVerifyDmMaxRows = 16;
+inline constexpr int kVerifyDmMaxRows = 32;
 /// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
 /// rows of a window route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;
 static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
-/// The rows a verifier's windows take for `slots` slots: every slot's segment of a whole draft window, up to kVerifyMaxT
-/// (no slots: a solo verifier, `spec` rows).
+/// The rows a verifier's windows take for `slots` slots: the shared batch-window rows of a whole draft window a slot, up to
+/// kVerifyMaxT (no slots: a solo verifier, `spec` rows); never fewer than `spec` or 2.
 inline int verify_window_rows(int slots, int spec) {
-    const int r = slots > 0 ? (slots * kVerifySegMaxT < kVerifyMaxT ? slots * kVerifySegMaxT : kVerifyMaxT) : 0;
+    const int r = slots > 0 ? basalt::model::batch_window_rows(slots, kVerifySegMaxT, kVerifyMaxT) : 0;
     return r > spec ? (r > 2 ? r : 2) : (spec > 2 ? spec : 2);
 }
 static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");
@@ -77,6 +78,7 @@ void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, i
 /// `pf` (or null): what the launch also reads into L2 for the next layer while the layer it runs beside waits for a
 /// tier: once *stop holds stop_value with bit 31 (the combine waits for the CPU pool) or bit 30 (for the peers' rows)
 /// and while it still does, if the layer has entries off CUDA0 at all (ids against ptab, that layer's CUDA0 blob table).
+/// The launch waits a bounded time for the combine to start that wait; past it, it reads nothing ahead.
 // record_window fills up to six projections, the FFN read's three 8-bit copies and two router rows; it warns once
 // when a layer has more ranges than this
 constexpr int kLazyPfRanges = 12;

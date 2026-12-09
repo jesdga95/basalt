@@ -74,6 +74,10 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .ms .opt:disabled { cursor: default; opacity: .5; }
 /* the landing page's .btn: 1px accent-line border, accent text, 8px radius, Geist 500, brightness on hover; toolbar-sized */
 .unload { flex: none; display: inline-flex; align-items: center; min-height: 32px; padding: 0 14px; border: 1px solid var(--accent-line); border-radius: 8px; font: 500 13px/1 var(--font-sans); color: var(--accent); }
+.lang { flex: none; min-height: 32px; padding: 0 30px 0 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5 5 6.5 8 3.5' fill='none' stroke='%237E8993' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center / 10px 10px; -webkit-appearance: none; appearance: none; font: 500 13px/1 var(--font-sans); color: var(--fg-2); cursor: pointer; }
+.lang:hover { color: var(--fg); border-color: var(--fg-3); }
+.lang:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.lang option { background: var(--surface); color: var(--fg); }
 .unload:hover:not(:disabled) { filter: brightness(1.1); }
 .unload:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .unload:disabled { cursor: default; opacity: .4; }
@@ -116,6 +120,13 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .ch { position: relative; height: 52px; margin-top: 18px; }
 .ch.big { height: auto; min-height: 120px; margin-top: 26px; }
 .ch svg { position: absolute; left: 0; top: 0; width: calc(100% - 34px); height: 100%; overflow: visible; }
+.ch.big { touch-action: pan-y; }
+.ch .hv { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
+.ch .hv i { position: absolute; left: 0; top: 0; bottom: 0; border-left: 1px solid var(--fg-3); }
+.ch .hv b { position: absolute; left: -3px; width: 7px; height: 7px; margin-top: -3px; border-radius: 50%; background: var(--accent); }
+.ch .hv.off b { display: none; }
+.ch .hv span { position: absolute; top: -20px; left: 8px; white-space: nowrap; font: 11px/1 var(--font-mono); color: var(--fg); }
+.ch .hv.flip span { left: auto; right: 8px; }
 .ch .tk { position: absolute; right: 0; top: 0; font: 11px/1 var(--font-mono); color: var(--fg-3); }
 .bar4 { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--basalt-800); overflow: hidden; }
 .bar4 i { display: block; height: 100%; border-radius: 2px; background: var(--fg-2); transition: width .6s ease; }
@@ -397,7 +408,8 @@ table.mini td { padding: 4px 8px 4px 0; font-size: 12px; line-height: 16px; bord
 .pane.logs { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
 .lstat { flex: none; padding: 12px 2px 0; font: 400 12px/1 var(--font-mono); color: var(--fg-3); }
 #log { flex: 1; min-height: 0; overflow: auto; padding: 12px 0; -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px); mask-image: linear-gradient(to bottom, transparent 0, #000 14px); font: 400 14px/1.7 var(--font-mono); color: var(--fg-2); }
-#log > div { display: grid; grid-template-columns: 76px 60px minmax(0, 1fr); gap: 10px; padding: 0 4px; border-radius: 3px; }
+/* the source column is as wide as the longest source label in any language (servidor) */
+#log > div { display: grid; grid-template-columns: 76px 8ch minmax(0, 1fr); gap: 10px; padding: 0 4px; border-radius: 3px; }
 #log > div:hover { background: rgba(255, 255, 255, .025); }
 #log i { font-style: normal; color: var(--fg-3); }
 #log u { text-decoration: none; color: var(--fg-3); }
@@ -650,3 +662,4 @@ a.tot { color: inherit; text-decoration: none; }
 .sidle { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
 .sidle b { font: 500 16px/1.2 var(--font-sans); color: var(--fg-2); }
 .sidle span { font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); }
+

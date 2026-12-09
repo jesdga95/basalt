@@ -1,4 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/program/image_loan.hpp"
+#include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -176,6 +179,24 @@ int cache_fill(Context& context) {
             if (used + b > room) break;
             used += b;
             sized.push_back((int64_t) lay.blob_bytes(pr.first));
+        }
+        // as CUDA0 (cache_size.cpp): the elastic KV's tail of this stage's sessions (--vram-elastic stays off under a split)
+        const int64_t kv_floor = *context.kv_floor;
+        if (kv_floor > 0) {
+            int64_t tail = 0;
+            auto add = [&](const basalt::core::SessionState& s) {
+                tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+            };
+            add(st.ss);
+            const size_t bk = (size_t) (&stp - stages.data()) + 1;   // bslot_ss[0] is CUDA0's slots
+            if (bk < context.bslot_ss->size())
+                for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
+            // as CUDA0's tail (cache_size.cpp): the reserve and the window graphs' headroom come out of it, and the request
+            // is rounded up to a granule
+            const bool windows = !context.bslot_ss->empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+            st.cache.set_elastic_tail(basalt::program::kv_tail_bytes(
+                std::max<int64_t>(0, tail), (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
+                (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
         }
         if (sized.empty() ||
             !st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {

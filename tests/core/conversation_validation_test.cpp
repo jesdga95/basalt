@@ -60,7 +60,7 @@ struct Pools {
             st.k_q = (int8_t*) data[0].data(); st.v_q = (int8_t*) data[1].data();
             st.k_scale = (uint16_t*) data[2].data(); st.v_scale = (uint16_t*) data[3].data();
         } else { st.k_pool = (uint16_t*) data[0].data(); st.v_pool = (uint16_t*) data[1].data(); }
-        st.idx_pooled = (float*) data[4].data(); st.idx_tail = (float*) data[5].data();
+        st.idx_pooled = (float*) data[4].data(); st.idx_pooled_stride = g.idx_key_dim; st.idx_tail = (float*) data[5].data();
         st.idx_dead = (float*) data[6].data(); st.idx_block_pos = (int32_t*) data[7].data();
     }
     ConversationKv image(const ModelGeometry& g, bool index) const {

@@ -2,6 +2,7 @@
 // reference, independence from the window width and position, tie order, a microbench, and (with --fixture DIR)
 // real layers against the per-layer fixtures.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "test_util.hpp"
 
@@ -266,6 +267,50 @@ int main(int argc, char** argv) {
             char name[64];
             std::snprintf(name, sizeof name, "router cold gate T=%d", T);
             bench_line(name, us, (double) NE * ND * 4 + (double) T * ND * 4);
+            if (T >= 64) {
+                int j = 0;
+                const double pus = bench_stream_us([&](void* st) {
+                    basalt::kernels::f32_rows_dot(dx.p, gates[j++ % kCopies], dl.p, T, NE, ND, st);
+                    router_select(dl.p, bias.p, T, a, di.p, dw.p, st);
+                });
+                std::snprintf(name, sizeof name, "prompt router (f32_rows_dot) T=%d", T);
+                bench_line(name, pus, (double) NE * ND * 4 + (double) T * ND * 4);
+            }
+        }
+        // ---- prompt router path (f32_rows_dot + router_select<384>) parity vs double reference and width independence
+        {
+            Dev<float> dx(x_h), dl((size_t) Tmax * NE), dw((size_t) Tmax * K);
+            Dev<int32_t> di((size_t) Tmax * K);
+            basalt::kernels::f32_rows_dot(dx.p, gate.p, dl.p, Tmax, NE, ND, nullptr);
+            router_select(dl.p, bias.p, Tmax, a, di.p, dw.p, nullptr);
+            const auto pl = dl.down(), pw = dw.down();
+            const auto pi = di.down();
+            double pl_max = 0, pw_max = 0;
+            int pid_diff = 0, p_near = 0;
+            for (int t = 0; t < Tmax; ++t) {
+                Ref r = reference(&x_h[(size_t) t * ND], gate_h, bias_h, a.weight_scale);
+                for (int e = 0; e < NE; ++e) pl_max = std::max(pl_max, std::fabs(pl[(size_t) t * NE + e] - r.logits[e]));
+                bool same = true;
+                for (int k = 0; k < K; ++k) same = same && pi[(size_t) t * K + k] == r.ids[k];
+                if (same) {
+                    for (int k = 0; k < K; ++k)
+                        pw_max = std::max(pw_max, std::fabs(pw[(size_t) t * K + k] - r.w[k]) / r.w[k]);
+                } else {
+                    ++pid_diff;
+                    bool tie = true;
+                    for (int k = 0; k < K; ++k) {
+                        const int g = pi[(size_t) t * K + k];
+                        if (std::find(r.ids.begin(), r.ids.end(), g) == r.ids.end())
+                            tie = tie && std::fabs(r.biased[g] - r.biased[r.ids[K - 1]]) < 1e-5;
+                    }
+                    if (tie) ++p_near;
+                }
+            }
+            std::printf("prompt router (f32_rows_dot) T=%d: logits max abs %.3g; weights max rel %.3g; id diff %d (near-ties %d)\n",
+                        Tmax, pl_max, pw_max, pid_diff, p_near);
+            v.expect(pl_max < 1e-4, "prompt router logits abs error");
+            v.expect(pw_max < 1e-4, "prompt router weights rel error");
+            v.expect(pid_diff == p_near, "prompt router ids differ beyond near-ties");
         }
         for (auto g : gates) cudaFree(g);
     }

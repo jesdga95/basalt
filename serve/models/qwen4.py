@@ -89,9 +89,13 @@ class Qwen4Parser(frontend.OutputParser):
     """The reply as the model's reference parser reads it, by control token: reasoning ends at the `</think>` token, the
     answer and the text before a call are taken as written, and a call opens at the `<tool_call>` token and ends at the
     next `</tool_call>` token. The same characters written as ordinary text are text (a bare `<function=` too). Fed the
-    Detokenizer's marks for those tokens (Qwen4.marked_controls)."""
+    Detokenizer's marks for those tokens (Qwen4.marked_controls).
+
+    A call token the model writes inside its thinking, at the start of a line and outside code, is a call too (the
+    reference parser keeps it as thinking text, and the client got no call): the thinking it goes on with up to its
+    `</think>` token is reasoning, and the answer after that token is the answer. In history the encoder writes the call
+    after the answer, where the model's template puts it."""
     trim_newlines = False
-    call_in_reasoning = False
     by_id = True
     think_close, call_open, call_close = MARK["</think>"], MARK["<tool_call>"], MARK["</tool_call>"]
 
@@ -106,6 +110,7 @@ class Qwen4(Qwen):
     """Qwen4 (`Qwen4-35B-A3B`): the same tool calls as Qwen3.5, thinking written compactly, the effort in the system
     turn (xhigh, high, low or off) and the tool results in their own role."""
     name = "qwen4"
+    uses_template_source = False
     reasoning_close = "</think>"
     reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer.</think>"
     effort_turn = ""
