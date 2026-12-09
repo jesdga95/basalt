@@ -128,6 +128,7 @@ private:
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;
     bool own_ = false;
+    bool reading_win_ = false;   ///< the last batch window was a forced prompt-fold read (not speculative drafts)
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
