@@ -138,7 +138,8 @@ int main() {
     if (!(worst <= 0.5 + 2.0 * 127.0 / 2048.0 + 1e-3)) { std::fprintf(stderr, "FAIL: INT8 vs FP16 error %.3f steps\n", worst); ++g_fail; }
     // 4. a group past the range of an fp16 scale (8.32M): amax / 127 overflows to an inf scale with every code 0, and
     //    every gathered value of the group is 0 * inf = NaN. One NaN in the K/V makes every later attention row NaN and
-    //    ties the logits at 0. A NaN in the input must not poison the group either. Every gathered value must be finite.
+    //    ties the logits at 0. A NaN in the input must not poison the group either, and an all-NaN group (amax NaN)
+    //    must store scale 0. Every gathered value must be finite.
     {
         int32_t* t1 = dalloc<int32_t>(1);
         ck(cudaMemset(t1, 0, 4), "t1");
@@ -147,9 +148,13 @@ int main() {
         uint16_t *kg1 = dalloc<uint16_t>((size_t) H * D), *vg1 = dalloc<uint16_t>((size_t) H * D);
         int32_t* d_id0 = dalloc<int32_t>(1);
         ck(cudaMemset(d_id0, 0, 4), "id0");
-        for (int variant = 0; variant < 2; ++variant) {
+        for (int variant = 0; variant < 3; ++variant) {
             std::vector<float> kv(H * D, 1.0f), vv(H * D, 1.0f);
-            for (int h = 0; h < H; ++h) kv[h * D] = variant == 0 ? 1e8f : NAN;   // one value of each head's first group
+            for (int h = 0; h < H; ++h) {
+                if (variant == 0) kv[h * D] = 1e8f;                                  // one value past fp16's range
+                else if (variant == 1) kv[h * D] = NAN;                              // one NaN among finite values
+                else for (int i = 0; i < D / G; ++i) kv[h * D + i] = NAN;            // an all-NaN group: amax is NaN
+            }
             int32_t hstep[k::kStepCount] = {0, 1, 0, 1};
             ck(cudaMemcpy(step, hstep, sizeof hstep, cudaMemcpyHostToDevice), "step");
             ck(cudaMemcpy(kcur, kv.data(), kv.size() * 4, cudaMemcpyHostToDevice), "k");
@@ -163,7 +168,7 @@ int main() {
             for (uint16_t h : g) bad += std::isfinite(k::f32_from_f16(h)) ? 0 : 1;
             if (bad) {
                 std::fprintf(stderr, "FAIL: %ld of %d gathered K values are not finite after a group with %s\n", bad,
-                             H * D, variant == 0 ? "amax 1e8" : "a NaN");
+                             H * D, variant == 0 ? "amax 1e8" : (variant == 1 ? "a NaN" : "an all-NaN group"));
                 ++g_fail;
             }
         }
