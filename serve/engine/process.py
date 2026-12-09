@@ -242,6 +242,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.configured_ctx = self.max_context          # configured --max-context, kept across start() before first READY
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
+        if "_slot_drafts_lock" not in self.__dict__:  # restart() keeps the lock: never swap it under holders
+            self._slot_drafts_lock = threading.Lock()
         self.slot_drafts = {}
         self.info = {}                   # INFO key=value facts
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
@@ -866,6 +868,15 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         if getattr(self, "proc", None) is not None and not self.alive():
             self._reaped = self.proc                     # its returncode survives the close
             self.close()   # EngineStuck here means it is genuinely still exiting: the honest answer
+
+    def get_slot_drafts(self) -> dict:
+        """A thread-safe flat snapshot of the slot drafts ({slot: (accepted, offered, time)}) for telemetry readers.
+        Under `_slot_drafts_lock` when this instance has one; instances built via `__new__` copy unlocked."""
+        lock = getattr(self, "_slot_drafts_lock", None)
+        if lock is not None:
+            with lock:
+                return dict(self.slot_drafts)
+        return dict(self.slot_drafts)
 
     def close(self):
         """End the engine: QUIT, then terminate, then kill, 20 s each; EngineStuck if it still runs."""
