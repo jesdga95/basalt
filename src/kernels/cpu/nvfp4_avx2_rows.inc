@@ -32,7 +32,7 @@ constexpr ScaleLut kLut{};
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
 // Signed byte dots need no separate sign and magnitude vectors: share a third token's activations across gate/up.
-constexpr int kFusedGuTokens = BASALT_NVFP4_VNNI_INT8 ? 3 : 2;
+constexpr int kFusedGuTokens = BASALT_NVFP4_VNNI_INT8 ? 8 : 2;
 
 // Pre-unpacked Q8_0 activation pair for one NVFP4 block (64 weights = 2 Q8_0 blocks): sub-blocks (0, 2) in ya,
 // sub-blocks (1, 3) in yb, and Q8_0 scales (d0 on lanes 0..3, d1 on lanes 4..7) in d.
