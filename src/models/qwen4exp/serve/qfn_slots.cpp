@@ -623,15 +623,21 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (mtp_on) {
         mtp.set_ple_session(&view);
         if (batch_spec && !mtp.use_store(b, e)) return 1;
-        if (!reading_.count(b)) {   // the request's first part: the drafter's row subset learns the prompt
+        bool mtp_first = false;
+        { std::lock_guard<std::mutex> g(reading_mu); mtp_first = reading_.count(b) == 0; }
+        if (mtp_first) {   // the request's first part: the drafter's row subset learns the prompt
             mtp.set_prompt_len(last + 1);
             mtp.begin_request(ids, last + 1);
         }
     }
-    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    if (df_on) {
+        bool df_first = false;
+        { std::lock_guard<std::mutex> g(reading_mu); df_first = reading_.count(b) == 0; }
+        if (df_first) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    }
     if (!df_rings(b, e)) return 1;
     df_read_sess = b;
-    reading_.insert(b);
+    { std::lock_guard<std::mutex> g(reading_mu); reading_.insert(b); }
     sp.should_stop = [&] { return r.stop && r.stop(); };
     sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
     struct Others {
@@ -719,7 +725,7 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
 }
 
 bool QfnEngine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
-    reading_.erase(b);
+    { std::lock_guard<std::mutex> g(reading_mu); reading_.erase(b); }
     sp.set_ple_warm(nullptr, 0, 0, 0);
     if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
     return read_release(hist, true, e);
