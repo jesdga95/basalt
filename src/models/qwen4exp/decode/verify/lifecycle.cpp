@@ -122,6 +122,27 @@ Verifier::~Verifier() {
         if (h) cudaFreeHost(h);
 }
 
+void Verifier::give_back() {
+    const OnDevice on_device(device_);
+    if (cs_) cudaStreamSynchronize(cs_);
+    if (cm_) cudaStreamSynchronize(cm_);
+    for (auto& e : exec_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : exec_nr_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : commit_exec_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& kv : exec_bm_)
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : commit_bm_)
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    exec_bm_.clear();
+    commit_bm_.clear();
+    bm_used_.clear();
+    if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
+    if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+}
+
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t) {
     n_vocab_ = n_vocab;
     const basalt::kernels::QsaShapes s = shapes_of(g);

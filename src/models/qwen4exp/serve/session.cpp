@@ -121,6 +121,7 @@ cudaStream_t Session::batch_stream_stage0() const { return e_.chain(chain_).v0->
 cudaStream_t Session::batch_stream_stage1() const { return e_.n_stages == 2 ? e_.chain(chain_).v1->stream() : e_.ver.stream(); }
 bool Session::batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) {
     chain_ = e_.stage_chain();   // the chain this call's stage 0 takes: the driver syncs this session's stream on it
+    e_.chain(chain_).unkept = true;
     return batch_reserve(r, err);
 }
 bool Session::batch_reserve_stage1(const basalt::model::DecodeRequest&, std::string&) { return true; }
@@ -191,6 +192,7 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
     Engine& rt = e_;
     const int kc = static_cast<Session*>(sessions[0])->chain_;   // the window's chain: every session of a call ran on one
     Engine::Chain& ch = rt.chain(kc);
+    ch.unkept = false;
     if (n != ch.segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
     int nk[basalt::kernels::kVerifyMaxT] = {};
     for (int i = 0; i < n; ++i) {

@@ -146,6 +146,9 @@ public:
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
     Verifier() = default;
     ~Verifier();
+    /// Frees the window's device graphs and arenas, so the card's room is back. The window cannot run again after it.
+    /// Each card's memory is freed on that card.
+    void give_back();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).

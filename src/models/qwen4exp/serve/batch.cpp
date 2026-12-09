@@ -72,6 +72,12 @@ bool Engine::round_begin(int running, std::string& e) {
     }
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
+    chains_[1].unkept = false;   // nothing is in flight here: a stage 0 that failed after its reserve must not hold the flag
+    if (give_back_due_) {
+        give_back_due_ = false;
+        std::string ge;
+        if (!pipe_give_back(ge) && !ge.empty()) basalt::log::warn("basalt serve", "pipe batch: chain B keeps its VRAM (%s)", ge.c_str());
+    }
     room_take();
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(-1);

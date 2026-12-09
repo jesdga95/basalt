@@ -448,6 +448,7 @@ private:
         int rows{};
         int segs{};
         bool commit_open{};
+        bool unkept{};   ///< a staged window of this chain is not kept yet (decode_kept): its verifiers and picks are still read
     };
     Chain chains_[2]{};
     Chain& chain(int c) { return chains_[c & 1]; }
@@ -570,6 +571,9 @@ private:
     bool kv_drain(std::string& e);
     /// Waits until no staged window is open (see pipe_gate_). On the serving thread it also clears pipe_ok_.
     bool pipe_land(std::string& e);
+    /// The batch's second chain gives its device memory and its reserve back, so the elastic KV takes it (one-way: the
+    /// pipeline stays off until a restart). False, changing nothing, when there is no chain B to give or the KV cannot drain.
+    bool pipe_give_back(std::string& e);
     /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
     static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
     void warm_host_planned_graphs();
@@ -737,6 +741,7 @@ private:
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
+    bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report

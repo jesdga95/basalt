@@ -232,7 +232,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     bool multi_gpu = split_mode && !split_same;
-    constexpr int kPairMib0 = 280, kPairMibLater = 160;
+    constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
     {   // the unset value is the model's default spare
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
                                                                                          basalt::models::kQwen4expReserve.mib, vram_floor_mib());
