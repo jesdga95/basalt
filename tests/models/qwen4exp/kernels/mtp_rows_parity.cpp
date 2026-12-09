@@ -178,21 +178,17 @@ void moe_rows(int n_embd, int n_ff, int n_expert, int K, int T, cudaStream_t s, 
     const int64_t blob = (int64_t) basalt::kernels::cpu::q2_blob_bytes(n_embd, n_ff);
     uint8_t* experts = dev<uint8_t>((size_t) blob * (size_t) n_expert);
     put(experts, weight_bytes((size_t) blob * (size_t) n_expert, rng));
-    std::vector<int32_t> ids((size_t) T * K);
-    std::vector<int> perm((size_t) n_expert);
-    std::iota(perm.begin(), perm.end(), 0);
+    // each row's K distinct experts, the first half from a small set every row draws on (an expert several rows share),
+    // the rest from all of them
+    std::vector<int32_t> ids;
+    std::uniform_int_distribution<int> any(0, n_expert - 1), common(0, 5);
     for (int t = 0; t < T; ++t) {
-        std::shuffle(perm.begin(), perm.end(), rng);
-        // rows share experts as real rows do: half the picks from a small common set
-        for (int j = 0; j < K; ++j) ids[(size_t) t * K + j] = j < K / 2 ? (int32_t) ((t + j * 7) % 16) : perm[(size_t) j];
-        std::sort(ids.begin() + (size_t) t * K, ids.begin() + (size_t) (t + 1) * K);
-        ids.erase(std::unique(ids.begin() + (size_t) t * K, ids.begin() + (size_t) (t + 1) * K), ids.begin() + (size_t) (t + 1) * K);
-        while ((int) ids.size() < (t + 1) * K) {   // refill duplicates with experts the row does not have
-            const int32_t c = perm[(size_t) (ids.size() % (size_t) n_expert)];
-            if (std::find(ids.begin() + (size_t) t * K, ids.end(), c) == ids.end()) ids.push_back(c);
-            else std::shuffle(perm.begin(), perm.end(), rng);
+        std::vector<int32_t> row;
+        while ((int) row.size() < K) {
+            const int32_t e = (int) row.size() < K / 2 ? common(rng) : any(rng);
+            if (std::find(row.begin(), row.end(), e) == row.end()) row.push_back(e);
         }
-        ids.resize((size_t) T * K);
+        ids.insert(ids.end(), row.begin(), row.end());
     }
     const std::vector<float> x = normal((size_t) T * n_embd, rng);
     float* dx = dev<float>(x.size());
@@ -285,9 +281,8 @@ int main() {
     // the norms over the embedding rows and over hc x n_embd hidden rows
     norm_rows(2048, 8, s, rng);
     norm_rows(4 * 2048, 8, s, rng);
-    // the draft layer's routed experts: 256, top 8, width 512, over 8 and 32 rows
-    moe_rows(2048, 512, 256, 8, 8, s, rng);
-    moe_rows(2048, 512, 256, 8, 32, s, rng);
+    // the draft layer's routed experts: 256, top 8, width 512, over 2..8 rows (a pass plans at most 128 picks)
+    for (int T = 2; T <= 8; ++T) moe_rows(2048, 512, 256, 8, T, s, rng);
     pick_rows(40794, 8, s, rng);
     ck(cudaStreamSynchronize(s), "sync");
     std::printf("%s: %d failed\n", g_fail ? "FAIL" : "PASS", g_fail);
