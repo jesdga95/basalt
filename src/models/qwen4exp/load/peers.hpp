@@ -8,6 +8,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/peer_hooks.hpp"
+#include "peer_deal.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -61,8 +62,7 @@ private:
     basalt::core::PeerExperts& first_;
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>& more_;
     Open in_;
-    std::vector<std::pair<int32_t, int32_t>> outside_;   ///< the ranked experts the main card does not hold, then the copies
-    size_t own_ = 0;                                      ///< outside_'s first own_ entries: the experts the main card does not hold
+    PeerDealList deal_;   ///< what the peers are dealt from: the ranked experts the main card does not hold, then the copies
 };
 
 }  // namespace basalt::models::qwen4exp::engine_local
