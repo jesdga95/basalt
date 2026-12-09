@@ -34,6 +34,7 @@ struct Context {
     LayerSplit* split = nullptr;   ///< gpu-mode split: the stages' cut, behind the shared SplitHooks driver
     bool* multi_gpu = nullptr;
     const bool* pipe_want = nullptr;
+    const bool* pipe_batch_want = nullptr;
     const int* kPairMibLater = nullptr;
     const bool* no_spec = nullptr;
     basalt::kernels::RopeScaling* rope_cfg = nullptr;

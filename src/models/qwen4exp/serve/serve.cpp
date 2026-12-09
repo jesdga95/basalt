@@ -100,6 +100,37 @@ void Engine::warm_host_planned_graphs() {
 
 void Engine::warm_batch_graphs() {
     warm_host_planned_graphs();
+    if (pipe_batch_on && !turns && ver_b.zero_doorbell() && ver_b.max_t() >= 2) {
+        // chain B: row counts 1..2*S (a job of two chats), each count captured on both cards
+        const int dev1 = stages[0]->dev;
+        auto free_mib = [&](int dev) {
+            const basalt::core::OnDevice on(dev);
+            size_t f = 0, t = 0;
+            basalt::core::gpu_mem_info(&f, &t);
+            return (double) f / 1048576.0;
+        };
+        cudaDeviceSynchronize();
+        const double a0 = free_mib(0), b0 = free_mib(dev1);
+        const int top = std::min(2 * S, ver_b.max_t());
+        int n = 0;
+        std::string err_b;
+        for (int R = 1; R <= top; ++R) {
+            bool ok = true;
+            for (int k = 0; k < 2 && ok; ++k) {
+                const basalt::core::OnDevice on(k == 0 ? 0 : dev1);
+                ok = stage_verb(k).capture_batch_rows(R, err_b);
+            }
+            if (!ok) {
+                basalt::log::warn("basalt serve", "pipe batch: chain B's %d-row graphs did not capture (%s)", R, err_b.c_str());
+                break;
+            }
+            ++n;
+        }
+        cudaDeviceSynchronize();
+        const double a1 = free_mib(0), b1 = free_mib(dev1);
+        basalt::log::info("basalt serve", "pipe batch: chain B warmed %d row counts, %.0f MiB cuda0, %.0f MiB cuda1", n,
+                          std::max(0.0, a0 - a1), std::max(0.0, b0 - b1));
+    }
     if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
     const auto t0 = Clock::now();
     size_t f0 = 0, f1 = 0, total_b = 0;
