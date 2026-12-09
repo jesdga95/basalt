@@ -263,8 +263,12 @@ bool Engine::cards_idle(const char* what, std::string& e) {
 // the head holds the PLE hash's last two tokens; the regions: the main card's part, then each later stage's on its card
 bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
     solo_leave(e);
+    // the last window's commit lands before a restore too, not only before a save: with a drafter decode_kept leaves it open,
+    // and on a layer split the later stages commit at the settle.  Left to the next read, the old window's last rows went
+    // into the state the checkpoint had just put back on those cards
+    if (!commit_settle(e)) return false;
     basalt::core::SessionState& u = slot_state(b);
-    if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
+    if (save && (!ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -384,6 +388,7 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
 
 bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
+    if (!commit_settle(e)) return false;   // as slot_running_state: an open commit writes the indexer's rows
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
@@ -423,7 +428,7 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
         return false;
     }
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
+    if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
@@ -470,6 +475,7 @@ bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSo
 bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
                                         basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e) {
     solo_leave(e);
+    if (!commit_settle(e)) return false;   // as slot_restore_cells
     basalt::core::SessionState& u = slot_state(b);
     const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
     if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return false; }
