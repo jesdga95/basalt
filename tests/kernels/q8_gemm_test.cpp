@@ -473,6 +473,8 @@ void run_bench(std::mt19937& rng) {
         {"q4 GDN out / attn o [2048x4096] T=4096", 4096, 2048, 4096},
         {"q4 attn k, v        [512x2048]  T=4096", 4096, 512, 2048},
         {"q4 shared down      [2048x512]  T=4096", 4096, 2048, 512},
+        {"q4 hc down          [256x8192]  T=4096", 4096, 256, 8192},
+        {"q4 hc up            [8192x256]  T=4096", 4096, 8192, 256},
     };
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     cudaEvent_t e0, e1;
