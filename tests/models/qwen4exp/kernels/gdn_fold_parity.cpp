@@ -475,6 +475,28 @@ void bench(cudaStream_t s, const Consts& cs, int nseg, int t, int k, std::mt1993
     free_rows(w);
 }
 
+// check mode's cost a window: one comparison a layer of a slot's state and a segment's o and yq rows
+void bench_check(cudaStream_t s, std::mt19937& rng) {
+    const size_t yq_row = (size_t) HV * S / 32 * 36;
+    float *a = dev_randn((size_t) NL * SF, 1.f, rng), *o = dev_randn((size_t) 8 * HV * S, 1.f, rng);
+    uint8_t* yq = nullptr;
+    unsigned int* cnt = nullptr;
+    CK(cudaMalloc(&yq, 8 * yq_row));
+    CK(cudaMemset(yq, 0, 8 * yq_row));
+    CK(cudaMalloc(&cnt, 8));
+    SegRow* r = upload(std::vector<SegRow>{SegRow{a, 0, 0, 3, 3, 0, 0, nullptr}});
+    const double us = graph_us(s, [&] {
+        for (int l = 0; l < NL; ++l) {
+            GdnFoldCheck c;
+            c.a = r; c.b = r; c.state_off = (size_t) l * SF; c.state_words = SF;
+            c.a_o = o; c.b_o = o; c.o_words = (size_t) HV * S; c.a_yq = yq; c.b_yq = yq; c.yq_bytes = yq_row; c.counters = cnt;
+            gdn_fold_check(c, s);
+        }
+    });
+    std::printf("gdn_fold_check: %d layers of one slot's state and 3 rows, %.1f us\n", NL, us);
+    for (void* p : {(void*) a, (void*) o, (void*) yq, (void*) cnt, (void*) r}) CK(cudaFree(p));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -504,6 +526,7 @@ int main(int argc, char** argv) {
         std::printf("|---|---|---|---|---|---|---|---|---|---|---|\n");
         for (const int nseg : {8, 16, 32})
             for (const auto [t, k] : {std::pair{2, 1}, std::pair{2, 2}, std::pair{3, 2}}) bench(s, cs, nseg, t, k, rng);
+        bench_check(s, rng);
     }
     std::printf("gdn_fold_parity %s\n", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : 1;
