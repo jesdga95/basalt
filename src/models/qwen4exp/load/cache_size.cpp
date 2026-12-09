@@ -185,6 +185,7 @@ int cache_size(Context& context) {
             // the start's graphs of the batch windows' bucketed row counts (1..32, step 8 to 64, step 16 past 64): what
             // is left beside every expert, up to ~22 MiB a count; never a slot of the expert cache
             constexpr int64_t kGraphBytesPerCount = 22ll << 20;
+            constexpr int64_t kGraphReservePerCount = 8ll << 20;
             const int64_t counts = basalt::core::Verifier::batch_graph_count(rows);
             const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
             o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
@@ -193,7 +194,8 @@ int cache_size(Context& context) {
             // cannot shrink, so the room is left now for what the slots' first use allocates: the graphs of the row
             // counts the start did not capture, and the other slots' drafter rings
             if (batch_windows && kv_floor <= 0) {
-                if (slot_windows) first_b += counts * kGraphBytesPerCount - o.window_graph_bytes;
+                const int64_t reserve = counts * kGraphReservePerCount;
+                if (slot_windows && reserve > o.window_graph_bytes) first_b += reserve - o.window_graph_bytes;
                 if (*context.df_on) {
                     const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
                     first_b += (int64_t) ((context.dflash2->ring_set_bytes() + gran - 1) / gran * gran) * (o.batch - 1);
