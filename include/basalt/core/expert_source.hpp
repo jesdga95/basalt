@@ -396,16 +396,17 @@ public:
     /// CS-T: a bounded page cache for the experts served from the mapped file (the SSD tier).  `blob()` returns
     /// pointers into the mapping, and the OS keeps those file pages until pressure, so on a small-RAM machine the
     /// mapped part of the pack grows the process's `RssFile` through a decode.  With a budget and/or a headroom floor
-    /// set, every touched mapped blob is tracked in LRU order and the least-recent ones are dropped (`madvise`
-    /// DONTNEED / `VirtualUnlock` on their page-rounded ranges) once the tracked bytes exceed the budget, or the RAM
-    /// that is free BESIDES this cache falls below the headroom.  Budget 0 = no cap, headroom 0 = no floor; both 0 =
-    /// off, with `blob()` unchanged on the hot path.  Only experts actually served from the file count - the RAM
-    /// complement, homes/top-up and staged exchange buffers do not.
+    /// set, every touched mapped blob is tracked in LRU order and the least-recent ones are handed back with
+    /// `platform::drop_mapped_view` (and `platform::advise_dontneed` under `--drop-expert-pages`) once the tracked
+    /// bytes exceed the budget, or the RAM that is free BESIDES this cache falls below the headroom.  Budget 0 = no
+    /// cap, headroom 0 = no floor; both 0 = off, with `blob()` unchanged on the hot path.  Only experts actually
+    /// served from the file count - the RAM complement, homes/top-up and staged exchange buffers do not.
     void set_ssd_expert_cache(uint64_t budget_bytes, uint64_t headroom_bytes);
     /// `--drop-expert-pages`: the pages of a blob the engine drops (an eviction, or `release`) leave the file cache
-    /// too (`POSIX_FADV_DONTNEED` after the `madvise`), so the OS can only keep what the engine still counts; the
-    /// next use re-reads them from the file.  With it off, a dropped blob's pages stay cached and the OS reclaims
-    /// them under pressure.  Works without `set_ssd_expert_cache`: `release` drops pages whether or not they are tracked.
+    /// too (`platform::advise_dontneed` after `platform::drop_mapped_view`), so the OS can only keep what the engine
+    /// still counts; the next use re-reads them from the file.  With it off, a dropped blob's pages stay cached and
+    /// the OS reclaims them under pressure.  Works without `set_ssd_expert_cache`: `release` drops pages whether or
+    /// not they are tracked.
     void set_drop_expert_pages(bool on);
     /// Bytes of mapped-expert pages the cache currently accounts (the LRU's total).
     uint64_t ssd_expert_cache_bytes() const;
