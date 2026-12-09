@@ -675,7 +675,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         // end - a boundary `shrink` selects exactly, so it always unmaps at least the last mapped segment -
         // when the cache's floor allows it.  A refused shrink stays refused: the recheck decides, as before.
         const int64_t cand = xc.seg_start_below(cache_before);
-        if (keep > cand && xc.slots_after_shrink(cand) >= floor) keep = cand;
+        if (cand >= 0 && keep > cand && xc.slots_after_shrink(cand) >= floor) keep = cand;
         if (keep >= cache_before) return fail_room();
         if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xc.shrink(keep, e)) return false;
