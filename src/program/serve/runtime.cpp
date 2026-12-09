@@ -254,6 +254,9 @@ void Runtime::start_guard() {
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard at start: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
+        // The tier's figures leave the engine on report_conversations()'s line and nowhere else, so a conversation this
+        // wrote to the disk tier is invisible to the server until some later, unrelated event reports.
+        if (to_disk > 0) report_conversations();
         if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
             basalt::log::info("basalt serve", "RAM guard at start: freed %zu MiB of checkpoint blocks kept for reuse",
                               pooled >> 20);
@@ -290,6 +293,7 @@ void Runtime::shed_if_low() {
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
+        if (to_disk > 0) report_conversations();   // as above: nothing else carries the disk tier's figures out
     }
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
         basalt::log::info("basalt serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",
