@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::fp4 {
@@ -39,7 +40,7 @@ constexpr int kThreads = 256;
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "prefill fp4: %s: %s", what, cudaGetErrorString(e));
-        std::exit(1);
+        core::end_engine(1);
     }
 }
 
@@ -1531,7 +1532,7 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
             const char* name = nullptr;
             if (en != nullptr) (void) en(enc, &name);
             basalt::log::error("basalt", "prefill fp4: expert tensor map failed (%s %d)", name != nullptr ? name : "?", (int) enc);
-            std::exit(1);
+            core::end_engine(1);
         }
     }
     static std::atomic<int> sms[64];
