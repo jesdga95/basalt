@@ -131,28 +131,21 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, boo
 }
 }  // namespace
 
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
-    mapped = 0;
+bool map_host(uint8_t* va, uint64_t bytes, bool all_devices) {
     const Fns& v = fns();
     CUmemAllocationProp prop{};
     size_t g = 0;
-    if (!bytes || !host_prop(prop, g) || kHostPieceBytes % g != 0) return nullptr;
+    if (!va || !bytes || !host_prop(prop, g) || kHostPieceBytes % g != 0 || bytes % g != 0) return false;
     const int dev = current_device();
-    if (bytes > SIZE_MAX - (g - 1)) return nullptr;
-    size_t n = (bytes + g - 1) / g * g;
-    CUdeviceptr p = 0;
-    const auto refused = [&](const char* op, CUresult error, uint64_t off) {
-        basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
-                          op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
-    };
-    CUresult error = v.reserve(&p, n, 0, 0, 0);
-    if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    const char* op = "create";
+    CUresult error = CUDA_SUCCESS;
     std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices);
     uint64_t off = 0;
-    for (; off < n;) {
-        const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
+    while (off < bytes) {
+        const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, bytes - off);
         CUmemGenericAllocationHandle h;
-        const char* op = "create";
+        op = "create";
         error = v.create(&h, piece, &prop, 0);
         if (error == CUDA_SUCCESS) {
             op = "map";
@@ -165,22 +158,47 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
                 v.unmap(p + off, piece);
             }
         }
-        refused(op, error, off);
-        for (uint64_t at = 0; at < off; at += kHostPieceBytes)
-            v.unmap(p + at, std::min<uint64_t>(kHostPieceBytes, off - at));
-        v.address_free(p, n);
+        break;
+    }
+    if (off == bytes) return true;
+    basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
+                      op, off / 1073741824.0, bytes / 1073741824.0, dev, error_name(error), (int) error);
+    unmap_host(va, off);
+    return false;
+}
+
+bool unmap_host(uint8_t* va, uint64_t bytes) {
+    const Fns& v = fns();
+    if (!v.ok) return bytes == 0;
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    bool ok = true;
+    for (uint64_t off = 0; off < bytes; off += kHostPieceBytes)
+        ok = v.unmap(p + off, std::min<uint64_t>(kHostPieceBytes, bytes - off)) == CUDA_SUCCESS && ok;
+    return ok;
+}
+
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
+    mapped = 0;
+    const uint64_t g = host_granularity();
+    if (!bytes || !g || bytes > SIZE_MAX - (g - 1)) return nullptr;
+    const uint64_t n = (bytes + g - 1) / g * g;
+    uint8_t* const p = reserve(n);
+    if (!p) {
+        basalt::log::warn("basalt memory", "host VMM reserve of %.2f GiB failed", n / 1073741824.0);
+        return nullptr;
+    }
+    if (!map_host(p, n, all_devices)) {
+        release_range(p, n);
         return nullptr;
     }
     mapped = n;
-    return reinterpret_cast<uint8_t*>(p);
+    return p;
 }
 
 void free_host(uint8_t* ptr, uint64_t mapped) {
     if (!ptr) return;
-    auto p = reinterpret_cast<CUdeviceptr>(ptr);
-    for (uint64_t off = 0; off < mapped; off += kHostPieceBytes)
-        fns().unmap(p + off, std::min<uint64_t>(kHostPieceBytes, mapped - off));
-    fns().address_free(p, mapped);
+    unmap_host(ptr, mapped);
+    release_range(ptr, mapped);
 }
 
 uint8_t* reserve(uint64_t bytes, uint64_t align) {

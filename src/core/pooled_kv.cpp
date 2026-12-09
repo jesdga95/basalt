@@ -89,9 +89,9 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err) {
     return err.empty();
 }
 
-void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {
+void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err, uint64_t host_from) {
     auto a = std::make_unique<ElasticArray>();
-    if (!a->open(per_cell * (uint64_t) cells, err, 1)) return nullptr;
+    if (!a->open(per_cell * (uint64_t) cells, err, 1, host_from)) return nullptr;
     void* p = a->data();
     arrays_.push_back(std::move(a));
     cell_.push_back(per_cell);
