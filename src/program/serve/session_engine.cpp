@@ -2412,6 +2412,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         } else {
             std::vector<float> patches, rows;
             basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
+            std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
             const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
             if (groups <= 0) {
                 fail = "video has no frames";
