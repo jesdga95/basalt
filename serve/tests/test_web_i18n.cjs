@@ -6,8 +6,7 @@ const vm = require("node:vm");
 
 const webDir = path.join(__dirname, "../web");
 
-// English is the only locale in this change; other languages follow as
-// their own dictionary files (same BASALT_LOCALES shape) in later PRs.
+// Each locale is its own dictionary file (i18n-<code>.js) in the BASALT_LOCALES shape.
 const codes = fs.readdirSync(webDir)
   .map(f => /^i18n-([a-z]+)\.js$/.exec(f))
   .filter(Boolean)
@@ -46,7 +45,7 @@ for (const key of referenced) {
 }
 
 // The loader builds BTI18N from the dictionary the page loaded with a
-// classic script tag: no document.write, no text-matching tree walker.
+// classic script tag, not document.write or a text-matching tree walker.
 const loaderSrc = fs.readFileSync(path.join(webDir, "i18n.js"), "utf8");
 assert.ok(!/document\.write\s*\(/.test(loaderSrc), "loader must not use document.write");
 assert.ok(!/createTreeWalker\s*\(/.test(loaderSrc), "loader must not walk English text");
@@ -85,7 +84,7 @@ assert.equal(BTI18N.lang, "en");
 assert.equal(BTI18N.tag, "en-US");
 assert.equal(BTI18N.t("hero.decode"), "Decode");
 assert.equal(BTI18N.stateLabel("queued"), "Queued");
-assert.equal(BTI18N.stateLabel("completed"), "Completed");   // capitalised fallback, as before
+assert.equal(BTI18N.stateLabel("completed"), "Completed");   // completed and error are dictionary states
 assert.equal(BTI18N.num(1606), "1,606");
 // whole sentences with named placeholders, values in any order
 assert.equal(

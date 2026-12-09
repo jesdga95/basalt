@@ -37,13 +37,13 @@
 
 <form class="auth" id="auth" hidden>
   <label for="key" data-i18n="static.main.apiKey">API key</label>
-  <input id="key" type="password" autocomplete="off" placeholder="Required by this server" data-i18n-placeholder="static.main.requiredByThisServer">
+  <input id="key" type="password" autocomplete="off" placeholder="Required by this server" data-i18n-placeholder="static.main.apiKeyPlaceholder">
   <button data-i18n="static.main.connect">Connect</button>
 </form>
 
 <main>
   <!-- decode, prefill and where the experts are; with no model, the screen saver -->
-  <section class="hero" aria-label="Speed and where the experts live" data-i18n-aria-label="static.main.speedAndWhereThe">
+  <section class="hero" aria-label="Speed and where the experts live" data-i18n-aria-label="static.main.heroAriaLabel">
     <div class="col dec">
       <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
       <div class="ch big" id="dec-chart"></div>
@@ -86,9 +86,9 @@
 
 <!-- always on screen: the newest log line (opens Logs) and the session totals -->
 <footer class="tail">
-  <button type="button" class="ticker" id="ticker" title="Open the logs (L)" data-i18n-title="static.main.openTheLogsL"><span id="ticker-t"></span></button>
+  <button type="button" class="ticker" id="ticker" title="Open the logs (L)" data-i18n-title="static.main.openLogsTitle"><span id="ticker-t"></span></button>
   <button type="button" class="tot" id="totals" title="Pricing and totals" data-i18n-title="static.main.pricingAndTotals"></button>
-  <a class="tot" id="monitor" href="api-monitor" title="Every request with its input, answer and reasoning" data-i18n-title="static.main.everyRequestWithIts" data-i18n="static.main.requests">Requests</a>
+  <a class="tot" id="monitor" href="api-monitor" title="Every request with its input, answer and reasoning" data-i18n-title="static.main.requestsLinkTitle" data-i18n="static.main.requests">Requests</a>
   <button type="button" class="heart" id="support" title="Support Basalt" data-i18n-title="static.main.supportBasalt" aria-label="Support Basalt" data-i18n-aria-label="static.main.supportBasalt"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 14s-5.5-3.4-5.5-7.4A3 3 0 0 1 8 4.6a3 3 0 0 1 5.5 2c0 4-5.5 7.4-5.5 7.4z" fill="currentColor"/></svg></button>
 </footer>
 

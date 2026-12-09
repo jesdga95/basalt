@@ -105,4 +105,22 @@ vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8"
   globalThis.restrictedTab = tab;`, restrictedCtx);
 assert.equal(restrictedCtx.restrictedTab, "logs");
 
+// A dictionary string with markup characters shows escaped wherever it goes into html.
+{
+  const hostile = { ...ctx, makeEl, BTI18N: { ...ctx.BTI18N, t: key => `<img src=x onerror=${key}>&"`, stateLabel: () => "<b>state</b>" } };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8") + `
+    drawTotals({ requests: 1, prompt: 2, output: 3, reused: 0, prompt_ms: 0, decode_ms: 0, since: 1 });
+    globalThis.hostileTotals = $("#totals").innerHTML;
+    globalThis.hostileSession = sessionList({ requests: 1, prompt: 2, output: 3, reused: 0, written: 3, prompt_ms: 1, decode_ms: 1, since: 1 });
+    globalThis.hostileQueue = queuePane({ queued: 0, queue: [] });
+    $("#tabs").children.push(makeEl());
+    $("#tabs").lastElementChild = $("#tabs").children[0];
+    drawTabs({ queued: 1 }, [], [], 1, []);
+    globalThis.hostileTabs = $("#tabs").innerHTML;`, hostile);
+  for (const [name, out] of [["totals", hostile.hostileTotals], ["session", hostile.hostileSession], ["queue", hostile.hostileQueue], ["tabs", hostile.hostileTabs]]) {
+    assert.ok(out && !out.includes("<img"), `${name}: dictionary markup reached html unescaped: ${out}`);
+    assert.ok(out.includes("&lt;img src=x onerror="), `${name}: dictionary text missing from html`);
+  }
+}
+
 console.log("Log SSE parser and web log handler: passed");

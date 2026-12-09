@@ -1,19 +1,18 @@
 /* Web UI language support.
 
-   The page head loads the dictionary with a classic <script> tag
-   (web/i18n-en.js) before this file, and both run before the deferred
-   app/monitor scripts, so BTI18N is ready when they start - no
-   document.write, no fetching. English is the only locale for now;
-   adding one means shipping an i18n-<code>.js in the same
-   BASALT_LOCALES shape, loading it before this file, and selecting it
-   here.
+   Each locale is a dictionary file (web/i18n-<code>.js) in the
+   BASALT_LOCALES shape, loaded with a classic <script> tag before this
+   file; both run before the deferred app/monitor scripts, so BTI18N is
+   ready when they start. This file selects the locale and builds BTI18N
+   from its dictionary.
 
    Static labels opt in with data-i18n (text) or data-i18n-title /
    data-i18n-placeholder / data-i18n-aria-label (attributes). Dynamic
    strings go through BTI18N.t(key, params): one whole sentence per key
-   with named {placeholders}, plain text only - markup stays in the
-   calling code and values are inserted into the sentence, so other
-   languages can reorder words freely. */
+   with named {placeholders}, plain text only. Markup stays in the
+   calling code, which passes the result through esc() before it goes
+   into html; values are inserted into the sentence, so other languages
+   can reorder words freely. */
 'use strict';
 (function () {
   var dict = (window.BASALT_LOCALES || {}).en || { strings: {}, states: {} };

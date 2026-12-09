@@ -34,7 +34,7 @@ function counts(r) {
 
 async function get(path) {
   const r = await fetch(path, { cache: "no-store", headers: headers() });
-  if (r.status === 401) { $("#auth").hidden = false; throw new Error(BTI18N.t('monitor.thisServerNeedsAn')); }
+  if (r.status === 401) { $("#auth").hidden = false; throw new Error(BTI18N.t('monitor.serverNeedsApiKey')); }
   const body = await r.json();
   if (!r.ok) throw new Error(body.error?.message ?? `HTTP ${r.status}`);
   $("#auth").hidden = true;
@@ -54,11 +54,11 @@ function drawList() {
   $("#n-error").textContent = records.filter(r => r.state === "error").length || "";
   const rows = $("#rows"), list = shown();
   if (!list.length) {
-    set(rows, `<p class="mon-none">${records.length ? BTI18N.t('monitor.index.noRequestMatches') : BTI18N.t('monitor.index.noRequestsYetCalls')}</p>`);
+    set(rows, `<p class="mon-none">${records.length ? esc(BTI18N.t('monitor.index.noRequestMatches')) : esc(BTI18N.t('monitor.index.noRequestsYet'))}</p>`);
     return;
   }
   set(rows, list.map(r => {
-    const c = counts(r), right = r.state === "completed" ? esc(sec(wall(r))) : `<span class="state" data-s="${r.state}">${r.state === "error" ? esc(BTI18N.t('monitor.index.errorStatus', { status: r.http_status ?? "" })) : esc(BTI18N.stateLabel(r.state))}</span>`;
+    const c = counts(r), right = r.state === "completed" ? esc(sec(wall(r))) : `<span class="state" data-s="${esc(r.state)}">${r.state === "error" ? esc(BTI18N.t('monitor.index.errorStatus', { status: r.http_status ?? "" })) : esc(BTI18N.stateLabel(r.state))}</span>`;
     return `<button type="button" class="mon-row" role="option" data-id="${r.id}" aria-selected="${r.id === selected}">
       <span class="ep">${esc(r.path)}</span><span class="r">${right}</span>
       <span class="meta">${[clock(r.started_at), r.state === "error" ? `HTTP ${r.http_status ?? "–"}` : c.rate ? `${Math.round(c.rate)} tok/s` : ""].filter(Boolean).join(" · ")}</span></button>`;
@@ -119,13 +119,13 @@ function turn(role, text, key, opts = {}) {
   const fold = !opts.keep && text.length > FOLD && !unfolded.has(key);
   return `<div class="mon-turn"><div class="role${opts.cls ? " " + opts.cls : ""}">${esc(role)}${opts.sub ? `<small>${esc(opts.sub)}</small>` : ""}</div>
     <div><div class="txt${fold ? " fold" : ""}">${esc(text)}${opts.caret ? '<span class="mon-caret"></span>' : ""}</div>
-    ${fold ? `<button type="button" class="more" data-open="${key}">${BTI18N.t('monitor.read.showAllChars', { n: int(text.length) })}</button>` : ""}</div></div>`;
+    ${fold ? `<button type="button" class="more" data-open="${key}">${esc(BTI18N.t('monitor.read.showAllChars', { n: int(text.length) }))}</button>` : ""}</div></div>`;
 }
 
 function readView(d) {
   const t = turns(d), c = counts(d), generating = d.state === "generating";
   let h = "";
-  if (!t) h += `<p class="mon-note">${BTI18N.t('monitor.read.bodyCutShort')}</p>`;
+  if (!t) h += `<p class="mon-note">${esc(BTI18N.t('monitor.read.bodyCutShort'))}</p>`;
   else {
     const lastAsk = t.length - 1;
     t.forEach(([role, text, asked, kind], i) => { h += turn(role, text, `${d.id}:${i}`, { keep: i === lastAsk, cls: kind === "tool" ? "tool" : "" }); });
@@ -144,26 +144,26 @@ function readView(d) {
     const last = i === calls.length - 1 && generating && !d.output;
     h += turn(BTI18N.t('monitor.read.toolCall'), call(c.name, c.arguments), `${d.id}:call${i}`, { cls: "tool" + (last ? " hot" : ""), caret: last, keep: last, sub: c.id });
   });
-  if (!d.output && !calls.length && live(d) && !d.reasoning) h += `<div class="mon-turn"><div class="role hot">${esc(BTI18N.stateLabel(d.state))}</div><p class="mon-note">${BTI18N.t('monitor.read.waitingFirstToken')}</p></div>`;
-  else if (!d.output && !calls.length && !live(d) && !d.error) h += `<div class="mon-turn"><div class="role">answer</div><p class="mon-note">${BTI18N.t('monitor.read.noTextRecorded')}</p></div>`;
-  if (d.output_truncated || d.reasoning_truncated || d.tool_calls_truncated) h += `<p class="mon-note">${BTI18N.t('monitor.read.cutShortNote')}</p>`;
+  if (!d.output && !calls.length && live(d) && !d.reasoning) h += `<div class="mon-turn"><div class="role hot">${esc(BTI18N.stateLabel(d.state))}</div><p class="mon-note">${esc(BTI18N.t('monitor.read.waitingFirstToken'))}</p></div>`;
+  else if (!d.output && !calls.length && !live(d) && !d.error) h += `<div class="mon-turn"><div class="role">answer</div><p class="mon-note">${esc(BTI18N.t('monitor.read.noTextRecorded'))}</p></div>`;
+  if (d.output_truncated || d.reasoning_truncated || d.tool_calls_truncated) h += `<p class="mon-note">${esc(BTI18N.t('monitor.read.cutShortNote'))}</p>`;
   return `<div class="mon-tx">${h}</div>`;
 }
 
 /* the tools the request offered, parsed from their schemas */
 function toolsView(d) {
   const tools = d.tools || [];
-  if (!tools.length) return `<p class="mon-note">${BTI18N.t('monitor.tools.noneOffered')}</p>`;
+  if (!tools.length) return `<p class="mon-note">${esc(BTI18N.t('monitor.tools.noneOffered'))}</p>`;
   return `<div class="mon-tools">${tools.map(t => `<section><h3>${esc(t.name)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ""}
-    ${t.params.length ? `<dl>${t.params.map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? BTI18N.t('monitor.tools.required') : BTI18N.t('monitor.tools.optional')].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${BTI18N.t('monitor.tools.noParameters')}</p>`}</section>`).join("")}</div>`;
+    ${t.params.length ? `<dl>${t.params.map(p => `<div><dt>${esc(p.name)}</dt><dd><span>${esc([p.type, p.required ? esc(BTI18N.t('monitor.tools.required')) : esc(BTI18N.t('monitor.tools.optional'))].filter(Boolean).join(" · "))}</span>${p.description ? esc(p.description) : ""}</dd></div>`).join("")}</dl>` : `<p class="none">${esc(BTI18N.t('monitor.tools.noParameters'))}</p>`}</section>`).join("")}</div>`;
 }
 
 function rawView(d) {
-  if (view === "input") return `<p class="mon-note">${BTI18N.t(d.input_truncated ? 'monitor.request.bodyAsArrivedCut' : 'monitor.request.bodyAsArrived')}</p><pre class="mon-raw">${esc(d.input)}</pre>`;
-  if (!d.response) return `<p class="mon-note">${d.stream ? BTI18N.t('monitor.request.streamedTheReplyWent') : BTI18N.t('monitor.request.writtenWhenTheRequest')}</p>`;
+  if (view === "input") return `<p class="mon-note">${esc(BTI18N.t(d.input_truncated ? 'monitor.request.bodyAsArrivedCut' : 'monitor.request.bodyAsArrived'))}</p><pre class="mon-raw">${esc(d.input)}</pre>`;
+  if (!d.response) return `<p class="mon-note">${d.stream ? esc(BTI18N.t('monitor.request.streamedNoSingleBody')) : esc(BTI18N.t('monitor.request.writtenWhenRequestFinishes'))}</p>`;
   let body = d.response;
   try { body = JSON.stringify(JSON.parse(body), null, 2); } catch (err) { /* as sent */ }
-  return `<p class="mon-note">${BTI18N.t(d.response_truncated ? 'monitor.request.jsonBodyCut' : 'monitor.request.jsonBody')}</p><pre class="mon-raw">${esc(body)}</pre>`;
+  return `<p class="mon-note">${esc(BTI18N.t(d.response_truncated ? 'monitor.request.jsonBodyCut' : 'monitor.request.jsonBody'))}</p><pre class="mon-raw">${esc(body)}</pre>`;
 }
 
 function colophon(d) {
@@ -184,15 +184,15 @@ function colophon(d) {
 
 function side(d) {
   const c = counts(d), row = (k, v, cls = "") => `<div><dt>${k}</dt><dd class="${cls}">${v ?? "–"}</dd></div>`;
-  return row(BTI18N.t('monitor.detail.firstToken'), esc(ms(d.first_token_s) ?? "–"))
-    + row(BTI18N.t('monitor.detail.decode'), c.rate ? `${Math.round(c.rate)}<small>tok/s</small>` : "–", live(d) && c.rate ? "hot" : "")
-    + row(BTI18N.t('monitor.detail.prompt'), c.prompt != null ? `${int(c.prompt)}${c.cached ? `<small>${BTI18N.t('monitor.detail.cachedTokens', { n: int(c.cached) })}</small>` : ""}` : "–")
-    + row(BTI18N.t('monitor.detail.output'), c.out != null ? `${int(c.out)}${c.thinking ? `<small>${BTI18N.t('monitor.detail.thinkingTokens', { n: int(c.thinking) })}</small>` : ""}` : "–")
-    + row(BTI18N.t('monitor.detail.wallClock'), esc(sec(wall(d))))
-    + row(BTI18N.t('monitor.detail.status'), d.http_status ?? (live(d) ? BTI18N.t('monitor.detail.pending') : "–"), d.state === "error" ? "err" : "")
-    + row(BTI18N.t('monitor.detail.format'), esc(d.response_format || "text"))
-    + (d.tools?.length ? row(BTI18N.t('monitor.detail.tools'), `${esc(d.tools.map(t => t.name).join(", "))} (${d.tools.length})`) : "")
-    + row(BTI18N.t('monitor.detail.request'), esc(d.id));
+  return row(esc(BTI18N.t('monitor.detail.firstToken')), esc(ms(d.first_token_s) ?? "–"))
+    + row(esc(BTI18N.t('monitor.detail.decode')), c.rate ? `${Math.round(c.rate)}<small>tok/s</small>` : "–", live(d) && c.rate ? "hot" : "")
+    + row(esc(BTI18N.t('monitor.detail.prompt')), c.prompt != null ? `${int(c.prompt)}${c.cached ? `<small>${esc(BTI18N.t('monitor.detail.cachedTokens', { n: int(c.cached) }))}</small>` : ""}` : "–")
+    + row(esc(BTI18N.t('monitor.detail.output')), c.out != null ? `${int(c.out)}${c.thinking ? `<small>${esc(BTI18N.t('monitor.detail.thinkingTokens', { n: int(c.thinking) }))}</small>` : ""}` : "–")
+    + row(esc(BTI18N.t('monitor.detail.wallClock')), esc(sec(wall(d))))
+    + row(esc(BTI18N.t('monitor.detail.status')), d.http_status ?? (live(d) ? esc(BTI18N.t('monitor.detail.pending')) : "–"), d.state === "error" ? "err" : "")
+    + row(esc(BTI18N.t('monitor.detail.format')), esc(d.response_format || "text"))
+    + (d.tools?.length ? row(esc(BTI18N.t('monitor.detail.tools')), `${esc(d.tools.map(t => t.name).join(", "))} (${d.tools.length})`) : "")
+    + row(esc(BTI18N.t('monitor.detail.request')), esc(d.id));
 }
 
 function copyable(d) { return view === "input" ? d.input : view === "response" ? d.response : d.output || d.reasoning; }
@@ -200,12 +200,12 @@ function copyable(d) { return view === "input" ? d.input : view === "response" ?
 function drawDetail() {
   const d = detail;
   $("#empty").hidden = !!d; $("#sel").hidden = !d;
-  if (!d) { set($("#empty"), records.length && !phone() ? BTI18N.t('monitor.detail.pickARequestTo') : ""); return; }
+  if (!d) { set($("#empty"), records.length && !phone() ? esc(BTI18N.t('monitor.detail.pickARequest')) : ""); return; }
   set($("#d-kick"), [`<b>POST ${esc(d.path)}</b>`, esc(d.model), `${new Date(d.started_at * 1000).toLocaleDateString(BTI18N.tag, { day: "numeric", month: "short" })} ${clock(d.started_at)}`,
-    `<span class="state" data-s="${d.state}">${esc(BTI18N.stateLabel(d.state))}</span>`].map(s => `<span>${s}</span>`).join(""));
-  set($("#mtabs"), VIEWS.map(([k, label]) => `<button type="button" role="tab" data-t="${k}" aria-selected="${k === view}">${label}${k === "tools" && d.tools?.length ? ` (${d.tools.length})` : ""}</button>`).join(""));
+    `<span class="state" data-s="${esc(d.state)}">${esc(BTI18N.stateLabel(d.state))}</span>`].map(s => `<span>${s}</span>`).join(""));
+  set($("#mtabs"), VIEWS.map(([k, label]) => `<button type="button" role="tab" data-t="${k}" aria-selected="${k === view}">${esc(label)}${k === "tools" && d.tools?.length ? ` (${d.tools.length})` : ""}</button>`).join(""));
   set($("#d-body"), view === "read" ? readView(d) : view === "tools" ? toolsView(d) : rawView(d));
-  set($("#d-colo"), colophon(d));
+  set($("#d-colo"), esc(colophon(d)));
   set($("#d-side"), side(d));
 }
 
@@ -254,7 +254,7 @@ async function copy(b, text) {
     try { ok = document.execCommand("copy"); } catch (err) { ok = false; }
     ta.remove();
   }
-  b.textContent = ok ? BTI18N.t('monitor.copied') : BTI18N.t('monitor.selectTheTextTo');
+  b.textContent = ok ? BTI18N.t('monitor.copied') : BTI18N.t('monitor.selectTextToCopy');
   setTimeout(() => { b.textContent = BTI18N.t('monitor.copy'); }, 1500);
 }
 
