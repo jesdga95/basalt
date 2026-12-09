@@ -468,6 +468,11 @@ void run_bench(std::mt19937& rng) {
         {"w.out        [2304x3072] T=4096", 4096, 2304, 3072},
         {"w.proj fused [8664x2304] T=2048", 2048, 8664, 2304},
         {"w.out        [2304x3072] T=2048", 2048, 2304, 3072},
+        {"q4 GDN qkv / attn q [8192x2048] T=4096", 4096, 8192, 2048},
+        {"q4 GDN z            [4096x2048] T=4096", 4096, 4096, 2048},
+        {"q4 GDN out / attn o [2048x4096] T=4096", 4096, 2048, 4096},
+        {"q4 attn k, v        [512x2048]  T=4096", 4096, 512, 2048},
+        {"q4 shared down      [2048x512]  T=4096", 4096, 2048, 512},
     };
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     cudaEvent_t e0, e1;
@@ -532,6 +537,13 @@ void run_bench(std::mt19937& rng) {
         float ms_q8 = 0.0f;
         ck(cudaEventElapsedTime(&ms_q8, e0, e1), "el");
         ms_q8 /= iters;
+        {   // the product's bits, to compare two builds of the kernel
+            std::vector<float> y((size_t) (s.ntok * s.rows));
+            ck(cudaMemcpy(y.data(), d_y, y.size() * sizeof(float), cudaMemcpyDeviceToHost), "cpy y");
+            uint64_t h = 1469598103934665603ull;
+            for (float v : y) { uint32_t u; std::memcpy(&u, &v, 4); h = (h ^ u) * 1099511628211ull; }
+            std::printf("  y hash %016llx\n", (unsigned long long) h);
+        }
 
         for (int i = 0; i < warm; ++i) mmq_ctx.run(prod, nullptr);
         ck(cudaEventRecord(e0), "r0");
