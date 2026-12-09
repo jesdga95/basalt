@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
+#include "gdn_fold.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -52,6 +53,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+    if (fold_ != nullptr && !fold_stage(slots, lens, S, err)) return false;   // the outstanding window dies first
     const ModelGeometry& g = *g_;
     for (int s = 0; s < S; ++s)
         if (pos0[s] < 0 || pos0[s] + (lens != nullptr ? lens[s] : 1) > slots_[(size_t) slots[s]]->max_cells) {
@@ -157,6 +159,13 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
         return false;
     }
+    // the fold's ticket is published at the launch; any failure from here leaves its slots indeterminate
+    struct FoldEnd {
+        Verifier* v;
+        bool ok = false;
+        ~FoldEnd() { if (v != nullptr) v->fold_window_end(ok); }
+    } fold_end{fold_ != nullptr ? this : nullptr};
+    if (fold_ != nullptr) fold_launched(rows, lens, S);
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -241,6 +250,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         return false;
     }
     if (!ar_plan_intact(err)) return false;
+    fold_end.ok = true;
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
@@ -250,14 +260,15 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     return true;
 }
 
-bool Verifier::commit_slots(const int* n_keep, std::string& err) {
-    return commit_slots_begin(n_keep, err) && commit_slots_end(err);
+bool Verifier::commit_slots(const int* n_keep, std::string& err, const FoldKeep* keep) {
+    return commit_slots_begin(n_keep, err, keep) && commit_slots_end(err);
 }
 
-bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
+bool Verifier::commit_slots_begin(const int* n_keep, std::string& err, const FoldKeep* keep) {
     if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    if (fold_ != nullptr && !fold_keep(n_keep, keep, err)) return false;   // the window's ticket, before any table write
     commit_t0_ = Clock::now();
     const int64_t CB = 2 + max_t_;
     if (n_keep != nullptr) {
@@ -276,6 +287,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     order_after_commit();
     const cudaError_t le = cudaGraphLaunch(commit_bm_[last_t_], cs_);
+    if (fold_ != nullptr) fold_commit_launched(n_keep, le == cudaSuccess);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
     // (the PLE history the commit leaves is known from the tokens: it advances now, the graph runs beside the caller)
     if (ple_stage())
@@ -294,6 +306,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
 bool Verifier::commit_slots_end(std::string& err) {
     const OnDevice on_device(device_);
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (fold_ != nullptr) fold_commit_end(se == cudaSuccess);
     if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     ms_commit += ms_since(commit_t0_);
     return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);

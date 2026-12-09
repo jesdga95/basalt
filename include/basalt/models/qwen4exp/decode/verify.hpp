@@ -359,11 +359,45 @@ public:
                        PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Keep the first n_keep[s] (1..lens[s]) rows of segment s: its slot's state advances by those tokens only and
     /// is exactly what a solo commit of that many leaves.
-    bool commit_slots(const int* n_keep, std::string& err);
+    /// With the GDN fold on, `keep` names the window: its ticket and its slots as their sessions hold them.
+    struct FoldKeep {
+        uint64_t ticket = 0;
+        const int* slots = nullptr;
+        const uint32_t* gens = nullptr;
+        int n = 0;
+    };
+    bool commit_slots(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     /// The same in two halves: `begin` stages the counts and launches the commit graph, `end` waits for it.  What
     /// does not read the committed state (the draft layer from the window's rows) can run between them.
-    bool commit_slots_begin(const int* n_keep, std::string& err);
+    bool commit_slots_begin(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     bool commit_slots_end(std::string& err);
+
+    // ---- the GDN fold (--exp gdn_fold; fold_book.hpp, decode/verify/gdn_fold.hpp) ----
+    // A batch commit leaves each multi-row segment's kept rows pending in its slot's rows of P instead of replaying them
+    // into the state; the slot's next fold window replays them in its recurrence's prologue (the same bits), or a settle
+    // does before anything else reads or writes the state.
+    /// mode 1 on, 2 checked against a shadow.  After init_slots and before any batch graph is captured; one card and
+    /// every layer, a width whose batch GDN runs dec_gdn_rec_seg_split, no GDN head split.
+    bool fold_init(int mode, std::string& err);
+    bool fold_on() const { return fold_ != nullptr; }
+    /// The last batch window's ticket (0: none) and a slot's generation: a keep names both.
+    uint64_t fold_ticket() const;
+    uint32_t fold_gen(int slot) const;
+    /// Slots' GDN states current: an open commit confirmed, pending rows replayed (one launch for the slots, then a
+    /// sync).  Refuses a slot whose state is indeterminate or being restored.  `writes`: the caller writes the state
+    /// next (check mode re-reads it before the slot's next fold window).  No slots (n = 0): every slot.
+    bool fold_settle(const int* slots, int n, const char* why, bool writes, std::string& err);
+    /// A restore writes the slot's state: settled, then nothing uses it until fold_restored.
+    bool fold_restore_begin(int slot, std::string& err);
+    bool fold_restored(int slot, std::string& err);
+    /// The slot was zeroed (ok: the zero's own sync succeeded) - a new owner.
+    void fold_zeroed(int slot, bool ok);
+    /// The teardown line's part: windows, rows folded, stashed and settled, settles by reason, check counts.
+    std::string fold_summary() const;
+    /// The next batch window's staging fails right after its outstanding ticket died (the fold self-test).
+    void fold_fail_next_stage();
+    /// Check mode's counts: window comparisons, differing words; boundary comparisons, differing words.
+    void fold_counts(uint64_t c[4]) const;
     /// A slot's sampling (temperature / top_p / top_k / min_p / seed / penalties, the histories by set_batch_history):
     /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
     /// default.  Set on the first stage, it reaches the last.
@@ -558,6 +592,24 @@ private:
     bool pdl_off_ = false;                 ///< ... a window failed to capture with it: the later ones go without
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    struct GdnFold;
+    GdnFold* fold_ = nullptr;   // --exp gdn_fold (fold_init)
+    void fold_free();
+    /// A slot's GDN state of layer 0, as the segment tables address it (layer l's at + l * gdn_floats).
+    float* fold_gdn_base(int slot) const;
+    bool fold_confirm_commit(std::string& err);
+    void fold_commit_end(bool ok);
+    bool fold_stage(const int* slots, const int* lens, int S, std::string& err);   // stage_batch's fold half
+    void fold_launched(const int* slots, const int* lens, int S);
+    void fold_window_end(bool ok);
+    bool fold_keep(const int* n_keep, const FoldKeep* keep, std::string& err);
+    void fold_commit_launched(const int* n_keep, bool ok);
+    void fold_boundary_check(int slot);
+    // the graphs' parts: the tables' copies, a layer's recurrence, the commit's stash
+    void fold_record_inputs(int T, cudaStream_t cs);
+    void fold_record_layer(int64_t gi, const basalt::kernels::DecRecArgs& ra, int n, cudaStream_t cs);
+    void fold_record_commit(int R, cudaStream_t cs);
+    static uint64_t fold_bytes(const ModelGeometry& g, int slots, int max_t, int mode);
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
