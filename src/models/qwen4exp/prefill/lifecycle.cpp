@@ -6,6 +6,9 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include "basalt/models/qwen4exp/kernels/pilora_l39.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -88,6 +91,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: geometry differs from the artifact's"; return false;
     }
     cudaGetDevice(&m.device);
+    if (!basalt::kernels::pilora_l39_ensure_cuda(err)) return false;
     if (stage_le_ < 0) stage_le_ = g.n_layers;
     if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";
@@ -144,8 +148,27 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
     }
-    // the PLE rows' host buffers, for a stage that runs layer 1
-    for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
+    // GPU-side PLE device gather for --ple-io ram (reuses ple_dev_get's process-global registration with decode)
+    if (stage_lb_ <= 1 && 1 < stage_le_ && ss.ple.ready() && m.ple_dev == nullptr &&
+        basalt::core::exp_flag("ple_dev", 1) != 0) {
+        std::string why;
+        const basalt::kernels::PleDev* pd = basalt::kernels::ple_dev_get(*ss.ple.table, ss.ple.consts, why);
+        if (pd != nullptr && (int64_t) basalt::kernels::PLE_N_HEADS * (int64_t) pd->hd == N) {
+            if (m.ple_tok_dev == nullptr) {
+                if (cudaMalloc((void**) &m.ple_tok_dev, (size_t) (chunk + 2) * sizeof(int32_t)) == cudaSuccess) {
+                    m.owned.push_back(m.ple_tok_dev);
+                    m.ple_tok_host.resize((size_t) (chunk + 2));
+                    m.ple_dev = pd;
+                } else {
+                    cudaGetLastError();
+                }
+            } else {
+                m.ple_dev = pd;
+            }
+        }
+    }
+    // the PLE rows' host buffers, for a stage that runs layer 1 (skipped when GPU device gather is active)
+    for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && m.ple_dev == nullptr && b < 2; ++b) {
         if (!m.ple_emb_host[b] &&
             core::host_alloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();

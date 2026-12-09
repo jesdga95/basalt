@@ -43,6 +43,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/q5k_head.cu
   src/models/qwen4exp/kernels/q6k_head.cu
   src/models/qwen4exp/kernels/q80_proxy.cu
+  src/models/qwen4exp/kernels/i8_proxy.cu
   src/models/qwen4exp/kernels/q80_vhead.cu
   src/models/qwen4exp/kernels/qsa_prompt_union.cu
     src/models/qwen4exp/kernels/qsa_topk_part.cu
@@ -60,6 +61,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
+  src/models/qwen4exp/kernels/pilora_l39.cu
 )
 # the v3 prompt attention builds in its own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
@@ -87,6 +89,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/verify/batch_capture.cpp
   src/models/qwen4exp/decode/verify/batch_execution.cpp
   src/models/qwen4exp/decode/verify/batch_sessions.cpp
+  src/models/qwen4exp/decode/verify/gdn_fold.cpp
   src/models/qwen4exp/decode/verify/capture.cpp
   src/models/qwen4exp/decode/verify/commit.cpp
   src/models/qwen4exp/decode/verify/cpu_warm.cpp
