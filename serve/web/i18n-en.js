@@ -185,6 +185,7 @@ window.BASALT_LOCALES.en = {
   "monitor.copied": "Copied",
   "monitor.selectTextToCopy": "Select the text to copy",
   "monitor.copy": "Copy",
+  "static.language": "Language",
   "static.main.basalt": "Basalt",
   "static.main.unload": "Unload",
   "static.main.connecting": "Connecting",
