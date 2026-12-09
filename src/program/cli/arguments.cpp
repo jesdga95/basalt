@@ -201,6 +201,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--park-after-busy") {
+            const char* raw = next("--park-after-busy");
+            char* end = nullptr;
+            const double v = std::strtod(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(v) || v < 0.0) {
+                basalt::log::error("basalt", "--park-after-busy needs a finite number of seconds >= 0");
+                return 2;
+            }
+            o.park_after_busy = v;
+        }
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-prefault-mib" || a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
