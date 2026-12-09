@@ -53,6 +53,24 @@ int main() {
     CHECK(cache_bytes(1000000, ratios, F16) > 3ull * 640 * 1000000 + 1280ull * 1000000 - 16384);
     CHECK(cache_bytes(1000000, ratios, F16) < 3ull * 640 * 1000000 + 1280ull * 1000000 + 16384);
     CHECK(cache_bytes(0, {}, F8) == 0);
+    // --kv-resident: the latents past the first N positions' rows in RAM, the index keys on the card
+    CHECK(resident_positions(1000000, 0) == 1000000 && resident_positions(1000000, 1000000) == 1000000 &&
+          resident_positions(1000000, 65536) == 65536);
+    CHECK(cache_bytes(1000000, ratios, F8, 1000000) == cache_bytes(1000000, ratios, F8) &&
+          host_cache_bytes(1000000, ratios, F8, 0, 1) == 0);
+    CHECK(cache_bytes(1000000, ratios, F8, 65536) + host_cache_bytes(1000000, ratios, F8, 65536, 1) == cache_bytes(1000000, ratios, F8));
+    CHECK(host_cache_bytes(1000000, ratios, F8, 65536, 1) == (3 * (500001 - 32769) + (1000001 - 65537)) * 288ull);
+    // the array rounds the rows on the card up to its granule: 65,536 positions are 9,437,472 and 18,874,656 B of rows
+    constexpr uint64_t kGran = 2ull << 20;
+    CHECK(device_latent_bytes(1000000, 2, F8, 65536, kGran) == 5 * kGran && device_latent_bytes(1000000, 1, F8, 65536, kGran) == 10 * kGran);
+    CHECK(host_latent_bytes(1000000, 2, F8, 65536, kGran) == 69 * kGran - 5 * kGran);   // 144,000,288 B round up to 69 granules
+    CHECK(cache_bytes(1000000, ratios, F8, 65536, kGran) == 25 * kGran + (3 * 500001 + 1000001) * 80ull);
+    CHECK(host_cache_bytes(1000000, ratios, F8, 65536, kGran) == (3 * 64 + 128) * kGran);
+    // a rest the rounding leaves nothing of: the whole cache on the card, nothing pinned
+    CHECK(device_latent_bytes(8192, 2, F8, 8000, kGran) == 4097 * 288ull && host_latent_bytes(8192, 2, F8, 8000, kGran) == 0);
+    CHECK(cache_bytes(8192, ratios, F8, 8000, kGran) == cache_bytes(8192, ratios, F8) && host_cache_bytes(8192, ratios, F8, 8000, kGran) == 0);
+    // only a cache longer than a granule has rows in RAM: at 8,192 positions the ratio-1 cache alone
+    CHECK(host_latent_bytes(8192, 2, F8, 1024, kGran) == 0 && host_latent_bytes(8192, 1, F8, 1024, kGran) == kGran);
     CHECK(cell_format(F8) == 1 && cell_format(F16) == 0);
     CacheFormat f = F16;
     CHECK(cache_format("fp8", f) && f == F8 && cache_format("fp16", f) && f == F16 && !cache_format("int8", f) &&
@@ -60,6 +78,9 @@ int main() {
     // fp16 caches of a full context need 3.2 GiB: refused beside 6 GiB free, a warning beside 12 GiB
     CHECK(!plan_context(kNative, kNative, 6 * GiB, ratios, F16).error.empty());
     CHECK(!plan_context(kNative, kNative, 12 * GiB, ratios, F16).note.empty());
+    // with --kv-resident only the part on the card counts: the same context starts beside 6 GiB
+    CHECK(plan_context(kNative, kNative, 6 * GiB, ratios, F16, 65536, kGran).error.empty());
+    CHECK(!plan_context(kNative, kNative, GiB, ratios, F16, 65536, kGran).error.empty());
     CHECK(owns_cache(2, 2) && owns_cache(20, 1) && !owns_cache(3, 2) && !owns_cache(2, 0));
 
     // the layer split's cuts: the kv-source layers below the pack's last one; a pack ending at its last cache cannot split

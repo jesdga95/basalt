@@ -1,6 +1,7 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/vmm.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -45,6 +46,7 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     ring_.assign((size_t) nl, nullptr);
     comp_kv_.assign((size_t) nl, nullptr);
     comp_ik_.assign((size_t) nl, nullptr);
+    host_from_.assign((size_t) nl, UINT64_MAX);
     pk_.resize((size_t) nl);
     st_kv_.assign((size_t) nl, nullptr);
     st_sc_.assign((size_t) nl, nullptr);
@@ -58,9 +60,20 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
             // the caches reserve the address range of the whole context and are backed from the model's KV pool as
             // positions arrive, a row at a time (a layer's PooledKv counts its rows)
             const int64_t cap = (int64_t) ctx_ / ratio + 1;
-            comp_kv_[il] = static_cast<uint8_t*>(pk_[il].add(lat_b_, cap, err));
+            // --kv-resident: the latents past the first positions' rows are pinned host memory in the same range
+            const uint64_t all = (uint64_t) cap * lat_b_;
+            const uint64_t on_card = ctxp::device_latent_bytes(ctx_, ratio, fmt_, m_.tiers().kv_resident,
+                                                               core::ElasticArray::host_granule());
+            comp_kv_[il] = static_cast<uint8_t*>(pk_[il].add(lat_b_, cap, err, on_card < all ? on_card : UINT64_MAX));
             comp_ik_[il] = comp_kv_[il] ? static_cast<uint8_t*>(pk_[il].add(idx_b_, cap, err)) : nullptr;
-            if (!comp_ik_[il]) return false;
+            if (!comp_ik_[il]) {
+                if (on_card < all && !comp_kv_[il]) err = "deepseek41: --kv-resident: " + err;
+                return false;
+            }
+            if (on_card < all) {
+                host_from_[il] = on_card;
+                stage_bytes_ = std::max(stage_bytes_, all);
+            }
             st_kv_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
             st_sc_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
             cws_l_[il] = carve(compress_workspace_bytes());
@@ -136,6 +149,12 @@ size_t KernelOps::cache_bytes(int64_t positions) const {
     return total;
 }
 
+// The bytes of a cache's [at, at + n) before `edge`, where its pinned RAM starts: a copy between host memory and the
+// cache takes the part on the card and the part in RAM one at a time (one copy over both is refused by the driver).
+static size_t card_part(size_t at, size_t n, uint64_t edge) {
+    return at >= edge ? 0 : (size_t) std::min<uint64_t>(n, edge - at);
+}
+
 // Each kv-source layer as a K/V entry: its latents and index keys by row, a row being `ratio` cells, tagged with
 // the rows' format.
 bool KernelOps::save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) {
@@ -156,12 +175,14 @@ bool KernelOps::save_cache(void* stream, int64_t positions, std::vector<core::Co
         k.cells = (int64_t) rows * ratio;
         k.k.resize_for_overwrite(rows * lat_b_);
         k.v.resize_for_overwrite(rows * idx_b_);
-        const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to) {
+        const auto down = [&](const uint8_t* dev, core::ConversationBuffer& to, uint64_t edge) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                return basalt::core::device_copy(p, dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                const size_t on_card = card_part(at, n, edge);
+                return basalt::core::device_copy(p, dev + at, on_card, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                       basalt::core::device_copy(p + on_card, dev + at + on_card, n - on_card, cudaMemcpyDeviceToHost) == cudaSuccess;
             });
         };
-        if (!down(comp_kv_[(size_t) il], k.k) || !down(comp_ik_[(size_t) il], k.v)) {
+        if (!down(comp_kv_[(size_t) il], k.k, host_from_[(size_t) il]) || !down(comp_ik_[(size_t) il], k.v, UINT64_MAX)) {
             err = "deepseek41: reading a cache back failed";
             return false;
         }
@@ -180,12 +201,14 @@ bool KernelOps::restore_cache(void* stream, const std::vector<core::Conversation
             err = "deepseek41: a parked conversation has other caches";
             return false;
         }
-        const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from) {
+        const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from, uint64_t edge) {
             return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                const size_t on_card = card_part(at, n, edge);
+                return basalt::core::device_copy(dev + at, p, on_card, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       basalt::core::device_copy(dev + at + on_card, p + on_card, n - on_card, cudaMemcpyHostToDevice) == cudaSuccess;
             });
         };
-        if (!up(comp_kv_[(size_t) il], kv[i].k) || !up(comp_ik_[(size_t) il], kv[i].v)) {
+        if (!up(comp_kv_[(size_t) il], kv[i].k, host_from_[(size_t) il]) || !up(comp_ik_[(size_t) il], kv[i].v, UINT64_MAX)) {
             err = "deepseek41: writing a cache back failed";
             return false;
         }
@@ -241,6 +264,9 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.ring = &ring_;
     c.comp_kv = &comp_kv_;
     c.comp_ik = &comp_ik_;
+    c.host_from = &host_from_;
+    c.stage_bytes = stage_bytes_;
+    c.stage_keep_free = tier_ ? tier_->free_floor() : 0;
     c.st_kv = &st_kv_;
     c.st_sc = &st_sc_;
     c.format = fmt_;

@@ -19,6 +19,9 @@ struct AttnCaches {
     std::vector<uint8_t*>* ring = nullptr;       ///< window rows [kWindowSlots][win_row_bytes] per layer
     std::vector<uint8_t*>* comp_kv = nullptr;    ///< compressed rows of the kv-source layers
     std::vector<uint8_t*>* comp_ik = nullptr;    ///< their index keys
+    std::vector<uint64_t>* host_from = nullptr;  ///< per layer, the first byte of its latents in pinned RAM (--kv-resident)
+    uint64_t stage_bytes = 0;                    ///< the largest cache with rows there (0: none): the range of a chunk's copy
+    uint64_t stage_keep_free = 0;                ///< device bytes the copy leaves free as it grows
     std::vector<float*>* st_kv = nullptr;        ///< partial-group compressor state
     std::vector<float*>* st_sc = nullptr;
     const float* freq[2] = {nullptr, nullptr};   ///< rotary tables of the two layer kinds
