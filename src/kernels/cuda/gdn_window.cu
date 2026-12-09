@@ -905,6 +905,36 @@ __global__ void __launch_bounds__(256) fold_stash_kernel(const GdnFoldStash a) {
     }
 }
 
+// gdn_fold_check: grid-stride over the two states' words, then the segment's rows of o and yq; one count a block.
+__global__ void __launch_bounds__(256) fold_check_kernel(const GdnFoldCheck c) {
+    const SegRow ra = c.a[c.idx], rb = c.b[c.idx];
+    if (ra.j != 0 || rb.j != 0) return;
+    unsigned int d = 0;
+    const size_t stride = (size_t) gridDim.x * blockDim.x, i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t *as = reinterpret_cast<const uint32_t*>(ra.gdn + c.state_off),
+                   *bs = reinterpret_cast<const uint32_t*>(rb.gdn + c.state_off);
+    for (size_t i = i0; i < c.state_words; i += stride) d += as[i] != bs[i];
+    const size_t r0 = (size_t) ra.row0, n = (size_t) ra.n;
+    if (c.a_o != nullptr) {
+        const uint32_t *ao = reinterpret_cast<const uint32_t*>(c.a_o) + r0 * c.o_words,
+                       *bo = reinterpret_cast<const uint32_t*>(c.b_o) + r0 * c.o_words;
+        for (size_t i = i0; i < n * c.o_words; i += stride) d += ao[i] != bo[i];
+    }
+    if (c.a_yq != nullptr) {
+        const uint8_t *aq = c.a_yq + r0 * c.yq_bytes, *bq = c.b_yq + r0 * c.yq_bytes;
+        for (size_t i = i0; i < n * c.yq_bytes; i += stride) d += aq[i] != bq[i];
+    }
+    __shared__ unsigned int sum;
+    if (threadIdx.x == 0) sum = 0;
+    __syncthreads();
+    if (d != 0) atomicAdd(&sum, d);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (sum != 0) atomicAdd(&c.counters[1], sum);
+        if (blockIdx.x == 0) atomicAdd(&c.counters[0], 1u);
+    }
+}
+
 }  // namespace
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -1042,6 +1072,16 @@ void gdn_fold_stash(const GdnFoldStash& a, void* stream) {
     fold_stash_kernel<<<dim3((unsigned) a.n_layers, (unsigned) a.n_rows), 256, 0, (cudaStream_t) stream>>>(a);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "gdn_fold_stash: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void gdn_fold_check(const GdnFoldCheck& c, void* stream) {
+    if (!c.a || !c.b || !c.counters || (c.a_o && !c.b_o) || (c.a_yq && !c.b_yq)) {
+        basalt::log::error("basalt", "gdn_fold_check: invalid arguments");
+        std::exit(1);
+    }
+    fold_check_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(c);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "gdn_fold_check: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {

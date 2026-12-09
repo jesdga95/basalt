@@ -142,6 +142,21 @@ struct GdnFoldStash {
     size_t p_slot = 0, p_layer = 0;
 };
 void gdn_fold_stash(const GdnFoldStash& a, void* stream);
+/// Check mode: the differing words of two states, a[idx].gdn + state_off and b[idx].gdn + state_off (state_words each),
+/// and of the rows [row0, row0 + n) of a[idx] in two outputs (o_words floats and yq_bytes bytes a row; either pair may be
+/// null), added to counters[1]; counters[0] counts the comparisons made.  Either entry not a segment's first row (j != 0):
+/// nothing.
+struct GdnFoldCheck {
+    const SegRow *a = nullptr, *b = nullptr;
+    int idx = 0;
+    size_t state_off = 0, state_words = 0;
+    const float *a_o = nullptr, *b_o = nullptr;
+    size_t o_words = 0;
+    const uint8_t *a_yq = nullptr, *b_yq = nullptr;
+    size_t yq_bytes = 0;
+    unsigned int* counters = nullptr;
+};
+void gdn_fold_check(const GdnFoldCheck& c, void* stream);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
 /// the recurrence kernels compute.  Reads a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a only.
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);

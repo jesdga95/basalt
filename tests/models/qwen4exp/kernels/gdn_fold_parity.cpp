@@ -354,6 +354,45 @@ size_t run_case(cudaStream_t s, const Consts& cs, const char* name, const std::v
     return bad;
 }
 
+// gdn_fold_check counts planted differences: in the states past state_off, and in the segment's rows of o and yq only.
+size_t check_kernel_case(cudaStream_t s, std::mt19937& rng) {
+    const size_t nw = 100000, off = 64;
+    const int ow = 64, R = 6, yb = 40;
+    std::vector<float> st = randn(nw + off, 1.f, rng), o = randn((size_t) R * ow, 1.f, rng);
+    std::vector<uint8_t> yq((size_t) R * yb, 7);
+    std::vector<float> st2 = st, o2 = o;
+    std::vector<uint8_t> yq2 = yq;
+    st2[5] += 1.f;   // before state_off: not compared
+    for (size_t i : {size_t(3), size_t(777), size_t(99999)}) st2[off + i] += 1.f;
+    o2[(size_t) 2 * ow + 5] += 1.f;    // row 2: in the segment
+    o2[(size_t) 5 * ow + 1] += 1.f;    // row 5: outside it
+    yq2[(size_t) 3 * yb + 9] = 8;      // row 3: in it
+    float *da = upload(st), *db = upload(st2), *oa = upload(o), *ob = upload(o2);
+    uint8_t *qa = upload(yq), *qb = upload(yq2);
+    std::vector<SegRow> ra(2), rb(2);
+    ra[0] = SegRow{da, 1, 0, 3, 3, 0, 0, nullptr};   // rows [1, 4)
+    rb[0] = SegRow{db, 1, 0, 3, 3, 0, 0, nullptr};
+    ra[1].j = 1;   // no segment
+    rb[1] = rb[0];
+    SegRow *dra = upload(ra), *drb = upload(rb);
+    unsigned int* cnt = nullptr;
+    CK(cudaMalloc(&cnt, 8));
+    CK(cudaMemsetAsync(cnt, 0, 8, s));
+    GdnFoldCheck c;
+    c.a = dra; c.b = drb; c.state_off = off; c.state_words = nw; c.a_o = oa; c.b_o = ob; c.o_words = ow;
+    c.a_yq = qa; c.b_yq = qb; c.yq_bytes = yb; c.counters = cnt;
+    gdn_fold_check(c, s);
+    c.idx = 1;   // a[1] is no segment: nothing
+    gdn_fold_check(c, s);
+    CK(cudaStreamSynchronize(s));
+    const std::vector<unsigned int> got = download(cnt, 2);
+    const bool ok = got[0] == 1 && got[1] == 5;
+    std::printf("%-5s gdn_fold_check: %u comparisons, %u differing words (want 1, 5)\n", ok ? "PASS" : "FAIL", got[0], got[1]);
+    for (void* p : {(void*) da, (void*) db, (void*) oa, (void*) ob, (void*) qa, (void*) qb, (void*) dra, (void*) drb, (void*) cnt})
+        CK(cudaFree(p));
+    return ok ? 0 : 1;
+}
+
 // us a launch of `body` captured once, the mean of REPS graph launches after warm-up
 template<class F> double graph_us(cudaStream_t s, F&& body) {
     cudaGraph_t gr;
@@ -458,6 +497,7 @@ int main(int argc, char** argv) {
         bad += run_case(s, cs, "mixed", {0, 8, 1, 5, 3, 2}, {1, 4, 2, 1, 8, 16}, {0, 1, 2, 3, 4, 5}, in_place, rng);
         bad += run_case(s, cs, "reordered", {0, 8, 1, 5, 3, 2}, {1, 4, 2, 1, 8, 3}, {4, 1, 5, 0, 3, 2}, in_place, rng);
     }
+    bad += check_kernel_case(s, rng);
     if (do_bench) {
         std::printf("| slots | rows t | pending k | window us | fold us | +fold us | commit us | conv-only commit us | stash us | "
                     "settle us | saving us |\n");
