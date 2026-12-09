@@ -11,7 +11,7 @@
 // Every check after (1) runs at Flash-Next's row width hd = 160 and Qwen4-35B-A3B's 128.
 // Checks: (1) byte geometry 2 + hd K / 8 against gguf_reader's block_geometry for types 181 .. 188; (2) decoder vs the
 // oracle for every K, hand-built and random rows, with and without bias; (3) PleTable on a synthetic GGUF per K
-// through read_row, issue/collect, gather_rows and gather_batch, in the mapped and Direct modes, with rows at every
+// through read_row, issue/collect, gather_rows and gather_batch, in the mapped, Direct and in-RAM modes, with rows at every
 // head's boundaries (the bias follows the head, and the rows after the last head's vocabulary take the last head's bias), on
 // a table of a few dozen rows whose head ranges come in through PleIoOptions::consts; (4) the decoder against checksums computed by tools/convert/exl3.py.
 #include "basalt/artifact/gguf_reader.hpp"
@@ -350,18 +350,20 @@ void check_table(const std::vector<float>& cb, const char* dir, int K, int hd) {
         std::memcpy(want.data() + j * hd, all.data() + (size_t) idx[j] * hd, sizeof(float) * hd);
     }
 
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool direct = pass == 1;
+    for (int pass = 0; pass < 3; ++pass) {   // mapped, Direct, and the whole table in RAM (`--ple-io ram`)
+        const bool direct = pass == 1, ram = pass == 2;
         k::PleTable t;
         k::PleIoOptions io;
         io.mode = direct ? k::PleIo::Direct : k::PleIo::Mmap;
+        io.lock = ram;
         io.cache_rows = 1u << 12;
         io.consts = c;
         std::string err;
-        if (!t.open(path, err, io)) { std::fprintf(stderr, "K=%d %s open: %s\n", K, direct ? "direct" : "mapped", err.c_str()); ++g_bad; continue; }
+        if (!t.open(path, err, io)) { std::fprintf(stderr, "K=%d %s open: %s\n", K, direct ? "direct" : ram ? "ram" : "mapped", err.c_str()); ++g_bad; continue; }
         char name[16];
         std::snprintf(name, sizeof name, "EXL3R_%d", K);
         if (std::strcmp(t.format(), name) != 0 || t.rows() != n_rows) { fail("K=%d: table format or rows wrong", K); continue; }
+        if (t.ram_staged() != ram) fail("K=%d: the table is staged in RAM in the wrong pass", K);
         for (size_t j = 0; j < idx.size(); ++j) {
             float got[k::PLE_HEAD_DIM];
             t.read_row(idx[j], got);
@@ -543,7 +545,7 @@ int main() {
         for (int K = 1; K <= 8; ++K) {
             const int before = g_bad;
             check_table(cb, dir.c_str(), K, hd);
-            std::printf("PleTable EXL3R_%d, rows of %d (mapped and Direct; read_row, issue/collect, gather_rows, gather_batch, padding and out-of-range rows): %s\n",
+            std::printf("PleTable EXL3R_%d, rows of %d (mapped, Direct and in RAM; read_row, issue/collect, gather_rows, gather_batch, padding and out-of-range rows): %s\n",
                         K, hd, g_bad != before ? "FAILED" : "OK");
         }
         const int before = g_bad;

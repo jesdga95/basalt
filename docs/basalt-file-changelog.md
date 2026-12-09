@@ -34,7 +34,7 @@ download or any re-quantizing.
   The row width is the tensor's `ne0` (`2 + ne0 K / 8` bytes, the bias `ne0` x 16), the model's `n_embd` / 16: Qwen4-35B-A3B's
   rows are 128 values ([model file](model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack)). The file allows any multiple of 16;
   the engine reads whole 32-value blocks, at most 160. v0.7.0 to v0.7.2 refuse a table of another width than 160 by its block
-  geometry, an engine before v0.7.0 by its row width.
+  geometry.
 - **Tensor type 45, `NVFP4_PLANES`, no version change:** NVFP4 as a code plane and 128 x 4-tiled UE4M3 scales (the TMA
   layout; [model file](model-file/qwen38-27b.md#nvfp4_planes-tensor-type-45)), the FP32 scale a separate `<name>.scale`. The Qwen3.8-27B
   pack's MLP and head use it; the engine refuses that pack's older ggml-block form.
