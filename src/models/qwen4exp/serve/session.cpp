@@ -107,6 +107,11 @@ bool Session::batch_stage0_capable() const {
     return on && e_.o.diag_batch_check && e_.n_stages == 2 && e_.mtp_on && !e_.df_on && e_.ver.zero_doorbell() &&
            e_.stage_ver(1).zero_doorbell() && !e_.turns;
 }
+// the batch check's overlapped pass needs the two chains in turn (one call's stage 0 beside the other chain's stage 1)
+bool Session::split_pipeline_overlap_check() const {
+    static const bool on = basalt::core::exp_flag("qwen4_pipe_overlap", 0) != 0;
+    return on && e_.stage_alt_ && batch_stage0_capable();
+}
 cudaStream_t Session::batch_stream_stage0() const { return e_.chain(chain_).v0->stream(); }
 cudaStream_t Session::batch_stream_stage1() const { return e_.n_stages == 2 ? e_.chain(chain_).v1->stream() : e_.ver.stream(); }
 bool Session::batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) {

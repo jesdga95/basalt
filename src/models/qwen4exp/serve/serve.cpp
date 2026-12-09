@@ -104,8 +104,8 @@ void Engine::warm_batch_graphs() {
     // or zero-doorbell (1..2*S, a job of two chats). ver_b.zero_doorbell() is not the test: it is false when every expert is
     // resident, and then chain B never warmed.
     const bool a_zero = ver.zero_doorbell();
-    const bool a_warms = !solo() && !turns && ver.max_t() >= 2 && o.window_graph_bytes > 0 && (a_zero || batch_spec);
-    if (pipe_batch_on && a_warms && ver_b.max_t() >= 2) {
+    const bool pipe_ok = !solo() && !turns && ver.max_t() >= 2 && (a_zero || batch_spec);
+    if (pipe_batch_on && pipe_ok && ver_b.max_t() >= 2) {
         // chain B: each row count captured on both cards
         const int dev1 = stages[0]->dev;
         auto free_mib = [&](int dev) {
@@ -120,10 +120,18 @@ void Engine::warm_batch_graphs() {
         int n = 0;
         std::string err_b;
         for (int R = 1; R <= top; ++R) {
+            if (free_mib(0) < 256 || free_mib(dev1) < 256) {
+                basalt::log::warn("basalt serve", "pipe batch: stopped warming at %d rows, under 256 MiB free", R);
+                break;
+            }
             bool ok = true;
             for (int k = 0; k < 2 && ok; ++k) {
                 const basalt::core::OnDevice on(k == 0 ? 0 : dev1);
                 ok = stage_verb(k).capture_batch_rows(R, err_b);
+            }
+            if (ok) {   // chain A's tail too (the start warms only chain A's card-0 half): no window captures on a worker thread
+                const basalt::core::OnDevice on(dev1);
+                ok = stage_ver(1).capture_batch_rows(R, err_b);
             }
             if (!ok) {
                 basalt::log::warn("basalt serve", "pipe batch: chain B's %d-row graphs did not capture (%s)", R, err_b.c_str());
