@@ -16,6 +16,11 @@
 // NVFP4 KV runs once per case on the v3 warp kernel with int8/fp16's thresholds (vs FP64 <= 1.5e-3 x scale,
 // new vs old <= 2e-3 x scale). It takes batch independence bitwise and prints its output hash; the other
 // formats' hashes must not move.
+// Non-finite outputs are a FAIL, not samples the max() comparisons would silently skip (std::max(a, NaN) keeps
+// a): every kernel output - the fp32 buffers, the sub-batch copies and the gated FP16 buffers - is counted, and
+// any non-finite value fails the case. The self-test hook below (BASALT_PARITY_MUTATE_NAN_Q) poisons one query's
+// input so the kernels produce NaN on purpose: the case must FAIL, where the max() comparisons alone would pass
+// it (both sides NaN, every difference NaN, memcmp sees identical bits).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
@@ -32,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -129,6 +135,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
     std::vector<float> q((size_t) (nq * NH * HD));
     for (auto& x : q) x = nd(rng) * 2.0f;
+    // mutation self-test (BASALT_PARITY_MUTATE_NAN_Q): one poisoned query reaches every kernel input path - the
+    // max-prescale skips it (fmaxf ignores NaN), the products stay NaN, and the outputs come back non-finite.
+    // The finite checks below must FAIL this run; without them it PASSES (see the header note).
+    if (std::getenv("BASALT_PARITY_MUTATE_NAN_Q") != nullptr) q[0] = std::numeric_limits<float>::quiet_NaN();
     std::vector<int32_t> old_cells;
     for (int64_t i = 0; i < nq; ++i) {
         const int64_t pos = ctx - nq + i, nkv = pos + 1;
@@ -206,6 +216,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size());
     ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+    // a non-finite kernel output fails the case: the max() comparisons below would silently skip it
+    const auto nonfinite = [](const std::vector<float>& v) {
+        size_t k = 0;
+        for (float x : v) k += std::isfinite(x) ? 0 : 1;
+        return k;
+    };
+    const size_t bad_new = nonfinite(nw), bad_old = nonfinite(o);
     // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, ref_scale = 0;
     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
@@ -281,8 +298,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
             std::exit(2);
         std::vector<float> sub((size_t) (m * NH * HD));
         ck(cudaMemcpy(sub.data(), d_sub, sub.size() * 4, cudaMemcpyDeviceToHost), "down");
-        const bool eq = std::memcmp(sub.data(), nw.data() + at * NH * HD, sub.size() * 4) == 0;
-        if (!eq) std::printf("  batch of %lld queries from %lld differs from the full chunk\n", (long long) m, (long long) at);
+        const size_t bad_sub = nonfinite(sub);
+        const bool eq = std::memcmp(sub.data(), nw.data() + at * NH * HD, sub.size() * 4) == 0 && bad_sub == 0;
+        if (!eq) std::printf("  batch of %lld queries from %lld differs from the full chunk%s\n", (long long) m,
+                             (long long) at, bad_sub ? " (non-finite values)" : "");
         same &= eq;
         cudaFree(d_sub);
     }
@@ -326,8 +345,19 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         std::vector<uint16_t> ga((size_t) (nq * NH * HD)), gb(ga.size());
         ck(cudaMemcpy(ga.data(), d_a, ga.size() * 2, cudaMemcpyDeviceToHost), "down");
         ck(cudaMemcpy(gb.data(), d_b, gb.size() * 2, cudaMemcpyDeviceToHost), "down");
-        const bool eq = ga == gb;
-        if (!eq) std::printf("  the gated entry differs from attention + gate_attn\n");
+        const auto nonfinite16 = [](const std::vector<uint16_t>& v) {
+            size_t k = 0;
+            for (uint16_t b : v) {
+                __half h;
+                *reinterpret_cast<uint16_t*>(&h) = b;
+                k += std::isfinite(__half2float(h)) ? 0 : 1;
+            }
+            return k;
+        };
+        const size_t bad_ga = nonfinite16(ga), bad_gb = nonfinite16(gb);
+        const bool eq = ga == gb && bad_ga == 0 && bad_gb == 0;
+        if (!eq) std::printf("  the gated entry differs from attention + gate_attn%s\n",
+                             bad_ga || bad_gb ? " (non-finite values)" : "");
         gate_same = eq;
         if (fmt == 3) {   // reps of each, interleaved, so any other load on the GPU hits both sides alike
             cudaEvent_t g0, g1;
@@ -358,20 +388,25 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     const bool tc_bounds = fmt != 2;   // int8, fp16 and NVFP4 take the tensor-core bounds, q4_0 the looser 4-bit ones
     const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
     const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+    const bool okf = bad_new == 0 && bad_old == 0;   // every output sample must be finite to mean anything
     const uint64_t hash = fnv1a(nw.data(), nw.size() * sizeof(float));
     const char* name = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
-                "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx\n",
-                ok1 && ok2 ? "PASS" : "FAIL", name,
+                "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx%s\n",
+                ok1 && ok2 && okf ? "PASS" : "FAIL", name,
                 (long long) ctx, (long long) nq, err_old,
                 err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new,
-                (unsigned long long) hash);
+                (unsigned long long) hash,
+                bad_new || bad_old ? " NON-FINITE OUTPUT" : "");
+    if (bad_new || bad_old)
+        std::printf("  %zu non-finite new-kernel values, %zu old-kernel (a non-finite output is a failure, the "
+                    "error maxima cannot see it)\n", bad_new, bad_old);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
-    return ok1 && ok2 ? 0 : 1;
+    return ok1 && ok2 && okf ? 0 : 1;
 }
 }  // namespace
 
