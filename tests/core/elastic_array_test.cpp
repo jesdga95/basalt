@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -78,6 +79,56 @@ int main() {
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
     check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
+    check(a.host_bytes() == 0, "an array opened without host_from has no host part");
+    // a host part: the bytes from host_from on are pinned host memory at the same addresses, mapped by the first ensure
+    // that reaches them and given back by a trim to the device part; only the bytes before them grow on the device
+    if (const uint64_t hg = ElasticArray::host_granule(); hg > 0) {
+        const uint64_t hstep = hg * 4, split = hstep + hg, all = split + 3 * hg;
+        const auto zero_tail = [&](const ElasticArray& x) {
+            const std::vector<uint8_t> tail = read(x, split, all);
+            bool z = !tail.empty();
+            for (uint8_t b : tail) z = z && b == 0;
+            return z;
+        };
+        // a copy from or to host memory takes each part by itself
+        const auto read_parts = [&](const ElasticArray& x) {
+            std::vector<uint8_t> got = read(x, 0, split);
+            const std::vector<uint8_t> tail = read(x, split, all);
+            got.insert(got.end(), tail.begin(), tail.end());
+            return got;
+        };
+        ElasticArray h;
+        check(h.open(all - 5, err, 4, split - 7), "open with a host part");
+        check(h.capacity() == all && h.host_bytes() == 3 * hg && h.backed() == 0, "size and host_from round up to the granule");
+        check(h.growth(1) == hstep && h.growth(split) == split && h.growth(all) == split, "growth stops at the host part");
+        check(h.ensure(split, 0, err) && h.backed() == split, "an ensure of the device part backs it alone");
+        check(h.ensure(split + 1, 0, err) && h.backed() == split && h.growth(all) == 0, "an ensure past it maps the host part");
+        check(zero_tail(h), "the host part reads zero when mapped");
+        std::vector<uint8_t> hw(all);
+        for (uint64_t i = 0; i < all; ++i) hw[i] = pattern(i);
+        check(cudaMemcpy(h.data(), hw.data(), split, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(h.data() + split, hw.data() + split, all - split, cudaMemcpyHostToDevice) == cudaSuccess, "write both parts");
+        check(read_parts(h) == hw, "both parts read back through the one address range");
+        // a device copy spans the two parts: the last granule on the device and the first in host memory, swapped around
+        ElasticArray d;
+        check(d.open(2 * hg, err) && d.ensure(2 * hg, 0, err), "a device array to copy through");
+        check(cudaMemcpy(d.data(), h.data() + split - hg, 2 * hg, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+              cudaMemcpy(h.data() + split, d.data(), hg, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+              cudaMemcpy(h.data() + split - hg, d.data() + hg, hg, cudaMemcpyDeviceToDevice) == cudaSuccess, "device copies over the boundary");
+        std::swap_ranges(hw.begin() + (long) (split - hg), hw.begin() + (long) split, hw.begin() + (long) split);
+        check(read_parts(h) == hw, "a device copy reads and writes both parts");
+        h.trim(split + 1);
+        check(h.backed() == split && read_parts(h) == hw, "a trim above the device part keeps both parts");
+        h.trim(split);
+        check(h.backed() == split && read(h, 0, split) == std::vector<uint8_t>(hw.begin(), hw.begin() + (long) split),
+              "a trim to the device part gives back the host part alone");
+        check(h.ensure(all, 0, err) && h.backed() == split && zero_tail(h), "the host part maps again, zero");
+        ElasticArray none;
+        check(none.open(all, err, 4, all - 1) && none.host_bytes() == 0 && none.growth(all) == all,
+              "a host part the rounding leaves nothing of is the device's");
+    } else {
+        std::puts("no host virtual memory management: the host part is not checked");
+    }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;

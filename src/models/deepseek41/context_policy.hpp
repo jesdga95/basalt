@@ -87,20 +87,57 @@ inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, 
     for (int l = 0; l < (int) layer_avg_blob.size(); ++l) out[l >= cut] += layer_avg_blob[(size_t) l];
 }
 
-/// Device bytes of the compressed latents and index keys of every kv-source layer at `positions`.
-inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f) {
+/// Positions whose latents stay on the card with --kv-resident N (0, or N at least the context: all of them).
+inline int64_t resident_positions(int64_t positions, int64_t kv_resident) {
+    return kv_resident > 0 && kv_resident < positions ? kv_resident : positions;
+}
+
+/// Device bytes of one cache's latents at a context of `positions`. With --kv-resident the rows of the first N positions,
+/// rounded up to `granule` (the array's, ElasticArray::host_granule), stay on the card and the rest are pinned host
+/// memory; a rest the rounding leaves nothing of keeps the whole cache on the card.
+inline uint64_t device_latent_bytes(int64_t positions, int ratio, CacheFormat f, int64_t kv_resident, uint64_t granule) {
+    const uint64_t all = cache_rows(positions, ratio) * latent_row_bytes(f);
+    const int64_t kept = resident_positions(positions, kv_resident);
+    if (kept >= positions) return all;
+    const uint64_t g = granule > 0 ? granule : 1;
+    return std::min(all, (cache_rows(kept, ratio) * latent_row_bytes(f) + g - 1) / g * g);
+}
+
+/// Pinned host bytes of one cache's latents: the rest of the array, whose size is rounded up to `granule` too.
+inline uint64_t host_latent_bytes(int64_t positions, int ratio, CacheFormat f, int64_t kv_resident, uint64_t granule) {
+    const uint64_t all = cache_rows(positions, ratio) * latent_row_bytes(f);
+    const uint64_t dev = device_latent_bytes(positions, ratio, f, kv_resident, granule);
+    if (dev >= all) return 0;
+    const uint64_t g = granule > 0 ? granule : 1;
+    return (all + g - 1) / g * g - dev;
+}
+
+/// Device bytes of the compressed latents and index keys of every kv-source layer at `positions` (with --kv-resident the
+/// latents' device part; the index keys, which the indexer reads whole, stay on the card).
+inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f, int64_t kv_resident = 0,
+                            uint64_t granule = 1) {
     uint64_t b = 0;
     for (int r : ratios)
-        if (r > 0) b += cache_rows(positions, r) * (latent_row_bytes(f) + index_row_bytes(f));
+        if (r > 0) b += device_latent_bytes(positions, r, f, kv_resident, granule) + cache_rows(positions, r) * index_row_bytes(f);
+    return b;
+}
+
+/// Pinned host bytes of the latents --kv-resident keeps in RAM, a session.
+inline uint64_t host_cache_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f, int64_t kv_resident,
+                                 uint64_t granule) {
+    uint64_t b = 0;
+    for (int r : ratios)
+        if (r > 0) b += host_latent_bytes(positions, r, f, kv_resident, granule);
     return b;
 }
 
 /// Device bytes of the decode indexer's score workspace (scores, block scores, block flags) at `positions`.
 inline uint64_t workspace_bytes(int64_t positions) { return (uint64_t) kDecodeTokens * ((uint64_t) positions + 1) * 9; }
 
-/// Everything that grows with the context.
-inline uint64_t context_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f) {
-    return cache_bytes(positions, ratios, f) + workspace_bytes(positions);
+/// Everything that grows with the context on the card.
+inline uint64_t context_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f, int64_t kv_resident = 0,
+                              uint64_t granule = 1) {
+    return cache_bytes(positions, ratios, f, kv_resident, granule) + workspace_bytes(positions);
 }
 
 struct Plan {
@@ -112,8 +149,9 @@ struct Plan {
 /// The context from --max-context (`requested`, the shared default when not given), the model's native maximum and the
 /// free device memory once the dense weights are resident: below kMinContext or past the native maximum is refused, so
 /// are buffers that need more than half the free memory; a quarter or more gives a warning (the expert tier needs the
-/// rest).
-inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, const std::vector<int>& ratios, CacheFormat f) {
+/// rest). The buffers are the ones on the card: the latents --kv-resident keeps in RAM do not count.
+inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes, const std::vector<int>& ratios, CacheFormat f,
+                         int64_t kv_resident = 0, uint64_t granule = 1) {
     Plan p;
     if (native <= 0) native = kLegacyContext;
     const uint64_t quarter = free_bytes / 4, half = free_bytes / 2;
@@ -127,11 +165,11 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
                   std::to_string(native) + " tokens";
         return p;
     }
-    const uint64_t need = context_bytes(requested, ratios, f);
+    const uint64_t need = context_bytes(requested, ratios, f, kv_resident, granule);
     if (need > half) {
         p.error = "--max-context " + std::to_string(requested) + " needs " + std::to_string(need >> 20) +
                   " MiB of compressed caches, more than half of the " + std::to_string(free_bytes >> 20) +
-                  " MiB free after the weights (a smaller --max-context makes them smaller)";
+                  " MiB free after the weights (a smaller --max-context or --kv-resident makes them smaller)";
         return p;
     }
     if (need > quarter)

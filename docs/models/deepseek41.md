@@ -77,6 +77,16 @@ bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 -
   The homes keep 1.5 GiB free beside them when the pack carries a projector, with vision on or off, so the plan is the same either way.
 - **Cache precision:** `--kv fp8` (default) stores the caches as the model's reference rounds them, 920 bytes per position;
   `--kv fp16` keeps the unrounded values, 3,200 bytes per position (a 1M context about 3.2 GiB). [precision](../precision/deepseek41.md#where-each-stage-rounds)
+- **K/V streaming:** `--kv-resident N` (default 0, off) keeps each conversation's compressed latents of the first N positions on
+  the card and the rest in pinned RAM (720 bytes per position with `--kv fp8`), mapped when the conversation first reaches them
+  and given back when it is trimmed below them; the index keys stay on the card. A conversation past N then takes 200 bytes per
+  position from the card's KV pool, so the pool holds more of them. Decode reads the indexer's selected rows over the bus (at
+  most 512 per layer); a prompt chunk that reaches the rows in RAM reads them from a VRAM copy of one cache, which grows above
+  the VRAM reserve and is skipped (the rows are read in place) when the card has no room. Output is unchanged, and the expert
+  tier is sized as without the flag. After a 61,728-token prompt with `--kv-resident 1024`, a decode window takes 154.6 against
+  140.5 ms (6.47 against 7.12 passes/s, 38.9 against 42.7 tok/s; 16 GB card at 300 W, 12 copies per layer) and the prompt reads
+  at the same speed (1,472 against 1,482 tok/s). N is rounded up to 2 MiB of rows per cache. Needs host virtual memory
+  management; a session is refused without it.
 - **Refused flags:** `--rope-*`, `--yarn-*` (YaRN is part of the model).
 
 ## Cards

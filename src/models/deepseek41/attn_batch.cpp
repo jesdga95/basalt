@@ -6,7 +6,9 @@
 // sub-chunk are staged in a larger ring than the decode ring, which still receives the rows decode will read.
 #include "models/deepseek41/attn_batch.hpp"
 
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_attn.hpp"
@@ -92,6 +94,7 @@ public:
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
                   alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
+                  (!c_.stage_bytes || comp_stage_.open(c_.stage_bytes, err)) &&
                   cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
                   cudaEventCreateWithFlags(&pos_copied_, cudaEventDisableTiming) == cudaSuccess;
         if (ok) {
@@ -144,8 +147,39 @@ public:
     }
 
 private:
+    // Compressed rows [0, rows) of kv-source layer ks for a chunk. While they are all on the card, the cache itself. Once
+    // they reach the ones in RAM, a copy on the card, backed as it grows and topped up with the rows written since (a
+    // written row is final), so the chunk does not read its selected rows over the bus; with no device memory for it the
+    // cache is read in place. Null when a copy is refused.
+    const uint8_t* comp_rows(int ks, int64_t rows, cudaStream_t st) {
+        uint8_t* const src = (*c_.comp_kv)[(size_t) ks];
+        const size_t rb = (size_t) comp_row_bytes(c_.format);
+        if (!c_.stage_bytes || (uint64_t) rows * rb <= (*c_.host_from)[(size_t) ks]) return src;
+        std::string why;
+        if (!comp_stage_.ensure((uint64_t) rows * rb, c_.stage_keep_free, why, st)) {
+            (void) cudaGetLastError();
+            if (!stage_warned_)
+                basalt::log::warn("basalt deepseek41", "no device memory for a prompt's copy of the latents in RAM (%s): this "
+                                  "read takes them over the bus", why.c_str());
+            stage_warned_ = true;
+            return src;
+        }
+        if (stage_ks_ != ks) {
+            stage_ks_ = ks;
+            stage_rows_ = 0;
+        }
+        if (rows > stage_rows_) {
+            if (cudaMemcpyAsync(comp_stage_.data() + (size_t) stage_rows_ * rb, src + (size_t) stage_rows_ * rb,
+                                (size_t) (rows - stage_rows_) * rb, cudaMemcpyDefault, st) != cudaSuccess)
+                return nullptr;
+            stage_rows_ = rows;
+        }
+        return comp_stage_.data();
+    }
+
     // positions, window bounds and visible compressed rows of the whole chunk
     void upload_positions(int64_t pos0, int T, cudaStream_t st) {
+        stage_ks_ = -1;   // a chunk fills the copy again
         if (pos_live_) cudaEventSynchronize(pos_copied_);
         int32_t* pos = h_pos_;
         int32_t* start = pos + T;
@@ -365,7 +399,11 @@ private:
             a.win_start = d_start + l0;
             a.win_n = d_n + l0;
             if (ratio) {
-                a.comp = (*c_.comp_kv)[(size_t) kv_source(il)];
+                a.comp = comp_rows(kv_source(il), (p0 + S) / ratio, (cudaStream_t) stream);
+                if (!a.comp) {
+                    err = "deepseek41: cannot copy the compressed rows in RAM to the card";
+                    return false;
+                }
                 a.comp_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
                 a.sel = ids_ + (size_t) (s0 + l0) * kTopK;
                 a.n_sel = sel;
@@ -398,6 +436,10 @@ private:
     int chunk_n_ = 0;
     Fixed fixed_[2];
     void* stage_ = nullptr;
+    basalt::core::ElasticArray comp_stage_;   // see comp_rows
+    int stage_ks_ = -1;
+    int64_t stage_rows_ = 0;
+    bool stage_warned_ = false;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;

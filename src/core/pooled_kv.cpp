@@ -26,9 +26,9 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
     return n == 0 || one(host, addr(at), n);
 }
 
-void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {
+void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err, uint64_t host_from) {
     auto a = std::make_unique<ElasticArray>();
-    if (!a->open(per_cell * (uint64_t) cells, err, 1)) return nullptr;
+    if (!a->open(per_cell * (uint64_t) cells, err, 1, host_from)) return nullptr;
     void* p = a->data();
     arrays_.push_back(std::move(a));
     cell_.push_back(per_cell);
