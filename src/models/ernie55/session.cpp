@@ -2618,26 +2618,31 @@ private:
         uint16_t* const x_f16 = (uint16_t*) big_.xq1;
         uint16_t* const h_f16 = (uint16_t*) big_.xq2;
 
-        // Batch experts so each stage[slot].tok upload stays <= kLaunchRows (handles large chunks cleanly).
+        // Batch experts so each stage[slot].tok upload stays <= kLaunchRows.
+        // Single hot experts with ne > kLaunchRows (e.g. pp8192/pp16384) run solo and upload tok per kStqChunkRows slice.
         for (size_t u0 = 0; u0 < used.size();) {
             const int64_t batch_off = h_off_[(size_t) used[u0]];
+            const bool solo_large = (int64_t) h_cnt_[(size_t) used[u0]] > (int64_t) kLaunchRows;
             size_t u1 = u0;
             int64_t batch_rows = 0;
-            while (u1 < used.size()) {
-                const int e_next = used[u1];
-                const int64_t ne_next = (int64_t) h_cnt_[(size_t) e_next];
-                if (ne_next > (int64_t) kLaunchRows) {
-                    err = "ernie55: STQ prompt single expert rows (" + std::to_string(ne_next) +
-                          ") exceed launch staging capacity";
-                    return false;
+            if (solo_large) {
+                batch_rows = (int64_t) h_cnt_[(size_t) used[u0]];
+                u1 = u0 + 1;
+            } else {
+                while (u1 < used.size()) {
+                    const int e_next = used[u1];
+                    const int64_t ne_next = (int64_t) h_cnt_[(size_t) e_next];
+                    if (ne_next > (int64_t) kLaunchRows) break;
+                    if (u1 > u0 && batch_rows + ne_next > (int64_t) kLaunchRows) break;
+                    batch_rows += ne_next;
+                    ++u1;
                 }
-                if (u1 > u0 && batch_rows + ne_next > (int64_t) kLaunchRows) break;
-                batch_rows += ne_next;
-                ++u1;
             }
             MmqStage& BT = big_.stage[big_.stq_launch_seq++ & 1];
-            cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) batch_rows * sizeof(int32_t), cudaMemcpyHostToDevice,
-                            st);
+            if (!solo_large) {
+                cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) batch_rows * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st);
+            }
 
             for (size_t i = u0; i < u1; ++i) {
                 const int e = used[i];
@@ -2711,7 +2716,13 @@ private:
                 }
                 for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
                     const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
-                    gather_f32_to_f16(x_lat, BT.tok + local_off + r0, x_f16, nc, L, st);
+                    const int32_t* chunk_tok = BT.tok + local_off + r0;
+                    if (solo_large) {
+                        cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st);
+                        chunk_tok = BT.tok;
+                    }
+                    gather_f32_to_f16(x_lat, chunk_tok, x_f16, nc, L, st);
                     if (cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * F, nc, L, &one, big_.stq_dq_gu[d],
                                      CUDA_R_16F, L, x_f16, CUDA_R_16F, L, &zero, big_.gu, CUDA_R_32F, 2 * F,
                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
