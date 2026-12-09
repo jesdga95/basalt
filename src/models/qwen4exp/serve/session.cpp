@@ -100,12 +100,19 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
     if (r.logits != nullptr) e_.chain(chain_).v0->copy_logits(r0_ + rows_ - 1, r.logits);
 }
 
-// The 2-card split-pipeline hooks (batch_driver.hpp). Capable only in the batch check on two cards with the drafter on
-// card 0: the serve path never calls them, so it never pipelines.
+// The 2-card split-pipeline hooks (batch_driver.hpp), under qwen4_pipe_batch=1 on two cards with the drafter on card 0.
+// Every condition is here and none is in batch_ready() or in a reserve/forward hook: a refused stage 0 is an ERR for the
+// round, and batch_ready() false would put the serial batch in turn mode. No term changes between two stage-0 calls that
+// follow one check: pipe_ok_ is set in round_begin, the job count moves after the driver's own check, and a prompt read
+// (the two last terms) starts from a command, which drains the pipeline first. On a split, a prompt read is one part on
+// the serving thread.
 bool Session::batch_stage0_capable() const {
     static const bool on = basalt::core::exp_flag("qwen4_pipe_batch", 0) != 0;
-    return on && e_.o.diag_batch_check && e_.n_stages == 2 && e_.mtp_on && !e_.df_on && e_.ver.zero_doorbell() &&
-           e_.stage_ver(1).zero_doorbell() && !e_.turns;
+    if (!on || e_.n_stages != 2 || !e_.mtp_on || e_.df_on || e_.dm_on || e_.turns) return false;
+    if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
+    // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
+    return e_.pipe_batch_on && e_.pipe_ok_ && e_.pipe_since_upkeep_ < Engine::kPipeUpkeepJobs && !e_.o.reproducible &&
+           !basalt::model::batch_capture_held().load() && e_.reading_claims.empty();
 }
 // the batch check's overlapped pass needs the two chains in turn (one call's stage 0 beside the other chain's stage 1)
 bool Session::split_pipeline_overlap_check() const {
@@ -134,11 +141,22 @@ bool Session::batch_forward_stage0(const basalt::model::BatchView& v, std::strin
     ++e_.stage_calls_;
     Engine::WinArgs& w = e_.split_w_[c];
     w.piped = true;
-    return e_.slot_windows_s0(ss, v.reqs, v.n, c, w, err);
+    if (!e_.o.diag_batch_check) {   // a serve job (after the driver's own capable check): the upkeep count and the log line's
+        ++e_.pipe_since_upkeep_;
+        ++e_.bt_pipe;
+        ++e_.bt_chain[c];
+    }
+    const Clock::time_point t0 = Clock::now();
+    const bool ok = e_.slot_windows_s0(ss, v.reqs, v.n, c, w, err);
+    e_.bt_s0 += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return ok;
 }
 bool Session::batch_forward_stage1(const basalt::model::BatchView&, std::string& err) {
     const basalt::core::OnDevice on(e_.stages[0]->dev);   // this may be a worker thread: the tail's card is its current one
-    return e_.slot_windows_s1(e_.split_w_[chain_], err);
+    const Clock::time_point t0 = Clock::now();
+    const bool ok = e_.slot_windows_s1(e_.split_w_[chain_], err);
+    e_.bt_s1 += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return ok;
 }
 
 // the window's picks are on the host already (the verifier draws every row with the slot's sampling)

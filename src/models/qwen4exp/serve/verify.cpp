@@ -59,7 +59,8 @@ int Engine::init_verify() {
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
     pipe_batch_on = pipe_batch_want && n_stages == 2;
-    stage_alt_ = pipe_batch_on && basalt::core::exp_flag("qwen4_pipe_chain", 0) != 0;
+    // serve alternates the chains (job k on chain k%2); the batch check does under qwen4_pipe_chain=1
+    stage_alt_ = pipe_batch_on && (!o.diag_batch_check || basalt::core::exp_flag("qwen4_pipe_chain", 0) != 0);
     d_hist_b = nullptr;
     if (pipe_batch_on) {
         const basalt::core::OnDevice on_h(hist_dev);
