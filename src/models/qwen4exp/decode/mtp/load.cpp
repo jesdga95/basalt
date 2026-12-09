@@ -275,8 +275,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                         tab[(size_t) (sg * np + pg)] = (int32_t) (sg == 0 ? pg : view_at((int) sg - 1) + pg % store_ring_[(size_t) sg - 1]);
                 if (cudaMalloc((void**) &view_tabs_, tab.size() * 4) != cudaSuccess ||
                     cudaMalloc((void**) &view_live_, (size_t) np * 4) != cudaSuccess ||
-                    !device_copy(view_tabs_, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) ||
-                    !device_copy(view_live_, tab.data(), (size_t) np * 4, cudaMemcpyHostToDevice)) {
+                    device_copy(view_tabs_, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    device_copy(view_live_, tab.data(), (size_t) np * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = "mtp: the stores' page tables do not fit";
                     return false;
                 }
