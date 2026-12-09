@@ -1908,18 +1908,23 @@ class Service:
                             cap = max(1, budget - thought)
                         if pin_session:
                             more = {**more, "pin_session": True}
-                        # Per-phase sampling: this pass runs inside the thinking block, at the thinking temperature, or
-                        # after it, at the answer temperature.  The keys stop here - each pass carries one temperature.
+                        # Per-phase sampling: a request may run its thinking block at `thinking_temperature` and its
+                        # answer at `temperature`.  A pass that starts inside the block samples at the thinking
+                        # temperature and keeps the closing tag with it (an engine that reads the reply's picks
+                        # switches inside the window); the tag also ends the pass, so the next one starts in the
+                        # answer phase and takes the answer temperature even on a model that cannot switch.
                         pass_sampling = sampling
                         think_t = sampling.get("thinking_temperature") if sampling else None
                         in_thinking = parser.state == "reasoning" or (
                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
                         numeric = isinstance(think_t, (int, float)) and not isinstance(think_t, bool)
-                        if numeric and float(think_t) >= 0 and thinking and in_thinking:
+                        phase_thinking = numeric and float(think_t) >= 0 and thinking and in_thinking
+                        phase_stopped = False
+                        if phase_thinking:
                             pass_sampling = {**(sampling or {}), "temperature": float(think_t)}
-                        if pass_sampling and ("thinking_temperature" in pass_sampling or "think_close" in pass_sampling):
-                            pass_sampling = {k: v for k, v in pass_sampling.items()
-                                             if k not in ("thinking_temperature", "think_close")}
+                        elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
+                            pass_sampling = {k: v for k, v in sampling.items()
+                                             if k not in ("thinking_temperature", "think_close", "think_close_seq")}
                         gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
 
                                                    session=session, **more) if emb \
@@ -2075,6 +2080,10 @@ class Service:
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
+                                if phase_thinking and not phase_stopped and soft is not None \
+                                        and parser.state != "reasoning" and not parser.buf and not detok.pending():
+                                    soft.set()      # the tag closed the thinking: the next pass answers
+                                    phase_stopped = True
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # only at a clean point: no held tag or split character; a pass the budget caps

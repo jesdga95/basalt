@@ -21,7 +21,6 @@ Flow Request::read_prompt() {
     req_sp.think_close_id = req_think_close;
     req_sp.think_close_seq_n = req_think_close_seq_n;
     for (int i = 0; i < 4; ++i) req_sp.think_close_seq[i] = req_think_close_seq[i];
-    if (req_sp.think_temperature >= 0.0f) req_sp.greedy = false;   // the think phase may sample at its own temperature
     req_sp.top_p = req_top_p;
     req_sp.top_k = req_top_k;
     req_sp.seed = req_seed_given ? req_seed
