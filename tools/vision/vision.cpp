@@ -180,6 +180,7 @@ int main(int argc, char** argv) {
             }
             std::vector<float> patches, out;
             patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
+            std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
             const int nx = v.canvas.w / 32, ny = v.canvas.h / 32, n = nx * ny;
             const size_t per = (size_t) n * 4 * 1536;
             FILE* o = std::fopen(out_path.c_str(), "wb");
