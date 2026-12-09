@@ -1152,7 +1152,7 @@ class SamplingChecked(unittest.TestCase):
                ("top_p", 1.5), ("top_k", -2), ("top_k", 2.5), ("top_k", True), ("min_p", 1.5),
                ("repetition_penalty", 0), ("presence_penalty", float("inf")), ("penalty_last_n", 4097),
                ("penalty_last_n", -1), ("seed", 1.5), ("seed", 2 ** 64), ("relaxed_drafting", 1.5),
-               ("relaxed_drafting", True)]
+               ("relaxed_drafting", True), ("script_filter", "bogus")]
         for key, value in bad:
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, f"^{key}: expected"):
                 checked_sampling({key: value})

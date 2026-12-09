@@ -41,6 +41,7 @@ class LoadPlan;
 
 class NativeHead;
 struct ConversationKv;
+struct ConversationKvSource;
 
 /// The longest draft chain (the drafter's `max_t`): a verify window holds at most kVerifyMaxT rows, a chain may run on
 /// past it so a window launched ahead has drafts.
@@ -140,8 +141,10 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
 
     /// Prompt cells [cell0, cell0 + n): residual rows `R_rows` (device, hc*n_embd each) and `next_tokens` (host,
-    /// the token at position cell+1).  Runs in batches of up to max_t rows.
+    /// the token at position cell+1).  Runs in batches of up to max_t rows.  The cells are the main sequence's.
     bool prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    /// As prefill, into sequence `id`'s K/V (a batch slot's own read).
+    bool prefill_store(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
 
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
@@ -230,6 +233,12 @@ public:
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.
     bool save_store(int id, int64_t cells, ConversationKv& out, std::string& err);
+    /// The same image as readers of the K/V where it is (no copy now), for a write a buffer at a time: the pages the
+    /// sequence's store keeps, read there with the working state moved off it first, and zeros below them (past the
+    /// drafter's window).  `out.shared` when a tail the store has not mapped is read from the working state instead,
+    /// which other sequences' windows change.  The drafter stays as this leaves it while `out` is read, apart from other
+    /// sequences' windows when it is not shared.
+    bool store_source(int id, int64_t cells, ConversationKvSource& out, std::string& err);
     /// Before a conversation snapshot reads `kv_state()` as the main sequence's draft K/V: with KV streaming beside
     /// stores, the main sequence in the working state and its pages from the ring over the host copy the snapshot
     /// reads.  A no-op otherwise.

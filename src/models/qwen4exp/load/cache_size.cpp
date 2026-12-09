@@ -124,7 +124,9 @@ int cache_size(Context& context) {
             ((!o.mtp.empty() && draft_head.loaded())
                  ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab) : 0) +
             ((o.serve && *context.df_on && native_head.loaded())
-                 ? (int64_t) context.dflash2->bind_bytes(native_head, n_vocab) : 0);
+                 ? (int64_t) context.dflash2->bind_bytes(native_head, n_vocab) : 0) +
+            ((o.serve && *context.dm_on && native_head.loaded())
+                 ? (int64_t) context.dmtp->bind_bytes(native_head, n_vocab) : 0);
         // What loads after the cache is sized.  The reserve is the VRAM this card keeps free while the engine serves, so
         // everything the card still allocates is counted here, beside the reserve: what the rest of the start
         // allocates, and what the first requests add (`first_b` of it).  A buffer is counted from its shape by the code

@@ -443,6 +443,70 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
     return true;
 }
 
+// As slot_save_cells, with readers of the slot's buffers in place of copies.
+bool QfnEngine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e) {
+    solo_leave(e);
+    basalt::core::SessionState& u = slot_state(b);
+    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
+        if (e.empty()) e = std::string("reading cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    kv.clear();
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        kv.emplace_back();
+        if (!basalt::core::conversation_kv_source(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+    }
+    if (draft_cells()) {
+        kv.emplace_back();
+        if (batch_spec ? !mtp.store_source(b, positions, kv.back(), e)
+                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_source(kv.back(), mtp.kv_state(), g, positions, false, e))
+            return false;
+        kv.back().shared = kv.back().shared || !batch_spec;   // the main sequence's working state, which any session drafts in
+    }
+    return true;
+}
+
+// As slot_restore_cells, each layer's bytes copied in as the read delivers them.
+bool QfnEngine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
+                                        basalt::core::ConversationKvRead& kv, int64_t positions, std::string& e) {
+    solo_leave(e);
+    basalt::core::SessionState& u = slot_state(b);
+    const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
+    if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return false; }
+    if (const Result r = slot_kv_back(b, positions); !r.ok()) {
+        e = r.message;
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    std::vector<basalt::core::ConversationKvTarget> to;
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) to.push_back({&u.qsa_states[u.qsa_ord0 + j], true});
+    // the draft layer's cells come in through the main sequence, then into the slot's store
+    if (draft_cells()) {
+        if (!mtp.use_main(e)) return false;
+        to.push_back({&mtp.kv_state(), false});
+    }
+    for (size_t j = 0; j < layers; ++j) {
+        std::array<uint64_t, 5> payload{};
+        for (int p = 0; p < 5; ++p) payload[(size_t) p] = kv.bytes(j, p);
+        if (!basalt::core::conversation_kv_validate(shapes[j], payload, *to[j].state, g, positions, to[j].include_index, e))
+            return false;
+    }
+    if (!basalt::core::conversation_kv_restore(kv, to, g, positions, e)) return false;
+    if (draft_cells()) {   // as slot_restore_cells: the main sequence holds the image's cells from its held_from
+        mtp.restored_main(positions, shapes.back().held_from);
+        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (df_on) dflash2.forget_before(b, 0);
+    return true;
+}
+
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     { std::string e; solo_leave(e); }
     basalt::core::SessionState& u = slot_state(b);
@@ -456,6 +520,10 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
+    // claim the slot before anything the read can touch: the serving round reclaims the kept regions only while no read
+    // is open, and a failure on the way down rolls the claim back (the Guard leaves it to read_finish on success)
+    const bool claimed = reading_claims.claim(b);
+    ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
@@ -559,19 +627,20 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (mtp_on) {
         mtp.set_ple_session(&view);
         if (batch_spec && !mtp.use_store(b, e)) return 1;
-        if (!reading_.count(b)) {   // the request's first part: the drafter's row subset learns the prompt
+        const bool mtp_first = claimed;   // the slot's first admission is this read's part
+        if (mtp_first) {   // the request's first part: the drafter's row subset learns the prompt
             mtp.set_prompt_len(last + 1);
             mtp.begin_request(ids, last + 1);
         }
     }
-    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    if (df_on && claimed) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    if (dm_on && claimed) dmtp.note_prompt(ids32, last + 1);
     if (!df_rings(b, e)) return 1;
     df_read_sess = b;
-    reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };
     sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
     struct Others {
-        bool& f;
+        std::atomic<bool>& f;
         ~Others() { f = false; }
     } others{read_others_};
     read_others_ = r.others;
@@ -580,6 +649,12 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
                         read_windows_ok(r.pos, r.pos + r.n_tokens);
+    if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
+        !vis_ensure(b, r.pos + r.n_tokens, window, e)) {
+        sp.should_stop = nullptr;
+        read_no_split_ = false;
+        return 1;
+    }
     const auto read_window = [&] {
         // The last batched part is done: hand its loan back before these forced verifier windows. The
         // CPU-backed path can use the cache a batch at a time as the returned slots become resident.
@@ -604,6 +679,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     sp.should_stop = nullptr;
     read_no_split_ = false;
     committed = ok;
+    claim_guard.set_keep(ok);   // a completed read's claim stays for read_finish; a failed read rolls it back
     return ok ? 0 : 1;
 }
 
@@ -642,10 +718,13 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         if (!res.ok()) { e = res.message; return false; }
         if (!commit_settle(e)) return false;
         if (mtp_on) {
-            // the draft layer's PLE rows follow the slot's own state when the window ran in a batch
-            if (!self.solo_now()) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
-            const bool ok = mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
-            if (!self.solo_now()) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
+            // a window that ran in a batch is the slot's own: its draft rows go to the slot's K/V, and the draft layer's
+            // PLE rows follow the slot's state
+            const bool own = !self.solo_now();
+            if (own) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
+            const bool ok = own && batch_spec ? mtp.prefill_store(self.slot(), ver.final_R_all(), nxt.data(), T, q, e)
+                                              : mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
+            if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
         }
         q += T;
@@ -655,7 +734,7 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
 }
 
 bool QfnEngine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
-    reading_.erase(b);
+    reading_claims.finish(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
     if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
     return read_release(hist, true, e);

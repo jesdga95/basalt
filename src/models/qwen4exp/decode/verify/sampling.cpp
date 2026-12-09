@@ -48,7 +48,8 @@ int Verifier::head_keep() const {
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
         (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
         return 0;
-    if (sampling_.greedy || sampling_.temperature <= 0.0f) return 1;
+    if (phase_.active() ? sampling_.think_temperature <= 0.0f : (sampling_.greedy || sampling_.temperature <= 0.0f))
+        return 1;
     const int n = sampler_list_len(sampling_.top_k, (int) n_vocab_);
     return n <= kQ80pKeepMax ? n : 0;
 }
@@ -146,6 +147,8 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
     sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
+    sp.n_drawn = 0;
+    sp.drafts = nullptr;
     if (bias != nullptr) sp.logit_bias = row_bias_device_;
     basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
                   m_out_, cs_);

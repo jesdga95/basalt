@@ -376,7 +376,7 @@ public:
     bool draft(int slots) { return first(slots); }
 };
 
-/// How many draft rows a round of full draft windows takes (ModelSession::full_draft_windows), from a calibrated cost of a
+/// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
 /// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
 /// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share
 /// and the round keeps drafting. a, b, c are fitted (non-negative, relative error) over the windows measured, older ones

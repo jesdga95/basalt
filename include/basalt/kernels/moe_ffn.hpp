@@ -12,11 +12,14 @@
 
 namespace basalt::kernels::moe {
 
-/// The expert tables of one layer: `n_expert` blobs `blob` bytes apart from `base` (device).
+/// The expert tables of one layer: `n_expert` blobs `blob` bytes apart from `base` (device). `type`: the blobs' format,
+/// NVFP4 (40, as above) or MXFP8 (46: per 128 values four UE8M0 scales of 32, then 128 E4M3 codes; no tail), gate, up
+/// and down alike.
 struct Experts {
     const uint8_t* base = nullptr;
     size_t blob = 0;
     int n_expert = 0, hidden = 0, ff = 0;
+    int type = 40;
 };
 
 /// Where an expert's FP32 tail {s_gate, s_up, s_down, 0} lies in its blob, and the blob's bytes (the tail rounded up to a
@@ -39,11 +42,12 @@ void top_k(const float* logits, int ld, int T, int n_expert, int n_used, int32_t
 /// dst[i] and its expert exp[i].  The entries of an expert are in no fixed order.  T * n_used at most 32768.
 void group(const int32_t* idx, int T, int n_used, int n_expert, int32_t* bounds, int32_t* tok, int32_t* dst, int32_t* exp, void* stream);
 
-/// A decode window's experts on tensor cores (W4A16, FP32 accumulation; kernels/cuda/expert_tile.cuh), hidden 2048 and width
-/// 512: the normed rows x [rows][hidden] (FP32, rounded to f16 as the kernels read them; a wide window, moe_tile.cu, first
-/// writes them to xh [rows][hidden] as f16 at xt::xh_pos), moe_plan's groups (expert_plan.hpp; blobs: each expert's
-/// address), then h [entry][ff] (f16, at xh_pos) and y [pair][hidden] (FP32, the pair p = t * n_used + k). A pair's sums
-/// are the same at any pair count, tile shape or company.
+/// A decode window's experts on tensor cores (FP32 accumulation; kernels/cuda/expert_tile.cuh), hidden 2048 and width 512:
+/// the normed rows x [rows][hidden] (FP32), moe_plan's groups (expert_plan.hpp; blobs: each expert's address), then h
+/// [entry][ff] (at xh_pos) and y [pair][hidden] (FP32, the pair p = t * n_used + k). NVFP4 is W4A16 with f16 activations
+/// (x rounded to f16 as the kernels read it; a wide window, moe_tile.cu, first writes it to xh [rows][hidden] as f16 at
+/// xt::xh_pos) and an f16 h; MXFP8 is W8A16 with bf16 activations (x always first written to xh as bf16 at xh_pos) and
+/// a bf16 h. A pair's sums are the same at any pair count, tile shape or company.
 struct TilePlan {
     const unsigned long long* ptr = nullptr;
     const int32_t* start = nullptr;
