@@ -227,13 +227,13 @@ int main() {
     std::printf("| slots | rows t | kept k | rec(t) us | rec(t+k) us | +rows us | commit(k) us | commit GB/s | saving us |\n");
     std::printf("|---|---|---|---|---|---|---|---|---|\n");
     for (const int nseg : {8, 16, 32})
-        for (const auto [t, keep] : {std::pair{2, 1}, std::pair{2, 2}, std::pair{3, 2}}) {
+        for (const auto& [t, keep] : {std::pair{2, 1}, std::pair{2, 2}, std::pair{3, 2}}) {
             const double r0 = batch_rec_us(s, k, st, nseg, t, rng), r1 = batch_rec_us(s, k, st, nseg, t + keep, rng);
             const double cm = batch_commit_us(s, st, nseg, t, keep, rng);
             std::printf("| %d | %d | %d | %.1f | %.1f | %.1f | %.1f | %.0f | %.1f |\n", nseg, t, keep, r0, r1, r1 - r0, cm,
                         2.0 * nseg * slot_mb * 1e3 / cm, cm / 2 - (r1 - r0));
         }
-    for (const auto [t, keep] : {std::pair{4, 3}, std::pair{5, 4}}) {
+    for (const auto& [t, keep] : {std::pair{4, 3}, std::pair{5, 4}}) {
         const double r0 = solo_rec_us(s, k, st, t, rng), r1 = solo_rec_us(s, k, st, t + keep, rng);
         const double cm = solo_commit_us(s, st, keep, rng);
         std::printf("| solo | %d | %d | %.1f | %.1f | %.1f | %.1f | %.0f | %.1f |\n", t, keep, r0, r1, r1 - r0, cm,

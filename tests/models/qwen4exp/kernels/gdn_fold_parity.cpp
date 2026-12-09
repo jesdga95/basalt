@@ -525,7 +525,7 @@ int main(int argc, char** argv) {
                     "settle us | saving us |\n");
         std::printf("|---|---|---|---|---|---|---|---|---|---|---|\n");
         for (const int nseg : {8, 16, 32})
-            for (const auto [t, k] : {std::pair{2, 1}, std::pair{2, 2}, std::pair{3, 2}}) bench(s, cs, nseg, t, k, rng);
+            for (const auto& [t, k] : {std::pair{2, 1}, std::pair{2, 2}, std::pair{3, 2}}) bench(s, cs, nseg, t, k, rng);
         bench_check(s, rng);
     }
     std::printf("gdn_fold_parity %s\n", bad == 0 ? "PASS" : "FAIL");
