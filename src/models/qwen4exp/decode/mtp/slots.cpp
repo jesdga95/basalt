@@ -67,15 +67,12 @@ bool MtpDrafter::pass_alloc(std::string& err) {
 }
 
 bool MtpDrafter::chains_ok(const SlotDraft* s, int n) const {
-    // the host's threshold rule, the same threshold on the host as on the device (each slot stops where its own chain
-    // stops), a chain within the chain buffers
+    // the threshold rule (not the cost rule), a chain within the chain buffers
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
     for (int i = 0; i < n; ++i) {
         const int cap = s[i].cap > 0 ? std::min(max_steps, s[i].cap) : max_steps;
         if (cap <= 1) continue;
-        const float dev = s[i].cum_th >= 0.0f ? s[i].cum_th : draft_cum_base();
-        const float host = host_th_ >= 0.0f ? host_th_ : dev;
-        if (rule_.on > 0.5f || cap > kMtpChainMax || std::memcmp(&dev, &host, sizeof(float)) != 0) return false;
+        if (rule_.on > 0.5f || cap > kMtpChainMax) return false;
     }
     return true;
 }
@@ -156,19 +153,21 @@ bool MtpDrafter::round_put(const RoundState& r) {
     return ok;
 }
 
-bool MtpDrafter::keep_draft(const float* pr, int j, float cum_th) const {
+bool MtpDrafter::keep_draft(const float* pr, int j, float cum_th, bool host) const {
     const float th = cum_th >= 0.0f ? cum_th : draft_cum_base();
-    return rule_.on > 0.5f ? draft_rule_keep(pr, j, rule_) : draft_keep(DraftCumTable::Mtp, pr, j, host_th_ >= 0.0f ? host_th_ : th);
+    return rule_.on > 0.5f ? draft_rule_keep(pr, j, rule_) : draft_keep(DraftCumTable::Mtp, pr, j, host && host_th_ >= 0.0f ? host_th_ : th);
 }
 
-bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs, int* nd, int64_t* lim, int* tier,
-                           std::string& err, int fault, bool shadow) {
+bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs, int* nd, int* nh, int64_t* lim,
+                           int* tier, std::string& err, int fault, bool shadow) {
     constexpr int D = kMtpChainMax;
+    const int max_steps = std::min(max_t_ - 1, max_drafts_);
     std::memset(run_shape_, 0, sizeof run_shape_);
     fault_planted_ = false;
     probe_used_.clear();
     // draft_seq's and draft_rows's host steps, slot by slot: the store in place and its deferred rows, the cells, the
-    // head's context rows the slot's picks add (the slot sees those filled so far) and the tier
+    // head's context rows the slot's picks add (the slot sees those filled so far), the tier and the chain graph
+    std::vector<uint8_t> by_host((size_t) n);
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
         ++view_count_[0];
@@ -186,6 +185,9 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
             if (tier2_recent_ > 0) --tier2_recent_;
         }
         tier[i] = tier_;
+        // draft_rows' chain graph for the slot: its device stops the chain by the slot's threshold while the host takes
+        // the drafts its own threshold keeps; without it the host runs each step and the chain stops by the host's
+        by_host[(size_t) i] = cond_off_ || max_steps < 2 || !capture_cond(d.T, max_steps);
     }
     if (fault == 4) lim[0] = 0;   // the check's planted fault: slot 0 sees no context row
     // the last slot's written range, as its own draft_rows leaves it (a lone chain's view switch clears it)
@@ -233,21 +235,22 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     };
     if (passes(s, orig.data(), n, lim, tier, 0, fault) < 0) return false;
     for (int i = 0; i < n; ++i) nd[i] = 1;
-    // the chains: each slot goes on while its cap allows and its rule keeps its last draft, with the context limit and
-    // tier of its first draft (a chain adds no context row); a depth of several slots in passes, a single slot on its
-    // own step graphs
-    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    // the chains: each slot goes on while its cap allows and the rule its chain stops by keeps its last draft, with the
+    // context limit and tier of its first draft (a chain adds no context row); a depth of several slots in passes, a
+    // single slot on its own step graphs
     auto cap_of = [&](int i) { return s[i].cap > 0 ? std::min(max_steps, s[i].cap) : max_steps; };
+    auto goes_on = [&](int i, int j) { return keep_draft(probs + (size_t) i * D, j, s[i].cum_th, by_host[(size_t) i] != 0); };
     std::vector<int> live;
     for (int i = 0; i < n; ++i)
-        if (cap_of(i) > 1 && keep_draft(probs + (size_t) i * D, 0, s[i].cum_th)) live.push_back(i);
+        if (cap_of(i) > 1 && goes_on(i, 0)) live.push_back(i);
     std::vector<SlotDraft> cs;
     std::vector<int64_t> cl;
     std::vector<int> ct;
     for (int j = 1; !live.empty(); ++j) {
         if (live.size() == 1) {
             const int i = live[0];
-            if (!chain_on_steps(s[i], i, j, cap_of(i), tier[i], lim[i], outs + (size_t) i * D, probs + (size_t) i * D, nd[i], err))
+            if (!chain_on_steps(s[i], i, j, cap_of(i), tier[i], lim[i], by_host[(size_t) i] != 0, outs + (size_t) i * D,
+                                probs + (size_t) i * D, nd[i], err))
                 return false;
             ++run_shape_[1];
             if (i != n - 1) ++run_shape_[3];
@@ -292,7 +295,7 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
         std::vector<int> next;
         for (int i : live) {
             nd[i] = j + 1;
-            if (j + 1 < cap_of(i) && keep_draft(probs + (size_t) i * D, j, s[i].cum_th)) next.push_back(i);
+            if (j + 1 < cap_of(i) && goes_on(i, j)) next.push_back(i);
         }
         if (fault == 6 && j == 1) {   // the planted failure, once two slots of different stores each hold two drafts
             int held = 0;
@@ -306,6 +309,15 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
         }
         live.swap(next);
     }
+    // the drafts each slot's host takes: draft_rows' host goes on while its threshold keeps the last draft and the
+    // device made the next (on the step graphs the device makes what the host asks for)
+    for (int i = 0; i < n; ++i) {
+        int h = 1;
+        if (by_host[(size_t) i]) h = nd[i];
+        else
+            while (h < nd[i] && keep_draft(probs + (size_t) i * D, h - 1, s[i].cum_th, true)) ++h;
+        nh[i] = h;
+    }
     // the round ends as the last slot's draft_rows leaves it: its store in place and its tier
     if (!enter_view(s[n - 1].id, err)) return false;
     dirty_lo_ = dirty_lo;
@@ -316,8 +328,8 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     return true;
 }
 
-bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int tier, int64_t lim, int32_t* dr, float* pr,
-                                int& nd, std::string& err) {
+bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int tier, int64_t lim, bool by_host, int32_t* dr,
+                                float* pr, int& nd, std::string& err) {
     using namespace basalt::kernels;
     const int64_t HCN = (int64_t) g_->hc * g_->n_embd, NH = g_->n_head;
     // the carried rows, the step rows
@@ -351,7 +363,7 @@ bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int t
         for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell + rope_off();
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    for (int k = j; k < cap && keep_draft(pr, k - 1, d.cum_th); ++k) {
+    for (int k = j; k < cap && keep_draft(pr, k - 1, d.cum_th, by_host); ++k) {
         if (!capture_step(k, err)) return false;
         ((volatile int32_t*) h_out_)[k] = -1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -373,7 +385,7 @@ bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int t
     return true;
 }
 
-bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, std::string& err) {
+bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, int* made, std::string& err) {
     // draft_seq per slot with the setters the session's loop gives it; they are left as that loop leaves them.  A
     // failure leaves the slots before it drafted.
     for (int i = 0; i < n; ++i) {
@@ -385,6 +397,16 @@ bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* 
         const bool ok = draft_seq(d.id, d.R_rows, d.T, d.tokens, d.p, d.a, d.drafts, err, d.probs, d.n_drafts ? d.n_drafts : &nd);
         draft_cap_ = 0;
         if (!ok) return false;
+        if (made) {   // the drafts the device made, once its chain has ended
+            if (cs_busy_) {
+                if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
+                cs_busy_ = false;
+            }
+            const int max_steps = std::min(max_t_ - 1, max_drafts_);
+            int k = 0;
+            while (k < max_steps && ((volatile int32_t*) h_out_)[k] >= 0) ++k;
+            made[i] = std::max(k, 1);
+        }
         if (lim) lim[i] = n_xused_;
         if (tier) tier[i] = tier_;
     }
@@ -392,7 +414,7 @@ bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* 
 }
 
 bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, const float* probs, const int* nd,
-                               std::string& err, bool shadow) {
+                               const int* nh, std::string& err, bool shadow) {
     constexpr int D = kMtpChainMax;
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
     const SlotDraft& z = s[n - 1];
@@ -414,11 +436,12 @@ bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, c
         const SlotDraft& d = s[i];
         const int32_t* o = outs + (size_t) i * D;
         const float* q = probs + (size_t) i * D;
+        const int h = nh[i];
         for (int j = 0; j < max_t_ - 1; ++j) {
-            d.drafts[j] = j < nd[i] ? o[j] : 0;
-            if (d.probs) d.probs[j] = j < nd[i] ? q[j] : 0.0f;
+            d.drafts[j] = j < h ? o[j] : 0;
+            if (d.probs) d.probs[j] = j < h ? q[j] : 0.0f;
         }
-        if (d.n_drafts) *d.n_drafts = nd[i];
+        if (d.n_drafts) *d.n_drafts = h;
         SessionState* const pss = d.ple ? d.ple : ss_;
         if (shadow || pss == nullptr || !pss->ple.ready() || pss->ple.table == nullptr) continue;
         int32_t prev[2] = {pss->ple_prev[0], pss->ple_prev[1]};
@@ -431,8 +454,11 @@ bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, c
             pss->ple.table->prefetch_rows(rows16);
         };
         prefetch(d.tokens[d.a]);
-        for (int j = 0; j + 1 < nd[i]; ++j) prefetch(o[j]);
-        if (keep_draft(q, nd[i] - 1, d.cum_th)) prefetch(o[nd[i] - 1]);
+        for (int j = 0; j + 1 < h; ++j) prefetch(o[j]);
+        const int cap = d.cap > 0 ? std::min(max_steps, d.cap) : max_steps;
+        const bool more = keep_draft(q, h - 1, d.cum_th, true);
+        if (more && h == nd[i] && h < cap) prefetch(o[h - 1]);   // the host asked for a step the device did not make
+        if (more) prefetch(o[h - 1]);
     }
     // what the last slot's draft_rows leaves for the readers of the drafter's outputs: its round records, its picks in
     // the mapped outputs (the later ones not made), a chain of its cap's steps
@@ -479,13 +505,19 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
         const size_t D = kMtpChainMax;
         std::vector<int32_t> outs((size_t) n * D);
         std::vector<float> probs((size_t) n * D);
-        std::vector<int> nd((size_t) n);
+        std::vector<int> nd((size_t) n), nh((size_t) n);
         std::vector<int64_t> lim((size_t) n);
         std::vector<int> tier((size_t) n);
-        if (slots_run(s, n, outs.data(), probs.data(), nd.data(), lim.data(), tier.data(), err, 0, false) &&
-            slots_publish(s, n, outs.data(), probs.data(), nd.data(), err, false)) {
+        if (slots_run(s, n, outs.data(), probs.data(), nd.data(), nh.data(), lim.data(), tier.data(), err, 0, false) &&
+            slots_publish(s, n, outs.data(), probs.data(), nd.data(), nh.data(), err, false)) {
             ++pass_count_[0];
-            for (int i = 0; i < n; ++i) pass_count_[1] += (uint64_t) nd[(size_t) i];
+            bool short_host = false;
+            for (int i = 0; i < n; ++i) {
+                pass_count_[1] += (uint64_t) nh[(size_t) i];
+                pass_host_[1] += (uint64_t) (nd[(size_t) i] - nh[(size_t) i]);
+                short_host = short_host || nh[(size_t) i] < nd[(size_t) i];
+            }
+            pass_host_[0] += short_host;
             return true;
         }
     } catch (const std::exception& e) {
@@ -785,9 +817,9 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     // from the untouched start.  The shadow's pages must equal its start with the cells the reference wrote taken from
     // the reference (a cell one path leaves unwritten differs); the reference's must equal the untouched start outside
     // the cells it wrote.  mode 2: every other round on the head's tier 1 (forced before both paths); 3-6: a planted
-    // fault, counted with the ones the check catches (5 and 6 with every slot's threshold 0 and cap the chain's limit
-    // on both paths, so every slot reaches the first chain step; 6 stops the drafter).  Every third round the passes
-    // take three slots each.
+    // fault, counted with the ones the check catches (5 and 6 with every slot's threshold 0, the host's the slots' and
+    // every cap the chain's limit on both paths, so every slot reaches the first chain step; 6 stops the drafter).
+    // Every third round the passes take three slots each.
     static uint64_t checked = 0;
     const uint64_t round_no = checked++;
     if (mode == 2 && (round_no & 1) != 0) tier2_recent_ = std::max(tier2_recent_, n);
@@ -812,6 +844,13 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
             fault = 0;
         }
     }
+    // 5 and 6: the host waits by the slots' threshold too, so that both paths chain alike whichever graphs they run
+    struct HostTh {
+        float& th;
+        const float was;
+        ~HostTh() { th = was; }
+    } host_back{host_th_, host_th_};
+    if (fault >= 5) host_th_ = -1.0f;
     const SlotDraft* s = sv.data();
     const basalt::kernels::QsaShapes sh = shapes_of(*g_);
     const int64_t ps = sh.page_size, heads = sh.n_head_kv;
@@ -902,12 +941,13 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     for (int i = 0; i < n; ++i) { c[i].drafts = cd.data() + (size_t) i * Dm; c[i].probs = cp.data() + (size_t) i * Dm; c[i].n_drafts = &cn[i]; }
     std::vector<int32_t> outs((size_t) n * D), pub_c, pub_r;
     std::vector<float> probs((size_t) n * D);
-    std::vector<int> nd((size_t) n);
+    std::vector<int> nd((size_t) n), nh((size_t) n), made_r((size_t) n);
     std::vector<int64_t> lim_c((size_t) n), lim_r((size_t) n);
     std::vector<int> tier_c((size_t) n), tier_r((size_t) n);
     pass_slots_ = round_no % 3 == 2 ? 3 : kPassSlots;
-    const bool ok_c = slots_run(c.data(), n, outs.data(), probs.data(), nd.data(), lim_c.data(), tier_c.data(), err, fault, true) &&
-                      slots_publish(c.data(), n, outs.data(), probs.data(), nd.data(), err, true) && pub(pub_c);
+    const bool ok_c = slots_run(c.data(), n, outs.data(), probs.data(), nd.data(), nh.data(), lim_c.data(), tier_c.data(), err,
+                                fault, true) &&
+                      slots_publish(c.data(), n, outs.data(), probs.data(), nd.data(), nh.data(), err, true) && pub(pub_c);
     pass_slots_ = kPassSlots;
     if (!ok_c || !pages(pc, false)) {   // the untouched start back before the drafter stops
         if (err.empty()) err = "mtp: the slot pass failed";
@@ -937,7 +977,7 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
         probe_id_ = s[0].id;
         cond_off_ = true;
     }
-    const bool ok_r = slots_one_by_one(rs.data(), n, lim_r.data(), tier_r.data(), err);
+    const bool ok_r = slots_one_by_one(rs.data(), n, lim_r.data(), tier_r.data(), made_r.data(), err);
     if (planted5) cond_off_ = cond_was;   // a capture failure's own cond_off_ stays
     probe_id_ = -1;
     if (!ok_r) return false;
@@ -958,19 +998,19 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     for (int k = 0; k < 4; ++k) check_shape_[k] += shape[k] > 0;
     uint64_t d_drafts = 0, d_probs = 0, d_cells = 0;
     bool state = round_same(after_c, after_r);
-    // the drafts and probabilities with their zeroed tails; the cells the reference wrote: its deferred rows, window
-    // and the steps of its chain
+    // the drafts and probabilities with their zeroed tails, the chain the device made; the cells the reference wrote:
+    // its deferred rows, window and the steps its device made
     std::vector<uint8_t> ec = pp, er = p0;
     for (int i = 0; i < n; ++i) {
         ++check_tier_[tier_r[i] != 0];
-        const int nr = *rs[i].n_drafts;
-        chain = chain || nr > 1 || cn[i] > 1;
+        const int nr = *rs[i].n_drafts, mr = made_r[(size_t) i];
+        chain = chain || mr > 1 || nd[(size_t) i] > 1;
         const size_t w = (size_t) (max_t_ - 1);
-        d_drafts += cn[i] != nr || std::memcmp(c[i].drafts, s[i].drafts, w * 4) != 0;
+        d_drafts += cn[i] != nr || nd[(size_t) i] != mr || std::memcmp(c[i].drafts, s[i].drafts, w * 4) != 0;
         d_probs += s[i].probs && std::memcmp(c[i].probs, s[i].probs, w * 4) != 0;
         state = state && lim_c[i] == lim_r[i] && tier_c[i] == tier_r[i];
         const SlotDraft& d = s[i];
-        const Span wr[3] = {deferred[(size_t) i], {d.id, d.p, d.p + d.T}, {d.id, d.p + d.a + 1, d.p + d.a + nr}};
+        const Span wr[3] = {deferred[(size_t) i], {d.id, d.p, d.p + d.T}, {d.id, d.p + d.a + 1, d.p + d.a + std::max(nr, mr)}};
         for (const Span& sp : wr)
             each_cell(sp, [&](size_t o, size_t b) {
                 std::memcpy(ec.data() + o, pr.data() + o, b);

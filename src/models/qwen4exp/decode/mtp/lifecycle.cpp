@@ -23,13 +23,15 @@ MtpDrafter::~MtpDrafter() {
         basalt::log::info("basalt mtp", "slot drafts in one pass: %llu rounds, %llu drafts; chain passes of 2 slots %llu, "
                           "3-4 %llu, 5-8 %llu, 9+ %llu; chains on the step graphs %llu; rounds slot by slot: %llu the "
                           "layer's paths, %llu a slot not in place, %llu a chain the passes do not take, %llu more "
-                          "slots than a pass takes; %.1f ms of checked rounds put back",
+                          "slots than a pass takes; %.1f ms of checked rounds put back; rounds where a slot's host took "
+                          "fewer drafts than its device made %llu (%llu drafts not taken)",
                           (unsigned long long) pass_count_[0], (unsigned long long) pass_count_[1],
                           (unsigned long long) chain_count_[0], (unsigned long long) chain_count_[1],
                           (unsigned long long) chain_count_[2], (unsigned long long) chain_count_[3],
                           (unsigned long long) chain_count_[4], (unsigned long long) pass_count_[2],
                           (unsigned long long) pass_count_[3], (unsigned long long) pass_count_[4],
-                          (unsigned long long) pass_count_[5], ms_put_back_);
+                          (unsigned long long) pass_count_[5], ms_put_back_, (unsigned long long) pass_host_[0],
+                          (unsigned long long) pass_host_[1]);
     if (check_count_[0] > 0) slot_check_line();
     if (check_mode_ == 6 && !dead_)   // the planted failure ends the drafter: a run it never reached tested nothing
         basalt::log::error("basalt mtp", "slot pass check: fault 6 was never planted; the failure path is untested");
