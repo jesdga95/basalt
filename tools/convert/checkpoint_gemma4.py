@@ -383,20 +383,6 @@ def _nvfp4_matrix(x: np.ndarray):
     return C.nvfp4_rows(codes, sc).tobytes(), gs
 
 
-def _mxfp8_matrix(x: np.ndarray) -> bytes:
-    """[rows][K] values (K a multiple of 128) as MXFP8: per 32 values the UE8M0 scale, the smallest power of two that
-    brings the largest magnitude within E4M3's 448, then the codes to nearest."""
-    rows, K = x.shape
-    b = x.reshape(rows, K // 32, 32).astype(np.float64)
-    amax = np.abs(b).max(axis=2)
-    e = np.frexp(amax / 448.0)[1].astype(np.int64)   # within one of the answer: settled by exact comparisons
-    e = np.where(amax <= np.ldexp(448.0, e - 1), e - 1, e)
-    e = np.where(amax > np.ldexp(448.0, e), e + 1, e)
-    e = np.clip(np.where(amax > 0, e, -127), -127, 127)
-    codes = Q.e4m3_round(np.ldexp(b, -e[:, :, None])).reshape(rows, K)
-    return C.mxfp8_rows(codes, (e + 127).astype(np.uint8)).tobytes()
-
-
 def _expert_blobs_mxfp8(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
     out = []
     for i in range(n):
@@ -409,7 +395,7 @@ def _expert_blobs_mxfp8(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> 
             return f"expert {e}: a per-expert scale that is not finite and positive"
         dk = np.zeros((h, pad_to(ff)), np.float64)
         dk[:, :ff] = dn * np.float64(pes[i])   # no tail in an MXFP8 blob: the per-expert scale rides in the down weights (exact)
-        out += [_mxfp8_matrix(gu[:ff]), _mxfp8_matrix(gu[ff:]), _mxfp8_matrix(dk)]
+        out += [C.mxfp8_matrix(gu[:ff]), C.mxfp8_matrix(gu[ff:]), C.mxfp8_matrix(dk)]
     return b"".join(out)
 
 

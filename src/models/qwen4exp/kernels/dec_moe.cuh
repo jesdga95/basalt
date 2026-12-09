@@ -87,7 +87,8 @@ __device__ __forceinline__ void dm_group(const int32_t* s_ids, const int32_t* s_
 __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int tid, int32_t* s_first, int32_t* s_cnt,
                                               int32_t* s_gstart, int32_t* s_gidx, int32_t* start, int32_t* s_ng,
                                               int32_t* s_ne, int& first_out, int& rank_out) {
-    static_assert(kDmCap == 128, "the scan takes four entries a lane");
+    static_assert(kDmCap % 32 == 0, "the scan divides kDmCap across 32 lanes");
+    constexpr int kPerLane = kDmCap / 32;
     int first = tid, rank = 0, cnt = 0;
     const int32_t e = tid < n ? s_key[tid] : -1;
     const bool mine = e >= 0;
@@ -112,25 +113,28 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
     }
     __syncthreads();
     if (tid < 32) {
-        int f[4], c[4];
+        int f[kPerLane], c[kPerLane];
+        int sf = 0, sc = 0;
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            f[q] = s_first[4 * tid + q];
-            c[q] = s_cnt[4 * tid + q];
+        for (int q = 0; q < kPerLane; ++q) {
+            f[q] = s_first[kPerLane * tid + q];
+            c[q] = s_cnt[kPerLane * tid + q];
+            sf += f[q];
+            sc += c[q];
         }
-        int fi = f[0] + f[1] + f[2] + f[3], ci = c[0] + c[1] + c[2] + c[3];
+        int fi = sf, ci = sc;
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
             const int fu = __shfl_up_sync(0xffffffffu, fi, d), cu = __shfl_up_sync(0xffffffffu, ci, d);
             if (tid >= d) { fi += fu; ci += cu; }
         }
         const int ng = __shfl_sync(0xffffffffu, fi, 31), ne = __shfl_sync(0xffffffffu, ci, 31);
-        int gi = fi - (f[0] + f[1] + f[2] + f[3]), es = ci - (c[0] + c[1] + c[2] + c[3]);
+        int gi = fi - sf, es = ci - sc;
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
+        for (int q = 0; q < kPerLane; ++q) {
             if (f[q]) {
-                s_gidx[4 * tid + q] = gi;
-                s_gstart[4 * tid + q] = es;
+                s_gidx[kPerLane * tid + q] = gi;
+                s_gstart[kPerLane * tid + q] = es;
                 start[gi] = es;
             }
             gi += f[q];
@@ -367,7 +371,7 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
 // reads its rank, its group's size and whether it opens the group off that mask.  Group indices and starts come from
 // warp scans and the warp totals.  Entry order, group order and places are those of dm_group_keys.
 constexpr int kDmGlueExperts = 1024;   // expert ids the mask table covers
-constexpr int kDmGlueTokens = 16;      // tokens a mask holds
+constexpr int kDmGlueTokens = 32;      // tokens a 32-bit mask holds
 
 template<int TG, int TU = TG>
 __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, NativeExpertLayout L,
@@ -375,8 +379,10 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
                                                             block_q8_1* __restrict__ hq) {
     __shared__ int32_t s_ids[kDmCap], s_start[kDmCap + 1], s_tok[kDmCap];
     __shared__ unsigned long long s_ptr[kDmCap];
+    constexpr int kDmWarps = kDmCap / 32;
     __shared__ uint32_t s_tab[kDmGlueExperts];
-    __shared__ int2 s_wtot[4];
+    __shared__ uint16_t s_gs[kDmGlueExperts];
+    __shared__ int2 s_wtot[kDmWarps];
     __shared__ int s_dup;
     __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
     const int tid = threadIdx.x, n = a.n_tok * a.k;
@@ -420,12 +426,12 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
         for (int j = inr ? tok * a.k : tid; j < tid; ++j) dup |= s_ids[j] == e0;
     const bool valid = inr && praw != 0ull && !dup;
     const uint32_t bits = inr ? s_tab[e0] : 0u;
-    const uint32_t low = bits & ((1u << tok) - 1u);   // the earlier tokens that route to the expert
+    const uint32_t low = inr ? (bits & ((1u << tok) - 1u)) : 0u;   // the earlier tokens that route to the expert
     const bool is_first = valid && low == 0u;
     const int gcnt = is_first ? __popc(bits) : 0;
     int cinc = gcnt;
     unsigned fb = 0u;
-    if (warp < 4) {   // entries are at most kDmCap
+    if (warp < kDmWarps) {   // entries are at most kDmCap
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
             const int v = __shfl_up_sync(0xffffffffu, cinc, d);
@@ -437,7 +443,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     __syncthreads();
     int g0 = 0, e_off = 0, ng = 0, ne = 0;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
+    for (int w = 0; w < kDmWarps; ++w) {
         const int2 t = s_wtot[w];
         if (w < warp) { g0 += t.x; e_off += t.y; }
         ng += t.x;
@@ -449,14 +455,14 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
         s_start[gi] = gs;
         int r = 0;
         for (uint32_t m = bits; m != 0u; m &= m - 1u) s_tok[gs + r++] = __ffs(m) - 1;   // the group's tokens in order
-        s_tab[e0] = bits | (uint32_t) gs << 16;   // the group's start, for the lead block's places
+        s_gs[e0] = (uint16_t) gs;   // the group's start, for the lead block's places
     }
     if (tid == 0) s_start[ng] = ne;
     __syncthreads();
     if (lead) {
         DmPlan* P = a.plan;
         if (valid) {
-            const int pos = (int) (s_tab[e0] >> 16) + __popc(low);
+            const int pos = (int) s_gs[e0] + __popc(low);
             P->dst[pos] = tid;
             P->tok[pos] = tok;
         }
@@ -581,8 +587,10 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     (void) hq;
     __shared__ int32_t s_ids[kDmCap], s_start[kDmCap + 1], s_tok[kDmCap];
     __shared__ unsigned long long s_ptr[kDmCap];
+    constexpr int kDmWarps = kDmCap / 32;
     __shared__ uint32_t s_tab[kDmGlueExperts];
-    __shared__ int2 s_wtot[4];
+    __shared__ uint16_t s_gs[kDmGlueExperts];
+    __shared__ int2 s_wtot[kDmWarps];
     __shared__ int s_dup;
     const int tid = threadIdx.x, n = a.n_tok * a.k;
     const bool lead = blockIdx.x == 0;
@@ -651,12 +659,12 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
         for (int j = inr ? tok * a.k : tid; j < tid; ++j) dup |= s_ids[j] == e0;
     const bool valid = inr && praw != 0ull && !dup;
     const uint32_t bits = inr ? s_tab[e0] : 0u;
-    const uint32_t low = bits & ((1u << tok) - 1u);
+    const uint32_t low = inr ? (bits & ((1u << tok) - 1u)) : 0u;
     const bool is_first = valid && low == 0u;
     const int gcnt = is_first ? __popc(bits) : 0;
     int cinc = gcnt;
     unsigned fb = 0u;
-    if (warp < 4) {
+    if (warp < kDmWarps) {
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
             const int v = __shfl_up_sync(0xffffffffu, cinc, d);
@@ -668,7 +676,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     __syncthreads();
     int g0 = 0, e_off = 0, ng = 0, ne = 0;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
+    for (int w = 0; w < kDmWarps; ++w) {
         const int2 t = s_wtot[w];
         if (w < warp) { g0 += t.x; e_off += t.y; }
         ng += t.x;
@@ -680,14 +688,14 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
         s_start[gi] = gs;
         int r = 0;
         for (uint32_t m = bits; m != 0u; m &= m - 1u) s_tok[gs + r++] = __ffs(m) - 1;
-        s_tab[e0] = bits | (uint32_t) gs << 16;
+        s_gs[e0] = (uint16_t) gs;
     }
     if (tid == 0) s_start[ng] = ne;
     __syncthreads();
     if (lead) {
         DmPlan* P = a.plan;
         if (valid) {
-            const int pos = (int) (s_tab[e0] >> 16) + __popc(low);
+            const int pos = (int) s_gs[e0] + __popc(low);
             P->dst[pos] = tid;
             P->tok[pos] = tok;
         }
@@ -750,10 +758,11 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
     }
 }
 
-// native_down_multi_kernel's body (hb == 20) for block row `rb` of one group (`rows`: the address of its first row),
+// native_down_multi_kernel's body for block row `rb` of one group (`rows`: the address of its first row),
 // from the group's q8_1 rows in s_hq
-// (entry e at s_hq + (e - e0) * 20); row r of entry e lands in s_out[(e - e0) * ROWS + r - rb * R], R the item's
+// (entry e at s_hq + (e - e0) * (n_ff / 32)); row r of entry e lands in s_out[(e - e0) * ROWS + r - rb * R], R the item's
 // rows (dm_down_rows) and ROWS the stride of s_out's entries.  `blob` is the expert's blob (expert_out_scale).
+// Widths other than 640 use the warp-a-row body below.
 template<int TD>
 __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1, const block_q8_1* s_hq,
                                              const NativeExpertLayout& L, int rb, float* s_out, int tid, int ROWS,
@@ -896,7 +905,7 @@ constexpr int kDmSpan = 64;               // down rows per work item
 
 struct DmShared {
     alignas(16) uint32_t grid[2048];                       // the format's codebook grid (stage_iq_grid)
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (n_ff == 640)
+    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (20 q8_1 blocks: n_ff 640; n_ff 512 uses 16)
     alignas(16) float out[kDmMaxEnt * kDmSpan];            // one item's rows per entry
     int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
     int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];
@@ -1455,13 +1464,15 @@ constexpr int kTmaStage = 11776;          // bytes: the largest item (32 IQ4_NL 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 constexpr int kTmaGuRows = 8, kTmaDownRows = 32;
 
+constexpr int kDmTmaCap = 128;   // static shared-memory budget keeps TMA tables at 128 entries
+
 struct DmTmaShared {
     alignas(128) uint8_t stage[kTmaStages][kTmaStage];
     alignas(8) unsigned long long bar[kTmaStages];
     alignas(16) block_q8_1 hq[kDmMaxEnt * 20];
     alignas(16) float out[kDmMaxEnt * kTmaDownRows];
-    int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];
-    unsigned long long gptr[kDmCap];
+    int32_t start[kDmTmaCap + 1], tok[kDmTmaCap], dst[kDmTmaCap];
+    unsigned long long gptr[kDmTmaCap];
 };
 
 __device__ __forceinline__ uint32_t dm_smem(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
@@ -1572,12 +1583,12 @@ __global__ void __launch_bounds__(kDmThreads) dm_vram_tma_kernel(const DmPlan* _
                                                                  float* gate, float* up, float* out, unsigned int* sync) {
     __shared__ DmTmaShared sm;
     const int tid = threadIdx.x;
-    const int ng = plan->counts[0];
+    const int ng = min(plan->counts[0], kDmTmaCap);
     for (int i = tid; i <= ng; i += kDmThreads) {
         sm.start[i] = plan->start[i];
         if (i < ng) sm.gptr[i] = plan->ptr[i];
     }
-    for (int i = tid; i < kDmCap; i += kDmThreads) {
+    for (int i = tid; i < kDmTmaCap; i += kDmThreads) {
         sm.tok[i] = plan->tok[i];
         sm.dst[i] = plan->dst[i];
     }

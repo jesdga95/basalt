@@ -12,8 +12,8 @@
 //    splitting k = 0..7 into four 2-tile quarters keeps every int32 lane strictly overflow-free even after folding
 //    low + high 256-bit halves (`max |acc| = 8 * 15464 * 16384 = 2.027e9 < INT32_MAX`), guaranteeing bit-exact
 //    equivalence with AVX2 / AVX-VNNI.
-// 4. Pair-major band pairing (`band` and `band + 1` together) reads each pair-major weight block and prepares
-//    `q512` activations once per 32 output rows instead of twice.
+// 4. Pair-major band-group hoisting (up to 4 band-pairs = 128 output rows per `prep_block_q512`) amortizes
+//    activation packing across 128 rows and keeps the inner decode loop compact in L1i / uop-cache.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -120,7 +120,7 @@ inline const OddTables512& odd_tables512(int n) {
     return all.t[n];
 }
 
-constexpr float kInvBlockScale512 = 1.0f / 2048.0f;   // 1 / (4096 / 2)
+constexpr float kInvBlockScale512 = 1.0f / 4096.0f;   // 1 / 4096 (q15 pre-quantized in stq_prep)
 
 STQ512_FORCEINLINE __m512i extract16_512(__m512i v, __m512i bctl, __m512i bshr) {
     return _mm512_and_si512(_mm512_srlv_epi32(_mm512_shuffle_epi8(v, bctl), bshr), _mm512_set1_epi32(0xffff));
@@ -152,7 +152,7 @@ STQ512_FORCEINLINE __m512i decode16_int_i16_512(__m512i cw, __m512i v_mult, __m5
     return _mm512_mask_mov_epi16(w0, (__mmask32) 0xAAAAAAAAu, w1);
 }
 
-// Low-NT (NT <= 2) split-half decode: feeds `s0` and `s1` directly to `vpdpwssd` against duplicated even/odd
+// Low-NT (NT <= 3) split-half decode: feeds `s0` and `s1` directly to `vpdpwssd` against duplicated even/odd
 // activations (`s0_lo*q + s0_hi*q == (s0_lo+s0_hi)*q`), skipping the 5-op pair-sum/blend bit-exactly.
 STQ512_FORCEINLINE void decode16_split_s01_512(__m512i cw, __m512i v_mult, __m512i v_m0, __m512i v_m1, __m512i& s0,
                                                __m512i& s1) {
@@ -229,10 +229,14 @@ STQ512_FORCEINLINE void accum_band_block512(const OddTables512& tb, const StqPai
         const __m512i bshr = _mm512_load_si512((const __m512i*) gr.bshr);
         const int off0 = gr.boff0, off1 = gr.boff1;
         const bool wrap = (g == 0 && (off0 < 0 || (SH == 1 && off1 < 0)));
-        for (int t = 0; t < NT; ++t) blk[t][g] = _mm256_setzero_ps();
+        __m256 bsum[NT];
+        for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
         // Split k = 0..7 into four 2-tile quarters: folding low+high 256-bit lanes gives 8 products/lane
-        // (max |sum| = 8 * 15464 * 16384 = 2.027e9 < INT32_MAX, bit-exact with AVX2 / AVX-VNNI).
+        // (max |sum| = 8 * 15464 * 16384 = 2.027e9 < INT32_MAX, bit-exact with AVX2 / AVX-VNNI / scalar).
         if (!wrap) {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
             for (int kh = 0; kh < 4; ++kh) {
                 __m512i acc[NT];
                 for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
@@ -248,10 +252,13 @@ STQ512_FORCEINLINE void accum_band_block512(const OddTables512& tb, const StqPai
                 for (int t = 0; t < NT; ++t) {
                     const __m256i sum256 =
                         _mm256_add_epi32(_mm512_castsi512_si256(acc[t]), _mm512_extracti64x4_epi64(acc[t], 1));
-                    blk[t][g] = _mm256_add_ps(blk[t][g], _mm256_cvtepi32_ps(sum256));
+                    bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(sum256));
                 }
             }
         } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
             for (int kh = 0; kh < 4; ++kh) {
                 __m512i acc[NT];
                 for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
@@ -267,10 +274,11 @@ STQ512_FORCEINLINE void accum_band_block512(const OddTables512& tb, const StqPai
                 for (int t = 0; t < NT; ++t) {
                     const __m256i sum256 =
                         _mm256_add_epi32(_mm512_castsi512_si256(acc[t]), _mm512_extracti64x4_epi64(acc[t], 1));
-                    blk[t][g] = _mm256_add_ps(blk[t][g], _mm256_cvtepi32_ps(sum256));
+                    bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(sum256));
                 }
             }
         }
+        for (int t = 0; t < NT; ++t) blk[t][g] = bsum[t];
     }
     for (int t = 0; t < NT; ++t) {
         __m256 s0, s1;
@@ -302,6 +310,9 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
         const bool wrap = (g == 0 && (off0 < 0 || (SH == 1 && off1 < 0)));
         for (int t = 0; t < NT; ++t) blk[t][g] = _mm256_setzero_ps();
         if (!wrap) {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
             for (int kh = 0; kh < 4; ++kh) {
                 if constexpr (NT == 1) {
                     __m512i acc0 = _mm512_setzero_si512(), acc1 = _mm512_setzero_si512();
@@ -344,6 +355,9 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
                 }
             }
         } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
             for (int kh = 0; kh < 4; ++kh) {
                 __m512i acc[NT];
                 for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
@@ -379,11 +393,10 @@ STQ512_FORCEINLINE void accum_band_block512_split(const OddTables512& tb, const 
 
 template<int NT>
 STQ512_FORCEINLINE void prep_block_q512(const Exl3Act* const* a, int b, __m512i (&q512)[8][NT]) {
-    const __m256i mul_q15 = _mm256_set1_epi16(16384);   // unbiased round-to-nearest qi / 2, range [-16384, +16384]
     for (int k = 0; k < 8; ++k) {
         const int base_i = 16 * (8 * b + k);
         for (int t = 0; t < NT; ++t) {
-            const __m256i q15 = _mm256_mulhrs_epi16(_mm256_loadu_si256((const __m256i*) (a[t]->qi + base_i)), mul_q15);
+            const __m256i q15 = _mm256_loadu_si256((const __m256i*) (a[t]->qi + base_i));
             const __m128i lo = _mm256_castsi256_si128(q15);
             const __m128i hi = _mm256_extracti128_si256(q15, 1);
             const __m256i qa = _mm256_broadcastsi128_si256(_mm_unpacklo_epi64(lo, hi));
@@ -396,11 +409,10 @@ STQ512_FORCEINLINE void prep_block_q512(const Exl3Act* const* a, int b, __m512i 
 template<int NT>
 STQ512_FORCEINLINE void prep_block_q512_split(const Exl3Act* const* a, int b, __m512i (&q512_0)[8][NT],
                                               __m512i (&q512_1)[8][NT]) {
-    const __m256i mul_q15 = _mm256_set1_epi16(16384);
     for (int k = 0; k < 8; ++k) {
         const int base_i = 16 * (8 * b + k);
         for (int t = 0; t < NT; ++t) {
-            const __m256i q15 = _mm256_mulhrs_epi16(_mm256_loadu_si256((const __m256i*) (a[t]->qi + base_i)), mul_q15);
+            const __m256i q15 = _mm256_loadu_si256((const __m256i*) (a[t]->qi + base_i));
             const __m128i lo = _mm256_castsi256_si128(q15);
             const __m128i hi = _mm256_extracti128_si256(q15, 1);
             const __m256i qa = _mm256_broadcastsi128_si256(_mm_unpacklo_epi64(lo, hi));
@@ -423,39 +435,38 @@ void stq_rows_nt512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, 
     const size_t tile = (size_t) 2 * n;
     const size_t tile_stride = (size_t) 4 * n;   // pair-major: 2 tiles per (pair, kt)
     const int band0 = r0 / 16, band1 = r1 / 16;
+    constexpr int kMaxGroupBands = 8;   // up to 4 pair-major band-pairs = 128 output rows per prep_block_q512
     for (int band = band0; band < band1;) {
-        const bool paired = (band & 1) == 0 && band + 1 < band1;
-        __m256 facc0[NT][2], facc1[NT][2];
-        for (int t = 0; t < NT; ++t) {
-            facc0[t][0] = facc0[t][1] = _mm256_setzero_ps();
-            facc1[t][0] = facc1[t][1] = _mm256_setzero_ps();
+        const int rem = band1 - band;
+        const int n_bands = (band & 1) ? 1 : (rem >= kMaxGroupBands ? kMaxGroupBands : (rem >= 2 ? (rem & ~1) : 1));
+        __m256 facc[kMaxGroupBands][NT][2];
+        const uint8_t* band_base[kMaxGroupBands];
+        for (int j = 0; j < n_bands; ++j) {
+            const int bd = band + j;
+            band_base[j] = w + (size_t) ((bd / 2) * it) * tile_stride + (size_t) (bd % 2) * tile;
+            for (int t = 0; t < NT; ++t) facc[j][t][0] = facc[j][t][1] = _mm256_setzero_ps();
         }
-        const uint8_t* band_base = w + (size_t) ((band / 2) * it) * tile_stride + (size_t) (band % 2) * tile;
         for (int b = 0; b < it / 8; ++b) {
-            const uint8_t* blk_base = band_base + (size_t) (8 * b) * tile_stride;
-            if constexpr (NT <= 2) {
+            const size_t blk_off = (size_t) (8 * b) * tile_stride;
+            if constexpr (NT <= 3) {
                 __m512i q512_0[8][NT], q512_1[8][NT];
                 prep_block_q512_split<NT>(a, b, q512_0, q512_1);
-                accum_band_block512_split<NT, SH>(tb, p, blk_base, tile, tile_stride, q512_0, q512_1, a, b, facc0);
-                if (paired)
-                    accum_band_block512_split<NT, SH>(tb, p, blk_base + tile, tile, tile_stride, q512_0, q512_1, a, b,
-                                                      facc1);
+                for (int j = 0; j < n_bands; ++j)
+                    accum_band_block512_split<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride, q512_0, q512_1,
+                                                      a, b, facc[j]);
             } else {
                 __m512i q512[8][NT];
                 prep_block_q512<NT>(a, b, q512);
-                accum_band_block512<NT, SH>(tb, p, blk_base, tile, tile_stride, q512, a, b, facc0);
-                if (paired) accum_band_block512<NT, SH>(tb, p, blk_base + tile, tile, tile_stride, q512, a, b, facc1);
+                for (int j = 0; j < n_bands; ++j)
+                    accum_band_block512<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride, q512, a, b, facc[j]);
             }
         }
-        for (int t = 0; t < NT; ++t) {
-            _mm256_storeu_ps(out[t] + 16 * band, facc0[t][0]);
-            _mm256_storeu_ps(out[t] + 16 * band + 8, facc0[t][1]);
-            if (paired) {
-                _mm256_storeu_ps(out[t] + 16 * (band + 1), facc1[t][0]);
-                _mm256_storeu_ps(out[t] + 16 * (band + 1) + 8, facc1[t][1]);
+        for (int j = 0; j < n_bands; ++j)
+            for (int t = 0; t < NT; ++t) {
+                _mm256_storeu_ps(out[t] + 16 * (band + j), facc[j][t][0]);
+                _mm256_storeu_ps(out[t] + 16 * (band + j) + 8, facc[j][t][1]);
             }
-        }
-        band += paired ? 2 : 1;
+        band += n_bands;
     }
 }
 

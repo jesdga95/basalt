@@ -146,8 +146,9 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
                 uint32_t node_mask = 0, bool shared_mapping = false);
 
-// Portable registrations consume each WDDM adapter's non-local budget. Host VMM instead backs the CPU tier
-// without registering the same pages on every adapter; other platforms keep their existing allocation path.
+// Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
+// dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
+// CPU tier without registering the same pages on every adapter; other platforms keep their existing allocation path.
 #if defined(_WIN32)
 inline constexpr bool kBoundHostRegistration = true;
 inline constexpr bool kPreferHostVmm = true;

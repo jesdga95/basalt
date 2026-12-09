@@ -130,8 +130,13 @@ __global__ void swiglu_split_kernel(const float* __restrict__ gu, float* __restr
     const int64_t r = i / n_ff, k = i - r * n_ff;
     float g = gu[r * 2 * n_ff + k], u = gu[r * 2 * n_ff + n_ff + k], sd = 1.f;
     if constexpr (TAILS) {
-        int q = 0;   // the row's expert: the last q with bounds[q] <= r
-        while (q + 1 < t.n && t.bounds[q + 1] <= r) ++q;
+        int lo = 0, hi = t.n - 1;   // the row's expert: the last q with bounds[q] <= r (O(log n))
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (t.bounds[mid] <= r) lo = mid;
+            else hi = mid - 1;
+        }
+        const int q = lo;
         const float* s = (const float*) (t.blobs + (size_t) q * t.stride + t.tail_off);
         g *= s[0];
         u *= s[1];
@@ -149,6 +154,41 @@ __global__ void wsum_tokens_kernel(const float* __restrict__ rows, const int32_t
     if (i >= n) return;
     float acc = 0.f;
     for (int k = 0; k < K; ++k) acc += w[t * K + k] * rows[(size_t) map[t * K + k] * n + i];
+    out[(size_t) t * n + i] = acc;
+}
+
+__global__ void wsum_tokens_f16_vec8_kernel(const uint16_t* __restrict__ rows, const float* __restrict__ w, int K,
+                                            int vecs, float* __restrict__ out) {
+    __shared__ float sw[32];
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x;
+    for (int s = tid; s < K; s += (int) blockDim.x) sw[s] = w[(size_t) t * K + s];
+    __syncthreads();
+    const uint4* r8 = reinterpret_cast<const uint4*>(rows);
+    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int k = 0; k < K; ++k) {
+        const float wk = sw[k];
+        const uint4 u = r8[((size_t) t * K + k) * vecs + tid];
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
+        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+        a0.x = fmaf(wk, f0.x, a0.x); a0.y = fmaf(wk, f0.y, a0.y);
+        a0.z = fmaf(wk, f1.x, a0.z); a0.w = fmaf(wk, f1.y, a0.w);
+        a1.x = fmaf(wk, f2.x, a1.x); a1.y = fmaf(wk, f2.y, a1.y);
+        a1.z = fmaf(wk, f3.x, a1.z); a1.w = fmaf(wk, f3.y, a1.w);
+    }
+    float4* o4 = reinterpret_cast<float4*>(out + (size_t) t * vecs * 8);
+    o4[2 * tid] = a0;
+    o4[2 * tid + 1] = a1;
+}
+
+__global__ void wsum_tokens_f16_scalar_kernel(const uint16_t* __restrict__ rows, const float* __restrict__ w, int K,
+                                              int n, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i >= n) return;
+    float acc = 0.f;
+    for (int k = 0; k < K; ++k)
+        acc = fmaf(w[(size_t) t * K + k], __half2float(*reinterpret_cast<const __half*>(&rows[((size_t) t * K + k) * n + i])), acc);
     out[(size_t) t * n + i] = acc;
 }
 
@@ -395,6 +435,16 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tok, int K, int n, float* out, void* stream) {
     if (n_tok <= 0 || n <= 0) return;
     wsum_tokens_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, map, w, K, n, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void weighted_sum_tokens_f16(const uint16_t* rows, const float* w, int n_tok, int K, int n, float* out, void* stream) {
+    if (n_tok <= 0 || n <= 0) return;
+    if ((n & 7) == 0 && K <= 32 && n / 8 <= 1024 && (((uintptr_t) rows | (uintptr_t) out) & 15u) == 0) {
+        wsum_tokens_f16_vec8_kernel<<<(unsigned) n_tok, (unsigned) (n / 8), 0, (cudaStream_t) stream>>>(rows, w, K, n / 8, out);
+    } else {
+        wsum_tokens_f16_scalar_kernel<<<dim3((n + 255) / 256, n_tok), 256, 0, (cudaStream_t) stream>>>(rows, w, K, n, out);
+    }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

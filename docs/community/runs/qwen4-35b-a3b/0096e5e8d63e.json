@@ -1,0 +1,35 @@
+{
+  "submitter": "urikrait",
+  "date": "2026-12-08",
+  "commit": "7f065b409b",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 320,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 7 9850X3D, 8 cores",
+  "ram_gbps": 58.9,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5804.4,
+  "prefill_64k_tps": 8060.1,
+  "decode_tps": 437.9,
+  "decode_conv_tps": 262.6,
+  "decode_struct_tps": 577.8,
+  "decode_prose_tps": 193.4,
+  "accept_conv_pct": 69.0,
+  "accept_struct_pct": 92.4,
+  "accept_prose_pct": 58.5,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "ASRock B850 Riptide WiFi, 32GB DDR5-6400 (512M iGPU UMA), NVMe SSD PLE direct I/O; 4K 160Hz + 1440p 179Hz on dGPU, 1080p on AMD iGPU; Basalt v0.7.1."
+}

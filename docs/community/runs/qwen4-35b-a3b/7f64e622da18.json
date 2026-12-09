@@ -1,7 +1,8 @@
 {
   "submitter": "glasscricketbat",
-  "date": "2026-12-07",
-  "commit": "7f065b409b",
+  "date": "2026-12-09",
+  "commit": "c696074aa1",
+  "engine_version": "0.7.2",
   "preset": "community-1",
   "model": "Qwen4-35B-A3B",
   "gpus": [
@@ -9,27 +10,28 @@
       "name": "RTX 5070 Ti",
       "vram_gib": 16,
       "power_w": 300,
-      "pcie": "5.0 x16"
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.9
     }
   ],
   "ram_gib": 61,
   "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
-  "ram_gbps": 68.7,
+  "ram_gbps": 69.3,
   "os": "Windows",
   "quant": "NVFP4",
   "kv": "int8",
-  "prefill_16k_tps": 12817.8,
-  "prefill_64k_tps": 16036.8,
-  "decode_tps": 545.2,
-  "decode_conv_tps": 325.7,
-  "decode_struct_tps": 733.5,
-  "decode_prose_tps": 255.3,
-  "accept_conv_pct": 65.6,
-  "accept_struct_pct": 93.5,
-  "accept_prose_pct": 59.6,
+  "prefill_16k_tps": 13459.2,
+  "prefill_64k_tps": 18256.2,
+  "decode_tps": 568.5,
+  "decode_conv_tps": 345.7,
+  "decode_struct_tps": 777.0,
+  "decode_prose_tps": 259.2,
+  "accept_conv_pct": 67.0,
+  "accept_struct_pct": 94.5,
+  "accept_prose_pct": 57.8,
   "draft_len_conv": 2.7,
   "draft_len_struct": 6.8,
   "draft_len_prose": 1.6,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "Display on the iGPU. Same build with --ple-io ram: prefill 16K about 17,600 t/s, decode about 544 t/s (basalt-bench, 2 runs)."
+  "notes": "Display on the iGPU."
 }

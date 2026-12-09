@@ -63,7 +63,9 @@ int layer_plan(Context& context) {
         in.g = &g;
         in.dense_i8 = context.dense_i8;
         in.k = K;
-        in.max_context = o.max_context;
+        // the cut counts each session at the elastic KV's base cells when that is on (approximate: the rest is the tail)
+        const int64_t kv_cells = elastic_kv_floor(context);
+        in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
             return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
         };
@@ -114,7 +116,6 @@ int layer_plan(Context& context) {
     }
 
     context.pf_borrow = &pf_borrow;
-    context.kWindowMib = &kWindowMib;
     context.stage_room = stage_room;
     context.skip_base = &skip_base;
     context.stage_trim = &stage_trim;

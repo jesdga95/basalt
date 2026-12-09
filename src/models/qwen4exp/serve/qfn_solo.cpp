@@ -1,11 +1,15 @@
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 // src/models/qwen4exp/serve/qfn_solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
 // the window's rows, all behind the same session hooks as a slot.
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+
+#include <utility>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -27,7 +31,7 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
     // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
     // room (cache_size), so that set only has to leave the driver's floor free; a further set is captured only on a card
-    // with room to spare beyond the reserve (what loads after the start takes from it)
+    // with room to spare beyond the reserve and beyond what the plan left for the first requests' own allocations
     if (!ver.has_solo_set(view)) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
@@ -36,7 +40,8 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20 : ((int64_t) o.vram_reserve_mib << 20) + kSoloSpareBytes;
+            const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
+                                           : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
@@ -101,6 +106,7 @@ void QfnEngine::solo_leave(std::string& e) {
     if (mtp_on) mtp.set_ple_session(&ss);
     solo_bound_ = nullptr;
     solo_b_ = -1;
+    solo_drawn_n_ = 0;
 }
 
 Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
@@ -110,9 +116,10 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
-    if (bslot_ss.empty()) {   // a start without slots has no round to run these
+    const bool rounded = std::exchange(round_ran_, false);
+    if (bslot_ss.empty()) {   // a start without slots has no batch round to run these: a window no round came before runs its own
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
-        if (!round_begin(1, e)) return {Status::Error, e};
+        if (!rounded && !round_begin(1, e)) return {Status::Error, e};
     } else if (solo_bound_ != &ss && solo_bound_ != &rviews[(size_t) b]) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
@@ -120,6 +127,29 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     basalt::kernels::SamplerParams sp;
     sp.greedy = true;
     if (r.sampling != nullptr) sp = *r.sampling;
+    solo_sp_ = sp;
+    sp.n_drawn = 0;
+    sp.drafts = nullptr;
+    sp.q_ids = nullptr;
+    sp.q_p = nullptr;
+    sp.q_n = 0;
+    const int drawn_n = solo_drawn_n_;
+    solo_drawn_n_ = 0;   // single-use: never pair an older proposal with a later window
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+    if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
+        r.n_tokens > 1 && solo_drawn_pos_ == r.pos && solo_drawn_anchor_ == r.tokens[0] &&
+        r.n_tokens - 1 <= drawn_n) {
+        bool match = true;
+        for (int j = 0; j < r.n_tokens - 1; ++j)
+            if (r.tokens[j + 1] != solo_draft_[j]) { match = false; break; }
+        if (match) {
+            sp.n_drawn = r.n_tokens - 1;
+            sp.drafts = dflash2.last_ids_dev();
+            sp.q_ids = dflash2.last_q_ids_dev();
+            sp.q_p = dflash2.last_q_p_dev();
+            sp.q_n = dflash2.config().top_k;
+        }
+    }
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
@@ -158,12 +188,14 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     // not with rotated K/V, whose window then never gets past its first layer
     solo_early_ = false;
     solo_early_err_.clear();
-    if (df_on && !df_early_off && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
+    if (((df_on && !df_early_off) || dm_on) && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
-            solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
-            if (!solo_early_ && solo_early_err_.empty()) solo_early_err_ = "dflash2: the early commit failed";
+            solo_early_ = df_on ? dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_)
+                                : dmtp.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
+            if (!solo_early_ && solo_early_err_.empty())
+                solo_early_err_ = df_on ? "dflash2: the early commit failed" : "dmtp: the early commit failed";
         });
     }
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
@@ -197,6 +229,7 @@ Result QfnEngine::solo_kept(int keep) {
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
         return {Status::Error, e};
+    if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
@@ -206,6 +239,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
+    if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (df_on) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
     const int a = solo_kept_ - 1;
@@ -249,6 +283,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
         flushed = ver.commit_flush(ce);
         if (hook != nullptr) (*hook)();
+        rank_ahead();   // the host waits on the drafts from here
     });
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);
@@ -265,7 +300,17 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
-    if (!dflash2.draft(sess, anchor, pos, s, e))
+    solo_drawn_n_ = 0;
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+    basalt::kernels::CandidateDraw draw{};
+    const basalt::kernels::CandidateDraw* draw_ptr = nullptr;
+    if (draw_scale > 0.0f && solo_sp_.draw_drafts && !solo_sp_.greedy && solo_sp_.temperature > 0.0f) {
+        draw.temperature = solo_sp_.temperature * draw_scale;
+        draw.seed = solo_sp_.seed;
+        draw.pos0 = pos;
+        draw_ptr = &draw;
+    }
+    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
         return {Status::Error, e};
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
@@ -274,6 +319,55 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (!flushed) return {Status::Error, ce};
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
     Host::mark(Host::kDraftWait);
+    if (draw_ptr != nullptr) {
+        solo_drawn_pos_ = pos;
+        solo_drawn_anchor_ = anchor;
+        solo_drawn_n_ = solo_n_;
+    }
+    return {};
+}
+
+// the DMTP drafter: the MTP round goes out fire-and-forget (the host no longer waits for T1), then the block's
+// draft graph on the verifier's stream behind the MTP's event; the round's proposals [T1, d1..d6] and their chances
+// arrive with the one read at its end
+Result QfnEngine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
+    std::string e, ce;
+    if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
+    const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+    const int a = solo_kept_ - 1;
+    solo_out[a] = anchor;
+    mtp.set_cum_th(0.0f);   // the first draft always runs; its chance joins the window's
+    auto* state = solo_bound_ ? solo_bound_ : &ss;
+    // A prompt read may have restored the main session. Use the verifier's slot history for the anchor.
+    const bool issue = state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct;
+    if (issue) mtp.set_ple_session(state);
+    mtp.set_async(true);
+    if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
+    bool flushed = true;
+    mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
+        flushed = ver.commit_flush(ce);
+        if (hook != nullptr) (*hook)();
+    });
+    const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e);
+    mtp.set_launch_hook(nullptr);
+    mtp.set_async(false);
+    if (!drafted) return {Status::Error, e};
+    if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
+    const cudaStream_t s = ver.stream();
+    cudaEvent_t done = mtp.done_event();
+    if (done) cudaStreamWaitEvent(s, done, 0);   // the block reads the MTP's outputs
+    if (!dmtp.draft(sess, anchor, pos, s, e)) return {Status::Error, e};
+    // Queue the block first. While it runs, append T1 to the anchor prefix. Verify rechecks the row keys.
+    if (issue && done && cudaEventSynchronize(done) == cudaSuccess) {
+        int32_t ids[basalt::core::kMtpChainMax]{};
+        if (mtp.draft_more(0, ids, nullptr) > 0) {
+            int32_t prev[2] = {state->ple_prev[1], anchor};
+            uint32_t rows[basalt::kernels::PLE_N_HEADS];
+            basalt::kernels::ngram_rows(ids, prev, 1, state->ple.consts, rows);
+            state->ple.table->prefetch_rows(rows);
+        }
+    }
+    solo_n_ = dmtp.take(s, solo_draft_, solo_conf_, 1 + dmtp.drafts());
     return {};
 }
 

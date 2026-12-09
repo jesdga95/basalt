@@ -3,11 +3,13 @@
 #pragma once
 
 #include "qfn_engine.hpp"
+#include <limits>
 
 namespace basalt::models::qwen4exp::serve {
 
 class QfnSession final : public basalt::model::BatchSession {
 public:
+    static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
     QfnSession(QfnEngine& e, int b) : e_(e), b_(b) {}
     int slot() const { return b_; }
 
@@ -15,7 +17,12 @@ public:
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
-    int prefill_window_rows() const override { return 0; }
+    int prefill_window_rows() const override;
+    int prefill_alone_rows() const override { return 0; }   // alone, a read stays one part (its own chunks)
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
+    int64_t prefill_between_min_rows() const override { return 2 * kBetweenRows; }
+    bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
+    int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
     int batch_rows() const override;
     int round_rows(int slots) const override;
@@ -36,7 +43,7 @@ public:
     basalt::model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     basalt::model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     basalt::model::Result copy_logits(int row, float* out) override;
-    basalt::model::Result resample_row(int row, const float* bias, int32_t& token) override;
+    basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
@@ -57,14 +64,23 @@ public:
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
+    bool reuses_restored_cells() const override { return true; }
+    size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     size_t park_cells_bytes(int64_t positions, size_t& full_segments) const override;
+    std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     basalt::model::Result save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                          basalt::core::ConversationSegmentPool* pool) override;
+    basalt::model::Result save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                              basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     bool copies_cells() const override;
     bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;
     basalt::model::Result copy_cells_from(basalt::model::ModelSession& from, int64_t positions) override;
+    bool streams_cells() const override;
+    basalt::model::Result cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) override;
+    basalt::model::Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
+                                             basalt::core::ConversationKvRead& kv, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 
@@ -120,6 +136,10 @@ private:
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
+    basalt::kernels::SamplerParams last_sp_{};
+    int64_t drawn_pos_ = -1;
+    int32_t drawn_anchor_ = -1;
+    int drawn_idx_ = -1;
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)

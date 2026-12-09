@@ -312,6 +312,19 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     bool pen_any = false;
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+        const int j = h_segb_[t].j;
+        if (sp.n_drawn > 0 && j < sp.n_drawn) {
+            sp.n_drawn = 1;
+            sp.drafts = sp.drafts + j;
+            sp.q_ids = sp.q_ids + (size_t) j * (size_t) sp.q_n;
+            sp.q_p = sp.q_p + (size_t) j * (size_t) sp.q_n;
+        } else {
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+        }
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
         if (!pen) sp.penalty_last_n = 0;

@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
+#include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -153,6 +154,7 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
     } else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
     for (auto& st : stages)
         if (st->adapt_live) {
+            const basalt::core::OnDevice on(st->dev);
             if (wait) {
                 if (!sync_event(st->adapt_ev, "adaptive stage sync")) return;
             } else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
@@ -176,19 +178,38 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
     promoted.clear();
 }
 
-bool QfnEngine::rank_swaps(bool across, size_t base, size_t cap, size_t saturation) {
+SwapRankInput QfnEngine::rank_input() {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    const SwapRankInput input{g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers,
-                              loan_return_.state.protected_experts};
-    if (across) return swap_ranker_.across(input, base, cap, saturation, ranked_swaps_);
-    return swap_ranker_.by_layer(input, promote_load, cap, saturation, ranked_swaps_);
+    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
+}
+
+bool QfnEngine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
+                           std::vector<Swap>& swaps) {
+    if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
+    return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
+}
+
+// When the next round_begin starts a round, its ranking is made here, while the host waits on the lone slot's
+// drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
+void QfnEngine::rank_ahead() {
+    ahead_ready_ = false;
+    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
+    const SwapRankInput input = rank_input();
+    const size_t base = (size_t) o.adapt_swaps;
+    ahead_across_ = xq_across;
+    ahead_base_ = base;
+    ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
+    ahead_satn_ = base * (size_t) kSatRatio;
+    ahead_in_.take(input);
+    ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
+    ahead_ready_ = true;
 }
 
 bool QfnEngine::adapt() {
     const bool timing = basalt::core::diagnostics().decode_timing;
     if (!pending.empty()) return true;   // the previous swaps are still in flight
     const size_t cap = (size_t) o.adapt_swaps;
-    rank_swaps(false, cap, cap, 0);
+    rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
     auto& swaps = ranked_swaps_;
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
     const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
@@ -287,7 +308,17 @@ bool QfnEngine::xq_round() {
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
     const size_t base = (size_t) o.adapt_swaps;
     const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
-    xq_saturated = rank_swaps(xq_across, base, cap, base * (size_t) kSatRatio);
+    const size_t saturation = base * (size_t) kSatRatio;
+    const SwapRankInput input = rank_input();
+    if (ahead_ready_ && ahead_across_ == xq_across && ahead_base_ == base && ahead_cap_ == cap &&
+        ahead_satn_ == saturation && ahead_in_.matches(input)) {
+        ranked_swaps_.swap(ahead_swaps_);
+        xq_saturated = ahead_sat_;
+        ++ba_ahead;
+    } else {
+        xq_saturated = rank_swaps(input, xq_across, base, cap, saturation, ranked_swaps_);
+    }
+    ahead_ready_ = false;
     const auto& swaps = ranked_swaps_;
     xq.clear();
     size_t n_noplace = 0;
@@ -553,7 +584,7 @@ bool QfnEngine::xq_drain() {
 int QfnEngine::init_tiers() {
     all_experts_resident = !host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
-    if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
+    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {

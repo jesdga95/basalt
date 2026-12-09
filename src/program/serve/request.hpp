@@ -65,6 +65,7 @@ protected:
     bool from_text{};
     int64_t n{};
     std::unique_ptr<basalt::program::grammar::Guard> gguard{};
+    basalt::program::ScriptGuard script_guard{};
     bool grammar_dead{};   // the grammar allowed no token: the reply ends as an error
     int64_t grammar_resamples{};
     basalt::program::PplGate* ppl{};
@@ -97,6 +98,13 @@ protected:
     basalt::core::ConversationCache::Match parked{};
     std::optional<basalt::core::SavedConversation> incoming{};
     bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
+    /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
+    std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
+    /// The incoming image goes, with what holds its K/V.
+    void drop_incoming() {
+        incoming.reset();
+        incoming_kv.reset();
+    }
     int64_t in_tokens{};
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
@@ -135,8 +143,9 @@ protected:
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at; }
+    int64_t media_prefix_at{};
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn.
+    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == media_prefix_at; }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
@@ -203,6 +212,9 @@ protected:
     virtual void validate_incoming() {}
     virtual Flow make_room() { return Flow::proceed; }
     virtual Flow restore_image() { return Flow::proceed; }
+    /// Whether a conversation on disk is read with its K/V left in its files, for restore_image to copy into the
+    /// session from there (incoming_kv); asked with whether RAM admits its whole image.
+    virtual bool disk_kv_in_files(bool) const { return false; }
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }

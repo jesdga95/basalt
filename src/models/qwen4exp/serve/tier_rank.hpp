@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <tuple>
 #include <utility>
@@ -22,6 +23,37 @@ struct SwapRankInput {
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
+};
+
+// A copy of the tables a ranking read: the ranking holds for as long as they still match it bit for bit.
+class SwapRankSnapshot {
+public:
+    void take(const SwapRankInput& input) {
+        layers_ = input.layers;
+        experts_ = input.experts;
+        usage_.assign(input.usage.begin(), input.usage.end());
+        res_.assign(input.res.begin(), input.res.end());
+        profile_.assign(input.profile.begin(), input.profile.end());
+        peer_.assign(input.peer.begin(), input.peer.end());
+        protected_.assign(input.protected_experts.begin(), input.protected_experts.end());
+    }
+
+    bool matches(const SwapRankInput& input) const {
+        return layers_ == input.layers && experts_ == input.experts && same(usage_, input.usage) &&
+               same(res_, input.res) && same(profile_, input.profile) && same(peer_, input.peer) &&
+               same(protected_, input.protected_experts);
+    }
+
+private:
+    int64_t layers_ = -1, experts_ = -1;
+    std::vector<float> usage_;
+    std::vector<int32_t> res_, profile_, peer_;
+    std::vector<uint8_t> protected_;
+
+    template <class T>
+    static bool same(const std::vector<T>& a, std::span<const T> b) {
+        return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+    }
 };
 
 class SwapRanker {

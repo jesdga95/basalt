@@ -16,6 +16,11 @@ namespace basalt::program {
 /// has a RAM copy; empty means every expert has one.
 int64_t image_lend_floor(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live);
 
+/// As `image_lend_floor`, but only the rows `[row0, row1)` of `slot_of` and `in_ram` are read: a layer split's encode
+/// borrows one card's cache, so the other stages' rows (their caches' slot numbers) must not raise its floor.
+int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram, int64_t live,
+                              size_t row0, size_t row1);
+
 /// One session's elastic KV: the cells it backs now, the cells it must keep (what it holds, and a decoding slot's
 /// next window), and whether a request is decoding in it.
 struct KvHold {
@@ -60,8 +65,9 @@ struct KvCeiling {
 
 /// The elastic KV's ceiling when each session in turn backs what it can of `spare` bytes, on the 256-cell grid and up
 /// to its context.  `backed[i]`: the cells session i backs now (negative: it is not elastic and holds its whole
-/// context); `max_cells[i]`: its context; `grow(i, cells)`: the bytes session i would add to back `cells`.
+/// context); `max_cells[i]`: its context; `grow(i, cells)`: the bytes session i would add to back `cells`.  `cap`
+/// (negative: none) is the most cells the sessions may hold together; a non-elastic session counts against it too.
 KvCeiling kv_ceiling(const std::vector<int64_t>& backed, const std::vector<int64_t>& max_cells, int64_t spare,
-                     const std::function<int64_t(size_t, int64_t)>& grow);
+                     const std::function<int64_t(size_t, int64_t)>& grow, int64_t cap = -1);
 
 }  // namespace basalt::program

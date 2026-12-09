@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/batch.cpp - the batch slots' rounds on Flash-Next: the shared rounds (batch_round.cpp) over
 // the slots' sessions (slot_session.cpp), with the elastic KV and the adaptive tier between rounds.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -109,6 +110,27 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
             const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
             basalt::log::info("basalt batch adapt", "window %lld: %lld swaps in %lld rounds, VRAM hits %.2f and CPU "
+                                 "experts %.2f per layer-window, %lld rounds ranked during the drafts", (long long) ba_win,
+                         (long long) (ba_swaps - ba_swaps_l), (long long) (ba_rounds - ba_rounds_l),
+                         (double) (h - ba_h_l) / (2000.0 * g.n_layers), (double) (m - ba_m_l) / (2000.0 * g.n_layers),
+                         (long long) (ba_ahead - ba_ahead_l));
+            ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m; ba_ahead_l = ba_ahead;
+        }
+    } else if (multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) {
+        // a layer split: the plain round; each swap stays inside its layer's own stage cache
+        const Clock::time_point ta = Clock::now();
+        if (++ba_win % o.adapt_every == 0 && pending.empty()) {
+            if (!adapt()) { e = "an adaptive refill failed"; return false; }
+            if (!pending.empty()) {
+                res_upload();   // the evicted experts leave every device's table before the next window
+                ba_swaps += (int64_t) pending.size();
+            }
+            ++ba_rounds;
+        }
+        ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
+        if (ba_win % 2000 == 0 && ba_win > 0) {   // the swap rate and the hit rate over the last 2000 windows
+            const int64_t h = drive.d.cache_hits, m = drive.d.multi_misses;
+            basalt::log::info("basalt batch adapt", "split window %lld: %lld swaps in %lld rounds, VRAM hits %.2f and CPU "
                                  "experts %.2f per layer-window", (long long) ba_win, (long long) (ba_swaps - ba_swaps_l),
                          (long long) (ba_rounds - ba_rounds_l), (double) (h - ba_h_l) / (2000.0 * g.n_layers),
                          (double) (m - ba_m_l) / (2000.0 * g.n_layers));
@@ -142,6 +164,29 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             basalt::kernels::SamplerParams sp;
             sp.greedy = true;
             if (r.sampling != nullptr) sp = *r.sampling;
+            s.last_sp_ = sp;
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+            const int drawn_idx = s.drawn_idx_;
+            s.drawn_idx_ = -1;   // single-use: never pair an older proposal with a later window
+            const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+            if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
+                r.n_tokens > 1 && drawn_idx >= 0 && s.drawn_pos_ == r.pos && s.drawn_anchor_ == r.tokens[0] &&
+                r.n_tokens - 1 <= s.n_dr_) {
+                bool match = true;
+                for (int j = 0; j < r.n_tokens - 1; ++j)
+                    if (r.tokens[j + 1] != s.dr_[j]) { match = false; break; }
+                if (match) {
+                    sp.n_drawn = r.n_tokens - 1;
+                    sp.drafts = dflash2.batch_ids_dev(drawn_idx);
+                    sp.q_ids = dflash2.batch_q_ids_dev(drawn_idx);
+                    sp.q_p = dflash2.batch_q_p_dev(drawn_idx);
+                    sp.q_n = dflash2.config().top_k;
+                }
+            }
             ver.set_slot_sampling(s.b_, sp);
         }
         lens[i] = r.n_tokens;

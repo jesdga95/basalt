@@ -6,6 +6,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -64,10 +65,23 @@ int weights(Context& context) {
                                                             basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
                                                             head_bytes);
     }
+    // the DMTP drafter's bytes: the full-attention rings hold the context ceiling, capped at 262144 cells (v1)
+    uint64_t dm_bytes = 0;
+    if (planned && !o.dmtp.empty() && o.spec >= 2) {
+        basalt::core::DmtpConfig dc;
+        if (!basalt::core::DmtpConfig::from_meta(context.model_file->meta(), g, srcs.dmtp.bytes, dc, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        dm_bytes = basalt::core::DmtpDrafter::plan_bytes(dc, g, std::max(o.batch, 1), srcs.dmtp.bytes, head_bytes,
+                                                         std::min(o.max_context, (int64_t) 262144),
+                                                         basalt::core::dmtp_weights_of(o.dmtp_weights));
+    }
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
+                            dm_bytes +
                             dense_i8.bytes(0, i8_hi, true) +
                             basalt::core::Verifier::hc8_plan_bytes(
                                 [&](const std::string& n) {
