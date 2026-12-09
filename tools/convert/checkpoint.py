@@ -621,8 +621,9 @@ def _mxfp8_expert_job(entries):
 
 
 class ExpertsMxfp8:
-    """The routed experts of `layers` rounded once from a BF16 checkpoint's weights to MXFP8 (mxfp8_matrix), gate, up
-    and down alike; every other layer keeps its blobs in `base` (path, the experts section's offset, its layout lines)."""
+    """The routed experts of `layers` rounded once from a BF16 or fused INT4 checkpoint's weights to MXFP8
+    (mxfp8_matrix), gate, up and down alike; every other layer keeps its blobs in `base` (path, the experts
+    section's offset, its layout lines)."""
 
     GROUP = 8      # experts a job rounds
 
@@ -630,8 +631,10 @@ class ExpertsMxfp8:
                  base: tuple | None = None):
         """`base_layout` and `base` (see above) are None for a pack whose every layer is MXFP8, with no other pack to keep."""
         ce = CheckpointExperts(ck)
-        if not ce.quantized or ce.source_form != "bf16":
-            raise S.ConvertError("--experts-mxfp8 rounds a BF16 checkpoint's experts; this checkpoint's are not BF16")
+        if not ce.quantized or ce.source_form not in ("bf16", "int4"):
+            raise S.ConvertError("--experts-mxfp8 rounds a BF16 or fused INT4 checkpoint's experts; "
+                                 f"this checkpoint's are not (source form {ce.source_form!r})")
+        self.source_form = ce.source_form
         tc = ck.text
         self.h, self.ff = int(tc["hidden_size"]), int(tc["moe_intermediate_size"])
         if self.h % 128 or self.ff % 128:
@@ -678,7 +681,8 @@ class ExpertsMxfp8:
             yield Stream(bb * self.n_expert, chunks())
 
     def repack_text(self) -> str:
-        return ("layers " + ", ".join(map(str, sorted(self.layers))) + ": rounded once from the BF16 weights to MXFP8 "
+        src = "BF16 weights" if self.source_form == "bf16" else "fused INT4 weights, dequantized"
+        return ("layers " + ", ".join(map(str, sorted(self.layers))) + f": rounded once from the {src} to MXFP8 "
                 "(type 46; gate, up and down): per 32 values the UE8M0 scale that brings the largest magnitude within "
                 "448, E4M3 to nearest (ties to even); no tail")
 
