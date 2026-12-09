@@ -28,8 +28,9 @@
 #include "basalt/kernels/q8_mma.hpp"
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/window_gemm.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <algorithm>
@@ -119,7 +120,16 @@ public:
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
                        std::string& err);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
-    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
+    /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
+    /// exact top-k proposal distribution into last_q_ids_dev() / last_q_p_dev() for speculative rejection sampling.
+    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
+               const kernels::CandidateDraw* draw = nullptr);
+    const int32_t* last_ids_dev() const { return ids_; }
+    const int32_t* last_q_ids_dev() const { return q_ids_; }
+    const float* last_q_p_dev() const { return q_p_; }
+    const int32_t* batch_ids_dev(int i) const { return ids_ + (size_t) i * (size_t) drafts(); }
+    const int32_t* batch_q_ids_dev(int i) const { return q_ids_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
+    const float* batch_q_p_dev(int i) const { return q_p_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
@@ -130,7 +140,8 @@ public:
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
     int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
-    bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err);
+    bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
+                     const kernels::CandidateDraw* draws = nullptr);
     /// Session i's drafts of the last draft_batch (i its index in that call; block - 1 of them, at most max_n); the
     /// first call syncs `s`.
     int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
@@ -157,7 +168,7 @@ private:
     void* dev(size_t bytes, bool& ok);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
-                    std::string& err);
+                    std::string& err, const kernels::CandidateDraw* draws = nullptr);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -209,23 +220,18 @@ private:
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
     const int8_t* i8_codes_ = nullptr;
     const float* i8_scales_ = nullptr;
-    // the draft vocabulary: position p of the head's list is token map_[p]: the base list, the context rows (a ring), -1 padding
-    bool ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
-    /// The positions the head scores for a list of `n_base` tokens: those and the context rows, in whole 128-row producers.
-    static int64_t listed_rows(int64_t n_base) { return (n_base + Dflash2CtxRows::kRows + 127) / 128 * 128; }
+    // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;
-    int32_t* map_ = nullptr;
-    int64_t n_base_ = 0, n_rows_ = 0;   ///< listed tokens, and the positions the head scores (a multiple of 128)
-    Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
-    std::mutex ctx_mu_;
+    Dflash2VocabMap vocab_map_;
     std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
                                         ///< windows) and the prompt-read thread both RMW it for the same session, and a
                                         ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
                                         ///< projected (an OOB ring write)
-    int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
-    cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
-    bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
     int32_t *tok_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
+    int32_t* q_ids_ = nullptr;   // [kBatchSlots][block-1][top_k] proposal ids on device (drawn drafts)
+    float* q_p_ = nullptr;       // [kBatchSlots][block-1][top_k] proposal probs on device (drawn drafts)
+    kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
+    kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned

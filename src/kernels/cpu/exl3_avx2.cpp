@@ -132,8 +132,8 @@ void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
         for (int i = 1; i < 16; ++i) m = _mm256_max_ps(m, _mm256_andnot_ps(sign, r[i]));
         const float amax = max8(m);
         const bool live = amax >= kExl3MinAmax;
-        const __m256 inv = _mm256_set1_ps(live ? 32767.0f / amax : 0.0f);
-        a.d[b] = live ? amax / 32767.0f : 0.0f;
+        const __m256 inv = _mm256_set1_ps(live ? 16384.0f / amax : 0.0f);
+        a.d[b] = live ? amax / 16384.0f : 0.0f;
         for (int kt = 0; kt < 8; ++kt) {
             const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(r[2 * kt], inv));
             const __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(r[2 * kt + 1], inv));

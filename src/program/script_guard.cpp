@@ -10,66 +10,67 @@ namespace basalt::program {
 
 namespace {
 
-bool is_cjk(uint32_t cp) {
-    return (cp >= 0x4E00u && cp <= 0x9FFFu) ||   // CJK Unified Ideographs
-           (cp >= 0x3400u && cp <= 0x4DBFu) ||   // CJK Extension A
-           (cp >= 0xF900u && cp <= 0xFAFFu) ||   // CJK Compatibility Ideographs
-           (cp >= 0x20000u && cp <= 0x2EBEFu) || // CJK Extensions B-F
-           (cp >= 0x3000u && cp <= 0x303Fu) ||   // CJK Symbols and Punctuation
-           (cp >= 0xFF01u && cp <= 0xFF60u);     // Fullwidth ASCII / Punctuation
-}
+struct ScriptRange {
+    uint32_t lo;
+    uint32_t hi;
+    uint16_t mask;
+};
 
-bool is_hangul(uint32_t cp) {
-    return (cp >= 0xAC00u && cp <= 0xD7AFu) ||
-           (cp >= 0x1100u && cp <= 0x11FFu) ||
-           (cp >= 0x3130u && cp <= 0x318Fu);
-}
-
-bool is_kana(uint32_t cp) {
-    return (cp >= 0x3040u && cp <= 0x30FFu) ||
-           (cp >= 0xFF65u && cp <= 0xFF9Fu);
-}
-
-bool is_cyrillic(uint32_t cp) {
-    return (cp >= 0x0400u && cp <= 0x052Fu);
-}
-
-bool is_thai(uint32_t cp) {
-    return (cp >= 0x0E00u && cp <= 0x0E7Fu);
-}
-
-bool is_arabic(uint32_t cp) {
-    return (cp >= 0x0600u && cp <= 0x06FFu) ||
-           (cp >= 0x0750u && cp <= 0x077Fu) ||
-           (cp >= 0x08A0u && cp <= 0x08FFu);
-}
+constexpr ScriptRange kScriptRanges[] = {
+    {0x0370u, 0x03FFu, kScriptGreek},       // Greek and Coptic
+    {0x1F00u, 0x1FFFu, kScriptGreek},       // Greek Extended
+    {0x0400u, 0x052Fu, kScriptCyrillic},    // Cyrillic + Supplement
+    {0x0590u, 0x05FFu, kScriptHebrew},      // Hebrew
+    {0xFB1Du, 0xFB4Fu, kScriptHebrew},      // Hebrew Presentation Forms
+    {0x0600u, 0x06FFu, kScriptArabic},      // Arabic
+    {0x0750u, 0x077Fu, kScriptArabic},      // Arabic Supplement
+    {0x08A0u, 0x08FFu, kScriptArabic},      // Arabic Extended-A
+    {0x0900u, 0x097Fu, kScriptDevanagari},  // Devanagari
+    {0xA8E0u, 0xA8FFu, kScriptDevanagari},  // Devanagari Extended
+    {0x0E00u, 0x0E7Fu, kScriptThai},        // Thai
+    {0x1100u, 0x11FFu, kScriptHangul},      // Hangul Jamo
+    {0x3130u, 0x318Fu, kScriptHangul},      // Hangul Compatibility Jamo
+    {0xAC00u, 0xD7AFu, kScriptHangul},      // Hangul Syllables
+    {0x3040u, 0x30FFu, kScriptKana},        // Hiragana + Katakana
+    {0xFF65u, 0xFF9Fu, kScriptKana},        // Halfwidth Katakana
+    {0x3000u, 0x303Fu, kScriptCJK},         // CJK Symbols and Punctuation
+    {0x3400u, 0x4DBFu, kScriptCJK},         // CJK Extension A
+    {0x4E00u, 0x9FFFu, kScriptCJK},         // CJK Unified Ideographs
+    {0xF900u, 0xFAFFu, kScriptCJK},         // CJK Compatibility Ideographs
+    {0xFF01u, 0xFF60u, kScriptCJK},         // Fullwidth ASCII / Punctuation
+    {0x20000u, 0x2EBEFu, kScriptCJK},       // CJK Extensions B-F
+};
 
 constexpr float kAutoPenalty = -10.0f;
 
 }  // namespace
 
-uint8_t classify_utf8_scripts(std::string_view text) {
-    uint8_t mask = 0;
+uint16_t classify_utf8_scripts(std::string_view text) {
+    uint16_t mask = 0;
     for (size_t i = 0; i < text.size();) {
         const size_t start = i;
         const uint8_t lead = (uint8_t) text[start];
         const uint32_t cp = json::next_cp(text, i);
-        // Incomplete UTF-8 3-byte lead byte split across BPE tokens: 0xE4..0xE9 is strictly U+4000..U+9FFF (CJK),
-        // 0xEA..0xED is U+A000..U+D7FF (Hangul/Yi). Valid 3-byte sequences advance `i` by 3.
+        // Incomplete UTF-8 3-byte lead byte split across BPE tokens: 0xE4..0xE9 is strictly U+4000..U+9FFF (CJK).
+        // Avoid guessing 0xEA..0xED since that range also covers Yi (U+A000..U+A4CF) unless second byte >= 0xB0.
         if (lead >= 0xE4u && lead <= 0xE9u && (i - start) < 3) {
             mask |= kScriptCJK;
             continue;
         }
-        if (lead >= 0xEAu && lead <= 0xEDu && (i - start) < 3) {
+        if (lead == 0xEAu && (i - start) < 3 && (start + 1) < text.size() && (uint8_t) text[start + 1] >= 0xB0u) {
             mask |= kScriptHangul;
             continue;
         }
-        if (is_cjk(cp)) mask |= kScriptCJK;
-        else if (is_hangul(cp)) mask |= kScriptHangul;
-        else if (is_kana(cp)) mask |= kScriptKana;
-        else if (is_cyrillic(cp)) mask |= kScriptCyrillic;
-        else if (is_thai(cp)) mask |= kScriptThai;
-        else if (is_arabic(cp)) mask |= kScriptArabic;
+        if (lead >= 0xEBu && lead <= 0xECu && (i - start) < 3) {
+            mask |= kScriptHangul;
+            continue;
+        }
+        for (const ScriptRange& r : kScriptRanges) {
+            if (cp >= r.lo && cp <= r.hi) {
+                mask |= r.mask;
+                break;
+            }
+        }
     }
     return mask;
 }
@@ -96,9 +97,9 @@ void ScriptVocab::build(const grammar::Vocab& vocab) {
     }
 }
 
-uint8_t ScriptVocab::prompt_scripts(const int64_t* ids, size_t n) const {
+uint16_t ScriptVocab::prompt_scripts(const int64_t* ids, size_t n) const {
     if (ids == nullptr || scripts_.empty()) return 0;
-    uint8_t mask = 0;
+    uint16_t mask = 0;
     for (size_t i = 0; i < n; ++i) {
         const int64_t id = ids[i];
         if (id >= 0 && (size_t) id < scripts_.size()) mask |= scripts_[(size_t) id];
@@ -106,8 +107,8 @@ uint8_t ScriptVocab::prompt_scripts(const int64_t* ids, size_t n) const {
     return mask;
 }
 
-std::shared_ptr<const std::vector<float>> ScriptVocab::bias(uint8_t banned_mask, bool hard_ban) const {
-    const uint16_t key = (uint16_t) banned_mask | (hard_ban ? 0x100u : 0u);
+std::shared_ptr<const std::vector<float>> ScriptVocab::bias(uint16_t banned_mask, bool hard_ban) const {
+    const uint32_t key = (uint32_t) banned_mask | (hard_ban ? 0x10000u : 0u);
     std::lock_guard<std::mutex> lock(mu_);
     auto it = bias_cache_.find(key);
     if (it != bias_cache_.end()) return it->second;
@@ -121,7 +122,7 @@ std::shared_ptr<const std::vector<float>> ScriptVocab::bias(uint8_t banned_mask,
     return dst;
 }
 
-void ScriptVocab::combined_bias(const std::vector<float>& req_bias, uint8_t banned_mask, bool hard_ban,
+void ScriptVocab::combined_bias(const std::vector<float>& req_bias, uint16_t banned_mask, bool hard_ban,
                                 std::vector<float>& out) const {
     const auto sb = bias(banned_mask, hard_ban);
     out = req_bias;
@@ -131,11 +132,13 @@ void ScriptVocab::combined_bias(const std::vector<float>& req_bias, uint8_t bann
     }
 }
 
-void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt) {
+void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt,
+                        uint16_t extra_allowed) {
     on = false;
     hard_ban = false;
     banned_mask = 0;
-    streak.fill(0);
+    emitted_pos = 0;
+    last_hit_pos.fill(-1);
     if (mode == CommonOptions::ScriptFilter::off || sv == nullptr || sv->empty()) return;
     if (mode == CommonOptions::ScriptFilter::ban_cjk) {
         on = true;
@@ -143,10 +146,10 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
         banned_mask = kScriptCJK | kScriptHangul;
         return;
     }
-    const uint8_t pmask = sv->prompt_scripts(prompt, n_prompt);
-    uint8_t allowed = pmask & kAllGuardedScripts;
+    const uint16_t pmask = (uint16_t) (sv->prompt_scripts(prompt, n_prompt) | extra_allowed);
+    uint16_t allowed = pmask & kAllGuardedScripts;
     if ((pmask & kScriptKana) != 0) allowed |= kScriptCJK;  // Japanese uses Kanji alongside Kana
-    banned_mask = (uint8_t) (kAllGuardedScripts & ~allowed);
+    banned_mask = (uint16_t) (kAllGuardedScripts & ~allowed);
     on = banned_mask != 0;
 }
 

@@ -10,6 +10,7 @@ One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B
 and RadixArk's DFlash 2 drafter:
 
 - Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models`).
+- For cards with room for it (a 96 GB card holds every expert): `Qwen4-35B-A3B-MXFP8.basalt` in the same repository, MXFP8 experts and Q8_0 dense projections, closer to BF16 (KLD 0.0390 against 0.0711) and slower ([precision](../precision/qwen4-35b-a3b.md#8-bit-packs-on-one-ruler)).
 - Build it: [model file](../model-file/qwen4-35b-a3b.md).
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
@@ -50,7 +51,7 @@ both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `g
 ## Images and video
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
-VRAM between images. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
+VRAM between images. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.

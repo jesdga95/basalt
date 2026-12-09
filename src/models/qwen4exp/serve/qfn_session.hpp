@@ -68,6 +68,7 @@ public:
     size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     size_t park_cells_bytes(int64_t positions, size_t& full_segments) const override;
+    std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     basalt::model::Result save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                          basalt::core::ConversationSegmentPool* pool) override;
     basalt::model::Result save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
@@ -76,6 +77,10 @@ public:
     bool copies_cells() const override;
     bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;
     basalt::model::Result copy_cells_from(basalt::model::ModelSession& from, int64_t positions) override;
+    bool streams_cells() const override;
+    basalt::model::Result cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) override;
+    basalt::model::Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
+                                             basalt::core::ConversationKvRead& kv, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 
@@ -131,6 +136,10 @@ private:
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
+    basalt::kernels::SamplerParams last_sp_{};
+    int64_t drawn_pos_ = -1;
+    int32_t drawn_anchor_ = -1;
+    int drawn_idx_ = -1;
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)

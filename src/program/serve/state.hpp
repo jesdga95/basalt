@@ -134,7 +134,9 @@ public:
     uint64_t untiered_park_floor() const;
     size_t park_recycle_limit(std::optional<size_t> full_segments = std::nullopt);
     size_t park_prefault_segments(int64_t positions);
-    void prefault_during_decode(int64_t positions);
+    void prefault_during_decode(int64_t positions, int slot = 0);
+    void prefault_during_prefill(int64_t positions, int slot);
+    size_t park_warm_credit(int64_t positions, int slot);
     void prefault_during_idle();
     // Signal the worker to stop before prompt reads and parks, without waiting for it.
     void finish_park_prefault(bool keep);
@@ -163,6 +165,11 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// capture_admit for a step of the disk tier that takes no whole image (a write from a session, a read with the
+    /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
+    /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the
+    /// writer.  The disk tier's index may change.  `verdict` gets the last check, as capture_admit's.
+    bool admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
@@ -301,14 +308,15 @@ public:
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
     std::thread park_prefault_worker_;
     std::atomic<uint64_t> park_prefault_wake_{0};
-    std::atomic<bool> park_prefault_stop_{false}, park_prefault_inflight_{false}, park_prefault_disabled_{false};
+    std::atomic<bool> park_prefault_stop_{false}, park_prefault_disabled_{false};
+    std::atomic<size_t> park_prefault_inflight_{0};
     int64_t park_prefault_pos_ = -1;
     size_t park_pool_reported_segments_ = 0;
     std::optional<uint64_t> park_shed_drop_;
     bool park_prefault_idle_ = false;
     bool park_pool_active() const;
     bool check_park_pool_ram();
-    void set_park_prefault_target(int64_t positions, bool exact);
+    void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);
     void wake_park_prefault();
     void run_park_prefault();
     basalt::core::RefusalEpisodes parking_refusals;

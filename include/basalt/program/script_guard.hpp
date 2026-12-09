@@ -20,21 +20,25 @@ namespace grammar {
 class Vocab;
 }
 
-enum ScriptMask : uint8_t {
-    kScriptCJK      = 1 << 0,  // CJK Unified Ideographs + Ext + Compat + CJK Punctuation + Fullwidth
-    kScriptHangul   = 1 << 1,  // Hangul Syllables + Jamo
-    kScriptKana     = 1 << 2,  // Hiragana + Katakana
-    kScriptCyrillic = 1 << 3,  // Cyrillic + Supplement
-    kScriptThai     = 1 << 4,  // Thai
-    kScriptArabic   = 1 << 5,  // Arabic
+enum ScriptMask : uint16_t {
+    kScriptCJK        = 1u << 0,  // CJK Unified Ideographs + Ext + Compat + CJK Punctuation + Fullwidth
+    kScriptHangul     = 1u << 1,  // Hangul Syllables + Jamo
+    kScriptKana       = 1u << 2,  // Hiragana + Katakana
+    kScriptCyrillic   = 1u << 3,  // Cyrillic + Supplement
+    kScriptThai       = 1u << 4,  // Thai
+    kScriptArabic     = 1u << 5,  // Arabic
+    kScriptHebrew     = 1u << 6,  // Hebrew
+    kScriptDevanagari = 1u << 7,  // Devanagari
+    kScriptGreek      = 1u << 8,  // Greek + Coptic + Extended
 };
 
-inline constexpr int kNumGuardedScripts = 6;
-inline constexpr uint8_t kAllGuardedScripts =
-    kScriptCJK | kScriptHangul | kScriptKana | kScriptCyrillic | kScriptThai | kScriptArabic;
+inline constexpr int kNumGuardedScripts = 9;
+inline constexpr uint16_t kAllGuardedScripts =
+    kScriptCJK | kScriptHangul | kScriptKana | kScriptCyrillic | kScriptThai | kScriptArabic |
+    kScriptHebrew | kScriptDevanagari;   // kScriptGreek excluded from default auto-ban to avoid math/formula false positives
 
-/// Returns the ScriptMask bits present in UTF-8 `text` (including incomplete CJK/Hangul UTF-8 lead bytes).
-uint8_t classify_utf8_scripts(std::string_view text);
+/// Returns the ScriptMask bits present in UTF-8 `text`.
+uint16_t classify_utf8_scripts(std::string_view text);
 
 /// Per-vocabulary script bitmask + bounded, thread-safe bias vector cache (shared across slots).
 class ScriptVocab {
@@ -45,40 +49,44 @@ public:
     bool empty() const { return scripts_.empty(); }
     size_t size() const { return scripts_.size(); }
 
-    uint8_t token_script(int32_t id) const {
+    uint16_t token_script(int32_t id) const {
         return (id >= 0 && (size_t) id < scripts_.size()) ? scripts_[(size_t) id] : 0;
     }
 
     /// Bitwise OR of ScriptMask bits across `ids[0..n)`.
-    uint8_t prompt_scripts(const int64_t* ids, size_t n) const;
+    uint16_t prompt_scripts(const int64_t* ids, size_t n) const;
 
     /// Cached n_vocab bias vector (-inf for hard_ban, -10.0f for soft penalty on `banned_mask`; 0.0f elsewhere).
-    std::shared_ptr<const std::vector<float>> bias(uint8_t banned_mask, bool hard_ban) const;
+    std::shared_ptr<const std::vector<float>> bias(uint16_t banned_mask, bool hard_ban) const;
 
     /// Combines `req_bias` (if non-empty) with `bias(banned_mask, hard_ban)` into `out`.
-    void combined_bias(const std::vector<float>& req_bias, uint8_t banned_mask, bool hard_ban,
+    void combined_bias(const std::vector<float>& req_bias, uint16_t banned_mask, bool hard_ban,
                        std::vector<float>& out) const;
 
 private:
-    static constexpr size_t kMaxCachedBiases = 8;
-    std::vector<uint8_t> scripts_;
+    static constexpr size_t kMaxCachedBiases = 64;
+    std::vector<uint16_t> scripts_;
     mutable std::mutex mu_;
-    mutable std::unordered_map<uint16_t, std::shared_ptr<const std::vector<float>>> bias_cache_;
+    mutable std::unordered_map<uint32_t, std::shared_ptr<const std::vector<float>>> bias_cache_;
 };
 
-/// Per-request script leakage state; 1-byte check per emitted token on the hot path, resample_row only on a hit.
+/// Per-request script leakage state; 2-byte check per emitted token on the hot path, resample_row only on a hit.
 struct ScriptGuard {
+    static constexpr int kUnlockWindowTokens = 16;
+
     bool on = false;
     bool hard_ban = false;
-    uint8_t banned_mask = 0;
-    std::array<uint8_t, kNumGuardedScripts> streak{};
+    uint16_t banned_mask = 0;
+    int emitted_pos = 0;
+    std::array<int, kNumGuardedScripts> last_hit_pos{};
 
-    void begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt);
+    void begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv, const int64_t* prompt, size_t n_prompt,
+               uint16_t extra_allowed = 0);
 
     /// Scans `out[first .. emit_a]` (stopping at `max_emit` or any id in `eos_ids`). If a banned script token is
-    /// found at `miss`, invokes `resample(miss, bias_vec, new_tok)`, writes `out[miss] = new_tok`, and truncates
-    /// `emit_a = a = miss`. In soft (`auto`) mode, per-script consecutive surviving streaks unlock a script after 2
-    /// consecutive tokens (resetting whenever any non-banned token precedes `miss`, so window size does not matter).
+    /// found at `miss`, in soft (`auto`) mode unlocks that script if the model's original pick already hit the same
+    /// script within `kUnlockWindowTokens` (continuing to scan remaining tokens in the window); otherwise invokes
+    /// `resample(miss, bias_vec, new_tok)`, writes `out[miss] = new_tok`, and truncates `emit_a = a = miss`.
     template<typename ResampleFn>
     bool check_window(const ScriptVocab* sv, int32_t* out, int first, int& emit_a, int& a, int max_emit,
                       const std::vector<int64_t>& eos_ids, const std::vector<float>& req_bias,
@@ -88,17 +96,36 @@ struct ScriptGuard {
         int miss = -1;
         for (int i = first; i <= limit; ++i) {
             const int32_t tok = out[i];
-            if ((sv->token_script(tok) & banned_mask) != 0) {
+            const uint16_t orig_bits = sv->token_script(tok) & banned_mask;
+            if (orig_bits != 0) {
+                const int hit_pos = emitted_pos;
+                if (!hard_ban) {
+                    bool unlocked_here = false;
+                    for (int b = 0; b < kNumGuardedScripts; ++b) {
+                        const uint16_t bit = (uint16_t) (1u << b);
+                        if ((orig_bits & bit) == 0) continue;
+                        if (last_hit_pos[(size_t) b] >= 0 && (hit_pos - last_hit_pos[(size_t) b]) <= kUnlockWindowTokens) {
+                            banned_mask &= (uint16_t) ~bit;
+                            last_hit_pos[(size_t) b] = -1;
+                            unlocked_here = true;
+                        } else {
+                            last_hit_pos[(size_t) b] = hit_pos;
+                        }
+                    }
+                    if (banned_mask == 0) on = false;
+                    if (unlocked_here && (orig_bits & banned_mask) == 0) {
+                        ++emitted_pos;
+                        continue;
+                    }
+                }
                 miss = i;
                 break;
             }
+            ++emitted_pos;
             if (std::find(eos_ids.begin(), eos_ids.end(), (int64_t) tok) != eos_ids.end()) break;
         }
-        if (miss < 0) {
-            streak.fill(0);
-            return true;
-        }
-        if (miss > first) streak.fill(0);
+        if (miss < 0) return true;
+
         int32_t new_tok = out[miss];
         if (req_bias.empty()) {
             const auto sb = sv->bias(banned_mask, hard_ban);
@@ -108,22 +135,8 @@ struct ScriptGuard {
             sv->combined_bias(req_bias, banned_mask, hard_ban, comb);
             if (!resample(miss, comb, new_tok)) return false;
         }
-        if (!hard_ban) {
-            const uint8_t survived = sv->token_script(new_tok) & banned_mask;
-            for (int b = 0; b < kNumGuardedScripts; ++b) {
-                const uint8_t bit = (uint8_t) (1u << b);
-                if ((survived & bit) != 0) {
-                    if (++streak[(size_t) b] >= 2) {
-                        banned_mask &= (uint8_t) ~bit;
-                        streak[(size_t) b] = 0;
-                    }
-                } else {
-                    streak[(size_t) b] = 0;
-                }
-            }
-            if (banned_mask == 0) on = false;
-        }
         out[miss] = new_tok;
+        ++emitted_pos;
         emit_a = miss;
         a = miss;
         return true;

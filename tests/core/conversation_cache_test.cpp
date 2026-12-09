@@ -26,6 +26,66 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 
 int run_conversation_cache_test() {
     {
+        constexpr size_t tail = 8192;
+        ConversationCache cache(4 * tail, 4);
+        auto reservation = cache.prefault_counter();
+        {
+            ConversationPrefault ahead(std::vector<size_t>{tail, tail}, reservation);
+            check(cache.prefault_room() == 2 * tail && cache.prefault_bytes() == 2 * tail,
+                  "an immutable plan reserves its ready and in-flight capacity before allocation");
+            check(ahead.fill_one([](size_t) { return true; }), "reserved plan publishes one small buffer");
+            check(ahead.close(&cache.segment_pool()) == tail && cache.prefault_bytes() == 2 * tail,
+                  "close transfers ready ownership to the pool without losing the outstanding reservation");
+            cache.segment_pool().clear(false);
+            check(cache.prefault_bytes() == tail,
+                  "clearing the pool preserves a cancelled producer's outstanding reservation");
+            {
+                ConversationPrefault replacement(std::vector<size_t>{3 * tail}, reservation);
+                check(cache.prefault_bytes() == 4 * tail && cache.prefault_room() == 0,
+                      "a larger replacement can reserve the remaining budget before the old producer exits");
+                check(replacement.fill_one([](size_t) { return true; }),
+                      "the replacement starts while a cancelled producer still owns its reservation");
+            }
+            check(cache.prefault_bytes() == tail,
+                  "a replacement releases only its own reservation");
+        }
+        check(cache.prefault_bytes() == 0 && cache.prefault_room() == 4 * tail,
+              "destroying the cancelled producer releases its independent reservation token");
+    }
+    {
+        constexpr size_t tail = 256 * 1024, slack = 65536;
+        ConversationPrefault ahead(std::vector<size_t>{tail + slack, 8192});
+        size_t charged = 0;
+        const auto admit = [&](size_t n) { charged += n; return true; };
+        check(ahead.fill_one(admit) && ahead.fill_one(admit) && !ahead.fill_one(admit),
+              "variable prefault fills the immutable plan once");
+        check(charged == tail + slack + 8192 && ahead.filled_bytes() == charged,
+              "variable prefault admits and reports actual capacities");
+        ConversationSegmentPool pool;
+        check(ahead.close(&pool) == charged && pool.bytes() == charged,
+              "prefault transfers small completed buffers under the byte limit");
+        check(pool.reusable_bytes({tail + 4096, 4096}) == tail + 8192,
+              "warm credit follows actual size matching after a page extension");
+        ConversationBuffer extended;
+        extended.resize_for_overwrite(tail + 4096, &pool);
+        check(pool.bytes() == 8192 && extended.bytes() >= tail + slack,
+              "a slightly larger capture borrows a warmed tail with charged slack");
+        ConversationBuffer small;
+        small.resize_for_overwrite(4096, &pool);
+        check(pool.bytes() == 0, "a smaller snapshot field borrows a bounded larger capacity");
+        check(ahead.close(&pool) == 0, "closed variable plans cannot republish their buffers");
+
+        ConversationPrefault pressured(std::vector<size_t>{tail});
+        check(!pressured.fill_one([](size_t) { return false; }) && pressured.close(&pool) == 0,
+              "a refused variable allocation leaves no reusable or resident bytes");
+        ConversationCache cache(2 * tail, 4);
+        check(cache.prefault_room() == 2 * tail, "warm reserve starts within the RAM tier budget");
+        SavedConversation saved = image({1, 2});
+        const size_t bytes = saved.bytes();
+        check(cache.put(std::move(saved)) && cache.prefault_room() == 2 * tail - bytes,
+              "parked images reduce the room offered to an immutable warm plan");
+    }
+    {
         constexpr size_t segment = ConversationBuffer::segment_bytes;
         ConversationSegmentPool pool;
         ConversationBuffer recycled;
@@ -625,6 +685,28 @@ int run_conversation_cache_test() {
         check(cache.slot_size() == 3 && cache.best(std::vector<int32_t>{1, 2, 3, 99}, {}, true).tokens == 0 &&
                   cache.best(std::vector<int32_t>{4, 5, 6, 99}, {}, true).tokens == 3,
               "put_slot(keep=1) evicts oldest when slot_bytes exceeds budget");
+    }
+    {   // the longest parked conversation a caller accepts leaves, an idle slot's or a budgeted one alike
+        ConversationCache cache(1 << 20, 4);
+        cache.set_spill(true);
+        cache.put_slot(image({9, 8, 7}), 4);
+        check(cache.put(image({1, 2, 3})) && cache.put(image({5, 6})), "park two beside an idle slot's conversation");
+        cache.put_slot(image({4, 4, 4, 4}), 4);
+        const auto any = [](const SavedConversation&) { return true; };
+        const auto longer = [](const SavedConversation& c) { return c.live.ids.size() >= 3; };
+        check(!cache.take_oldest([](const SavedConversation&) { return false; }) && cache.size() == 4,
+              "nothing leaves when no conversation is accepted");
+        auto first = cache.take_oldest(any);
+        check(first && first->from_slot && first->live.ids == std::vector<int32_t>({9, 8, 7}) && cache.slot_size() == 1,
+              "the longest parked one leaves first, with its bookkeeping");
+        auto second = cache.take_oldest(longer);
+        check(second && !second->from_slot && second->live.ids == std::vector<int32_t>({1, 2, 3}), "then the next");
+        auto third = cache.take_oldest(longer);
+        check(third && third->live.ids == std::vector<int32_t>({4, 4, 4, 4}) && cache.slot_size() == 0 &&
+                  cache.slot_bytes() == 0, "one that is not accepted is passed over");
+        check(!cache.take_oldest(longer) && cache.size() == 1 && cache.bytes() == image({5, 6}).bytes() &&
+                  cache.best(std::vector<int64_t>{5, 6, 7}, {}, true).tokens == 2, "and stays parked");
+        check(cache.evictions() == 0 && cache.take_spilled().empty(), "taking is no eviction and spills nothing");
     }
     {
         // layer-split parking: checkpoints moved apart into stage parts and put back, no running state copied

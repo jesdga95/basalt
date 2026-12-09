@@ -1060,7 +1060,7 @@ public:
                                                    dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, stream);
         };
         // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
-        const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) {
+        const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
             unsigned long long ptr[core::ExpertTier::kMaxK];
             int32_t gstart[core::ExpertTier::kMaxK + 1];
             int32_t dst[kLookupK], tok_i[kLookupK];
@@ -1087,14 +1087,19 @@ public:
                 }
                 ++ng;
             }
-            if (ng == 0) return;
+            if (ng == 0) return true;
             gstart[ng] = ne;
             int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
-            kernels::Exl3RateBucket gu_b[32], d_b[32];
+            constexpr int kMaxRateBuckets = 32;
+            kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
             int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
             bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};
             for (int g0 = 0; g0 < ng; ++g0) {
                 if (!gdone[g0]) {
+                    if (n_gu >= kMaxRateBuckets) {
+                        err = "deepseek41: too many distinct STQ gate/up rates in decode window";
+                        return false;
+                    }
                     const int t = gu_t_of[g0];
                     const int off = gpos;
                     for (int g = g0; g < ng; ++g)
@@ -1102,6 +1107,10 @@ public:
                     gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
                 }
                 if (!ddone[g0]) {
+                    if (n_d >= kMaxRateBuckets) {
+                        err = "deepseek41: too many distinct STQ down rates in decode window";
+                        return false;
+                    }
                     const int t = d_t_of[g0];
                     const int off = dpos;
                     for (int g = g0; g < ng; ++g)
@@ -1139,12 +1148,10 @@ public:
                                             dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
                                             (const int32_t*) (dp + off_di), d_b, n_d, ne, (const float*) act_buf,
                                             ex_scr_, ex_rows_, stream, g_.clamp_exp[(size_t) il]);
+            return true;
         };
-        const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
-            if (layer_is_exl3(el)) {
-                dispatch_v8_exl3(fetched, dev_plan_base);
-                return;
-            }
+        const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) -> bool {
+            if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base);
             bool done[core::ExpertTier::kMaxK] = {};
             int bucket = 0;
             for (int i0 = 0; i0 < nu; ++i0) {
@@ -1173,13 +1180,18 @@ public:
                 gpu_share_L(lb, pl, slot_dev, ng, ne);
                 ++bucket;
             }
+            return true;
         };
         if (per_expert) {
-            dispatch_v8(false, ex_plan_);
+            if (!dispatch_v8(false, ex_plan_)) {
+                if (n_fetched) tier_->release_fetch(st);
+                return false;
+            }
             if (n_fetched) {
                 tier_->await_fetch(st);
-                dispatch_v8(true, ex_plan2_);
+                const bool ok = dispatch_v8(true, ex_plan2_);
                 tier_->release_fetch(st);
+                if (!ok) return false;
             }
         } else {
             const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries) {
@@ -1275,6 +1287,10 @@ public:
         const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         const int K = g_.n_used;
+        if (K > kMaxK) {
+            err = "deepseek41: routed expert count exceeds single-token decode capacity";
+            return false;
+        }
         const bool per_expert = el.has_per_expert();
         const void* act_buf = layer_is_exl3(el) ? ex_xf32_ : ex_xq_;
         const kernels::NativeExpertLayout L =
@@ -1332,11 +1348,11 @@ public:
         if (per_expert) {
             const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
                 if (layer_is_exl3(el)) {
-                    unsigned long long ptr[8];
-                    int32_t gstart[9], dst[8], tok_i[8];
-                    uint32_t vec_off[8], dn_off[8];
-                    int gu_t_of[8], d_t_of[8];
-                    size_t up_off_of[8];
+                    unsigned long long ptr[kMaxK];
+                    int32_t gstart[kMaxK + 1], dst[kMaxK], tok_i[kMaxK];
+                    uint32_t vec_off[kMaxK], dn_off[kMaxK];
+                    int gu_t_of[kMaxK], d_t_of[kMaxK];
+                    size_t up_off_of[kMaxK];
                     const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(g_.n_embd, g_.n_ff_exp);
                     int ng = 0;
                     for (int k = 0; k < K; ++k) {
@@ -1357,10 +1373,10 @@ public:
                     }
                     if (ng == 0) return;
                     gstart[ng] = ng;
-                    int32_t gu_idx[8], d_idx[8];
-                    kernels::Exl3RateBucket gu_b[8], d_b[8];
+                    int32_t gu_idx[kMaxK], d_idx[kMaxK];
+                    kernels::Exl3RateBucket gu_b[kMaxK], d_b[kMaxK];
                     int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
-                    bool gdone[8] = {}, ddone[8] = {};
+                    bool gdone[kMaxK] = {}, ddone[kMaxK] = {};
                     for (int g0 = 0; g0 < ng; ++g0) {
                         if (!gdone[g0]) {
                             const int t = gu_t_of[g0], off = gpos;
@@ -1375,7 +1391,7 @@ public:
                             d_b[n_d++] = {t, off, dpos - off, 0};
                         }
                     }
-                    uint32_t words[9 * 8 + 4];
+                    uint32_t words[9 * kMaxK + 4];
                     const int off_start = 2 * ng;
                     const int off_ng = off_start + ng + 1;
                     const int off_dst = off_ng + 1;
@@ -1405,7 +1421,7 @@ public:
                                                     g_.clamp_exp[(size_t) il]);
                     return;
                 }
-                bool done[8] = {};
+                bool done[kMaxK] = {};
                 int bucket = 0;
                 for (int k0 = 0; k0 < K; ++k0) {
                     if (done[k0] || !lk.dev[k0] || lk.fetched[k0] != fetched) continue;

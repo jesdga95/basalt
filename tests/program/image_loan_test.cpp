@@ -32,6 +32,19 @@ int main() {
         // an unplaced expert without a RAM copy does not count either
         CHECK(image_lend_floor({-1, 3}, {0, 1}, 10) == 0);
     }
+    // a layer split's encode reads one card's rows alone: the other stages' slot numbers (their own caches) that fall
+    // inside this cache's range must not raise its floor, and neither must a row without a RAM copy outside the range
+    {
+        const std::vector<int32_t> slot_of = {2, 3, 1, 8};   // rows 0-1 main card, rows 2-3 another cache's
+        const std::vector<uint8_t> in_ram = {0, 1, 1, 0};
+        CHECK(image_lend_floor(slot_of, in_ram, 10) == 9);                       // every row: row 0's slot 2, row 3's 8
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 2) == 3);            // main card's rows only
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 0) == 0);            // no rows: nothing pins
+        // an empty in_ram means every expert has a RAM copy: still nothing pins
+        CHECK(image_lend_floor_rows(slot_of, {}, 10, 0, 2) == 0);
+        // a range past the table is clamped, never read out of bounds
+        CHECK(image_lend_floor_rows(slot_of, in_ram, 10, 0, 99) == 9);
+    }
     // idle sessions first, largest spare first; never below keep or the floor; nothing spare is left out
     {
         std::vector<KvHold> h(4);
@@ -135,6 +148,14 @@ int main() {
         std::vector<int64_t> b = {32768}, m = {262144};
         CHECK(is(kv_ceiling(b, m, 100000LL * 1000, linear(b)), 32768 + 99840, 99840LL * 1000));
         CHECK(is(kv_ceiling(b, m, 0, linear(b)), 32768, 0));
+        // the cap: below the session's own ceiling it cuts the cells, floored to the grid (100000 -> 99840), and their bytes;
+        // -1 is the old result; above, nothing
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), 100000), 99840, (99840LL - 32768) * 1000));
+        // a session that backs more than the cap keeps its cells and adds no bytes
+        const std::vector<int64_t> over = {131072};
+        CHECK(is(kv_ceiling(over, m, 1LL << 40, linear(over), 100000), 131072, 0));
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), -1), 262144, (262144LL - 32768) * 1000));
+        CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b), 1LL << 40), 262144, (262144LL - 32768) * 1000));
         CHECK(is(kv_ceiling(b, m, 1LL << 40, linear(b)), 262144, (262144LL - 32768) * 1000));   // the whole context fits
         // a context off the grid is reached whole
         m = {40000};

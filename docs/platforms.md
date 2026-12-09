@@ -120,14 +120,14 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   re-recorded or retuned from one machine. `gqa_attn_parity`'s frozen hashes have a set for each library's draws and take the MSVC
   one on this machine, so its difference is not the draws: the runs that read the int8 cache answer the recorded bits and the ones
   that read the fp16 cache do not. The failure of the engine itself is `dense_tc_parity`'s check of the shared expert's
-  swiglu-down. Over a reduction of 1024 the 32-wide window writes every one of its words and every one of them is zero — filled
-  with `0xff` before the launch, the buffer comes back holding none of that and nothing but zeros — while over 512, 2048, 2560 and
-  4096 the same window writes values, and 1536 zeros the way 1024 does. The same rows taken at 1, 2, 3, 4 and 8 columns come out
-  right at 1024 as they do at every other length, which is why every comparison the check makes there differs and none differs at
-  512. What moves it is the length of the reduction, not the launch: 1024 zeros at an output of 2048 and of 4096 alike, and both
+  swiglu-down. Over a reduction of 1024 the 32-wide window writes every one of its words, and every one of them is zero: filled
+  with `0xff` before the launch, the buffer comes back holding none of that and nothing else. Over 512, 2048, 2560 and 4096 the
+  same window writes values, and 1536 zeros the way 1024 does. The same rows taken at 1, 2, 3, 4 and 8 columns come out right at
+  1024 as they do at every other length, which is why every comparison the check makes there differs and none differs at 512. What
+  moves it is the length of the reduction, not the launch: 1024 zeros at an output of 2048 and of 4096 alike, and it does so both
   with `launch_q8p_chain` taking the tile this card's SM count picks and with it forced to the one a card with more of them takes.
-  The narrow forms answer normally at the same length — `native_i8row_mmvq`'s own gemv up to three columns, the fixed tiles above
-  that, and the fused `native_i8row_swiglu_down` — and neither launch reports an error, so the zeros are that wide launch's answer
+  The narrow forms answer normally at the same length (`native_i8row_mmvq`'s own gemv up to three columns, the fixed tiles above
+  that, and the fused `native_i8row_swiglu_down`) and neither launch reports an error, so the zeros are that wide launch's answer
   rather than a missing one.
 
 ## Building on Windows

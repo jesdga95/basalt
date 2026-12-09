@@ -35,6 +35,8 @@ namespace basalt::core {
 struct ConversationKv;
 struct ConversationKvReuse;
 class ConversationSegmentPool;
+struct ConversationKvSource;
+class ConversationKvRead;
 struct Json;
 class LoadPlan;
 class ModelFile;
@@ -380,6 +382,7 @@ public:
         full_segments = 0;
         return cells_bytes(positions);
     }
+    virtual std::vector<size_t> park_prefault_sizes(int64_t) const { return {}; }
     virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
         return save_cells(kv, positions);
     }
@@ -397,6 +400,17 @@ public:
     /// Check source eligibility without changing either session or issuing device work.
     virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
     virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
+    /// Whether the session gives its cells where they are (cells_source) and takes them from a disk read that left them
+    /// in its files (restore_cells_read): a conversation RAM does not admit whole then goes to and from the disk tier a
+    /// buffer at a time.
+    virtual bool streams_cells() const { return false; }
+    /// What save_cells would copy, as readers of the session's own buffers (no copy now); the session stays as this
+    /// leaves it while `kv` is read, on the thread of this call.  A layer whose readers reach a buffer other sessions
+    /// write as they decode says so (ConversationKvSource::shared): the others' windows wait for such a read.
+    virtual Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// restore_cells from a disk read that left the cells in its files (`shapes`: the layers as restore_cells takes them,
+    /// with empty buffers), each piece copied into the session as it arrives.
+    virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) { (void) shapes; (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole

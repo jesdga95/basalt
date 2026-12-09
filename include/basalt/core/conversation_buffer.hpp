@@ -183,7 +183,25 @@ public:
     ConversationSegmentPool() = default;
     ConversationSegmentPool(ConversationSegmentPool&&) noexcept = default;
     ConversationSegmentPool& operator=(ConversationSegmentPool&&) noexcept = default;
-    size_t bytes() const { return free_.size() * ConversationBuffer::segment_bytes; }
+    size_t bytes() const {
+        size_t n = 0;
+        for (const auto& segment : free_) n += segment.capacity();
+        return n;
+    }
+    size_t reusable_bytes(const std::vector<size_t>& sizes) const {
+        std::vector<bool> used(free_.size());
+        size_t bytes = 0;
+        for (size_t n : sizes) {
+            for (size_t i = free_.size(); i-- > 0;) {
+                const size_t cap = free_[i].capacity();
+                if (used[i] || cap < n || cap - n > std::max<size_t>(65536, n / 8)) continue;
+                used[i] = true;
+                bytes += n;
+                break;
+            }
+        }
+        return bytes;
+    }
     void clear(bool reclaim_heap = true) {
         const bool freed = !free_.empty();
         std::vector<ConversationBuffer::Segment>().swap(free_);
@@ -198,13 +216,14 @@ public:
     }
 
     // Consumes a buffer that is no longer eligible for restore.
-    void recycle(ConversationBuffer& buffer, size_t limit_bytes) {
-        const size_t limit = limit_bytes / ConversationBuffer::segment_bytes;
+    void recycle(ConversationBuffer& buffer, size_t limit_bytes, bool tails = false) {
+        size_t held = bytes();
         for (auto& segment : buffer.segments_) {
-            if (free_.size() >= limit) break;
-            if (segment.size() != ConversationBuffer::segment_bytes ||
-                segment.capacity() != ConversationBuffer::segment_bytes) continue;
+            if (held > limit_bytes || segment.capacity() > limit_bytes - held) continue;
+            if (segment.size() != segment.capacity() ||
+                (!tails && segment.capacity() != ConversationBuffer::segment_bytes)) continue;
             try {
+                held += segment.capacity();
                 free_.push_back(std::move(segment));
             } catch (const std::bad_alloc&) {
                 break;  // recycling is optional
@@ -219,10 +238,15 @@ private:
 };
 
 inline ConversationBuffer::Segment ConversationBuffer::take_segment(ConversationSegmentPool* pool, size_t capacity) {
-    if (!pool || capacity != segment_bytes || pool->free_.empty()) return {};
-    Segment segment = std::move(pool->free_.back());
-    pool->free_.pop_back();
-    return segment;
+    if (!pool) return {};
+    for (size_t i = pool->free_.size(); i-- > 0;) {
+        if (pool->free_[i].capacity() < capacity ||
+            pool->free_[i].capacity() - capacity > std::max<size_t>(65536, capacity / 8)) continue;
+        Segment segment = std::move(pool->free_[i]);
+        pool->free_.erase(pool->free_.begin() + (std::ptrdiff_t) i);
+        return segment;
+    }
+    return {};
 }
 
 } // namespace basalt::core

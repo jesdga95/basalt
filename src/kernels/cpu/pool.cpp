@@ -773,6 +773,11 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
         fused_d_parts_ = d_blks;
     }
+    if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
+        const int cap = (std::max)(2, 0xffff / nb);
+        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, cap / 2));
+        fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, cap - fused_gu_parts_));
+    }
     if (any_exl3) {
         if ((int) exl3_buf_.size() < nb) {
             const size_t prev = exl3_buf_.size();

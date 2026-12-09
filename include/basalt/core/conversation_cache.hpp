@@ -5,6 +5,8 @@
 #include "basalt/core/conversation_buffer.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -452,6 +454,17 @@ public:
         : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
+    std::shared_ptr<std::atomic<size_t>> prefault_counter() {
+        if (!prefault_reserved_) prefault_reserved_ = std::make_shared<std::atomic<size_t>>(0);
+        return prefault_reserved_;
+    }
+    size_t prefault_bytes() const {
+        return prefault_reserved_ ? prefault_reserved_->load() + segment_pool_.bytes() : 0;
+    }
+    size_t prefault_room() const {
+        const size_t held = bytes() + prefault_bytes();
+        return held < budget_ ? budget_ - held : 0;
+    }
     size_t size() const { return entries_.size(); }
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
@@ -494,7 +507,8 @@ public:
         reuse_owner_ = owner;
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
-        if (enabled() && candidate.bytes() <= budget_ - (bytes_ - slot_bytes_)) reuse_ = std::move(candidate);
+        if (enabled() && prefault_bytes() <= budget_ - (bytes_ - slot_bytes_) &&
+            candidate.bytes() <= budget_ - (bytes_ - slot_bytes_) - prefault_bytes()) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
@@ -516,7 +530,8 @@ public:
     size_t retained_bytes() const { return reuse_.bytes(); }
     bool can_fit(size_t incoming, size_t held = 0) const {
         return enabled() && held <= budget_ && incoming <= budget_ - held &&
-               entries_.size() - slot_count_ < slots_ && budgeted_bytes() <= budget_ - held - incoming;
+               entries_.size() - slot_count_ < slots_ && prefault_bytes() <= budget_ - held - incoming &&
+               budgeted_bytes() <= budget_ - held - incoming - prefault_bytes();
     }
 
     template<class Token>
@@ -592,10 +607,22 @@ public:
         return true;
     }
 
+    /// The longest parked conversation `leaves` accepts, out of the cache (an idle slot's or a budgeted one alike);
+    /// none when it accepts no entry.
+    template<class Fn> std::optional<SavedConversation> take_oldest(Fn leaves) {
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (leaves(std::as_const(entries_[i]))) return take(i);
+        return std::nullopt;
+    }
+
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
     // The idle slots' conversations are outside the budget: they stay.
-    bool make_room(size_t incoming, size_t held = 0) {
+    bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0) {
+        const size_t warm = prefault_bytes();
+        const size_t extra = warm - std::min(warm, warm_credit);
+        if (extra > SIZE_MAX - held) return false;
+        held += extra;
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         if (budgeted_bytes() > budget_ - held - incoming) reuse_ = {};
         while (entries_.size() - slot_count_ >= slots_ || bytes_ - slot_bytes_ > budget_ - held - incoming)
@@ -722,6 +749,7 @@ public:
 
 private:
     size_t budgeted_bytes() const { return bytes_ - slot_bytes_ + reuse_.bytes(); }
+    std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
     // the bookkeeping of an entry that has left `entries_`
     void forget(const SavedConversation& e) {
         const size_t n = e.bytes();

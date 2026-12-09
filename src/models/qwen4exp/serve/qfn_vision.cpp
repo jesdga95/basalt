@@ -35,6 +35,9 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
         sv.imgs = std::move(imgs);
         sv.range = 0;
         sv.off = (int32_t) shift;
+        sv.dirty_from = 0;
+        sv.uploaded_to = 0;
+        sv.needs_sync = false;
         ver.set_slot_rope_offset(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
@@ -50,42 +53,110 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
             return false;
         }
         range = r;
-    }
-    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
-    int32_t* t = mrope_host.data() + (size_t) range * (size_t) cells * 3;
-    int64_t delta = 0, c = 0;
-    const auto text_to = [&](int64_t end) {
-        for (; c < end && c < cells; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
-    };
-    for (const VisImg& im : imgs) {
-        text_to(im.start);
-        const int64_t p = im.start + delta;
-        const bool grid = im.grid();
-        for (int64_t j = 0; j < im.n && c < cells; ++j, ++c) {
-            t[c * 3] = (int32_t) (grid ? p : p + j);
-            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
-            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
+        sv.dirty_from = 0;
+        sv.uploaded_to = 0;
+        sv.needs_sync = true;   // newly acquired range: sync once before overwriting any prior owner's device rows
+    } else {
+        size_t same = 0;
+        while (same < sv.imgs.size() && same < imgs.size() &&
+               sv.imgs[same].start == imgs[same].start && sv.imgs[same].n == imgs[same].n &&
+               sv.imgs[same].nx == imgs[same].nx && sv.imgs[same].ny == imgs[same].ny)
+            ++same;
+        int64_t diff_pos = cells;
+        if (same < sv.imgs.size()) diff_pos = std::min<int64_t>(diff_pos, sv.imgs[same].start);
+        if (same < imgs.size()) diff_pos = std::min<int64_t>(diff_pos, imgs[same].start);
+        if (diff_pos < sv.uploaded_to) {
+            sv.needs_sync = true;   // overwriting cells previously uploaded to device
+            sv.uploaded_to = diff_pos;
         }
-        if (grid) delta += std::max(im.nx, im.ny) - im.n;
+        sv.dirty_from = std::min(sv.dirty_from, diff_pos);
     }
-    text_to(cells);
-    const size_t off = (size_t) range * (size_t) cells * 3, bytes = (size_t) cells * 3 * sizeof(int32_t);
-    if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    bool ok = true;
-    {
-        const basalt::core::OnDevice on0(0);
-        ok = basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    for (auto& st : stages) {
-        const basalt::core::OnDevice on(st->dev);
-        ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    if (!ok) { e = "the image position upload failed"; return false; }
     sv.imgs = std::move(imgs);
     sv.range = range;
     sv.off = (int32_t) (range * cells);
     ver.set_slot_rope_offset(b, sv.off);
     if (mtp_on) mtp.set_rope_offset(b, sv.off);
+    return true;
+}
+
+bool QfnEngine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e) {
+    if (mrope_host.empty()) return true;
+    SlotVision& sv = vis_slot[(size_t) b];
+    if (sv.range == 0) return true;
+    const int64_t cells = mrope_cells();
+    const int64_t target = std::clamp<int64_t>(need_end, 0, cells);
+    const int64_t from = std::clamp<int64_t>(std::min(sv.dirty_from, sv.uploaded_to), 0, cells);
+    if (from >= target) return true;
+
+    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
+    int32_t* t = mrope_host.data() + (size_t) sv.range * (size_t) cells * 3;
+    int64_t delta = 0;
+    size_t idx = 0;
+    while (idx < sv.imgs.size() && (int64_t) sv.imgs[idx].start + sv.imgs[idx].n <= from) {
+        const VisImg& im = sv.imgs[idx++];
+        if (im.grid()) delta += std::max(im.nx, im.ny) - im.n;
+    }
+    int64_t c = from;
+    const auto text_to = [&](int64_t end) {
+        const int64_t stop = std::min(end, target);
+        for (; c < stop; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
+    };
+    for (; idx < sv.imgs.size() && c < target; ++idx) {
+        const VisImg& im = sv.imgs[idx];
+        text_to(im.start);
+        if (c >= target) break;
+        const int64_t p = im.start + delta;
+        const bool grid = im.grid();
+        const int64_t j0 = std::max<int64_t>(0, c - im.start);
+        const int64_t j_end = std::min<int64_t>(im.n, target - im.start);
+        for (int64_t j = j0; j < j_end; ++j, ++c) {
+            t[c * 3] = (int32_t) (grid ? p : p + j);
+            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
+            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
+        }
+        if (c >= (int64_t) im.start + im.n && grid) delta += std::max(im.nx, im.ny) - im.n;
+    }
+    text_to(target);
+
+    if (sv.needs_sync) {
+        {
+            const basalt::core::OnDevice on0(0);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        for (auto& st : stages) {
+            const basalt::core::OnDevice on(st->dev);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        sv.needs_sync = false;
+    }
+
+    const size_t off = ((size_t) sv.range * (size_t) cells + (size_t) from) * 3;
+    const size_t bytes = (size_t) (target - from) * 3 * sizeof(int32_t);
+    bool ok = true;
+    {
+        const basalt::core::OnDevice on0(0);
+        ok = (sync_upload
+                  ? basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  : cudaMemcpyAsync(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, main_stream)) ==
+             cudaSuccess;
+    }
+    for (auto& st : stages) {
+        const basalt::core::OnDevice on(st->dev);
+        ok = ok &&
+             (sync_upload
+                  ? basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  : cudaMemcpyAsync(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, st->stream)) ==
+                 cudaSuccess;
+    }
+    if (!ok) { e = "the image position upload failed"; return false; }
+    sv.dirty_from = target;
+    sv.uploaded_to = target;
     return true;
 }
 
@@ -170,30 +241,39 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
 // missing meanwhile, and vis_detach gives each its expert back from RAM.
 bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
-    if (pf_parts.size() != 1 || pf_parts[0].first < 0 || !stages.empty()) {
-        e = "the in-engine image encoder needs one GPU's expert cache with a prompt lend region";
-        return false;
-    }
+    if (pf_parts.empty()) { e = "the in-engine image encoder needs an expert cache"; return false; }
     if (vis_attached_tokens >= tokens) return true;
     if (vis_attached_tokens > 0) vis_detach();
     ba_join();
+    // the encoder runs on the main card: make it current for the whole borrow, refill and table upload (the caller's
+    // thread may have been left on a stage's device).  The stage cards are touched only by the res_upload below.
+    const basalt::core::OnDevice on_main(0);
     if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     PfPart& p = pf_parts[0];
-    if (!p.lent.empty()) { e = "a prompt's loan is still out"; return false; }
+    for (const PfPart& q : pf_parts)
+        if (!q.lent.empty()) { e = "a prompt's loan is still out"; return false; }
     const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
-    // the room: the cache's tail down to the first slot whose expert has no RAM copy to refill it from (never less than
-    // the prompt path's loan region, which always has one)
+    // The room: the main card's cache tail down to the first slot whose expert has no RAM copy to refill it from.  A
+    // layer split keeps only its own layers in this cache (the others' host_res values are another cache's slot
+    // numbers), so the floor is read over this card's rows alone.
     std::vector<uint8_t> in_ram;
     if (srcp == &src && src.complement_ready()) {
         in_ram.resize(host_res.size());
-        for (size_t i = 0; i < host_res.size(); ++i)
-            in_ram[i] = src.resident_blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;
+        for (size_t i = 0; i < host_res.size(); ++i) {
+            const int64_t l = (int64_t) i / g.n_expert;
+            in_ram[i] = src.resident_blob(l, (int64_t) i % g.n_expert) != nullptr;
+        }
     }
-    const int64_t floor = basalt::program::image_lend_floor(host_res, in_ram, p.cache->slots());
-    const int64_t room = p.cache->slots() - std::min<int64_t>(floor, p.first);
+    const size_t row0 = (size_t) std::max<int64_t>(0, p.lb) * (size_t) g.n_expert;
+    const size_t row1 = (size_t) std::max<int64_t>(0, p.le) * (size_t) g.n_expert;
+    const int64_t floor = basalt::program::image_lend_floor_rows(host_res, in_ram, p.cache->slots(), row0, row1);
+    // The prompt path may hold no loan at all (a split's main card often keeps its own buffers), so `first` is -1 and
+    // the whole tail down to the floor is lendable.
+    const int64_t lend_first = p.first >= 0 ? p.first : p.cache->slots();
+    const int64_t room = p.cache->slots() - std::min<int64_t>(floor, lend_first);
     if (k <= 0 || k > room) {
         e = "the image needs " + std::to_string((long long) k) + " expert-cache slots and " + std::to_string((long long) room) +
             " can be lent";
@@ -222,6 +302,8 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
 // the lent slots get their experts back from RAM, in the same slots, then the table goes up again
 void QfnEngine::vis_detach() {
     if (pf_parts.empty()) return;
+    // the refill targets the main card's cache: its own device must be current while the copies are queued
+    const basalt::core::OnDevice on_main(0);
     PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
