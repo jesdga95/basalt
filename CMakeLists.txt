@@ -218,6 +218,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_meta_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen4exp_meta_test COMMAND qwen4exp_meta_test)
+  # per-phase sampling (thinking temperature until the closing token), host only
+  add_executable(qwen4exp_phase_sampler_test tests/models/qwen4exp/phase_sampler_test.cpp)
+  target_include_directories(qwen4exp_phase_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_phase_sampler_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_phase_sampler_test COMMAND qwen4exp_phase_sampler_test)
 endif()
 endif()
 

@@ -101,6 +101,18 @@ class Service:
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
 
+    def think_close_id(self) -> int:
+        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
+        ids = self.tok.encode("</think>", parse_special=True)
+        if not ids:
+            raise ValueError("thinking_temperature: </think> does not encode to any token")
+        return int(ids[-1])
+
+    def think_close_seq(self) -> list[int]:
+        """The closing tag spelled as ordinary tokens (`</think>` with parse_special off), for a
+        model that writes the tag with its own pieces rather than one added special token."""
+        return list(self.tok.encode("</think>", parse_special=False))
+
     @property
     def tok(self):
         if isinstance(self._tok, Lazy):
@@ -1572,7 +1584,15 @@ class Service:
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py)."""
+        (serve/api/logprobs.py).
+        # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
+        # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it.
+        if sampling is not None and sampling.get("thinking_temperature") is not None:
+            sampling = dict(sampling)
+            sampling.setdefault("think_close", self.think_close_id())
+            seq = self.think_close_seq()
+            if 1 < len(seq) <= 4:
+                sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))"""
         if live is not None:
             live.thinking = bool(thinking)
         if not thinking and self.dialect.thinks_in_blocks and self.grammar_engine:
@@ -1770,9 +1790,21 @@ class Service:
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
-                        gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
+                        # Per-phase sampling: this pass runs inside the thinking block, at the thinking temperature, or
+                        # after it, at the answer temperature.  The keys stop here - each pass carries one temperature.
+                        pass_sampling = sampling
+                        think_t = sampling.get("thinking_temperature") if sampling else None
+                        in_thinking = parser.state == "reasoning" or (
+                            self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
+                        numeric = isinstance(think_t, (int, float)) and not isinstance(think_t, bool)
+                        if numeric and float(think_t) >= 0 and thinking and in_thinking:
+                            pass_sampling = {**(sampling or {}), "temperature": float(think_t)}
+                        if pass_sampling and ("thinking_temperature" in pass_sampling or "think_close" in pass_sampling):
+                            pass_sampling = {k: v for k, v in pass_sampling.items()
+                                             if k not in ("thinking_temperature", "think_close")}
+                        gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
-                            else self.engine.generate(prompt, cap, sampling, cancel, session=session, **more)
+                            else self.engine.generate(prompt, cap, pass_sampling, cancel, session=session, **more)
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon

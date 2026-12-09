@@ -28,6 +28,14 @@ struct SamplerParams {
     float top_p = 0.95f;         // 1.0 disables the filter
     float min_p = 0.0f;          // 0 disables; keeps tokens with p >= min_p * p_max (a prefix of the top_k list)
     float temperature = 1.0f;    // <= 0 means greedy
+    // Per-phase sampling (serve's `thinking_temperature`): while the reply is inside its thinking block the
+    // sampler draws at think_temperature, and think_close_id - the `</think>` token - ends it, after which
+    // `temperature` applies.  A negative value disables the phase (the plain single-temperature path).
+    float think_temperature = -1.0f;
+    int32_t think_close_id = -1;   // a single-token closing tag (a special token), when the vocabulary has one
+    int32_t think_close_seq[4] = {-1, -1, -1, -1};   // or the closing tag spelled as ordinary tokens
+    int32_t think_close_seq_n = 0;                   // (e.g. "</", "think", ">"); 0 disables the sequence
+
     int min_keep = 1;            // top_p keeps at least this many
     // The horde/koboldcpp truncation filters, list-scoped (the top_k survivors, in selection order).  All off
     // at 0 (or typical at >= 1, tfs at >= 1).  xtc runs after the temperature stage, as in koboldcpp: with
