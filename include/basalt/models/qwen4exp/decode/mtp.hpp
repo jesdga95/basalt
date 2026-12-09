@@ -260,13 +260,16 @@ public:
         float* probs = nullptr;
         int* n_drafts = nullptr;
     };
-    /// Whether `draft_slots` takes slots s[0..n): two or more, one draft each, each drafting in its own store in place,
+    /// Whether `draft_slots` takes slots s[0..n): two or more distinct slots, each drafting in its own store in place,
     /// and the layer on the kernels the pass repeats.  A refusal is counted by its reason.
     bool slots_ok(const SlotDraft* s, int n);
-    /// One draft for each of slots s[0..n), with the bits and the drafter state that draft_seq gives slot by slot in
-    /// that order: every slot's rows in one pass whose weight reads serve up to eight rows.  `check`: draft_seq runs
-    /// on each slot and gives the drafts; the pass then repeats the round and counts the drafts, probabilities and
-    /// K/V pages that differ (`check` 2: every other round on the head's tier 1).
+    /// The drafts of slots s[0..n), with the drafts, probabilities, K/V, drafter state and published outputs that
+    /// draft_seq gives slot by slot in that order (not its timing, stream scheduling or private scratch): every slot's
+    /// first draft from one pass whose weight reads serve up to eight rows.  When a slot's chain would go on past its
+    /// first draft, the round is put back and drafted slot by slot.  On failure the drafter state is put back.
+    /// `check` 1: the pass and then draft_seq slot by slot from the same start, compared and counted, the run going on
+    /// from draft_seq's; 2: every other checked round on the head's tier 1; 3, 4: the pass with a planted fault (a
+    /// slot's K/V appends left out; a slot's context limit 0) that the check must count.
     bool draft_slots(const SlotDraft* s, int n, std::string& err, int check = 0);
     /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
     bool catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
@@ -569,17 +572,45 @@ private:
         uint8_t* xqf = nullptr;
     };
     void* pass_arena_ = nullptr;
+    bool pass_tried_ = false;      ///< pass_alloc ran (on the first round that could use the pass)
     PassBufs pb_;
     int32_t* neg_ids_ = nullptr;   ///< kDraftCtxRows ids -1: the context rows filled after a slot's turn, unseen by it
     int32_t* h_pout_ = nullptr;    ///< pinned: a pass's drafts, then their probabilities
     bool pass_alloc(std::string& err);
+    /// The drafter state a round of draft_seq calls advances (with what it stands for on the device: the context rows'
+    /// ids, st_'s page table), taken before draft_slots and put back when it fails or when the check reruns the round.
+    struct RoundState {
+        bool view = false;
+        int cur = 0, tier = 0, tier2_recent = 0;
+        int64_t dirty_lo = 0, dirty_hi = 0, n_xused = 0, rounds = 0;
+        std::vector<int64_t> store_hi, store_lo, pend_cell0;
+        std::vector<std::vector<int32_t>> pend_tok;
+        std::vector<int32_t> xlist, xpend;
+        uint64_t view_count[4] = {};
+    };
+    void round_take(RoundState& r) const;
+    void round_put(const RoundState& r);
+    static bool round_same(const RoundState& a, const RoundState& b);
+    /// draft_slots' host steps and passes: each slot's context limit and tier to lim[i], tier[i], its draft and
+    /// probability to outs[i], probs[i].  1: done; 0: a slot's chain goes on past its first draft (the round is draft_seq's
+    /// slot by slot); -1: failed.  `fault` (check only): 3 slot 0's K/V appends left out, 4 its context limit 0.
+    int slots_run(const SlotDraft* s, int n, int32_t* outs, float* probs, int64_t* lim, int* tier, std::string& err,
+                  int fault);
+    /// draft_seq per slot, with each slot's threshold, cap and PLE session set as the session's loop sets them
+    bool slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, std::string& err);
+    /// The slots' drafts and PLE rows, and the last slot's outputs where a reader of the drafter finds them.
+    bool slots_publish(const SlotDraft* s, int n, const int32_t* outs, const float* probs, std::string& err);
     /// the pass over s[0..n): slot i's head row sees the first lim[i] context rows and tier[i]'s rows; its draft and
     /// probability to out[i], prob[i]
     bool slot_pass(const SlotDraft* s, int n, const int64_t* lim, const int* tier, int32_t* out, float* prob,
-                   std::string& err);
-    bool slot_check(const SlotDraft* s, int n, std::string& err, bool tier1);
-    uint64_t pass_count_[5] = {};    ///< passes, slots drafted; rounds refused: the layer's paths, a slot's route, chains
-    uint64_t check_count_[5] = {};   ///< checked rounds, slot drafts, drafts differing, probabilities, K/V pages
+                   std::string& err, int fault);
+    bool slot_check(const SlotDraft* s, int n, std::string& err, int mode);
+    void slot_check_line() const;
+    /// passes, slots drafted; rounds slot by slot: the layer's paths, a slot's route, a chain past a first draft
+    uint64_t pass_count_[5] = {};
+    /// checked rounds, slot drafts; differing: drafts, probabilities, K/V pages, drafter state, published outputs; rounds
+    /// slot by slot for a chain
+    uint64_t check_count_[8] = {};
     uint64_t check_rows_[4] = {};    ///< checked rounds by window rows: 1-4, 5-16, 17-31, 32+
     uint64_t check_tier_[2] = {};    ///< checked slot drafts by tier
 };
