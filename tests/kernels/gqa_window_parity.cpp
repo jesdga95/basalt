@@ -705,6 +705,153 @@ int main(int argc, char** argv) {
         cudaFree(do_ref); cudaFree(do_dev); cudaFree(do16_ref); cudaFree(do16_dev); cudaFree(dpos_df);
     }
 
+    // DMTP geometry (16 x 256 query heads, 2 KV heads, block of 8, wide fp16 ring): verify that calling gqa_warmup()
+    // before CUDA graph capture lets the captured graph select HD=256 NTL=2 (dynamic SMEM > 0 on opt-in GPUs) and
+    // matches both eager calls (bitwise) and a double-precision CPU reference across ring wraparound.
+    {
+        constexpr int NH_DM = 16, NKV_DM = 2, HD_DM = 256, B_DM = 8;
+        constexpr int64_t W_DM = 2049, CAP_DM = 2112;
+        const int64_t scr_cells = CAP_DM;
+        std::mt19937 dm_rng(20261209u);
+        std::vector<float> hq_dm((size_t) B_DM * NH_DM * HD_DM);
+        for (float& x : hq_dm) x = draw(dm_rng);
+        std::vector<uint16_t> hk_dm((size_t) CAP_DM * NKV_DM * HD_DM), hv_dm((size_t) CAP_DM * NKV_DM * HD_DM);
+        for (auto& x : hk_dm) x = basalt::kernels::f16_from_f32(draw(dm_rng));
+        for (auto& x : hv_dm) x = basalt::kernels::f16_from_f32(draw(dm_rng));
+
+        float* dq_dm = dev<float>(hq_dm.size());
+        uint16_t* dk_dm = dev<uint16_t>(hk_dm.size());
+        uint16_t* dv_dm = dev<uint16_t>(hv_dm.size());
+        float* dscr_dm = dev<float>(basalt::kernels::gqa_decode_scratch_floats(scr_cells, B_DM, NH_DM, HD_DM));
+        float* do_ref = dev<float>(hq_dm.size());
+        float* do_dev = dev<float>(hq_dm.size());
+        int32_t* dpos_dm = dev<int32_t>(1);
+        ck(cudaMemcpy(dq_dm, hq_dm.data(), hq_dm.size() * 4, cudaMemcpyHostToDevice), "dm cp q");
+        ck(cudaMemcpy(dk_dm, hk_dm.data(), hk_dm.size() * 2, cudaMemcpyHostToDevice), "dm cp k");
+        ck(cudaMemcpy(dv_dm, hv_dm.data(), hv_dm.size() * 2, cudaMemcpyHostToDevice), "dm cp v");
+        const int32_t init_p = 0;
+        ck(cudaMemcpy(dpos_dm, &init_p, 4, cudaMemcpyHostToDevice), "dm cp init pos");
+
+        basalt::kernels::GqaWindowSeg cap_seg{};
+        cap_seg.k_cache = dk_dm;
+        cap_seg.v_cache = dv_dm;
+        cap_seg.pos0 = 0;
+        cap_seg.T = B_DM;
+        cap_seg.hi = B_DM;
+        cap_seg.window = W_DM;
+        cap_seg.cap = CAP_DM;
+        cap_seg.block = true;
+        cap_seg.min_pos = 0;
+        cap_seg.causal = false;
+        cap_seg.pos_dev = dpos_dm;
+
+        const auto capture_max_smem = [&](cudaGraph_t& out_graph) -> unsigned int {
+            ck(cudaStreamBeginCapture(S, cudaStreamCaptureModeThreadLocal), "dm cap begin");
+            basalt::kernels::gqa_window_attn_segs(dq_dm, NH_DM, NKV_DM, HD_DM, &cap_seg, 1, dscr_dm, scr_cells, do_dev, S, true);
+            ck(cudaStreamEndCapture(S, &out_graph), "dm cap end");
+            size_t n_nodes = 0;
+            ck(cudaGraphGetNodes(out_graph, nullptr, &n_nodes), "dm graph nodes count");
+            std::vector<cudaGraphNode_t> nodes(n_nodes);
+            if (n_nodes > 0) ck(cudaGraphGetNodes(out_graph, nodes.data(), &n_nodes), "dm graph nodes");
+            unsigned int max_smem = 0;
+            for (cudaGraphNode_t nd : nodes) {
+                cudaGraphNodeType ty = cudaGraphNodeTypeEmpty;
+                ck(cudaGraphNodeGetType(nd, &ty), "dm node type");
+                if (ty == cudaGraphNodeTypeKernel) {
+                    cudaKernelNodeParams kp{};
+                    ck(cudaGraphKernelNodeGetParams(nd, &kp), "dm kernel params");
+                    if (kp.sharedMemBytes > max_smem) max_smem = kp.sharedMemBytes;
+                }
+            }
+            return max_smem;
+        };
+
+        basalt::kernels::gqa_warmup();
+        cudaGraph_t warm_graph = nullptr;
+        const unsigned int warm_smem = capture_max_smem(warm_graph);
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaGraphInstantiate(&exec, warm_graph, 0), "dm cap inst");
+        ck(cudaGraphDestroy(warm_graph), "dm cap destroy");
+
+        int dev_id = 0, optin = 0;
+        ck(cudaGetDevice(&dev_id), "dm dev");
+        ck(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_id), "dm optin");
+        // HD=256 NTL=2 uses extended dynamic SMEM (> 48 KiB); NTL=1 uses 0 dynamic SMEM.
+        const bool expect_ntl2 = optin >= 49664;
+        const bool smem_ok = !expect_ntl2 || warm_smem > 49152u;
+
+        std::vector<float> a(hq_dm.size()), b(hq_dm.size());
+        const std::vector<int64_t> dm_pos = {0, 2048, 2208, 131072};
+        int dm_ok = 0;
+        double dm_abs = 0, dm_rel = 0;
+        for (size_t pi = 0; pi < dm_pos.size(); ++pi) {
+            const int64_t p0 = dm_pos[pi];
+            const int32_t p32 = (int32_t) p0;
+            ck(cudaMemcpy(dpos_dm, &p32, 4, cudaMemcpyHostToDevice), "dm cp pos");
+            basalt::kernels::GqaWindowSeg ref_seg = cap_seg;
+            ref_seg.pos0 = p0;
+            ref_seg.hi = p0 + B_DM;
+            ref_seg.pos_dev = nullptr;
+            ck(cudaMemsetAsync(do_ref, 0, hq_dm.size() * 4, S), "dm z ref");
+            ck(cudaMemsetAsync(do_dev, 0, hq_dm.size() * 4, S), "dm z dev");
+            basalt::kernels::gqa_window_attn_segs(dq_dm, NH_DM, NKV_DM, HD_DM, &ref_seg, 1, dscr_dm, scr_cells, do_ref, S, true);
+            ck(cudaGraphLaunch(exec, S), "dm graph launch");
+            ck(cudaStreamSynchronize(S), "dm sync");
+            ck(cudaMemcpy(a.data(), do_ref, a.size() * 4, cudaMemcpyDeviceToHost), "dm rd a");
+            ck(cudaMemcpy(b.data(), do_dev, b.size() * 4, cudaMemcpyDeviceToHost), "dm rd b");
+            size_t diffs = 0, nonzero = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(b[i]) || std::memcmp(&a[i], &b[i], 4) != 0) ++diffs;
+                if (std::isfinite(b[i]) && b[i] != 0.0f) ++nonzero;
+            }
+            if (diffs == 0 && nonzero > 0) ++dm_ok;
+            else ++fails;
+            if (pi + 1 == dm_pos.size()) {
+                const int64_t lo = std::max<int64_t>(0, p0 - W_DM + 1);
+                const int64_t hi = p0 + B_DM;
+                for (int t = 0; t < B_DM; ++t)
+                    for (int h = 0; h < NH_DM; ++h) {
+                        const int kvh = h / (NH_DM / NKV_DM);
+                        std::vector<double> sc((size_t) (hi - lo));
+                        double mx = -1e300;
+                        for (int64_t p = lo; p < hi; ++p) {
+                            const size_t cell = (size_t) (p % CAP_DM);
+                            double dot = 0;
+                            for (int d = 0; d < HD_DM; ++d)
+                                dot += (double) hq_dm[((size_t) t * NH_DM + h) * HD_DM + d] *
+                                       h2f(hk_dm[(cell * NKV_DM + kvh) * HD_DM + d]);
+                            sc[(size_t) (p - lo)] = dot / std::sqrt((double) HD_DM);
+                            mx = std::max(mx, sc[(size_t) (p - lo)]);
+                        }
+                        double sum = 0;
+                        for (double& v : sc) { v = std::exp(v - mx); sum += v; }
+                        for (int d = 0; d < HD_DM; ++d) {
+                            double acc = 0;
+                            for (int64_t p = lo; p < hi; ++p) {
+                                const size_t cell = (size_t) (p % CAP_DM);
+                                acc += sc[(size_t) (p - lo)] * h2f(hv_dm[(cell * NKV_DM + kvh) * HD_DM + d]);
+                            }
+                            const double want = acc / sum;
+                            const double err = std::fabs((double) b[((size_t) t * NH_DM + h) * HD_DM + d] - want);
+                            const double rel = err / std::max(std::fabs(want), 1e-2);
+                            if (!(err <= dm_abs)) dm_abs = err;
+                            if (!(rel <= dm_rel)) dm_rel = rel;
+                        }
+                    }
+            }
+        }
+        ck(cudaGraphExecDestroy(exec), "dm exec destroy");
+        const bool ref_bad = !(dm_abs <= 2e-3);
+        std::printf("DMTP HD=256 captured wide graph: dyn_smem=%u B (%s); %d/%zu bitwise equal; "
+                    "pos=131072 vs double: max abs %.3g rel %.3g%s\n",
+                    warm_smem, expect_ntl2 ? (smem_ok ? "NTL=2" : "FAIL") : "NTL=1 (opt-in < 48.5 KiB)",
+                    dm_ok, dm_pos.size(), dm_abs, dm_rel, (ref_bad || !smem_ok) ? "  FAIL" : "");
+        if (ref_bad || !smem_ok) ++fails;
+
+        cudaFree(dq_dm); cudaFree(dk_dm); cudaFree(dv_dm); cudaFree(dscr_dm);
+        cudaFree(do_ref); cudaFree(do_dev); cudaFree(dpos_dm);
+    }
+
     if (bench) {
         // the drafter's full-attention layer: every row of the block sees [0, pos + 8); the splits from the cells it reads
         const int64_t depth_max = 160 * 1024;

@@ -316,6 +316,9 @@ public:
         }
         set_active(active);
         if (at_exit) disk.flush();
+        // the disk tier's figures leave the engine on report_conversations()'s line and nowhere else: a conversation
+        // this wrote from the session is otherwise counted in the store and absent from every figure outside it.
+        if (written > 0) report_conversations();
         return written;
     }
 
@@ -382,17 +385,33 @@ public:
         // RAM does not admit its image: the disk tier takes it from the session
         bool written = false;
         size_t written_bytes = 0;
+        // Why the disk tier was never asked for it. Said with the RAM figure: without it a conversation that stayed
+        // because its model copies its cells, or one under the tier's token floor, reads as a shortage of RAM.
+        std::string why_disk;
+        if (keep && !to_ram && !on_disk) {
+            if (!disk.enabled()) why_disk = "there is no disk tier";
+            else if (positions < disk_min_floor()) why_disk = "its conversation is below the disk tier's token floor";
+            else if (!session().streams_cells())
+                why_disk = "this model copies its cells rather than writing them a piece at a time";
+        }
         if (keep && !to_ram && !on_disk && disk.enabled() && positions >= disk_min_floor() && session().streams_cells()) {
             std::string se;
             written_bytes = least_written(positions);
             written = write_streamed(ids, imgs, cks, cvec, std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()), "disk write", se,
                                      noted != since);
             on_disk = written;
+            if (!written && why_disk.empty()) why_disk = se.empty() ? "the disk tier would not take it" : se;
         }
         if (!to_ram && !on_disk && keep) {
-            if (noted != since)
-                basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
-                                  "the %llu MiB floor", who.c_str(), cell_est >> 20, (unsigned long long) (floor >> 20));
+            if (noted != since) {
+                if (why_disk.empty())
+                    basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
+                                      "the %llu MiB floor", who.c_str(), cell_est >> 20, (unsigned long long) (floor >> 20));
+                else
+                    basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
+                                      "the %llu MiB floor, and the disk tier does not keep it: %s", who.c_str(),
+                                      cell_est >> 20, (unsigned long long) (floor >> 20), why_disk.c_str());
+            }
             noted = since;
             return false;
         }
@@ -449,6 +468,7 @@ public:
         basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",
                           who.c_str(), (long long) positions, where,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) freed);
+        if (to_ram || written) report_conversations();   // the tier's figures leave the engine only on this line
         return freed > 0;
     }
 
@@ -1165,7 +1185,7 @@ public:
         basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                           (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                           sessions_[0]->kv_pool_line().c_str());
-        if (to_ram) report_conversations();
+        if (to_ram || written || to_disk) report_conversations();
         return true;
     }
     /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
@@ -2412,6 +2432,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         } else {
             std::vector<float> patches, rows;
             basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
+            std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
             const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
             if (groups <= 0) {
                 fail = "video has no frames";

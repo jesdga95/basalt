@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <system_error>
 
@@ -254,6 +255,9 @@ void Runtime::start_guard() {
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard at start: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
+        // The tier's figures leave the engine on report_conversations()'s line and nowhere else, so a conversation this
+        // wrote to the disk tier is invisible to the server until some later, unrelated event reports.
+        if (to_disk > 0) report_conversations();
         if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
             basalt::log::info("basalt serve", "RAM guard at start: freed %zu MiB of checkpoint blocks kept for reuse",
                               pooled >> 20);
@@ -290,6 +294,7 @@ void Runtime::shed_if_low() {
         if (freed > 0)
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
+        if (to_disk > 0) report_conversations();   // as above: nothing else carries the disk tier's figures out
     }
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
         basalt::log::info("basalt serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",
@@ -322,11 +327,16 @@ bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admiss
             return capture_admit(need, floor, verdict);
         },
         beat);
-    if (moved.left > 0)
+    if (moved.left > 0) {
         basalt::log::info("basalt serve", "conversation cache: %zu parked conversations (%zu MiB) leave RAM to admit "
                           "%llu MiB above the %llu MiB floor, %zu of them written to disk in %.0f ms", moved.left,
                           moved.bytes >> 20, (unsigned long long) (need >> 20), (unsigned long long) (floor >> 20),
                           moved.written, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        // Conversations this wrote to disk are counted in the store, and the store's figures leave the engine only on
+        // report_conversations()'s line: without this the RAM tier's pressure emptying itself onto the disk tier is
+        // a write the disk tier never tells anyone about.
+        if (moved.written > 0) report_conversations();
+    }
     return moved.admitted;
 }
 
@@ -551,8 +561,8 @@ void Runtime::trim_check_pool() {
 void Runtime::trace_error_dump() {
     auto& rec = basalt::core::trace::Recorder::get();
     if (!rec.running()) return;   // no recorder, or none left: a dump here would push the useful ones out
-    if (!basalt::core::take_last_look()) return;   // this process's one look: an exit reached after this dump (an
-                                                   // _Exit calling last_look) must not write a second one
+    if (!basalt::core::take_last_look()) return;   // this process's one look: an exit reached after this dump (a
+                                                   // hard_exit calling last_look) must not write a second one
     rec.stop();   // dump_now wants the recorder's thread stopped; its last drain is the rings' last
     std::string path, e;
     if (rec.dump_now("error", path, e)) basalt::log::warn("basalt trace", "error dump %s", path.c_str());
@@ -571,7 +581,7 @@ int Runtime::execute() {
         basalt::log::warn("basalt serve", "--trace-gap-ms without --trace-ring: the gap trigger needs "
                           "--trace-ring and stays off");
     }
-    // every abrupt exit (end_engine, a GPU-left-running _Exit, a CUDA fault) gets its one bounded last look at the
+    // every abrupt exit (end_engine, a GPU-left-running hard_exit, a CUDA fault) gets its one bounded last look at the
     // rings through core::last_look; with no recorder running the dump returns at once
     basalt::core::last_look_fn().store(&last_look_dump);
     if (const int code = init_before_input()) { trace_error_dump(); return code; }
@@ -591,7 +601,8 @@ int Runtime::run_requests() {
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");
                 basalt::core::last_look("error");   // the recorder's last look before the process is gone
                 std::fflush(stdout);
-                std::_Exit(1);
+                std::fflush(basalt::log::stream());
+                basalt::platform::hard_exit(1);
             }
             return 1;
         }
@@ -618,7 +629,8 @@ int Runtime::shutdown() {
         basalt::log::error("basalt serve", "the GPU did not confirm earlier work: ending without the CUDA teardown");
         basalt::core::last_look("error");   // the recorder's last look before the process is gone
         std::fflush(stdout);
-        std::_Exit(1);
+        std::fflush(basalt::log::stream());
+        basalt::platform::hard_exit(1);
     }
     (void) drain_split_pipeline();
     stop_split_pipeline();
