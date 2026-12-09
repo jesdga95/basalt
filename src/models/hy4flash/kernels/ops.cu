@@ -329,11 +329,9 @@ void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, v
         throw std::invalid_argument("mul_sigmoid_q8_planes: alignment or cols");
     const int64_t nblocks = (int64_t) rows * (cols >> 5);
     const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
-    const size_t sc_off = ((size_t) rows * (size_t) cols + 15u) & ~size_t(15);
     const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
     gated_q8_planes_vec4_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        g, x, rows, cols, sc_ld, static_cast<int8_t*>(act),
-        reinterpret_cast<float*>(static_cast<uint8_t*>(act) + sc_off));
+        g, x, rows, cols, sc_ld, static_cast<int8_t*>(act), basalt::prefill::q8::act_scales(act, rows, cols));
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -343,11 +341,9 @@ void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* 
         throw std::invalid_argument("swiglu_q8_planes: alignment or cols");
     const int64_t nblocks = (int64_t) rows * (cols >> 5);
     const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
-    const size_t sc_off = ((size_t) rows * (size_t) cols + 15u) & ~size_t(15);
     const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
     gated_q8_planes_vec4_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        g, u, rows, cols, sc_ld, static_cast<int8_t*>(act),
-        reinterpret_cast<float*>(static_cast<uint8_t*>(act) + sc_off));
+        g, u, rows, cols, sc_ld, static_cast<int8_t*>(act), basalt::prefill::q8::act_scales(act, rows, cols));
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
