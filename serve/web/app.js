@@ -681,11 +681,6 @@ function drawHw(hw, st, hist, eng) {
 /* ---- several models: the picker names the model and choosing an unloaded one loads it; Unload beside the name ---- */
 const WORD = { loaded: BTI18N.t('ui.loaded'), unloaded: BTI18N.t('ui.load'), loading: BTI18N.t('ui.loading'), failed: BTI18N.t('ui.failed'), starting: BTI18N.t('ui.checking') };
 const rowWord = m => m.asleep && m.status.value === "loaded" ? BTI18N.t('ui.asleep') : WORD[m.status.value] || m.status.value;
-function setPicker(open) {
-  const root = $("#models");
-  open ? root.setAttribute("data-open", "") : root.removeAttribute("data-open");
-  root.firstElementChild.setAttribute("aria-expanded", String(open));
-}
 // a load or unload in flight: one post per click, the button or state word says so until the models list shows it took
 // (the model loading or loaded, or no longer loaded); a failed post restores the controls and shows the error in the header
 let pending = null, failed = null;
@@ -718,31 +713,7 @@ function unloadView(models, live) {
   return { hidden: false, id: m.id, disabled: busy, label: BTI18N.t('models.unload'), title: busy ? BTI18N.t('models.requestRunningOrQueued') : BTI18N.t('models.unloadTitle', { id: m.id }) };
 }
 function buildPicker(root) {
-  const btn = document.createElement("button"); btn.type = "button"; btn.setAttribute("aria-haspopup", "true"); btn.setAttribute("aria-expanded", "false");
-  btn.append(document.createElement("span"));
-  const pop = document.createElement("div"); pop.className = "pop"; pop.setAttribute("role", "menu");
-  root.append(btn, pop);
-  const live = () => [...pop.children].filter(o => !o.disabled);
-  btn.onclick = () => {
-    const on = !root.hasAttribute("data-open");
-    setPicker(on);
-    if (on) (pop.querySelector('[aria-checked="true"]:not(:disabled)') || live()[0])?.focus();
-  };
-  pop.onclick = e => {
-    const o = e.target.closest(".opt"); if (!o || o.disabled) return;
-    setPicker(false); btn.focus();
-    if (o.classList.contains("go")) control("v1/load", o.dataset.v);
-  };
-  root.onkeydown = e => {
-    const opts = live(), k = opts.indexOf(document.activeElement);
-    if (e.key === "Escape") { setPicker(false); btn.focus(); }
-    else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      if (!root.hasAttribute("data-open")) { setPicker(true); (pop.querySelector('[aria-checked="true"]:not(:disabled)') || opts[0])?.focus(); return; }
-      opts[(k + (e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length]?.focus();
-    }
-  };
-  document.addEventListener("click", e => { if (!e.target.closest("#models")) setPicker(false); });
+  BTPicker.mount(root, { onPick: o => { if (o.classList.contains("go")) control("v1/load", o.dataset.v); } });
 }
 function drawModels(models, shown) {
   const root = $("#models"), many = models.length > 1;

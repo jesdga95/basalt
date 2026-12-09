@@ -69,15 +69,17 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .ms .opt[aria-checked="true"] { color: var(--fg); }
 .ms .opt[aria-checked="true"] > span { color: var(--ok); }
 .ms .opt:hover:not(:disabled), .ms .opt:focus-visible { background: var(--basalt-800); outline: none; }
+/* the language picker: the same dropdown at the header's right edge, so the pop opens right-aligned and sized to the names */
+.ms.lang { flex: none; }
+.ms.lang > button { margin-left: 0; min-height: 32px; padding: 0 10px; font: 500 13px/1 var(--font-sans); color: var(--fg-2); }
+.ms.lang > button:hover, .ms.lang[data-open] > button { color: var(--fg); }
+.ms.lang .pop { left: auto; right: 0; min-width: 0; }
+.ms.lang .opt { font: 400 13px/1 var(--font-sans); white-space: nowrap; }
 .ms .opt.go > span { color: var(--fg-2); }
 .ms .opt.go:hover > span { color: var(--accent); }
 .ms .opt:disabled { cursor: default; opacity: .5; }
 /* the landing page's .btn: 1px accent-line border, accent text, 8px radius, Geist 500, brightness on hover; toolbar-sized */
 .unload { flex: none; display: inline-flex; align-items: center; min-height: 32px; padding: 0 14px; border: 1px solid var(--accent-line); border-radius: 8px; font: 500 13px/1 var(--font-sans); color: var(--accent); }
-.lang { flex: none; min-height: 32px; padding: 0 30px 0 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5 5 6.5 8 3.5' fill='none' stroke='%237E8993' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center / 10px 10px; -webkit-appearance: none; appearance: none; font: 500 13px/1 var(--font-sans); color: var(--fg-2); cursor: pointer; }
-.lang:hover { color: var(--fg); border-color: var(--fg-3); }
-.lang:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.lang option { background: var(--surface); color: var(--fg); }
 .unload:hover:not(:disabled) { filter: brightness(1.1); }
 .unload:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .unload:disabled { cursor: default; opacity: .4; }
