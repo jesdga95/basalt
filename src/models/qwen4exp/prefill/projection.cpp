@@ -53,10 +53,23 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         gm.i8_multi(X, 1, T, K, o, n, epi);
         return true;
     }
-    // native GGUF blocks (Q6_K, Q8_0): each weight dequantized to FP16 once, against the FP16 rows
+    // native GGUF blocks: Q8_0 on the int8 tensor cores (the FP16 rows rounded per 32 values), Q6_K dequantized to FP16
+    // once, against the FP16 rows
     if (X == nullptr) {
         err = "prefill: " + v.name(outs.begin()->suffix) + ": a native product needs its FP16 rows";
         return false;
+    }
+    bool all_q8 = true;
+    for (const DenseOut& p : outs) all_q8 = all_q8 && p.w->native_type == 8;
+    if (all_q8) {   // X rounded once for every output
+        Gemm::Q8Out q[5];
+        int nq = 0;
+        for (const DenseOut& p : outs) q[nq++] = {p.w->native_data, p.w->ne1, p.Y, p.ldy};
+        const prefill::q8::Epilogue qe = epi == prefill::i8::Epilogue::StoreBF16 ? prefill::q8::Epilogue::StoreBF16
+                                         : epi == prefill::i8::Epilogue::Add     ? prefill::q8::Epilogue::Add
+                                                                                 : prefill::q8::Epilogue::Store;
+        gm.q8_multi(X, T, K, q, nq, qe);
+        return true;
     }
     for (const DenseOut& p : outs) {
         if (epi == prefill::i8::Epilogue::StoreBF16)

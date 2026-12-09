@@ -16,6 +16,7 @@
 #include <string>
 
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 
 namespace basalt::prefill {
 
@@ -66,7 +67,8 @@ public:
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
-    /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.
+    /// W given as native GGUF blocks of `ggml_type`, X in FP16: Q8_0 through `q8_multi`, any other type dequantized
+    /// to FP16 in the scratch against X.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
 
@@ -78,6 +80,18 @@ public:
     /// buffer holds; a token's rows do not depend on how many share the product.
     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy = 0);
+
+    /// One Q8_0 output of `q8_multi`: ggml blocks [N][K / 32], Y rows ldy apart (0: N), FP32 or (StoreBF16) BF16.
+    struct Q8Out {
+        const void* W_blocks;
+        int64_t N;
+        void* Y;
+        int64_t ldy;
+    };
+    /// Products of one FP16 X [T][K] with Q8_0 matrices on the int8 tensor cores (prefill/q8_gemm.hpp): X rounded per
+    /// 32 values into the bound plane once, each W's codes and scales moved into planes in the scratch (in row slices
+    /// when it cannot hold them all), the FP32 sums stored, added or rounded once to BF16 by `epi`.
+    void q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n, prefill::q8::Epilogue epi);
 
     /// Y = X . W^T on the int8 tensor cores (prefill/i8_gemm.hpp): X (`x_type` 1 FP16, 2 BF16) rounded to int8 per
     /// token, W int8 codes [N][K] with FP32 row scales (N, K multiples of 128). `beta` 0 or 1.
@@ -114,6 +128,13 @@ private:
 
     float* nat_ = nullptr;        ///< native_bf16's FP32 products (bind_native)
     int64_t nat_elems_ = 0;
+    static constexpr int kQ8_0 = 8;
+    /// X [T][K] (FP16) rounded into the bound plane as prefill/q8_gemm.hpp's activations.
+    void q8_act(const uint16_t* X, int64_t T, int64_t K);
+    /// The rows of a [N][K] Q8_0 matrix whose planes the scratch holds at once.
+    int64_t q8_rows(int64_t N, int64_t K) const;
+    /// Rows [r0, r0 + n) of Q8_0 blocks moved into planes in the scratch: the gemm's segment writing Y.
+    prefill::q8::Segment q8_planes(const void* W_blocks, int64_t r0, int64_t n, int64_t K, float* Y, int64_t ldy);
     void* i8_act_ = nullptr;      ///< the activations' int8 plane (bind_i8)
     size_t i8_act_bytes_ = 0;
 

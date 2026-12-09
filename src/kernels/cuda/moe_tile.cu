@@ -1,7 +1,7 @@
 // src/kernels/cuda/moe_tile.cu - a decode window's routed experts on tensor cores (moe_ffn.hpp): expert_tile.cuh's
-// products on the pipelined kernels of kernels/cuda/expert_tma.cuh over moe_plan's groups, the activations as f16 rows
-// at xh_pos, FP32 accumulation. An entry's bits do not depend on the tile shape or the pairs beside it
-// (expert_tile.cuh), so one shape serves every window.
+// products over moe_plan's groups, FP32 accumulation. NVFP4 runs on the pipelined kernels of kernels/cuda/expert_tma.cuh
+// with f16 activation rows at xh_pos; MXFP8 on expert_tile.cuh's own kernels with bf16 rows at xh_pos. An entry's bits
+// do not depend on the tile shape or the pairs beside it (expert_tile.cuh), so the shapes below serve every window.
 #include "basalt/kernels/moe_ffn.hpp"
 
 #include "basalt/kernels/expert_plan.hpp"
@@ -10,6 +10,7 @@
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tma.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -41,6 +42,17 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// the same pairs as one bf16 word (the MXFP8 products' activations)
+__global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    const int g = i >> 3, j = i & 7;
+    const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+    xh[i] = *reinterpret_cast<const uint32_t*>(&h);
+}
+
 // Gate/up: below kWideGateUp pairs 32 gate and 32 up rows an item by 8 entries over four stages (twice the items: a
 // small window's few experts still fill a card of many SMs) on the FP32 rows themselves, from there 64 + 64 rows by 16
 // entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
@@ -56,6 +68,23 @@ using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 constexpr int kWideDown = 1024;
 
+// MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
+// over three stages (more items: a few experts' rows still fill the card), then 128 rows by 8, 128 rows by 16 over two
+// stages from kMxMid, and 64 rows by 32 from kMxWide, where most experts have more than 16 entries.
+constexpr int kMxNarrow = 24, kMxMid = 128, kMxWide = 1024;
+template<int K> using MxNarrow = xt::Cfg<xt::kMxfp8, K, 8, 64, 3>;
+template<int K> using MxSmall = xt::Cfg<xt::kMxfp8, K, 8, 128, 3>;
+template<int K> using MxMid = xt::Cfg<xt::kMxfp8, K, 16, 128, 2>;
+template<int K> using MxWide = xt::Cfg<xt::kMxfp8, K, 32, 64, 2>;
+
+// down_kernel's finish, never run here (fin is false): the pairs' rows are the call's output
+struct NoFinish {
+    int* tickets = nullptr;
+    __device__ int seg(int) const { return 0; }
+    __device__ int target(int) const { return 0; }
+    __device__ void finish(int, int, int, int) const {}
+};
+
 xt::Plan plan_of(const TilePlan& p) {
     xt::Plan x;
     x.ptr = p.ptr;
@@ -68,15 +97,46 @@ xt::Plan plan_of(const TilePlan& p) {
 
 NativeExpertLayout layout_of(const Experts& e) {
     NativeExpertLayout L;
-    L.gu_type = L.d_type = L.up_type = xt::kNvfp4;
+    const bool mx = e.type == xt::kMxfp8;
+    L.gu_type = L.d_type = L.up_type = mx ? xt::kMxfp8 : xt::kNvfp4;
     L.n_embd = e.hidden;
     L.n_ff = e.ff;
-    L.gu_row = L.up_row = (size_t) e.hidden / 64 * 36;
-    L.d_row = (size_t) e.ff / 64 * 36;
+    L.gu_row = L.up_row = mx ? (size_t) e.hidden / 128 * 132 : (size_t) e.hidden / 64 * 36;
+    L.d_row = mx ? (size_t) e.ff / 128 * 132 : (size_t) e.ff / 64 * 36;
     L.up_off = (size_t) e.ff * L.gu_row;
     L.down_off = 2 * L.up_off;
-    L.bytes = tail_offset(e.hidden, e.ff) + 16;   // expert_scale reads the FP32 tail at bytes - 16
+    // NVFP4: expert_scale reads the FP32 tail (moe_ffn.hpp's tail_offset) at bytes - 16; MXFP8 has none
+    L.bytes = L.down_off + (size_t) e.hidden * L.d_row + (mx ? 0 : 16);
     return L;
+}
+
+// the kernel's shared memory set, once per device (grids of the call's work items: blocks past its tiles return)
+template<class C>
+void set_smem(const void* kern) {
+    static thread_local int set_dev = -1;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (set_dev != dev) {
+        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        set_dev = dev;
+    }
+}
+
+template<class C>
+void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
+    auto* kern = xt::gate_up_kernel<xt::kMxfp8, kHidden, C>;
+    set_smem<C>((const void*) kern);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
+    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+}
+
+template<class C>
+void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    auto* kern = xt::down_kernel<xt::kMxfp8, kFf, C, NoFinish>;
+    set_smem<C>((const void*) kern);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
+    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{},
+               false);
 }
 
 // the kernel's shared memory set and its persistent grid (resident blocks on every SM), once per device
@@ -107,9 +167,10 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
-        basalt::log::error("basalt", "%s: hidden %d, width %d, %d experts, %d pairs (built for %d x %d, %d experts)", what, e.hidden,
-                           e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
+    if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
+        (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
+        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d, "
+                           "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
         std::abort();
     }
 }
@@ -120,6 +181,17 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
+    if (e.type == xt::kMxfp8) {
+        const int words = rows * kHidden / 2;
+        launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
+                   reinterpret_cast<uint32_t*>(xh));
+        if (p.pairs < kMxNarrow) mx_gate_up_one<MxNarrow<kHidden>>(e, p, xh, h, s);
+        else if (p.pairs < kMxMid) mx_gate_up_one<MxSmall<kHidden>>(e, p, xh, h, s);
+        else if (p.pairs < kMxWide) mx_gate_up_one<MxMid<kHidden>>(e, p, xh, h, s);
+        else mx_gate_up_one<MxWide<kHidden>>(e, p, xh, h, s);
+        check("moe gate_up_tile");
+        return;
+    }
     if (p.pairs < kWideGateUp) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
@@ -144,6 +216,15 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
+    if (e.type == xt::kMxfp8) {
+        const cudaStream_t s = (cudaStream_t) stream;
+        if (p.pairs < kMxNarrow) mx_down_one<MxNarrow<kFf>>(e, p, h, y, s);
+        else if (p.pairs < kMxMid) mx_down_one<MxSmall<kFf>>(e, p, h, y, s);
+        else if (p.pairs < kMxWide) mx_down_one<MxMid<kFf>>(e, p, h, y, s);
+        else mx_down_one<MxWide<kFf>>(e, p, h, y, s);
+        check("moe down_tile");
+        return;
+    }
     if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
     else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
     check("moe down_tile");
