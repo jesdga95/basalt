@@ -2,26 +2,20 @@
 
 # Basalt for NVIDIA Jetson AGX Thor (`sm_110`)
 
-> **This fork adds native NVIDIA Jetson AGX Thor (`sm_110`, Linux aarch64, CUDA 13.0, 122.8 GiB unified CPU+GPU memory) support and `sm_110` prefill fast paths on top of upstream [jesdga95/basalt](https://github.com/jesdga95/basalt).** All original Basalt features, platforms (`sm_120` / `sm_121` DGX Spark / Windows), and documentation are preserved below.
+> **This fork runs [upstream basalt](https://github.com/jesdga95/basalt) natively on the Jetson AGX Thor** (`sm_110`, Linux aarch64, CUDA 13.0, 122.8 GiB unified memory), with `sm_110` NVFP4 prefill fast paths. Everything upstream still works below.
 
-### Measured Speeds on Jetson AGX Thor (`sm_110`, MAXN 130 W, `--kv int8`, `community-1` cold protocol)
+Measured on this Thor (MAXN 130 W, `--kv int8`, `community-1` cold protocol):
 
 | Model | Quant | Prefill 16K (tok/s) | Prefill 64K (tok/s) | Prefill 256K (tok/s) | Decode (tok/s) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | **Qwen3.8-Flash-Next** | **IQ3_XXS** (primary) | **1,577.5** | **1,657.2** | **1,582** | **54.5** |
 | Qwen3.8-Flash-Next | IQ1_S | 1,466.4 | 1,563.2 | — | 59.7 |
 | Qwen4-35B-A3B | NVFP4 (`sm_110` opt) | **2,527.0** | **2,609.0** | **2,482** | **165.4** |
-| Qwen3.6-35B-A3B | NVFP4 | 198.4¹ | 211.1¹ | — | 111.1 |
 | Inkling-2-Mini | NVFP4 (`sm_110` opt) | **1,055.0** | **976.0** | — | 84.2 |
-| Hy4-flash | NVFP4 | 482.0² | 479.0² | — | 25–43 |
 
-¹ `sm_110` NVFP4 fast paths (`cublasLt` native `tcgen05` NVFP4 @ 635 TFLOPS for dense + native INT8 MMQ for MoE) lift Qwen4 prefill **3.9x** (to 0.58 of DGX Spark) and Inkling **10.7x**; Qwen3.6 stays on the verified fallback pending its dense-stack MMQ parity fix. ² 148 GiB Hy4 pack streams experts from NVMe (`basalt-bench -p`). Full build instructions, parity tests (`13/13` passed), 16K–256K scaling, IQ3_XXS acceleration ablation, and memory tables: **[docs/JETSON_THOR.md](docs/JETSON_THOR.md)**.
+The `sm_110` fast paths (native `cublasLt` NVFP4 dense + hardware INT8 MMQ MoE) lift Qwen4 prefill 3.9x over the verified fallback, to 0.58 of a DGX Spark. Qwen3.6-35B-A3B (198 / 211 prefill, 111 decode, still on the fallback), the NVMe-streamed Hy4-flash rows, build instructions, parity tests and every chart: **[docs/JETSON_THOR.md](docs/JETSON_THOR.md)**.
 
-![Basalt on Jetson AGX Thor](docs/images/thor-basalt-speeds.png)
 ![Thor against DGX Spark, same engine and quant](docs/images/thor-vs-spark-basalt.png)
-![basalt against Strata on the same Thor](docs/images/thor-basalt-vs-strata.png)
-![sm_110 NVFP4 prefill optimization and 16K-256K scaling](docs/images/thor-prefill-opt-and-longctx.png)
-![IQ3_XXS acceleration switch ablation](docs/images/thor-iq3xxs-ablation.png)
 
 ---
 
