@@ -644,6 +644,15 @@ bool Engine::side_all_resident(const KvSide& sd) {
     return v.zero_doorbell() && sd.cache->segmented() && sd.cache->slots() >= (sd.le - sd.lb) * g.n_expert;
 }
 
+// every expert of every side's layers has a slot: the pipeline's gate waits for the sides to hold their experts again
+bool Engine::pipe_experts_home() {
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        if (!experts_home(host_res, sd.lb * g.n_expert, sd.le * g.n_expert)) return false;
+    }
+    return true;
+}
+
 int Engine::peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self) {
     int others = 0;
     for (int b = 0; b < o.batch; ++b) {

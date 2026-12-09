@@ -4,8 +4,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <thread>
+#include <vector>
 
 using namespace basalt::models::qwen4exp::serve;
 using Ms = std::chrono::milliseconds;
@@ -90,6 +92,33 @@ int main() {
         t.join();
         CHECK(own_thread);
         CHECK(!g.entered_here());
+    }
+    // 6. experts_home: an empty range is true
+    {
+        const std::vector<int32_t> res = {-1, -1, -1};
+        CHECK(experts_home(res, 1, 1));
+    }
+    // 7. experts_home: every entry 0 or more is true
+    {
+        const std::vector<int32_t> res = {0, 3, 7, 2};
+        CHECK(experts_home(res, 0, 4));
+    }
+    // 8. experts_home: one -1 inside the range is false
+    {
+        const std::vector<int32_t> res = {0, -1, 7, 2};
+        CHECK(!experts_home(res, 0, 4));
+    }
+    // 9. experts_home: a -1 outside [lo, hi) is true
+    {
+        const std::vector<int32_t> res = {-1, 0, 7, 2};
+        CHECK(experts_home(res, 1, 4));
+    }
+    // 10. experts_home: hi past the table is clamped to the table's size
+    {
+        const std::vector<int32_t> res = {0, 1, 2, -1};
+        CHECK(!experts_home(res, 2, 100));
+        const std::vector<int32_t> ok = {0, 1, 2, 3};
+        CHECK(experts_home(ok, 2, 100));
     }
     if (g_fail == 0) std::printf("pipe_gate_test: ok\n");
     return g_fail == 0 ? 0 : 1;

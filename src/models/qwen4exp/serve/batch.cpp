@@ -160,7 +160,8 @@ bool Engine::round_begin(int running, std::string& e) {
         int why = 0, why_v = -1, why_r = 0;
         if (!pipe_batch_on || n_stages != 2) why = 1;
         else if (!mrope_host.empty()) why = 2;
-        else if (xq_stage != 0 || ba_job) why = 3;
+        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
+        else if (!pipe_experts_home()) why = 7;
         else {
             basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
             for (int k = 0; k < 4 && why == 0; ++k) {
@@ -174,9 +175,10 @@ bool Engine::round_begin(int running, std::string& e) {
         }
         pipe_ok_ = why == 0;
         if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
-            static const char* const text[7] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
+            static const char* const text[8] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
                                                 "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
-                                                "off: a slot's K/V is streamed", "off: a row count's graphs are not captured"};
+                                                "off: a slot's K/V is streamed", "off: a row count's graphs are not captured",
+                                                "off: experts are out of VRAM"};
             basalt::log::info("basalt batch", "pipe batch: %s (verifier %d of A0 A1 B0 B1, rows %d)", text[why], why_v, why_r);
             pipe_why_ = why;
         }

@@ -3,11 +3,13 @@
 // its thread. land() lets the serving thread wait until no stage 1 is open before the caches or the slots move.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -57,5 +59,14 @@ private:
     bool broken_ = false;
     std::thread::id owner_{};
 };
+
+/// True when no expert of [lo, hi) is out of VRAM: a negative entry of the residency table is an expert with no slot.
+/// The range is clamped to the table.
+inline bool experts_home(const std::vector<int32_t>& res, int64_t lo, int64_t hi) {
+    const int64_t end = std::min<int64_t>(hi, (int64_t) res.size());
+    for (int64_t i = std::max<int64_t>(lo, 0); i < end; ++i)
+        if (res[(size_t) i] < 0) return false;
+    return true;
+}
 
 }  // namespace basalt::models::qwen4exp::serve

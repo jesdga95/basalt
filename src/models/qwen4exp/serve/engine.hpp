@@ -627,6 +627,8 @@ private:
     int64_t cache_floor_slots_side(const KvSide& sd);
     /// the side's own version: its cache holds every expert of its layers and its verifier runs the zero-doorbell windows
     bool side_all_resident(const KvSide& sd);
+    /// every expert of every side's layers is in a slot of its cache (the pipeline's gate, see batch.cpp round_begin)
+    bool pipe_experts_home();
     int resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self);
     int peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self);
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
