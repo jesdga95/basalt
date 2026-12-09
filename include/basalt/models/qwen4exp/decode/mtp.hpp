@@ -265,16 +265,17 @@ public:
     /// with the device's threshold.  A refusal is counted by its reason.
     bool slots_ok(const SlotDraft* s, int n);
     /// The drafts of slots s[0..n), with the drafts, probabilities, K/V, drafter state and published outputs that
-    /// draft_seq gives slot by slot in that order (not its timing, stream scheduling or private scratch, nor probability
-    /// bytes past a chain's drafts): every slot's first draft from one pass whose weight reads serve up to eight rows,
-    /// then each further chain step in one pass over the slots still drafting, a lone slot on its own step graphs.  A
-    /// failure after the slots' host steps (in a pass, a step, the publication or the check) stops the drafter: every
-    /// later draft, prefill, store copy or store save fails.
+    /// draft_seq gives slot by slot in that order (not its timing, stream scheduling or private scratch): every slot's
+    /// first draft from one pass whose weight reads serve up to eight rows, then each further chain step in one pass
+    /// over the slots still drafting, a lone slot on its own step graphs.  A
+    /// failure after the slots' host steps (in a pass, a step, the publication or the check, an exception included)
+    /// stops the drafter: every later call that reads or writes its state fails.
     /// `check` 1: the passes and then draft_seq slot by slot from the same start, compared and counted, the run going
     /// on from draft_seq's; 2: every other checked round on the head's tier 1 (both paths, so the run goes on from the
     /// forced tier); 3-5: a planted fault (a slot's K/V appends left out; a slot's context limit 0; a slot's first chain
-    /// step fed another slot's residual, with every threshold 0) that the check must count; 6: a planted failure after
-    /// the first chain depth.
+    /// step fed another slot's residual) that the check must count; 6: a planted failure after the first chain depth,
+    /// then a check that later calls are refused.  5 and 6 set every slot's threshold to 0 and cap to the chain's limit
+    /// on both paths, so every slot reaches the first chain step.
     bool draft_slots(const SlotDraft* s, int n, std::string& err, int check = 0);
     /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
     bool catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
@@ -615,6 +616,11 @@ private:
     /// sees); its drafts and probabilities from index j into dr, pr, its count to nd
     bool chain_on_steps(const SlotDraft& d, int i, int j, int cap, int tier, int64_t lim, int32_t* dr, float* pr, int& nd,
                         std::string& err);
+    /// whether the passes reproduce the chains of slots s[0..n): the host's threshold rule, each slot's host threshold
+    /// its device threshold, its cap within the chain buffers
+    bool chains_ok(const SlotDraft* s, int n) const;
+    /// the check's after-failure line: whether a later draft, store use, store copy and prefill of slot d are refused
+    void refusal_line(const SlotDraft& d);
     /// whether draft j of a chain with probabilities pr[0..j] stays, by the host's rule
     bool keep_draft(const float* pr, int j, float cum_th) const;
     /// draft_seq per slot, with each slot's threshold, cap and PLE session set as the session's loop sets them
@@ -636,13 +642,16 @@ private:
     /// chain passes by slots in them: 2, 3-4, 5-8, 9+; then chains finished on the step graphs
     uint64_t chain_count_[5] = {};
     int pass_slots_ = kPassSlots;    ///< slots a pass takes (the check varies it)
-    /// the last slots_run: chain passes, chains on the step graphs, depths of more than one pass
-    int run_shape_[3] = {};
+    /// the last slots_run: chain passes, chains on the step graphs, depths of more than one pass, a chain on the step
+    /// graphs of a slot before the last
+    int run_shape_[4] = {};
     bool fault_planted_ = false;     ///< the last slots_run planted its fault
     /// checked rounds, slot drafts; differing: drafts, probabilities, K/V cells, drafter state, published outputs; rounds
     /// with a chain; planted faults, the ones caught
     uint64_t check_count_[10] = {};
-    uint64_t check_shape_[3] = {};   ///< checked rounds with: chain passes, a chain on the step graphs, a depth in passes
+    /// checked rounds with: chain passes, a chain on the step graphs, a depth in several passes, a chain on the step
+    /// graphs of a slot before the last
+    uint64_t check_shape_[4] = {};
     double ms_put_back_ = 0;         ///< draft and prefill time of rounds put back
     uint64_t check_rows_[4] = {};    ///< checked rounds by window rows: 1-4, 5-16, 17-31, 32+
     uint64_t check_tier_[2] = {};    ///< checked slot drafts by tier
