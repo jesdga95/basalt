@@ -8,7 +8,9 @@
 // shared reads completed shows up only under such timing. --stress N: that repeat count (default 100; 0 only with
 // --bench, which skips the repeat). --bench: after the checks, the prompt read's int8 shapes at 16739 tokens and a K
 // sweep over 12288 rows on the 128 x 256 tiles, per epilogue; a fit of the time a tile against its K stages splits it
-// into a cost a stage and a fixed cost a tile. BASALT_I8_RASTER applies as in the engine.
+// into a cost a stage and a fixed cost a tile. BASALT_I8_RASTER applies as in the engine. --head-rows: only the MTP draft
+// head's int8 scoring through a row map (the few-token form) at Qwen4-35B-A3B's width, its base and added tiers, 1 to 8
+// tokens, each call after the L2 is overwritten, in us and GB/s of the bytes it must read, against a device copy's.
 #include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -395,11 +397,76 @@ int run_bench() {
     return 0;
 }
 
+// The draft head's scoring: rows of a vocabulary's int8 head (2048 columns) picked through a row map, as w8a8_head_rows
+// runs it. Each timed call follows a write of more than the L2 holds, so its rows come from DRAM.
+int run_head_rows() {
+    std::mt19937 rng(13);
+    constexpr int64_t K = 2048, kVocab = 160000, kCtx = 512;
+    const int64_t tiers[2] = {40282 + kCtx, 106568 + kCtx};
+    Pool pool;
+    void* w = pool.get(i8::plane_bytes(kVocab, K));
+    fill_plane(w, kVocab, K, rng);
+    void* act = pool.get(i8::plane_bytes(i8::kGemvMaxT, K));
+    fill_plane(act, i8::kGemvMaxT, K, rng);
+    float* out = static_cast<float*>(pool.get((size_t) i8::kGemvMaxT * tiers[1] * 4));
+    int32_t* ids = static_cast<int32_t*>(pool.get((size_t) tiers[1] * 4));
+    const size_t flush_bytes = 256ull << 20;
+    void* flush = pool.get(flush_bytes);
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    // a call's time after the L2 is overwritten, the median of 21
+    auto cold_us = [&](auto&& call) {
+        std::vector<double> t;
+        for (int r = 0; r < 21; ++r) {
+            CK(cudaMemsetAsync(flush, r & 0xff, flush_bytes));
+            CK(cudaEventRecord(a));
+            call();
+            CK(cudaEventRecord(b));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            t.push_back(1e3 * ms);
+        }
+        std::sort(t.begin(), t.end());
+        return t[t.size() / 2];
+    };
+    // the DRAM traffic a device copy reaches, its reads and writes: half the flush buffer onto the other half
+    const double copy_us = cold_us([&] { CK(cudaMemcpyAsync(static_cast<char*>(flush) + flush_bytes / 2, flush, flush_bytes / 2,
+                                                            cudaMemcpyDeviceToDevice)); });
+    const double copy_gbs = (double) flush_bytes / (copy_us * 1e3);
+    std::printf("head-rows: device copy %.1f us for %zu MiB read + written: %.1f GB/s (reads and writes)\n", copy_us,
+                flush_bytes / 2 >> 20, copy_gbs);
+    std::printf("| tier | rows | tokens | map | us | MB read | GB/s | of copy |\n|---|---|---|---|---|---|---|---|\n");
+    for (int ti = 0; ti < 2; ++ti) {
+        const int64_t rows = tiers[ti];
+        // the rows a draft vocabulary picks: a sorted spread over the vocabulary, as the listed tokens' ids
+        std::vector<int32_t> h((size_t) kVocab);
+        for (int64_t i = 0; i < kVocab; ++i) h[(size_t) i] = (int32_t) i;
+        std::shuffle(h.begin(), h.end(), rng);
+        h.resize((size_t) rows);
+        std::sort(h.begin(), h.end());
+        CK(cudaMemcpy(ids, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+        for (const int T : {1, 2, 4, 8})
+            for (const bool map : {true, false}) {
+                i8::Segment sg{w, rows, out, rows, i8::plane_scales(w, kVocab, K)};
+                if (map) sg.row_ids = ids;
+                const double us = cold_us([&] { i8::gemv_segmented(&sg, 1, K, act, T, i8::Epilogue::Store, nullptr); });
+                const double mb = ((double) rows * (K + 4 + (map ? 4 : 0)) + (double) T * (K + 4) + (double) T * rows * 4) / 1e6;
+                const double gbs = mb * 1e3 / us;
+                std::printf("| %s | %lld | %d | %s | %.1f | %.1f | %.0f | %.0f%% |\n", ti == 0 ? "base" : "added", (long long) rows, T,
+                            map ? "ids" : "none", us, mb, gbs, 100.0 * gbs / copy_gbs);
+            }
+    }
+    std::printf("head-rows done\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int stress = 100;
-    bool bench = false, stress_given = false, bad_args = false;
+    bool bench = false, head_rows = false, stress_given = false, bad_args = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--stress") == 0 && i + 1 < argc && !stress_given) {
             stress = stress_count(argv[++i]);
@@ -407,16 +474,19 @@ int main(int argc, char** argv) {
             bad_args |= stress < 0;
         } else if (std::strcmp(argv[i], "--bench") == 0) {
             bench = true;
+        } else if (std::strcmp(argv[i], "--head-rows") == 0) {
+            head_rows = true;
         } else {
             bad_args = true;
         }
     }
     if (bad_args || (stress == 0 && !bench)) {
-        std::printf("usage: %s [--stress N] [--bench]  (N a whole count of at least 1; 0 with --bench)\n", argv[0]);
+        std::printf("usage: %s [--stress N] [--bench] | --head-rows  (N a whole count of at least 1; 0 with --bench)\n", argv[0]);
         return 2;
     }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device\n"); return 77; }
+    if (head_rows) return run_head_rows();
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
     int bad = 0;
