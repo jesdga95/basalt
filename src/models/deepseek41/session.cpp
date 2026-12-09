@@ -579,13 +579,15 @@ public:
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
-            // a read closed between chunks for the windows opens again as it was planned
-            const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
+            // a read closed between chunks for the windows reopens for its remaining tokens, so a short
+            // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
+            const int prev_plan = reopen_plan_;
+            const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
             reopen_plan_ = 0;
             // a final short tail after a yield boundary runs decode windows on the whole tier
-            // instead of lending the tier and reopening a wide prompt workspace just for a handful of tokens
+            // instead of reopening a prompt workspace just for a handful of tokens
             const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
-            if (!prefill_ && !r.more && r.n_tokens < step_tail && plan_tokens >= kLendTierTokens) {
+            if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
                 if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                     in_prompt_ = false;
