@@ -220,7 +220,7 @@ def search_events(svc: Service, req: dict, messages: list, tools, kw, max_new: i
     and the turn's envelope (message_start, message_delta, message_stop) closes the whole of it."""
     state = {"name": search_cfg["name"], "limit": search_cfg["max_uses"] or websearch.TURN_MAX, "uses": 0,
              "index": -1, "passes": 0, "out": 0, "fresh": 0, "reused": 0, "lp": [], "stop": None,
-             "stop_sequence": None, "timings": None}
+             "stop_sequence": None, "timings": None, "errs": 0}
     budget = max_new
     while True:
         for item in anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force, session=session,
@@ -230,6 +230,11 @@ def search_events(svc: Service, req: dict, messages: list, tools, kw, max_new: i
         if pending is None:
             break                               # the model answered: the turn is over
         code = _search_code(pending)
+        # a model that keeps calling after failures loops to its cap: the third call in a row of failures is
+        # refused and ends the turn, and a failure tells it to answer from what it has
+        refuse = code is None and state["errs"] >= 2
+        if refuse:
+            code = "unavailable"
         results: list = []
         if code is None:
             box: list = []
@@ -253,15 +258,22 @@ def search_events(svc: Service, req: dict, messages: list, tools, kw, max_new: i
         if code is None:
             block = websearch.result_block(pending["id"], results)
             text = websearch.results_text(results)
+            state["errs"] = 0
         else:
             block = websearch.error_block(pending["id"], code)
+            state["errs"] += 1
             text = f"Web search failed: {code}."
+            if code == "max_uses_exceeded" or state["errs"] >= 2:
+                text += " Do not search again; answer from the results you have."
         index = state["index"] + 1
         yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
         yield "content_block_stop", {"type": "content_block_stop", "index": index}
         state["index"] = index
         messages.append(pending["assistant"])
         messages.append({"role": "tool", "content": text, "_call_id": pending["call_id"]})
+        if refuse:
+            state["stop"] = state["stop"] or "end_turn"
+            break
         left = budget - state["out"]
         if left < 1:
             state["stop"] = state["stop"] or "max_tokens"

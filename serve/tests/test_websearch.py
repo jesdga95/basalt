@@ -382,6 +382,50 @@ class FailedSearch(Base):
         self.assertIn("Web search failed: unavailable.", self.second_prompt())
 
 
+class Guidance(Base):
+    """A model that keeps calling after failures: the failures tell it to answer, and the third one ends the
+    turn instead of another pass."""
+
+    @classmethod
+    def engine_of(cls, tok):
+        return SearchEngine(tok, calls=2)
+
+    def test_failures_tell_the_model_to_answer(self):
+        SearchHandler.status = 500
+        try:
+            code, msg = self.post("/v1/messages", self.request())
+        finally:
+            SearchHandler.status = 200
+        self.assertEqual(code, 200, msg)
+        self.assertEqual([b["type"] for b in msg["content"]],
+                         ["server_tool_use", "web_search_tool_result", "server_tool_use",
+                          "web_search_tool_result", "text"])
+        self.assertIn(ANSWER, msg["content"][-1]["text"])
+        # the second failure's tool response carries the guidance the model reads on its next pass
+        self.assertIn("Do not search again", self.tok.decode(self.engine.prompts[2]))
+
+
+class ErrorLoop(Base):
+    @classmethod
+    def engine_of(cls, tok):
+        return SearchEngine(tok, calls=3)
+
+    def test_repeated_failures_end_the_turn(self):
+        SearchHandler.status = 500
+        try:
+            code, msg = self.post("/v1/messages", self.request())
+        finally:
+            SearchHandler.status = 200
+        self.assertEqual(code, 200, msg)
+        self.assertEqual([b["type"] for b in msg["content"]],
+                         ["server_tool_use", "web_search_tool_result"] * 3)
+        self.assertEqual(msg["content"][-1]["content"],
+                         {"type": "web_search_tool_result_error", "error_code": "unavailable"})
+        self.assertEqual(len(SearchHandler.seen), 2)          # the third call was refused without a search
+        self.assertEqual(msg["stop_reason"], "end_turn")
+        self.assertEqual(msg["usage"]["server_tool_use"], {"web_search_requests": 3})
+
+
 class LongQuery(Base):
     @classmethod
     def engine_of(cls, tok):
