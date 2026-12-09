@@ -390,10 +390,15 @@ def bf16_round(x: np.ndarray) -> np.ndarray:
 def ue4m3_round(x: np.ndarray) -> np.ndarray:
     """Non-negative float32 values -> UE4M3 codes, to nearest with ties to the even code, saturating at 448."""
     x = np.minimum(x, np.float32(448))
-    i = np.clip(np.searchsorted(UE4M3, x), 1, 126)
-    lo, hi = UE4M3[i - 1], UE4M3[i]
-    up = (x - lo > hi - x) | ((x - lo == hi - x) & (i % 2 == 0))
-    return np.where(up, i, i - 1).astype(np.uint8)
+    flat = x.ravel()
+    out = np.empty(flat.shape, np.uint8)
+    for s in range(0, flat.size, 8192):   # chunked: large-needle searchsorted mis-indexes on some numpy builds
+        c = flat[s:s + 8192]
+        i = np.clip(np.searchsorted(UE4M3, c), 1, 126)
+        lo, hi = UE4M3[i - 1], UE4M3[i]
+        up = (c - lo > hi - c) | ((c - lo == hi - c) & (i % 2 == 0))
+        out[s:s + 8192] = np.where(up, i, i - 1)
+    return out.reshape(x.shape)
 
 
 def e2m1_round(x: np.ndarray) -> np.ndarray:
