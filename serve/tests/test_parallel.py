@@ -2164,6 +2164,94 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         self.assertEqual((e.last["drafts_accepted"], e.last["drafts_offered"], e.last["windows"]), (3, 6, 3))
         self.assertFalse(any(e.slot_busy))
 
+    def test_slot_drafts_snapshots_are_thread_safe(self):
+        """Concurrent _note_bdone writers and get_slot_drafts readers: no torn snapshot, no lost update."""
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        writers, rounds = 4, 300
+        errors, seen = [], {"snapshots": 0, "nonempty": 0}
+        gate = threading.Barrier(writers + 1)   # the reader starts only once every writer landed its first round
+        stop = threading.Event()
+
+        def write(slot: int):
+            try:
+                for n in range(1, rounds + 1):
+                    e._note_bdone(slot, ["BDONE", str(slot), "9", "stop", "1.0", str(n), str(3 * n)])
+                    if n == 1:
+                        gate.wait(10)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read():
+            try:
+                gate.wait(10)
+                while not stop.is_set():
+                    snap = e.get_slot_drafts()
+                    if not isinstance(snap, dict) or any(
+                            not isinstance(v, tuple) or len(v) != 3 for v in snap.values()):
+                        errors.append(AssertionError(f"torn snapshot: {snap!r}"))
+                        return
+                    seen["snapshots"] += 1
+                    seen["nonempty"] += bool(snap)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(s,)) for s in range(writers)]
+        reader = threading.Thread(target=read)
+        for t in threads + [reader]:
+            t.start()
+        for t in threads:
+            t.join(10)
+            self.assertFalse(t.is_alive())
+        stop.set()
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(errors, [])
+        drafts = e.get_slot_drafts()
+        self.assertEqual(set(drafts), set(range(writers)))   # no lost update: every slot survived
+        for s in range(writers):
+            self.assertEqual(drafts[s][0], rounds)           # the slot's last write wins
+            self.assertEqual(drafts[s][1], 3 * rounds)
+        self.assertGreater(seen["nonempty"], 0)
+
+    def test_slot_drafts_lazy_fallback_without_lock(self):
+        """A ProcessEngine built via __new__ (no __init__, no drafts lock): writes and snapshots work unlocked."""
+        e = ProcessEngine.__new__(ProcessEngine)
+        e.slot_drafts = {}                       # an instance dict: the class default stays untouched
+        self.assertNotIn("_slot_drafts_lock", e.__dict__)
+        writers, rounds = 4, 200
+        errors, stop = [], threading.Event()
+
+        def write(slot: int):
+            try:
+                for n in range(1, rounds + 1):
+                    e._note_bdone(slot, ["BDONE", str(slot), "9", "stop", "1.0", str(n), str(3 * n)])
+            except BaseException as exc:
+                errors.append(exc)
+
+        def read():
+            try:
+                while not stop.is_set():
+                    e.get_slot_drafts()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(s,)) for s in range(writers)]
+        reader = threading.Thread(target=read)
+        for t in threads + [reader]:
+            t.start()
+        for t in threads:
+            t.join(10)
+            self.assertFalse(t.is_alive())
+        stop.set()
+        reader.join(10)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(errors, [])             # the lazy getattr fallback covers the write and the read path
+        drafts = e.get_slot_drafts()
+        self.assertEqual(set(drafts), set(range(writers)))
+        for s in range(writers):
+            self.assertEqual(drafts[s][0], rounds)
+        self.assertEqual(ProcessEngine.slot_drafts, {})
+
 
 if __name__ == "__main__":
     unittest.main()

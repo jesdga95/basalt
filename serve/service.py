@@ -1103,10 +1103,19 @@ class Service:
             for r in self.history:
                 if r.get("slot") is not None:
                     last_start[r["slot"]] = r["time"]
+        snap = getattr(self.engine, "get_slot_drafts", None)
+        if callable(snap):
+            drafts = snap()                       # one snapshot per call: every row reads a single dict generation
+        else:
+            raw = getattr(self.engine, "slot_drafts", None)
+            try:
+                drafts = dict(raw or {})
+            except (TypeError, ValueError):       # a mock engine's slot_drafts need not be a mapping
+                drafts = {}
         rows = []
         for i in range(total):
             held = dict(last.get(i, {}))
-            bd = (getattr(self.engine, "slot_drafts", None) or {}).get(i)
+            bd = drafts.get(i)
             if bd and bd[2] >= held.get("at", 0):      # a batch slot's own counts, when newer than a solo request's
                 held.update(accepted=bd[0], offered=bd[1])
             cons = console.slot(i, by_slot[i][0].get("started") if i in by_slot else last_start.get(i)) \
