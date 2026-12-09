@@ -111,6 +111,7 @@ struct GdnCommitSeg {
     const float *h = nullptr, *qkv = nullptr, *gate = nullptr, *beta = nullptr;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0, n_rows = 0;
     int single_in_place = 0;   // a one-row segment's window wrote its state: its commit is the conv history alone
+    int conv_only = 0;         // every segment's commit is its conv history alone (the state's rows go to gdn_fold_stash)
 };
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32);
 /// The PLE history of each row's slot as data: `slots[slot]` is that slot's history (`n` floats).  Gather: work row t =

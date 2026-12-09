@@ -670,8 +670,37 @@ struct SegRecSmem {
     float red_kv[2][RG][32], red_o[2][RG][32];
     float g[MAXT], b[MAXT], gt[MAXT];
 };
-// FOLD: before the window's rows, the segment's pending rows (GdnFoldSeg) replayed on the state as the commit replays
-// them (gdn_commit.cuh's commit_pre_run, the same tile and order), and the state written back.
+// A block's slice of one value head's state (s, rows rg * RPG.. of column col) after K pending rows of one layer (p:
+// GdnFoldSeg's layout), replayed as the commit replays them (gdn_commit.cuh's commit_pre_run: the same tile, order and
+// sums), lane and row group explicit.  fk and fred are the caller's shared buffers.
+struct FoldSmem {
+    float fk[kFoldMaxK][S];
+    float fred[2][RG][32];
+};
+__device__ __forceinline__ void fold_rows(float (&s)[RPG], const float* p, int K, int h_k, int h_v, int qh, int gh, int col,
+                                          int tid, int rg, int lane, FoldSmem& f) {
+    const float* pk = p;
+    const float* pv = pk + (size_t) kFoldMaxK * h_k * S;
+    const float* pg = pv + (size_t) kFoldMaxK * h_v * S;
+    const float* pb = pg + (size_t) kFoldMaxK * h_v;
+    for (int t = 0; t < K; ++t) f.fk[t][tid] = pk[(size_t) t * h_k * S + qh * S + tid];
+    __syncthreads();
+    for (int t = 0; t < K; ++t) {
+        const float gt = __expf(pg[(size_t) t * h_v + gh]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) kv = fmaf(s[i], f.fk[t][rg * RPG + i], kv);
+        f.fred[t & 1][rg][lane] = kv;
+        __syncthreads();
+        const float kv_col = f.fred[t & 1][0][lane] + f.fred[t & 1][1][lane] + f.fred[t & 1][2][lane] + f.fred[t & 1][3][lane];
+        const float delta = (pv[(size_t) t * h_v * S + gh * S + col] - gt * kv_col) * pb[(size_t) t * h_v + gh];
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) s[i] = fmaf(gt, s[i], f.fk[t][rg * RPG + i] * delta);
+    }
+}
+
+// FOLD: before the window's rows, the segment's pending rows (GdnFoldSeg) replayed on the state (fold_rows) and the
+// state written back.
 template<int MAXT, bool FOLD = false>
 __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                              const SegDst* dst, size_t off_c, size_t off_hv,
@@ -693,27 +722,8 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     if constexpr (FOLD) {
         const GdnFoldSeg f = fold[blockIdx.y];
         if (f.k > 0) {
-            __shared__ float fk[kFoldMaxK][S];
-            __shared__ float fred[2][RG][32];
-            const int K = min(f.k, kFoldMaxK);
-            const float* pk = f.p + fold_off;
-            const float* pv = pk + (size_t) kFoldMaxK * a.h_k * S;
-            const float* pg = pv + (size_t) kFoldMaxK * a.h_v * S;
-            const float* pb = pg + (size_t) kFoldMaxK * a.h_v;
-            for (int t = 0; t < K; ++t) fk[t][tid] = pk[(size_t) t * a.h_k * S + qh * S + tid];
-            __syncthreads();
-            for (int t = 0; t < K; ++t) {
-                const float gt = __expf(pg[(size_t) t * a.h_v + gh]);
-                float kv = 0.0f;
-#pragma unroll
-                for (int i = 0; i < RPG; ++i) kv = fmaf(s[i], fk[t][rg * RPG + i], kv);
-                fred[t & 1][rg][lane] = kv;
-                __syncthreads();
-                const float kv_col = fred[t & 1][0][lane] + fred[t & 1][1][lane] + fred[t & 1][2][lane] + fred[t & 1][3][lane];
-                const float delta = (pv[(size_t) t * a.h_v * S + gh * S + col] - gt * kv_col) * pb[(size_t) t * a.h_v + gh];
-#pragma unroll
-                for (int i = 0; i < RPG; ++i) s[i] = fmaf(gt, s[i], fk[t][rg * RPG + i] * delta);
-            }
+            __shared__ FoldSmem fs;
+            fold_rows(s, f.p + fold_off, min(f.k, kFoldMaxK), a.h_k, a.h_v, qh, gh, col, tid, rg, lane, fs);
             float* sb = const_cast<float*>(base);
 #pragma unroll
             for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
@@ -855,6 +865,46 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
         norm_q8(a, t, head, nvl, r, lane, oc[r], ss, a.gamma[32 * r + lane], a.z[base + 32 * r]);
 }
 
+// gdn_fold_settle: block (value head x / 4, column group x % 4) of item y's layer z.
+__global__ void __launch_bounds__(S) fold_settle_kernel(const GdnFoldSettle* items, size_t state_stride, size_t p_stride,
+                                                        int h_k, int h_v) {
+    const GdnFoldSettle it = items[blockIdx.y];
+    const int K = min(it.k, kFoldMaxK);
+    if (K <= 0) return;
+    __shared__ FoldSmem fs;
+    const int head = blockIdx.x / 4, rank = blockIdx.x % 4, tid = threadIdx.x, rg = tid / 32, lane = tid % 32;
+    const int col = rank * 32 + lane;
+    float* base = it.gdn + (size_t) blockIdx.z * state_stride + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+    float s[RPG];
+#pragma unroll
+    for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+    fold_rows(s, it.p + (size_t) blockIdx.z * p_stride, K, h_k, h_v, head % h_k, head, col, tid, rg, lane, fs);
+#pragma unroll
+    for (int i = 0; i < RPG; ++i) base[i * row_stride] = s[i];
+}
+
+// gdn_fold_stash: layer x, segment table entry y.
+__global__ void __launch_bounds__(256) fold_stash_kernel(const GdnFoldStash a) {
+    const SegRow r = a.rows[blockIdx.y];
+    if (r.j != 0 || r.n < 2 || r.n_keep < 1) return;
+    const int K = min(r.n_keep, kFoldMaxK), qk = S * a.h_k, vd = S * a.h_v, l = blockIdx.x;
+    float* pk = a.p + (size_t) r.slot * a.p_slot + (size_t) l * a.p_layer;
+    float* pv = pk + (size_t) kFoldMaxK * qk;
+    float* pg = pv + (size_t) kFoldMaxK * vd;
+    float* pb = pg + (size_t) kFoldMaxK * a.h_v;
+    for (int t = 0; t < K; ++t) {
+        const size_t row = (size_t) r.row0 + t;
+        const float* h = a.h + (size_t) l * a.h_stride + row * a.C;
+        for (int i = threadIdx.x; i < qk; i += blockDim.x) pk[(size_t) t * qk + i] = h[qk + i];
+        for (int i = threadIdx.x; i < vd; i += blockDim.x) pv[(size_t) t * vd + i] = h[2 * qk + i];
+        for (int i = threadIdx.x; i < a.h_v; i += blockDim.x) {
+            pg[(size_t) t * a.h_v + i] = a.gate[(size_t) l * a.gb_stride + row * a.h_v + i];
+            pb[(size_t) t * a.h_v + i] = a.beta[(size_t) l * a.gb_stride + row * a.h_v + i];
+        }
+    }
+}
+
 }  // namespace
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
@@ -970,6 +1020,28 @@ void dec_gdn_rec_seg_split_fold(const DecRecArgs& a, const SegRow* rows, size_t 
                                 void* stream, const float* gates, const GdnFoldSeg* fold, size_t fold_off) {
     rec_seg_split<true>(a, rows, state_off, n_rows, max_n, n_tok, stream, nullptr, 0, 0, gates, fold, fold_off,
                         "dec_gdn_rec_seg_split_fold");
+}
+
+void gdn_fold_settle(const GdnFoldSettle* items, int n_items, int n_layers, size_t state_stride, size_t p_stride, int h_k,
+                     int h_v, void* stream) {
+    if (n_items < 1 || n_layers < 1 || !items || h_k <= 0 || h_v % h_k != 0) {
+        basalt::log::error("basalt", "gdn_fold_settle: invalid arguments");
+        std::exit(1);
+    }
+    fold_settle_kernel<<<dim3((unsigned) (h_v * 4), (unsigned) n_items, (unsigned) n_layers), S, 0, (cudaStream_t) stream>>>(
+        items, state_stride, p_stride, h_k, h_v);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "gdn_fold_settle: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void gdn_fold_stash(const GdnFoldStash& a, void* stream) {
+    if (a.n_rows < 1 || a.n_layers < 1 || !a.rows || !a.p || a.h_k <= 0) {
+        basalt::log::error("basalt", "gdn_fold_stash: invalid arguments");
+        std::exit(1);
+    }
+    fold_stash_kernel<<<dim3((unsigned) a.n_layers, (unsigned) a.n_rows), 256, 0, (cudaStream_t) stream>>>(a);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "gdn_fold_stash: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {

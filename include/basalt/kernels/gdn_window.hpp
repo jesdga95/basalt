@@ -108,11 +108,40 @@ constexpr int kFoldMaxK = 8;
 struct GdnFoldSeg {
     const float* p = nullptr;
     int32_t k = 0;
+    int32_t pad = 0;
 };
+static_assert(sizeof(GdnFoldSeg) == 16, "GdnFoldSeg size");
+/// Floats of one layer's pending rows (GdnFoldSeg's layout).
+constexpr size_t gdn_fold_layer_floats(int h_k, int h_v) {
+    return (size_t) kFoldMaxK * ((size_t) h_k * 128 + (size_t) h_v * 128 + 2 * (size_t) h_v);
+}
 /// dec_gdn_rec_seg_split with each segment's pending rows replayed on its state first, as the commit replays them
 /// (the same bits), and the state written back; then the window's rows from that state.
 void dec_gdn_rec_seg_split_fold(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                                 void* stream, const float* gates, const GdnFoldSeg* fold, size_t fold_off);
+/// One state's pending rows replayed alone (no window): layers [0, n_layers) of the state at gdn (layer l's at
+/// gdn + l * state_stride) take k rows of p + l * p_stride, the same bits as the fold.
+struct GdnFoldSettle {
+    float* gdn = nullptr;
+    const float* p = nullptr;
+    int32_t k = 0;
+    int32_t pad = 0;
+};
+void gdn_fold_settle(const GdnFoldSettle* items, int n_items, int n_layers, size_t state_stride, size_t p_stride, int h_k,
+                     int h_v, void* stream);
+/// A window's kept rows into the pending rows of their slots: each segment of `rows` (first rows, n > 1) copies its first
+/// min(n_keep, kFoldMaxK) rows' k and v channels of h, gate and beta (layer l's at l * h_stride, l * gb_stride, row at
+/// row0) to p + slot * p_slot + l * p_layer.  A one-row segment's window wrote its state: it has none.
+struct GdnFoldStash {
+    const SegRow* rows = nullptr;
+    int n_rows = 0;
+    const float *h = nullptr, *gate = nullptr, *beta = nullptr;
+    size_t h_stride = 0, gb_stride = 0;
+    int C = 0, h_k = 0, h_v = 0, n_layers = 0;
+    float* p = nullptr;
+    size_t p_slot = 0, p_layer = 0;
+};
+void gdn_fold_stash(const GdnFoldStash& a, void* stream);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
 /// the recurrence kernels compute.  Reads a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a only.
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);

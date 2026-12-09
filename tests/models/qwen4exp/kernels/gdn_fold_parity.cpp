@@ -11,8 +11,12 @@
 // the window's o, y and yq must match bit for bit, with the window writing a one-row segment's state and without.
 // Every call takes the verifier's tables: a segment table of first rows and a fold table indexed like it.
 //
-// --bench: the fold against the window alone and the commit (full and conv history only), as CUDA graphs over the 30
-// GDN layers, microseconds a window.
+// The pending rows come from gdn_fold_stash and the fold's conv history from the commit's conv-only form; the stash is
+// checked against the rows packed on the host, gdn_fold_settle against the commit, and the first segment of the next
+// window's order run alone against its share of the full window.
+//
+// --bench: the fold against the window alone, the commit (full and conv history only), the stash and the settle, as
+// CUDA graphs over the 30 GDN layers, microseconds a window.
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -133,14 +137,16 @@ DecRecArgs rec_args(const Consts& k, const Rows& w, int l) {
     return a;
 }
 
-// The verifier's segment table (its segf_) for a window of n[g] rows in segment g (n_keep[g] of them kept), segment g's
-// states at st + g * nl * SF: each segment's first row, then entries that are no segment (j = 1) up to the window's rows.
-std::vector<SegRow> seg_rows(float* st, int nl, const std::vector<int>& n, const std::vector<int>& n_keep) {
+// The verifier's segment table (its segf_) for a window of n[o] rows of owner o, the owners in `order` (owner o's states
+// at st + o * nl * SF, its slot o, n_keep[o] rows kept): each segment's first row, then entries that are no segment
+// (j = 1) up to the window's rows.
+std::vector<SegRow> seg_rows(float* st, int nl, const std::vector<int>& n, const std::vector<int>& n_keep,
+                             const std::vector<int>& order) {
     std::vector<SegRow> rows;
     int row0 = 0;
-    for (size_t g = 0; g < n.size(); ++g) {
-        rows.push_back(SegRow{st + g * nl * SF, row0, 0, n[g], n_keep[g], (int32_t) g, 100, nullptr});
-        row0 += n[g];
+    for (const int o : order) {
+        rows.push_back(SegRow{st + (size_t) o * nl * SF, row0, 0, n[(size_t) o], n_keep[(size_t) o], o, 100, nullptr});
+        row0 += n[(size_t) o];
     }
     while ((int) rows.size() < row0) {
         rows.push_back(SegRow{});
@@ -148,11 +154,16 @@ std::vector<SegRow> seg_rows(float* st, int nl, const std::vector<int>& n, const
     }
     return rows;
 }
+std::vector<int> iota_order(size_t n) {
+    std::vector<int> o(n);
+    for (size_t i = 0; i < n; ++i) o[i] = (int) i;
+    return o;
+}
 
-// The fold table beside it: one entry per segment, segment g's pending rows at p + g * nl * PL.
-std::vector<GdnFoldSeg> fold_rows(const float* p, int nl, const std::vector<int>& k, int n_rows) {
+// The fold table beside it: entry i is owner order[i]'s pending rows (at p + owner * nl * PL).
+std::vector<GdnFoldSeg> fold_rows(const float* p, int nl, const std::vector<int>& k, const std::vector<int>& order, int n_rows) {
     std::vector<GdnFoldSeg> f((size_t) n_rows);
-    for (size_t g = 0; g < k.size(); ++g) f[g] = GdnFoldSeg{p + g * nl * PL, k[g]};
+    for (size_t i = 0; i < order.size(); ++i) f[i] = GdnFoldSeg{p + (size_t) order[i] * nl * PL, k[(size_t) order[i]]};
     return f;
 }
 
@@ -164,15 +175,34 @@ GdnCommitSeg commit_args(const SegRow* d_rows, const Rows& w, int nl, int n_rows
     return a;
 }
 
+GdnFoldStash stash_args(const SegRow* d_rows, const Rows& w, int nl, int n_rows, float* p) {
+    GdnFoldStash a;
+    a.rows = d_rows; a.n_rows = n_rows; a.h = w.hL; a.gate = w.gL; a.beta = w.bL;
+    a.h_stride = (size_t) w.R * C; a.gb_stride = (size_t) w.R * HV; a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = nl;
+    a.p = p; a.p_slot = (size_t) nl * PL; a.p_layer = PL;
+    return a;
+}
+
 size_t count_diff(const float* a, const float* b, size_t n) {
     size_t d = 0;
     for (size_t i = 0; i < n; ++i) d += std::memcmp(a + i, b + i, 4) != 0;
     return d;
 }
+size_t count_diff_bytes(const uint8_t* a, const uint8_t* b, size_t n) {
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) d += a[i] != b[i];
+    return d;
+}
 
-// One case over `nl` layers: k[g] pending rows and t[g] window rows in segment g. Returns the mismatches.
+// One case over `nl` layers: owner o has k[o] pending rows and t[o] rows in the next window, whose segments come in
+// `order` (the previous window's in owner order). Checks, bitwise:
+//   - the stash (P from the previous window's rows) against the rows packed on the host;
+//   - the settle (the pending rows alone) against the commit;
+//   - the fold window against the commit and then the window: state, conv history, o, y, yq;
+//   - the fold window of the first segment of `order` alone (one segment in the table) against its share of the full one.
+// Returns the mismatches.
 size_t run_case(cudaStream_t s, const Consts& cs, const char* name, const std::vector<int>& k, const std::vector<int>& t,
-                bool in_place, std::mt19937& rng) {
+                const std::vector<int>& order, bool in_place, std::mt19937& rng) {
     constexpr int nl = 4;
     const int nseg = (int) k.size();
     const size_t nst = (size_t) nseg * nl * SF;
@@ -181,11 +211,12 @@ size_t run_case(cudaStream_t s, const Consts& cs, const char* name, const std::v
     // the previous window, its rows saved into w1 (it reads the states and writes none)
     std::vector<int> n1(nseg);
     for (int g = 0; g < nseg; ++g) n1[g] = k[g] + 1;
+    const std::vector<int> own = iota_order((size_t) nseg);
     const int R1 = [&] { int r = 0; for (int v : n1) r += v; return r; }();
     const int max1 = *std::max_element(n1.begin(), n1.end());
     Rows w1 = make_rows(R1, nl, rng);
     float* scratch = dev_copy(st0, nst);
-    SegRow* rows1 = upload(seg_rows(scratch, nl, n1, k));
+    SegRow* rows1 = upload(seg_rows(scratch, nl, n1, k, own));
     for (int l = 0; l < nl; ++l) {
         const DecRecArgs a = rec_args(cs, w1, l);
         dec_gdn_gates(a, R1, w1.gates, s);
@@ -193,54 +224,87 @@ size_t run_case(cudaStream_t s, const Consts& cs, const char* name, const std::v
     }
     CK(cudaStreamSynchronize(s));
 
-    // the reference's states: the kept rows committed
+    // the reference's states: the kept rows committed (sac keeps them as committed)
     float* sa = dev_copy(st0, nst);
-    SegRow* rows1a = upload(seg_rows(sa, nl, n1, k));
+    SegRow* rows1a = upload(seg_rows(sa, nl, n1, k, own));
     gdn_commit_layers_seg(commit_args(rows1a, w1, nl, R1), s, 32);
     CK(cudaStreamSynchronize(s));
-    // the fold's states: that conv history, the recurrence state before the commit
-    float* sb = dev_copy(sa, nst);
-    for (int g = 0; g < nseg; ++g)
-        for (int l = 0; l < nl; ++l) {
-            const size_t off = ((size_t) g * nl + l) * SF;
-            CK(cudaMemcpy(sb + off, st0 + off, SR * 4, cudaMemcpyDeviceToDevice));
-        }
-    CK(cudaDeviceSynchronize());
+    float* sac = dev_copy(sa, nst);
+    // the fold's states: that conv history (the commit's conv-only form), the recurrence state before the commit
+    float* sb = dev_copy(st0, nst);
+    SegRow* rows1b = upload(seg_rows(sb, nl, n1, k, own));
+    GdnCommitSeg cb = commit_args(rows1b, w1, nl, R1);
+    cb.conv_only = 1;
+    gdn_commit_layers_seg(cb, s, 32);
+    // the pending rows: stashed from the previous window's rows
+    float* d_p = nullptr;
+    CK(cudaMalloc(&d_p, (size_t) nseg * nl * PL * 4));
+    CK(cudaMemsetAsync(d_p, 0, (size_t) nseg * nl * PL * 4, s));
+    gdn_fold_stash(stash_args(rows1b, w1, nl, R1, d_p), s);
+    CK(cudaStreamSynchronize(s));
     const size_t committed = count_diff(download(sa, nst).data(), download(st0, nst).data(), nst);
-
-    // the pending rows packed from the previous window's h, gate and beta: per segment, per layer k | v | gate | beta
-    const std::vector<float> h1 = download(w1.hL, (size_t) nl * R1 * C), g1 = download(w1.gL, (size_t) nl * R1 * HV),
-                             b1 = download(w1.bL, (size_t) nl * R1 * HV);
-    std::vector<float> P((size_t) nseg * nl * PL, 0.f);
-    for (int g = 0, row0 = 0; g < nseg; row0 += n1[g], ++g)
-        for (int l = 0; l < nl; ++l) {
-            float* p = P.data() + ((size_t) g * nl + l) * PL;
-            float *pk = p, *pv = pk + (size_t) kFoldMaxK * HK * S, *pg = pv + (size_t) kFoldMaxK * HV * S, *pb = pg + kFoldMaxK * HV;
-            for (int j = 0; j < k[g]; ++j) {
-                const size_t row = (size_t) l * R1 + row0 + j;
-                std::memcpy(pk + (size_t) j * HK * S, h1.data() + row * C + HK * S, (size_t) HK * S * 4);
-                std::memcpy(pv + (size_t) j * HV * S, h1.data() + row * C + 2 * HK * S, (size_t) HV * S * 4);
-                std::memcpy(pg + (size_t) j * HV, g1.data() + row * HV, HV * 4);
-                std::memcpy(pb + (size_t) j * HV, b1.data() + row * HV, HV * 4);
-            }
+    size_t conv_form = 0;   // the conv-only commit: the reference's conv history, the old recurrence state
+    {
+        const std::vector<float> ha = download(sa, nst), hb = download(sb, nst), h0 = download(st0, nst);
+        for (size_t i = 0; i < (size_t) nseg * nl; ++i) {
+            conv_form += count_diff(h0.data() + i * SF, hb.data() + i * SF, SR);
+            conv_form += count_diff(ha.data() + i * SF + SR, hb.data() + i * SF + SR, SF - SR);
         }
-    float* d_p = upload(P);
+    }
 
-    // the next window on both
+    // the stash against the rows packed on the host: per owner, per layer k | v | gate | beta
+    size_t stash_diff = 0;
+    {
+        const std::vector<float> h1 = download(w1.hL, (size_t) nl * R1 * C), g1 = download(w1.gL, (size_t) nl * R1 * HV),
+                                 b1 = download(w1.bL, (size_t) nl * R1 * HV), P = download(d_p, (size_t) nseg * nl * PL);
+        for (int g = 0, row0 = 0; g < nseg; row0 += n1[g], ++g)
+            for (int l = 0; l < nl; ++l) {
+                const float* p = P.data() + ((size_t) g * nl + l) * PL;
+                const float *pk = p, *pv = pk + (size_t) kFoldMaxK * HK * S, *pg = pv + (size_t) kFoldMaxK * HV * S,
+                            *pb = pg + kFoldMaxK * HV;
+                for (int j = 0; j < k[g]; ++j) {
+                    const size_t row = (size_t) l * R1 + row0 + j;
+                    stash_diff += count_diff(pk + (size_t) j * HK * S, h1.data() + row * C + HK * S, (size_t) HK * S);
+                    stash_diff += count_diff(pv + (size_t) j * HV * S, h1.data() + row * C + 2 * HK * S, (size_t) HV * S);
+                    stash_diff += count_diff(pg + (size_t) j * HV, g1.data() + row * HV, HV);
+                    stash_diff += count_diff(pb + (size_t) j * HV, b1.data() + row * HV, HV);
+                }
+            }
+    }
+
+    // the settle: the pending rows alone on a copy of the fold's states, against the committed states
+    size_t settle_diff = 0;
+    {
+        float* sc = dev_copy(sb, nst);
+        std::vector<GdnFoldSettle> items;
+        for (int g = 0; g < nseg; ++g) items.push_back(GdnFoldSettle{sc + (size_t) g * nl * SF, d_p + (size_t) g * nl * PL, k[g], 0});
+        GdnFoldSettle* d_items = upload(items);
+        gdn_fold_settle(d_items, nseg, nl, SF, PL, HK, HV, s);
+        CK(cudaStreamSynchronize(s));
+        settle_diff = count_diff(download(sac, nst).data(), download(sc, nst).data(), nst);
+        CK(cudaFree(sc));
+        CK(cudaFree(d_items));
+    }
+
+    // the next window on the reference, on the fold, and on the fold with the first segment of `order` alone
     const int R2 = [&] { int r = 0; for (int v : t) r += v; return r; }();
     const int max2 = *std::max_element(t.begin(), t.end());
     Rows w2 = make_rows(R2, nl, rng);
-    SegRow* rows2a = upload(seg_rows(sa, nl, t, t));
-    SegRow* rows2b = upload(seg_rows(sb, nl, t, t));
-    GdnFoldSeg* d_fold = upload(fold_rows(d_p, nl, k, R2));
-    const size_t nyq = native_q8_1_bytes(ZV, R2);
-    size_t out_diff = 0;
+    float* sd = dev_copy(sb, nst);
+    const std::vector<SegRow> tab2a = seg_rows(sa, nl, t, t, order), tab2b = seg_rows(sb, nl, t, t, order);
+    std::vector<SegRow> tab2d = seg_rows(sd, nl, t, t, order);
+    for (size_t i = 1; i < tab2d.size(); ++i) { tab2d[i] = SegRow{}; tab2d[i].j = 1; }   // the first segment alone
+    SegRow *rows2a = upload(tab2a), *rows2b = upload(tab2b), *rows2d = upload(tab2d);
+    GdnFoldSeg* d_fold = upload(fold_rows(d_p, nl, k, order, R2));
+    const int o0 = order[0], r00 = 0, n00 = t[(size_t) o0];   // the lone segment: its rows [r00, r00 + n00)
+    const size_t nyq = native_q8_1_bytes(ZV, R2), qrow = native_q8_1_bytes(ZV, 1);
+    size_t out_diff = 0, lone_diff = 0;
     for (int l = 0; l < nl; ++l) {
         DecRecArgs a = rec_args(cs, w2, l);
         a.single_in_place = in_place;
         dec_gdn_gates(a, R2, w2.gates, s);
         dec_gdn_rec_seg_split(a, rows2a, (size_t) l * SF, R2, max2, R2, s, nullptr, 0, 0, w2.gates);
-        CK(cudaStreamSynchronize(s));   // the stream does not order with the default stream's copies
+        CK(cudaStreamSynchronize(s));
         const std::vector<float> oa = download(w2.o, (size_t) R2 * ZV), ya = download(w2.y, (size_t) R2 * ZV);
         const std::vector<uint8_t> qa = download((const uint8_t*) w2.yq, nyq);
         CK(cudaMemsetAsync(w2.o, 0xff, (size_t) R2 * ZV * 4, s)); CK(cudaMemsetAsync(w2.y, 0xff, (size_t) R2 * ZV * 4, s));
@@ -248,30 +312,46 @@ size_t run_case(cudaStream_t s, const Consts& cs, const char* name, const std::v
         dec_gdn_gates(a, R2, w2.gates, s);
         dec_gdn_rec_seg_split_fold(a, rows2b, (size_t) l * SF, R2, max2, R2, s, w2.gates, d_fold, (size_t) l * PL);
         CK(cudaStreamSynchronize(s));
-        out_diff += count_diff(oa.data(), download(w2.o, (size_t) R2 * ZV).data(), (size_t) R2 * ZV);
-        out_diff += count_diff(ya.data(), download(w2.y, (size_t) R2 * ZV).data(), (size_t) R2 * ZV);
+        const std::vector<float> ob = download(w2.o, (size_t) R2 * ZV), yb = download(w2.y, (size_t) R2 * ZV);
         const std::vector<uint8_t> qb = download((const uint8_t*) w2.yq, nyq);
-        for (size_t i = 0; i < nyq; ++i) out_diff += qa[i] != qb[i];
+        out_diff += count_diff(oa.data(), ob.data(), (size_t) R2 * ZV) + count_diff(ya.data(), yb.data(), (size_t) R2 * ZV) +
+                    count_diff_bytes(qa.data(), qb.data(), nyq);
+        CK(cudaMemsetAsync(w2.o, 0xff, (size_t) R2 * ZV * 4, s)); CK(cudaMemsetAsync(w2.y, 0xff, (size_t) R2 * ZV * 4, s));
+        CK(cudaMemsetAsync(w2.yq, 0xff, nyq, s));
+        dec_gdn_gates(a, R2, w2.gates, s);
+        dec_gdn_rec_seg_split_fold(a, rows2d, (size_t) l * SF, R2, max2, R2, s, w2.gates, d_fold, (size_t) l * PL);
+        CK(cudaStreamSynchronize(s));
+        const std::vector<float> od = download(w2.o, (size_t) R2 * ZV), yd = download(w2.y, (size_t) R2 * ZV);
+        const std::vector<uint8_t> qd = download((const uint8_t*) w2.yq, nyq);
+        lone_diff += count_diff(ob.data() + (size_t) r00 * ZV, od.data() + (size_t) r00 * ZV, (size_t) n00 * ZV) +
+                     count_diff(yb.data() + (size_t) r00 * ZV, yd.data() + (size_t) r00 * ZV, (size_t) n00 * ZV) +
+                     count_diff_bytes(qb.data() + (size_t) r00 * qrow, qd.data() + (size_t) r00 * qrow, (size_t) n00 * qrow);
     }
     CK(cudaStreamSynchronize(s));
-    const std::vector<float> ha = download(sa, nst), hb = download(sb, nst);
+    const std::vector<float> ha = download(sa, nst), hb = download(sb, nst), hd = download(sd, nst);
     size_t rec_diff = 0, conv_diff = 0;
     for (size_t i = 0; i < (size_t) nseg * nl; ++i) {
         rec_diff += count_diff(ha.data() + i * SF, hb.data() + i * SF, SR);
         conv_diff += count_diff(ha.data() + i * SF + SR, hb.data() + i * SF + SR, SF - SR);
     }
-    std::string ks, ts;
-    for (int g = 0; g < nseg; ++g) { ks += (g ? "," : "") + std::to_string(k[g]); ts += (g ? "," : "") + std::to_string(t[g]); }
-    const bool ok = rec_diff == 0 && conv_diff == 0 && out_diff == 0;
-    std::printf("%-5s %-12s k={%s} t={%s} %s: committed %zu floats, mismatches state %zu conv %zu outputs %zu\n",
-                ok ? "PASS" : "FAIL", name, ks.c_str(), ts.c_str(), in_place ? "in-place" : "read-only", committed, rec_diff,
-                conv_diff, out_diff);
-    for (void* p : {(void*) st0, (void*) scratch, (void*) rows1, (void*) sa, (void*) rows1a, (void*) sb, (void*) d_p,
-                    (void*) rows2a, (void*) rows2b, (void*) d_fold})
+    lone_diff += count_diff(hb.data() + (size_t) o0 * nl * SF, hd.data() + (size_t) o0 * nl * SF, (size_t) nl * SF);
+    std::string ks, ts, os;
+    for (int g = 0; g < nseg; ++g) {
+        ks += (g ? "," : "") + std::to_string(k[g]);
+        ts += (g ? "," : "") + std::to_string(t[g]);
+        os += (g ? "," : "") + std::to_string(order[(size_t) g]);
+    }
+    const size_t bad = conv_form + stash_diff + settle_diff + rec_diff + conv_diff + out_diff + lone_diff;
+    std::printf("%-5s %-12s k={%s} t={%s} order={%s} %s: committed %zu floats, mismatches conv-only %zu stash %zu settle %zu "
+                "state %zu conv %zu outputs %zu alone %zu\n",
+                bad == 0 ? "PASS" : "FAIL", name, ks.c_str(), ts.c_str(), os.c_str(), in_place ? "in-place" : "read-only",
+                committed, conv_form, stash_diff, settle_diff, rec_diff, conv_diff, out_diff, lone_diff);
+    for (void* p : {(void*) st0, (void*) scratch, (void*) rows1, (void*) sa, (void*) rows1a, (void*) sac, (void*) sb,
+                    (void*) rows1b, (void*) d_p, (void*) sd, (void*) rows2a, (void*) rows2b, (void*) rows2d, (void*) d_fold})
         CK(cudaFree(p));
     free_rows(w1);
     free_rows(w2);
-    return rec_diff + conv_diff + out_diff;
+    return bad;
 }
 
 // us a launch of `body` captured once, the mean of REPS graph launches after warm-up
@@ -298,7 +378,7 @@ template<class F> double graph_us(cudaStream_t s, F&& body) {
 }
 
 // nseg segments, t window rows and k pending rows each, over the 30 layers: the window, the fold, the commit of k
-// rows (state and conv history), and the conv history's commit alone.
+// rows (state and conv history), the conv history's commit alone, the stash of k rows and the settle of k rows.
 void bench(cudaStream_t s, const Consts& cs, int nseg, int t, int k, std::mt19937& rng) {
     float* st = dev_randn((size_t) nseg * NL * SF, 0.1f, rng);
     const int R = nseg * t;
@@ -319,8 +399,9 @@ void bench(cudaStream_t s, const Consts& cs, int nseg, int t, int k, std::mt1993
         }
     }
     float* d_p = upload(P);
-    SegRow* rows = upload(seg_rows(st, NL, std::vector<int>(nseg, t), std::vector<int>(nseg, k)));
-    GdnFoldSeg* d_fold = upload(fold_rows(d_p, NL, std::vector<int>(nseg, k), R));
+    const std::vector<int> own = iota_order((size_t) nseg);
+    SegRow* rows = upload(seg_rows(st, NL, std::vector<int>(nseg, t), std::vector<int>(nseg, k), own));
+    GdnFoldSeg* d_fold = upload(fold_rows(d_p, NL, std::vector<int>(nseg, k), own, R));
     const double rec = graph_us(s, [&] {
         for (int l = 0; l < NL; ++l) {
             const DecRecArgs a = rec_args(cs, w, l);
@@ -339,16 +420,19 @@ void bench(cudaStream_t s, const Consts& cs, int nseg, int t, int k, std::mt1993
     CK(cudaMemcpy(w.hL, w.qL, (size_t) NL * R * C * 4, cudaMemcpyDeviceToDevice));
     CK(cudaDeviceSynchronize());
     const double cm = graph_us(s, [&] { gdn_commit_layers_seg(commit_args(rows, w, NL, R), s, 32); });
-    // conv history only: one-row segments the window wrote in place
-    std::vector<SegRow> r1;
-    for (int g = 0; g < nseg; ++g) r1.push_back(SegRow{st + (size_t) g * NL * SF, g * t, 0, 1, k, g, 100, nullptr});
-    SegRow* d_r1 = upload(r1);
-    GdnCommitSeg ca = commit_args(d_r1, w, NL, nseg);
-    ca.single_in_place = 1;
+    GdnCommitSeg ca = commit_args(rows, w, NL, R);
+    ca.conv_only = 1;
     const double cv = graph_us(s, [&] { gdn_commit_layers_seg(ca, s, 32); });
-    std::printf("| %d | %d | %d | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f |\n", nseg, t, k, rec, fo, fo - rec, cm, cv,
-                cm - cv - (fo - rec));
-    for (void* p : {(void*) st, (void*) d_p, (void*) rows, (void*) d_fold, (void*) d_r1}) CK(cudaFree(p));
+    float* d_p2 = nullptr;
+    CK(cudaMalloc(&d_p2, (size_t) nseg * NL * PL * 4));
+    const double sh = graph_us(s, [&] { gdn_fold_stash(stash_args(rows, w, NL, R, d_p2), s); });
+    std::vector<GdnFoldSettle> items;
+    for (int g = 0; g < nseg; ++g) items.push_back(GdnFoldSettle{st + (size_t) g * NL * SF, d_p + (size_t) g * NL * PL, k, 0});
+    GdnFoldSettle* d_items = upload(items);
+    const double se = graph_us(s, [&] { gdn_fold_settle(d_items, nseg, NL, SF, PL, HK, HV, s); });
+    std::printf("| %d | %d | %d | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f |\n", nseg, t, k, rec, fo, fo - rec, cm,
+                cv, sh, se, cm - cv - sh - (fo - rec));
+    for (void* p : {(void*) st, (void*) d_p, (void*) d_p2, (void*) rows, (void*) d_fold, (void*) d_items}) CK(cudaFree(p));
     free_rows(w);
 }
 
@@ -368,14 +452,16 @@ int main(int argc, char** argv) {
     std::printf("gdn_fold_parity: %s\n", p.name);
     size_t bad = 0;
     for (const bool in_place : {false, true}) {
-        bad += run_case(s, cs, "k=0", {0, 0, 0}, {2, 3, 1}, in_place, rng);
-        bad += run_case(s, cs, "k=8->t=1", {8, 8}, {1, 1}, in_place, rng);
-        bad += run_case(s, cs, "t>1", {2, 3, 1}, {3, 2, 4}, in_place, rng);
-        bad += run_case(s, cs, "mixed", {0, 8, 1, 5, 3, 2}, {1, 4, 2, 1, 8, 16}, in_place, rng);
+        bad += run_case(s, cs, "k=0", {0, 0, 0}, {2, 3, 1}, {0, 1, 2}, in_place, rng);
+        bad += run_case(s, cs, "k=8->t=1", {8, 8}, {1, 1}, {0, 1}, in_place, rng);
+        bad += run_case(s, cs, "t>1", {2, 3, 1}, {3, 2, 4}, {0, 1, 2}, in_place, rng);
+        bad += run_case(s, cs, "mixed", {0, 8, 1, 5, 3, 2}, {1, 4, 2, 1, 8, 16}, {0, 1, 2, 3, 4, 5}, in_place, rng);
+        bad += run_case(s, cs, "reordered", {0, 8, 1, 5, 3, 2}, {1, 4, 2, 1, 8, 3}, {4, 1, 5, 0, 3, 2}, in_place, rng);
     }
     if (do_bench) {
-        std::printf("| slots | rows t | pending k | window us | fold us | +fold us | commit us | conv-only commit us | saving us |\n");
-        std::printf("|---|---|---|---|---|---|---|---|---|\n");
+        std::printf("| slots | rows t | pending k | window us | fold us | +fold us | commit us | conv-only commit us | stash us | "
+                    "settle us | saving us |\n");
+        std::printf("|---|---|---|---|---|---|---|---|---|---|---|\n");
         for (const int nseg : {8, 16, 32})
             for (const auto [t, k] : {std::pair{2, 1}, std::pair{2, 2}, std::pair{3, 2}}) bench(s, cs, nseg, t, k, rng);
     }
