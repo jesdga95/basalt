@@ -19,16 +19,17 @@ MtpDrafter::~MtpDrafter() {
                           "there, %llu with cells the store lacks, %llu past its backed pages",
                           (unsigned long long) view_count_[0], (unsigned long long) view_count_[1],
                           (unsigned long long) view_count_[2], (unsigned long long) view_count_[3]);
-    if (pass_count_[0] + pass_count_[2] + pass_count_[3] + pass_count_[4] > 0)
+    if (pass_count_[0] + pass_count_[2] + pass_count_[3] + pass_count_[4] + pass_count_[5] > 0)
         basalt::log::info("basalt mtp", "slot drafts in one pass: %llu rounds, %llu drafts; chain passes of 2 slots %llu, "
                           "3-4 %llu, 5-8 %llu, 9+ %llu; chains on the step graphs %llu; rounds slot by slot: %llu the "
-                          "layer's paths, %llu a slot not in place, %llu a chain the passes do not take; %.1f ms of "
-                          "checked rounds put back",
+                          "layer's paths, %llu a slot not in place, %llu a chain the passes do not take, %llu more "
+                          "slots than a pass takes; %.1f ms of checked rounds put back",
                           (unsigned long long) pass_count_[0], (unsigned long long) pass_count_[1],
                           (unsigned long long) chain_count_[0], (unsigned long long) chain_count_[1],
                           (unsigned long long) chain_count_[2], (unsigned long long) chain_count_[3],
                           (unsigned long long) chain_count_[4], (unsigned long long) pass_count_[2],
-                          (unsigned long long) pass_count_[3], (unsigned long long) pass_count_[4], ms_put_back_);
+                          (unsigned long long) pass_count_[3], (unsigned long long) pass_count_[4],
+                          (unsigned long long) pass_count_[5], ms_put_back_);
     if (check_count_[0] > 0) slot_check_line();
     if (pass_arena_) cudaFree(pass_arena_);
     for (KvArena* a : store_arena_) delete a;   // the stores in place before the ranges they borrow

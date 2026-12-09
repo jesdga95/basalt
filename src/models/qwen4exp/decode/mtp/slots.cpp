@@ -91,7 +91,7 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
             if (s[j].id == d.id) { ++pass_count_[3]; return false; }
     }
     // the chains the passes take: the host's threshold rule, the same threshold on the host as on the device (each
-    // slot stops where its own chain stops), one carried row per slot
+    // slot stops where its own chain stops)
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
     int chains = 0;
     for (int i = 0; i < n; ++i) {
@@ -105,7 +105,7 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
             return false;
         }
     }
-    if (chains > 0 && n > kPassSlots) { ++pass_count_[4]; return false; }
+    if (n > kPassSlots) { ++pass_count_[5]; return false; }   // one carried row and one head row per slot
     if (pass_arena_ == nullptr && !pass_tried_) {   // the buffers on the first round that can use them
         pass_tried_ = true;
         const OnDevice on_device(device_);
@@ -199,6 +199,10 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
         for (int i0 = 0; i0 < m;) {
             int i1 = i0, rows = 0;
             while (i1 < m && i1 - i0 < per && rows + ps[i1].T <= kPassRows) rows += ps[i1++].T;
+            if (i1 == i0) {
+                err = "mtp: a slot's window does not fit a pass";
+                return -1;
+            }
             if (!slot_pass(ps + i0, i1 - i0, po + i0, pl + i0, pt + i0, out, prob, err, i0 == 0 ? f : 0)) return -1;
             if (j == 0 && i0 == 0 && !shadow) run_launch_hook();
             if (cudaStreamSynchronize(cs_) != cudaSuccess) {
@@ -285,6 +289,11 @@ bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int t
                                 int& nd, std::string& err) {
     using namespace basalt::kernels;
     const int64_t HCN = (int64_t) g_->hc * g_->n_embd, NH = g_->n_head;
+    // the carried rows, the step rows
+    if (i < 0 || i >= kPassSlots || j < 1 || cap > std::min(max_t_ - 1, kMtpChainMax)) {
+        err = "mtp: a chain's steps past their buffers";
+        return false;
+    }
     if (!enter_view(d.id, err)) return false;
     tier_ = tier;
     // the head reads every filled context row: the ones filled after this slot's turn unfilled for its steps
@@ -458,6 +467,14 @@ bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int
     std::vector<int> r0((size_t) n + 1, 0);
     for (int i = 0; i < n; ++i) r0[(size_t) i + 1] = r0[(size_t) i] + s[i].T;
     const int R = r0[(size_t) n];
+    // the buffers hold kPassSlots slots, kPassRows rows and kPassSlots carried rows
+    bool fits = n >= 1 && n <= kPassSlots && R <= kPassRows;
+    for (int i = 0; fits && i < n; ++i)
+        fits = s[i].T >= 1 && s[i].a >= 0 && s[i].a < s[i].T && orig[i] >= 0 && orig[i] < kPassSlots;
+    if (!fits) {
+        err = "mtp: a slot pass past its buffers";
+        return false;
+    }
     try {
         // ---- the rows' tokens, step records and positions (draft_rows's), and their residuals
         {

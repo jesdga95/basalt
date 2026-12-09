@@ -260,9 +260,9 @@ public:
         float* probs = nullptr;
         int* n_drafts = nullptr;
     };
-    /// Whether `draft_slots` takes slots s[0..n): two or more distinct slots, each drafting in its own store in place,
-    /// the layer on the kernels the pass repeats, and every slot that may chain on the host's threshold rule with the
-    /// device's threshold.  A refusal is counted by its reason.
+    /// Whether `draft_slots` takes slots s[0..n): two to kPassSlots distinct slots, each drafting in its own store in
+    /// place, the layer on the kernels the pass repeats, and every slot that may chain on the host's threshold rule
+    /// with the device's threshold.  A refusal is counted by its reason.
     bool slots_ok(const SlotDraft* s, int n);
     /// The drafts of slots s[0..n), with the drafts, probabilities, K/V, drafter state and published outputs that
     /// draft_seq gives slot by slot in that order (not its timing, stream scheduling or private scratch, nor probability
@@ -630,8 +630,9 @@ private:
     bool slot_check(const SlotDraft* s, int n, std::string& err, int mode);
     void slot_check_line() const;
     /// rounds in one pass, drafts; rounds slot by slot: the layer's paths, a slot's route, a chain the passes do not
-    /// take (the cost rule, a host threshold not the device's, more slots than the carried rows)
-    uint64_t pass_count_[5] = {};
+    /// take (the cost rule, a host threshold not the device's, a cap past the chain buffers), more slots than a pass
+    /// takes
+    uint64_t pass_count_[6] = {};
     /// chain passes by slots in them: 2, 3-4, 5-8, 9+; then chains finished on the step graphs
     uint64_t chain_count_[5] = {};
     int pass_slots_ = kPassSlots;    ///< slots a pass takes (the check varies it)
