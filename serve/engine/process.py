@@ -11,8 +11,13 @@ Protocol (one line each):
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
     message ends with the pool's reason); the server answers each as a request over the context (a 400).
-  * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X]`, the conversation cache's
-    figures after a park or a restore (never a reply line, like INFO).
+  * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X] [disk_*]`, the
+    conversation cache's figures after a park or a restore (never a reply line, like INFO).  With a disk tier the
+    `disk_*` words carry its own figures since the start, kept apart from the RAM tier's: `disk_files`, `disk_bytes`,
+    `disk_counted` (what the budget holds) and `disk_budget`, totals `disk_written`, `disk_written_bytes`,
+    `disk_whole_bytes`, `disk_read_bytes`, `disk_restored`, `disk_evicted`, `disk_dropped`, the streamed-path subset
+    `disk_streamed`, `disk_streamed_bytes` and `disk_kv_in_files`, and the gate refusals `disk_refused_budget`,
+    `disk_refused_volume` and `disk_refused_queue`.
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...]`, a newline, then
     nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
@@ -144,8 +149,9 @@ QUIT_DISK_S = 300.0      # ... with a disk tier: it writes the conversations it 
 
 
 def conversation_facts(line: str) -> dict:
-    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X]`): the cache's figures
-    after a park or, with restored and restored_ms, after a restore."""
+    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X][ disk_*]`): the
+    cache's figures after a park or, with restored and restored_ms, after a restore; the disk tier's own figures, when it
+    is on, as the `disk_*` keys."""
     facts = {}
     for kv in line.split()[1:]:
         k, _, v = kv.partition("=")
