@@ -154,7 +154,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
-        (!ver.reserve_wide_sampler(e) || (pipe_on && !ver_b.reserve_wide_sampler(e))))
+        !ver.reserve_wide_sampler(e))
         return {Status::Error, e};
     // the penalty histories: one row of hist_n per window row, -1 in front
     const int hn = r.history != nullptr ? r.history_len : 0;
@@ -179,7 +179,6 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         // main sequence, which takes the same rows
         const int32_t ro = vis_rope_offset(b);
         ver.set_solo_rope_offset(ro);
-        if (pipe_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
     drive.d.layers = 0;

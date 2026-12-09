@@ -231,9 +231,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     bool multi_gpu = split_mode && !split_same;
-    // two stages with the drafter and one conversation at a time pipeline their windows: a second chain of verifiers over
-    // the same sessions (a window's buffers on each card) and, on the first card, the snapshot a rolled-back guess needs
-    const bool pipe_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch <= 0;
     constexpr int kPairMib0 = 280, kPairMibLater = 160;
     {   // the unset value is the model's default spare
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
@@ -241,7 +238,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }
-    if (pipe_want) o.vram_reserve_mib += kPairMib0;
     // chain B for batch windows (batch > 1 takes no pair): the same first-card reserve as the solo pipeline
     const bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
                                  basalt::core::exp_flag("qwen4_pipe_batch", 0) != 0;
@@ -454,7 +450,6 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.split = &split;
     context.dense_i8 = &dense_i8;
     context.multi_gpu = &multi_gpu;
-    context.pipe_want = &pipe_want;
     context.pipe_batch_want = &pipe_batch_want;
     context.kPairMibLater = &kPairMibLater;
     context.no_spec = &no_spec;
