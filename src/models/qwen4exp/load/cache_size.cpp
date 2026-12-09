@@ -5,6 +5,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "window_rows.hpp"
@@ -288,7 +289,7 @@ int cache_size(Context& context) {
         // shrinks to what leaves exactly that cache, down to kSmallReserveMib, so the cache gets no more than it needs.
         // A reserve given on the command line is kept.  No slot at all: the start stops, saying what is short and what
         // makes room.  A card the default reserve leaves that much is sized as before.
-        constexpr int kSmallReserveMib = 300;
+        constexpr int kSmallReserveMib = basalt::models::kQwen4expSmallCardReserveMib;
         const int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
             ? ((int64_t) basalt::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + 128 : 1;
         if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
