@@ -316,6 +316,9 @@ public:
         }
         set_active(active);
         if (at_exit) disk.flush();
+        // the disk tier's figures leave the engine on report_conversations()'s line and nowhere else: a conversation
+        // this wrote from the session is otherwise counted in the store and absent from every figure outside it.
+        if (written > 0) report_conversations();
         return written;
     }
 
@@ -449,7 +452,7 @@ public:
         basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",
                           who.c_str(), (long long) positions, where,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) freed);
-        if (written) report_conversations();   // the disk tier's figures ride this line; nothing else carries them
+        if (to_ram || written) report_conversations();   // the tier's figures leave the engine only on this line
         return freed > 0;
     }
 
