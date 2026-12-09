@@ -304,6 +304,14 @@ int run_batch_plan_test() {
     check(filled, "with no more slots than rows the shares fill the pass or every window, so one pass serves all");
     check(fair, "every share is 1 to the window's rows, a held window within a row of the largest share");
     check(batch_fair_shares(Rows(20, 3), 16) == Rows(20, 16), "more slots than rows: each may take the cap");
+    bool shrinks = true;   // a round's rows max(slots, floor) capped (round_rows): fewer slots never get fewer rows each
+    for (int floor = 1; floor <= 64; ++floor)
+        for (int cap = floor; cap <= 64; ++cap)
+            for (int n = 2; n <= 70; ++n) {
+                const auto rows_of = [&](int k) { return std::min(cap, std::max(k, floor)); };
+                shrinks = shrinks && full_window_rows(rows_of(n - 1), n - 1) >= full_window_rows(rows_of(n), n);
+            }
+    check(shrinks, "a slot's full window never shrinks when slots leave");
 
     check(batch_groups({8, 8}, 16) == Groups{{0, 1}}, "two halves run as one batch");
     check(batch_groups({6, 5, 5}, 16) == Groups{{0, 1, 2}}, "three shares run as one batch");
