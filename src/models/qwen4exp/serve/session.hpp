@@ -120,7 +120,7 @@ protected:
     bool batch_captured() const override { return false; }
     void batch_take(const basalt::model::BatchView& v, int i) override;
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
-    // the 2-card split-pipeline hooks: the batch check's staged passes, and serve's two-group pipeline under qwen4_pipe_batch=1
+    // the 2-card split-pipeline hooks: the batch check's staged passes, and serve's two-group pipeline (chain B on, pipe_batch_on)
     bool batch_stage0_capable() const override;
     cudaStream_t batch_stream_stage0() const override;
     cudaStream_t batch_stream_stage1() const override;
