@@ -401,10 +401,11 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_kernel(const float* __
     for (int c0 = 0; c0 < n; c0 += CH) {
         const int nh = min(CH, n - c0);
         if constexpr (KV_MODE == 5) {
-            // no cross-warp gather on this path: the K words are warp-local registers and the V slab
-            // each warp writes and reads alone, so the chunk needs one warp-level order here - the
-            // previous chunk's p.v reads (slab, scales) are done before this chunk's stores overwrite
-            __syncwarp();
+            // the raw slabs, S.ks and S.vs are this warp's own (the K words are warp-local registers,
+            // the V slab one lane cell apiece), but the scores' S.s is not: chunk c's p.v reads all 32
+            // cells while chunk c+1's scores rewrite them, so the chunk needs one cross-warp order
+            // here - the previous chunk's p.v is done with S.s before this chunk's scores overwrite it
+            __syncthreads();
         } else {
             if (t < CH) {
                 long long r = -1;
