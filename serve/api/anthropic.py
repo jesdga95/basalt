@@ -230,10 +230,10 @@ def search_events(svc: Service, req: dict, messages: list, tools, kw, max_new: i
         if pending is None:
             break                               # the model answered: the turn is over
         code = _search_code(pending)
-        # a model that keeps calling after failures loops to its cap: the third call in a row of failures is
+        # a model that keeps calling after failures loops to its cap: the call after two failures in a row is
         # refused and ends the turn, and a failure tells it to answer from what it has
-        refuse = code is None and state["errs"] >= 2
-        if refuse:
+        refuse = state["errs"] >= 2
+        if refuse and code is None:
             code = "unavailable"
         results: list = []
         if code is None:

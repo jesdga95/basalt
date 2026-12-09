@@ -426,6 +426,29 @@ class ErrorLoop(Base):
         self.assertEqual(msg["usage"]["server_tool_use"], {"web_search_requests": 3})
 
 
+class OverLimitLoop(Base):
+    """The live loop: searches run out (max_uses) and the model keeps calling anyway. The call after two
+    over-limit failures is refused and ends the turn."""
+
+    @classmethod
+    def engine_of(cls, tok):
+        return SearchEngine(tok, calls=4)
+
+    def test_over_limit_calls_end_the_turn(self):
+        code, msg = self.post("/v1/messages", self.request(
+            tools=[{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]))
+        self.assertEqual(code, 200, msg)
+        blocks = msg["content"]
+        self.assertEqual([b["type"] for b in blocks], ["server_tool_use", "web_search_tool_result"] * 4)
+        # the first result is the search itself; every later one is the over-limit error
+        self.assertEqual([isinstance(b["content"], list) for b in blocks[1::2]], [True, False, False, False])
+        self.assertEqual(blocks[-1]["content"],
+                         {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"})
+        self.assertEqual(len(SearchHandler.seen), 1)
+        self.assertEqual(msg["stop_reason"], "end_turn")
+        self.assertEqual(msg["usage"]["server_tool_use"], {"web_search_requests": 4})
+
+
 class LongQuery(Base):
     @classmethod
     def engine_of(cls, tok):
