@@ -9,6 +9,7 @@
 // on it. The fold starts from a copy with the committed conv history and the recurrence state from before the commit,
 // and is given the kept rows packed from the previous window's h, gate and beta. Recurrence state, conv history and
 // the window's o, y and yq must match bit for bit, with the window writing a one-row segment's state and without.
+// Every call takes the verifier's tables: a segment table of first rows and a fold table indexed like it.
 //
 // --bench: the fold against the window alone and the commit (full and conv history only), as CUDA graphs over the 30
 // GDN layers, microseconds a window.
@@ -132,16 +133,27 @@ DecRecArgs rec_args(const Consts& k, const Rows& w, int l) {
     return a;
 }
 
-// The row table of a window of n[g] rows in segment g (n_keep[g] of them kept), segment g's states at st + g * nl * SF.
+// The verifier's segment table (its segf_) for a window of n[g] rows in segment g (n_keep[g] of them kept), segment g's
+// states at st + g * nl * SF: each segment's first row, then entries that are no segment (j = 1) up to the window's rows.
 std::vector<SegRow> seg_rows(float* st, int nl, const std::vector<int>& n, const std::vector<int>& n_keep) {
     std::vector<SegRow> rows;
     int row0 = 0;
     for (size_t g = 0; g < n.size(); ++g) {
-        for (int j = 0; j < n[g]; ++j)
-            rows.push_back(SegRow{st + g * nl * SF, row0, j, n[g], n_keep[g], (int32_t) g, 100 + j, nullptr});
+        rows.push_back(SegRow{st + g * nl * SF, row0, 0, n[g], n_keep[g], (int32_t) g, 100, nullptr});
         row0 += n[g];
     }
+    while ((int) rows.size() < row0) {
+        rows.push_back(SegRow{});
+        rows.back().j = 1;
+    }
     return rows;
+}
+
+// The fold table beside it: one entry per segment, segment g's pending rows at p + g * nl * PL.
+std::vector<GdnFoldSeg> fold_rows(const float* p, int nl, const std::vector<int>& k, int n_rows) {
+    std::vector<GdnFoldSeg> f((size_t) n_rows);
+    for (size_t g = 0; g < k.size(); ++g) f[g] = GdnFoldSeg{p + g * nl * PL, k[g]};
+    return f;
 }
 
 GdnCommitSeg commit_args(const SegRow* d_rows, const Rows& w, int nl, int n_rows) {
@@ -220,10 +232,7 @@ size_t run_case(cudaStream_t s, const Consts& cs, const char* name, const std::v
     Rows w2 = make_rows(R2, nl, rng);
     SegRow* rows2a = upload(seg_rows(sa, nl, t, t));
     SegRow* rows2b = upload(seg_rows(sb, nl, t, t));
-    std::vector<GdnFoldSeg> fold;
-    for (int g = 0; g < nseg; ++g)
-        for (int j = 0; j < t[g]; ++j) fold.push_back(GdnFoldSeg{d_p + (size_t) g * nl * PL, k[g]});
-    GdnFoldSeg* d_fold = upload(fold);
+    GdnFoldSeg* d_fold = upload(fold_rows(d_p, nl, k, R2));
     const size_t nyq = native_q8_1_bytes(ZV, R2);
     size_t out_diff = 0;
     for (int l = 0; l < nl; ++l) {
@@ -311,10 +320,7 @@ void bench(cudaStream_t s, const Consts& cs, int nseg, int t, int k, std::mt1993
     }
     float* d_p = upload(P);
     SegRow* rows = upload(seg_rows(st, NL, std::vector<int>(nseg, t), std::vector<int>(nseg, k)));
-    std::vector<GdnFoldSeg> fold;
-    for (int g = 0; g < nseg; ++g)
-        for (int j = 0; j < t; ++j) fold.push_back(GdnFoldSeg{d_p + (size_t) g * NL * PL, k});
-    GdnFoldSeg* d_fold = upload(fold);
+    GdnFoldSeg* d_fold = upload(fold_rows(d_p, NL, std::vector<int>(nseg, k), R));
     const double rec = graph_us(s, [&] {
         for (int l = 0; l < NL; ++l) {
             const DecRecArgs a = rec_args(cs, w, l);
