@@ -265,6 +265,14 @@ int QfnEngine::serve() {
     warm_batch_graphs();
     warm_dflash2_commit();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    if (basalt::core::exp_flag("gdn_fold_selftest", 0) != 0) {   // the fold's lifecycle in place of serving
+        init_repro_kv_budget();
+        std::vector<QfnSession*> fs;
+        for (const auto& s : started.sessions) fs.push_back(static_cast<QfnSession*>(s.get()));
+        const int rc = fold_selftest(fs);
+        at_exit();
+        return rc;
+    }
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
         init_repro_kv_budget();
         const int rc = batch_check(started);
