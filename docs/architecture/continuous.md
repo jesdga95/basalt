@@ -111,7 +111,7 @@ These are the limits a model states today, and why:
 | Model | What it states | Why |
 | --- | --- | --- |
 | DeepSeek-V4.1-Flash | prompt chunks between windows (`prefill_beside_rows` past its grid) | the prompt path takes the expert tier's copies, the CPU pool and the second cards' shares that the windows use; a chunk gives them back at its end |
-| DeepSeek-V4.1-Flash | windows of 8 rows a slot up to 64, a slot's at most 8 (`batch_rows`); rounds shaped by measurement (`measured_rounds`) | the projections run over every row and each slot's ring, compressor, indexer and sparse attention over its own rows (`kMaxT`); a wide window's cost is its missed experts' bytes, so groups and drafts follow what they measured |
+| DeepSeek-V4.1-Flash | windows of 8 rows a slot up to 64, a slot's at most 8 (`batch_rows`); rounds priced by measurement (`measured_rounds`, `routed_experts`) | the projections run over every row and each slot's ring, compressor, indexer and sparse attention over its own rows (`kMaxT`); a wide window's cost is its missed experts' bytes, so `DraftCost` prices each draft row in one unsplit batch window |
 | Gemma 4 26B A4B, experts off the card | windows of 16 rows, prompt chunks between windows | the host hand-off of a window's expert pairs holds 16 rows (`kMoePairs`); a chunk's staging shrinks the tier (`PromptPath::begin`) |
 | Qwen3.8-27B with a peer | reads alone (`prefill_window_rows` 0) | the prompt split reads a whole prompt as a pipeline over both cards (two chunks in flight); a grid chunk a call leaves the second card idle |
 | Qwen3.8-27B layer split | no pool: `--max-running N` slots, each with the whole context | each card's sessions hold their own layers' cells; the pool is one card's |
@@ -162,23 +162,15 @@ between its chunks). Those windows too go on whatever waits behind the read. A m
 whole when it is shorter than `prefill_between_min_rows` (0 by default), decided once a read.
 
 A model whose cost a row is not smooth in a window's rows has its rounds shaped by what they measured (`measured_rounds`,
-`batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. Such a round's windows are cut
-into groups (`GroupPolicy`): for each row-count class
-(4, 8, 12, 16, 24, 32, 48 and more rows) a running mean of the rows a millisecond of one to four near-equal groups; a round takes
-the number that ran fastest, a number not measured yet is tried every 8th round and every 24th round tries the next one, so the
-means follow the state; a retry that leaves its number clearly behind doubles the wait before the next (up to 16 times). DeepSeek-V4.1-Flash, whose wide
-window costs its missed experts' bytes, has its rounds cut this way; Flash-Next runs one group a round, and a dense or
-resident model loses to the probing alone (Qwen3.6 at 8 streams), so it keeps the default. The model states only its row limit
-(`batch_rows`). A pool admits a slot only with the VRAM for its state above the reserve and a few window graphs' room, so the
-requests past what memory admits wait (BWAIT) instead of failing.
-
-Whether such a round's slots draft is measured the same way (`SpecPolicy`): for each
-class of running slots the tokens a millisecond of the whole round (windows, commits and drafts) with drafts and with one row a
-slot, each arm held for a run of four rounds whose first is not counted, the other arm retried every 32nd run (backing off the
-same way, up to 8 times). A draft row is
-worth its cost only where a window's row is cheap next to the drafter's pass; on DeepSeek-V4.1-Flash, whose window cost is its missed
-experts' bytes a row, drafts rarely pay once many slots run; Flash-Next drafts every round (`full_draft_windows`). A model whose windows' bits
-depend on its drafter having seen every window keeps the default.
+`batch_plan.hpp`); every other model keeps one group up to its row limit and drafts every round. When the model also reports
+its routed experts (`routed_experts`), `DraftCost` fits `t(R) = a + b R + c U(R)` (where `U(R)` is expected unique experts
+across `R` rows) plus the drafter pass time and picks draft rows across slots in descending order of acceptance probability
+while expected tokens per millisecond rise, running one unsplit batch window (superseding `GroupPolicy` and `SpecPolicy`).
+DeepSeek-V4.1-Flash, whose wide window costs its missed experts' bytes, uses this path; Flash-Next drafts every round
+(`full_draft_windows`), and a dense or resident model keeps the default. For a `measured_rounds` model without `routed_experts`,
+`GroupPolicy` cuts a round's windows into one to four near-equal groups by measured rows/ms per row-count class, and
+`SpecPolicy` toggles drafts per slot-count class by measured tokens/ms. A pool admits a slot only with the VRAM for its state
+above the reserve and a few window graphs' room, so the requests past what memory admits wait (BWAIT) instead of failing.
 
 Every round runs every ready slot (vLLM's scheduler): each live slot gets a row before any slot gets draft rows, and no
 slot waits for another's turn.
@@ -193,7 +185,7 @@ slot waits for another's turn.
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
-| `measured_rounds()` | true when the engine cuts a round into groups by measured cost (`GroupPolicy`) and lets it run one row a slot (`SpecPolicy`) where that measured more tokens a ms |
+| `measured_rounds()`, `routed_experts()` | when `measured_rounds()` is true with non-zero `routed_experts()`, `DraftCost` prices draft rows in one unsplit batch window from measured window timings; without `routed_experts()`, `GroupPolicy` and `SpecPolicy` shape groups and whole-round drafting |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
 | `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Flash-Next with slots that take turns) |

@@ -164,9 +164,9 @@ runs the busy slots' windows as one batch of 8 rows a slot up to 64 (sized for `
 query path, grouped output) run once over every row, each slot's ring, compressor, indexer and sparse attention on its own
 conversation; the routed experts of the batch are one lookup, each distinct expert computed once over the rows that routed to it.
 The lossy routing flags route a batch's rows as they route a solo window. Each slot drafts as a single stream does, from the
-drafter's window rows of its own conversation, and the engine keeps drafts only in the rounds where they measured more tokens a
-millisecond (`measured_rounds`): a wide window's cost is its missed experts' bytes, so drafts rarely pay once many slots run. The
-slots share one drafter.
+drafter's window rows of its own conversation, and a calibrated window cost model (`measured_rounds` + `routed_experts`) prices
+each draft row by its acceptance chance against the round's measured cost, pruning low-value drafts down to one row per slot while
+keeping high-confidence drafts in one unsplit batch window. The slots share one drafter.
 
 One request runs at a time unless `--max-running N` asks for up to 64 slots, on one card or two alike. A slot costs nothing idle: its
 rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
