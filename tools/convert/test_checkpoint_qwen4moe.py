@@ -656,7 +656,7 @@ class ExpertsMxfp8Test(unittest.TestCase):
             base = Path(tmp) / "base.basalt"
             self.convert("--checkpoint", d, "--out", base)
             err = self.convert("--splice", base, "--experts-mxfp8", "0", "--checkpoint", d, "--out", Path(tmp) / "x.basalt", ok=False)
-            self.assertIn("not BF16", err)
+            self.assertIn("rounds a BF16 or fused INT4", err)
 
 
 class DenseInt8Test(unittest.TestCase):
