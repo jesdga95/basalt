@@ -33,7 +33,6 @@ struct Context {
     const DenseI8* dense_i8 = nullptr;   ///< the int8 projections by layer (meta.dense_i8)
     LayerSplit* split = nullptr;   ///< gpu-mode split: the stages' cut, behind the shared SplitHooks driver
     bool* multi_gpu = nullptr;
-    const bool* pipe_want = nullptr;
     const bool* pipe_batch_want = nullptr;
     const int* kPairMibLater = nullptr;
     const bool* no_spec = nullptr;

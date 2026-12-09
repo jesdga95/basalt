@@ -276,11 +276,9 @@ private:
     SplitDrive split_drive{};
     SplitDrive split_drive_b{};
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
-    void* pair_snap{};
     std::vector<float*> hand_hosts{};
     float* hb_host{};
     int n_stages{};
-    bool pipe_on{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};

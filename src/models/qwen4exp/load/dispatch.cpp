@@ -13,7 +13,6 @@ int dispatch(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& split_same = *context.split_same;
     auto& multi_gpu = *context.multi_gpu;
-    auto& pipe_want = *context.pipe_want;
     auto& pipe_batch_want = *context.pipe_batch_want;
     auto& no_spec = *context.no_spec;
     auto& err = *context.err;
@@ -160,7 +159,6 @@ int dispatch(Context& context) {
             .split_devs = split_devs,
             .split_same = split_same,
             .multi_gpu = multi_gpu,
-            .pipe_want = pipe_want,
             .pipe_batch_want = pipe_batch_want,
             .no_spec = no_spec,
             .err = err,

@@ -51,7 +51,6 @@ struct Context {
     std::vector<int>& split_devs;
     bool& split_same;
     bool& multi_gpu;
-    const bool& pipe_want;
     const bool& pipe_batch_want;
     const bool& no_spec;
     std::string& err;
