@@ -1,17 +1,17 @@
-// src/models/qwen4exp/serve/qfn_read.hpp - one prompt part's read: the prompt path's buffers lent from the expert cache (or
+// src/models/qwen4exp/serve/prompt_read.hpp - one prompt part's read: the prompt path's buffers lent from the expert cache (or
 // the stages' tiers), the read on the main card or across the cards, and the buffers given back.
 #pragma once
 
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
-class QfnRead {
+class PromptRead {
 public:
-    using PfPart = QfnEngine::PfPart;
+    using PfPart = Engine::PfPart;
     /// `ids`: the prompt's tokens indexed by position (valid from the part's first), `view`: the session state the part is
     /// read into, `last`: the position of the prompt's last token (the one its first window feeds).
-    QfnRead(QfnEngine& rt, basalt::core::SessionState* view, const int64_t* ids, int64_t last)
+    PromptRead(Engine& rt, basalt::core::SessionState* view, const int64_t* ids, int64_t last)
         : rt_(rt), view(view), ids(ids), last(last) {}
 
     /// Positions [a0, b0) read into the session (across the cards when the part is long enough and they are idle).
@@ -21,7 +21,7 @@ public:
 
     struct SplitPlan { int64_t chunk = 0, head = 0; int stages = 0; std::vector<int> cuts; };
 
-    friend class QfnEngine;
+    friend class Engine;
 
 private:
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
@@ -34,7 +34,7 @@ private:
     SplitPlan split_plan(int64_t a0, int64_t b0, const char* no_split);
     bool read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e);
 
-    QfnEngine& rt_;
+    Engine& rt_;
     basalt::core::SessionState* view;
     const int64_t* ids;
     int64_t last;

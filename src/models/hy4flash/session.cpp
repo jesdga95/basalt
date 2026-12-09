@@ -37,6 +37,7 @@
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -126,6 +127,8 @@ struct Bufs {
     int32_t *icells = nullptr, *meta_d = nullptr, *meta_h = nullptr, *ids = nullptr, *pair_map = nullptr, *pair_ident = nullptr,
             *mmq_ident = nullptr;
     void *mmq_xq = nullptr, *xq_lat = nullptr, *xq_xn = nullptr;
+    uint16_t* q8_sc_t = nullptr;
+    size_t q8_sc_cap = 0, q8_act_bytes = 0;
     int32_t *hid_pin = nullptr;
     int32_t *h_tok[2] = {nullptr, nullptr}, *h_bnd[2] = {nullptr, nullptr}, *h_map[2] = {nullptr, nullptr};
     const void **h_w_gu[2] = {nullptr, nullptr}, **h_w_dn[2] = {nullptr, nullptr};
@@ -625,35 +628,71 @@ public:
                 b.h_w_dn[i] = (const void**) pin((int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4));
             }
         }
+        const int64_t engram_in = m_.pack().engram.present
+                                      ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
+        const int64_t max_q8_in = std::max<int64_t>(
+            {E, (int64_t) max_heads_ * g_.v_dim, g_.n_ff, g_.n_ff_exp, g_.n_latent, g_.q_lora, engram_in, 16384});
+        const size_t mmq_xq_b = std::max<size_t>({
+            basalt::prefill::mmq::q8_bytes(A, 16384),
+            basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim)),
+            R > kMaxWindow ? basalt::prefill::q8::act_bytes(A, max_q8_in) : (size_t) 0});
+        const size_t xq_xn_b = R > kMaxWindow
+                                   ? std::max(basalt::prefill::mmq::q8_bytes(A, E), basalt::prefill::q8::act_bytes(A, E))
+                                   : (size_t) 0;
+        auto sc_al = [](int64_t rows_m, int64_t cols_m) -> size_t {
+            return cols_m >= 64 && rows_m >= 2 ? ((basalt::prefill::q8::scale_plane_bytes(rows_m, cols_m) + 255u) & ~size_t(255)) : 0;
+        };
+        const size_t attn_sc_b = sc_al(g_.q_lora, E) + sc_al(kRowWidth, E) +
+                                 sc_al((int64_t) max_heads_ * g_.qk_dim, g_.q_lora) +
+                                 sc_al((int64_t) max_heads_ * g_.v_dim, E) +
+                                 sc_al(E, (int64_t) max_heads_ * g_.v_dim) +
+                                 sc_al(g_.idx_dim, E) + sc_al((int64_t) g_.idx_heads * g_.idx_dim, g_.q_lora);
+        const size_t ffn_sc_b = sc_al(g_.n_latent, E) + 2 * sc_al(g_.n_ff_exp, E) +
+                                sc_al(E, g_.n_ff_exp) + sc_al(E, g_.n_latent);
+        const size_t dense_sc_b = 2 * sc_al(g_.n_ff, E) + sc_al(E, g_.n_ff);
+        const size_t engram_sc_b = m_.pack().engram.present
+                                       ? sc_al(5 * E, (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values) : 0;
+        const size_t q8_sc_b = R > kMaxWindow ? std::max({attn_sc_b, ffn_sc_b, dense_sc_b, engram_sc_b}) : 0;
         if (count) {
-            f((int64_t) (std::max(basalt::prefill::mmq::q8_bytes(A, 16384), basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim))) + 3) / 4);
-            if (prompt_mmq) {
-                f((int64_t) (basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4);
-                f((int64_t) (basalt::prefill::mmq::q8_bytes(A, E) + 3) / 4);
-            }
+            f((int64_t) ((mmq_xq_b + 3) / 4));
+            if (xq_xn_b > 0) f((int64_t) ((xq_xn_b + 3) / 4));
+            if (q8_sc_b > 0) f((int64_t) ((q8_sc_b + 3) / 4));
+            if (prompt_mmq) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
             b = Bufs();
             return true;
         }
         if (ok) {
             void* q = nullptr;
-            if (cudaMalloc(&q, std::max(basalt::prefill::mmq::q8_bytes(A, 16384), basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim)))) != cudaSuccess) ok = false;
+            if (cudaMalloc(&q, mmq_xq_b) != cudaSuccess) ok = false;
             else {
                 b.dev.push_back(q);
                 b.mmq_xq = q;
+                b.q8_act_bytes = mmq_xq_b;
+            }
+        }
+        if (ok && xq_xn_b > 0) {
+            void* qx = nullptr;
+            if (cudaMalloc(&qx, xq_xn_b) != cudaSuccess) ok = false;
+            else {
+                b.dev.push_back(qx);
+                b.xq_xn = qx;
+            }
+        }
+        if (ok && q8_sc_b > 0) {
+            void* qsc = nullptr;
+            if (cudaMalloc(&qsc, q8_sc_b) != cudaSuccess) ok = false;
+            else {
+                b.dev.push_back(qsc);
+                b.q8_sc_t = (uint16_t*) qsc;
+                b.q8_sc_cap = q8_sc_b;
             }
         }
         if (ok && prompt_mmq) {
-            void *ql = nullptr, *qx = nullptr;
-            if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess ||
-                cudaMalloc(&qx, basalt::prefill::mmq::q8_bytes(A, E)) != cudaSuccess) {
-                if (ql) cudaFree(ql);
-                if (qx) cudaFree(qx);
-                ok = false;
-            } else {
+            void* ql = nullptr;
+            if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess) ok = false;
+            else {
                 b.dev.push_back(ql);
-                b.dev.push_back(qx);
                 b.xq_lat = ql;
-                b.xq_xn = qx;
             }
         }
         if (!ok) {
@@ -683,6 +722,8 @@ public:
         xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid; eraw_ = b.eraw;
         pair_rows_ = b.pair_rows; pair_map_ = b.pair_map; pair_ident_ = b.pair_ident; mmq_ident_ = b.mmq_ident; mmq_xq_ = b.mmq_xq;
         xq_lat_ = b.xq_lat; xq_xn_ = b.xq_xn; hid_pin_ = b.hid_pin;
+        q8_sc_t_ = b.q8_sc_t; q8_sc_cap_ = b.q8_sc_cap; q8_act_bytes_ = b.q8_act_bytes;
+        q8_sc_reset();
         prompt_pinned_ = b.h_tok[0] != nullptr;
         for (int i = 0; i < 2; ++i) {
             h_tok_[i] = b.h_tok[i]; h_bnd_[i] = b.h_bnd[i]; h_map_[i] = b.h_map[i];
@@ -697,6 +738,7 @@ public:
             h_fp4_blobs_[i] = b.h_fp4_blobs[i];
         }
         xq_n_type_ = -1;
+        xq_n_q8p_ = false;
         h_eraw_ = b.h_eraw; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
         d_eraw_ = b.d_eraw; d_e_ = b.d_e; d_evalid_ = b.d_evalid;
     }
@@ -1864,10 +1906,80 @@ private:
             bk::copy_from_mapped(dst, dev_src, n, stream_);
     }
 
+    void q8_sc_reset() {
+        q8_sc_n_ = 0;
+        q8_sc_at_ = 0;
+    }
+    bool q8_ok(const DevTensor* w, int n_in, int n_out, int R) const {
+        return w && w->q8_planes && mmq_xq_ && q8_sc_t_ && R > kMaxWindow &&
+               (n_in % 64) == 0 && (n_out % 2) == 0 &&
+               basalt::prefill::q8::scale_plane_bytes(n_out, n_in) <= q8_sc_cap_ &&
+               basalt::prefill::q8::act_bytes(std::min(R, arows_), n_in) <= q8_act_bytes_;
+    }
+    int q8_max_rows(int n_in) const {
+        const size_t per_row = (size_t) n_in + (size_t) (n_in >> 5) * sizeof(float);
+        const size_t overhead = 16u + (size_t) (n_in >> 5) * 128u * sizeof(float);
+        if (per_row == 0 || q8_act_bytes_ <= overhead) return arows_;
+        int64_t r = ((int64_t) ((q8_act_bytes_ - overhead) / per_row) / 128) * 128;
+        r = std::max<int64_t>(r, arows_);
+        while (r > arows_ && basalt::prefill::q8::act_bytes(r, n_in) > q8_act_bytes_) r -= 128;
+        return (int) std::min<int64_t>(r, rows_);
+    }
+    uint16_t* q8_sc_get(const DevTensor* w, int n_in, int n_out) {
+        for (int i = 0; i < q8_sc_n_; ++i)
+            if (q8_sc_cache_[i].w == w) return q8_sc_cache_[i].sc_t;
+        const size_t need = (basalt::prefill::q8::scale_plane_bytes(n_out, n_in) + 255u) & ~size_t(255);
+        if (q8_sc_n_ == kQ8ScCache || q8_sc_at_ + need > q8_sc_cap_) q8_sc_reset();
+        uint16_t* dst = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(q8_sc_t_) + q8_sc_at_);
+        const uint16_t* row_sc = w->q8_planes_scales
+            ? w->q8_planes_scales
+            : reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(w->ptr) + (size_t) n_out * (size_t) n_in);
+        basalt::prefill::q8::transpose_scales(row_sc, n_out, n_in, dst, stream_);
+        q8_sc_at_ += need;
+        q8_sc_cache_[q8_sc_n_++] = {w, dst};
+        return dst;
+    }
+    void q8p_mmvq(const DevTensor* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols) {
+        if (w->q8_planes_total > 0) {
+            bk::Q80Segments seg{};
+            seg.n = 1;
+            seg.row0[0] = w->q8_planes_row0;
+            seg.n_out[0] = n_out;
+            seg.x[0] = x_q8_1;
+            seg.y[0] = y;
+            bk::native_q8_planes_mmvq_segments(w->q8_planes_base, w->q8_planes_total, seg, n_in, ncols, stream_);
+        } else {
+            bk::native_q8_planes_mmvq(w->ptr, x_q8_1, y, n_in, n_out, ncols, stream_);
+        }
+    }
+    static bool q8p_pair(const DevTensor* a, const DevTensor* b) {
+        return a && b && a->q8_planes && b->q8_planes && a->q8_planes_base && a->q8_planes_base == b->q8_planes_base;
+    }
+    void q8p_mmvq_pair(const DevTensor* a, const DevTensor* b, const void* x_q8_1,
+                       float* ya, int na, float* yb, int nb, int n_in, int ncols) {
+        bk::Q80Segments seg{};
+        seg.n = 2;
+        seg.row0[0] = a->q8_planes_row0; seg.n_out[0] = na; seg.x[0] = x_q8_1; seg.y[0] = ya;
+        seg.row0[1] = b->q8_planes_row0; seg.n_out[1] = nb; seg.x[1] = x_q8_1; seg.y[1] = yb;
+        bk::native_q8_planes_mmvq_segments(a->q8_planes_base, a->q8_planes_total, seg, n_in, ncols, stream_);
+    }
+
     // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
     void gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
         namespace mmq = basalt::prefill::mmq;
-        if (!win(R) && mmq::built() && mmq::fits(w->type, n_out)) {   // a chunk: the tensor-core MMQ product, arows_ rows a time
+        namespace q8 = basalt::prefill::q8;
+        if (!win(R) && q8_ok(w, n_in, n_out, R)) {
+            const int max_r = q8_max_rows(n_in);
+            uint16_t* sc_t = q8_sc_get(w, n_in, n_out);
+            for (int r0 = 0; r0 < R; r0 += max_r) {
+                const int nb = std::min(max_r, R - r0);
+                q8::quantize(x + (size_t) r0 * n_in, nb, n_in, n_in, mmq_xq_, stream_);
+                q8::gemm(static_cast<const int8_t*>(w->ptr), sc_t, n_out, n_in, mmq_xq_, nb,
+                         y + (size_t) r0 * n_out, n_out, q8::Epilogue::Store, stream_);
+            }
+            return;
+        }
+        if (!win(R) && !w->q8_planes && mmq::built() && mmq::fits(w->type, n_out)) {   // a chunk: the tensor-core MMQ product, arows_ rows a time
             if (loaded_.insert({(int) w->type + 100 * card_, n_out}).second) mmq::load(w->type, n_out);
             for (int r0 = 0; r0 < R; r0 += arows_) {
                 const int nb = std::min(arows_, R - r0);
@@ -1893,7 +2005,8 @@ private:
         for (int c0 = 0; c0 < R; c0 += kMaxWindow) {
             const int nc = std::min(kMaxWindow, R - c0);
             bk::native_quantize_q8_1(x + (size_t) c0 * n_in, q8_, n_in, nc, stream_);
-            bk::native_mmvq(w->type, w->ptr, q8_, y + (size_t) c0 * n_out, n_in, n_out, nc, stream_);
+            if (w->q8_planes) q8p_mmvq(w, q8_, y + (size_t) c0 * n_out, n_in, n_out, nc);
+            else bk::native_mmvq(w->type, w->ptr, q8_, y + (size_t) c0 * n_out, n_in, n_out, nc, stream_);
         }
     }
     // The per-head products of the absorbed attention (k_b: 192 -> 512, v_b: 512 -> 256 per head): a chunk takes MMQ, a head at a time
@@ -1949,44 +2062,41 @@ private:
     // weight type (q_a, kv_a_mqa, indexer.attn_k, attn_gate; dense ffn_gate/up).
     void quant_n(int R) {
         xq_n_type_ = -1;
+        xq_n_q8p_ = false;
         if (win(R)) bk::native_quantize_q8_1(xn_, xq_n_, g_.n_embd, R, stream_);
     }
     void gemm_n(const DevTensor* w, float* y, int n_out, int R) {
         namespace mmq = basalt::prefill::mmq;
+        namespace q8 = basalt::prefill::q8;
         if (!win(R)) {
-            if (R <= arows_ && xq_xn_ && mmq::built() && mmq::fits(w->type, n_out)) {
+            if (R <= arows_ && xq_xn_ && q8_ok(w, g_.n_embd, n_out, R)) {
+                if (!xq_n_q8p_) {
+                    q8::quantize(xn_, R, g_.n_embd, g_.n_embd, xq_xn_, stream_);
+                    xq_n_q8p_ = true;
+                    xq_n_type_ = -1;
+                }
+                q8::gemm(static_cast<const int8_t*>(w->ptr), q8_sc_get(w, g_.n_embd, n_out),
+                         n_out, g_.n_embd, xq_xn_, R, y, n_out, q8::Epilogue::Store, stream_);
+                return;
+            }
+            if (R <= arows_ && xq_xn_ && !w->q8_planes && mmq::built() && mmq::fits(w->type, n_out)) {
                 if (loaded_.insert({(int) w->type + 100 * card_, n_out}).second) mmq::load(w->type, n_out);
                 if (xq_n_type_ != w->type) {
                     mmq::quantize(xn_, nullptr, xq_xn_, w->type, g_.n_embd, g_.n_embd, R, stream_);
                     xq_n_type_ = w->type;
+                    xq_n_q8p_ = false;
                 }
                 gemm_mmq_q8(w, xq_xn_, y, g_.n_embd, n_out, R);
                 return;
             }
             return gemm(w, xn_, y, g_.n_embd, n_out, R);
         }
-        bk::native_mmvq(w->type, w->ptr, xq_n_, y, g_.n_embd, n_out, R, stream_);   // a batch window's in tiles of 8 columns
+        if (w->q8_planes) q8p_mmvq(w, xq_n_, y, g_.n_embd, n_out, R);
+        else bk::native_mmvq(w->type, w->ptr, xq_n_, y, g_.n_embd, n_out, R, stream_);   // a batch window's in tiles of 8 columns
     }
     // A decode row's products (a session's window, or a batch window of any rows) take the single-row kernels' arithmetic; a
     // prompt chunk of more rows takes MMQ. The class, not the count, picks it: a row's bits are the same in any window.
     bool win(int R) const { return R <= kMaxWindow || !bsegs_.empty(); }
-    // q8x_mmvq over R rows of the quantized xn_, 8 columns a launch (a column's dots are its own)
-    void q8x_rows(const Q8xMat* mats, int n, int n_in, int R) {
-        if (R <= kMaxWindow) {
-            q8x_mmvq(mats, n, n_in, R, stream_);
-            return;
-        }
-        const size_t xrow = bk::native_q8_1_bytes(n_in, 1);
-        for (int c0 = 0; c0 < R; c0 += kMaxWindow) {
-            Q8xMat m[kQ8xMats];
-            for (int i = 0; i < n; ++i) {
-                m[i] = mats[i];
-                m[i].x = (const uint8_t*) mats[i].x + (size_t) c0 * xrow;
-                m[i].y = mats[i].y + (size_t) c0 * mats[i].n_out;
-            }
-            q8x_mmvq(m, n, n_in, std::min(kMaxWindow, R - c0), stream_);
-        }
-    }
     const DevTensor* T(int l, const char* s) const { return m_.tensor(l, s); }
     const float* F(int l, const char* s) const { return (const float*) m_.tensor(l, s)->ptr; }
 
@@ -2101,6 +2211,7 @@ private:
     // one after the other (each writes its rows' cache cells before it attends, so a row sees the rows before it), over the streams
     // offset to the step. With `fuse_hc`, each step fuses post_attention_norm + hc_post directly from attn_raw_ into Xn_.
     bool attention(int l, int64_t pos0, int R, std::string& err, bool fuse_hc = false) {
+        q8_sc_reset();
         float *xn0 = xn_, *at0 = attn_;
         const int E = g_.n_embd;
         const int phases = fuse_hc ? (kAll | kRaw) : kAll;
@@ -2133,16 +2244,36 @@ private:
         const bool swa = g_.swa[(size_t) l];
         const int E = g_.n_embd, rank = g_.kv_lora;
         const MlaArgs a = mla_args(H, swa ? g_.rope_base_swa : g_.rope_base);
+        bool gate_done = false;
         if (phases & kQuery) {
             quant_n(R);
             const DevTensor* wqa = T(l, "attn_q_a.weight");
             const DevTensor* wkv = T(l, "attn_kv_a_mqa.weight");
-            if (win(R) && E == 3072 && wqa->type == 8 && wkv->type == 8) {
-                const Q8xMat mats[2] = {
-                    {wqa->ptr, xq_n_, qa_, g_.q_lora},
-                    {wkv->ptr, xq_n_, kvraw_, rank + g_.rope_dim},
-                };
-                q8x_rows(mats, 2, E, R);
+            const DevTensor* wgate = (phases & kOutput) ? T(l, "attn_gate.weight") : nullptr;
+            if (win(R) && q8p_pair(wqa, wkv)) {
+                q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
+                bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
+                gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
+            } else if (!win(R) && R <= arows_ && xq_xn_ && q8_ok(wqa, E, g_.q_lora, R) && q8_ok(wkv, E, rank + g_.rope_dim, R)) {
+                namespace q8 = basalt::prefill::q8;
+                q8::quantize(xn_, R, E, E, xq_xn_, stream_);
+                xq_n_q8p_ = true;
+                xq_n_type_ = -1;
+                if (wgate && q8_ok(wgate, E, H * g_.v_dim, R)) {
+                    const q8::Segment segs[3] = {
+                        {static_cast<const int8_t*>(wqa->ptr), g_.q_lora, q8_sc_get(wqa, E, g_.q_lora), qa_, g_.q_lora},
+                        {static_cast<const int8_t*>(wkv->ptr), rank + g_.rope_dim, q8_sc_get(wkv, E, rank + g_.rope_dim), kvraw_, rank + g_.rope_dim},
+                        {static_cast<const int8_t*>(wgate->ptr), H * g_.v_dim, q8_sc_get(wgate, E, H * g_.v_dim), gate_, H * g_.v_dim},
+                    };
+                    q8::gemm_segmented(segs, 3, E, xq_xn_, R, q8::Epilogue::Store, stream_);
+                    gate_done = true;
+                } else {
+                    const q8::Segment segs[2] = {
+                        {static_cast<const int8_t*>(wqa->ptr), g_.q_lora, q8_sc_get(wqa, E, g_.q_lora), qa_, g_.q_lora},
+                        {static_cast<const int8_t*>(wkv->ptr), rank + g_.rope_dim, q8_sc_get(wkv, E, rank + g_.rope_dim), kvraw_, rank + g_.rope_dim},
+                    };
+                    q8::gemm_segmented(segs, 2, E, xq_xn_, R, q8::Epilogue::Store, stream_);
+                }
                 bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
                 gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
             } else {
@@ -2284,10 +2415,18 @@ private:
         if (!(phases & kOutput)) return true;
         heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
         if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
-        gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
-        mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
-        if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
-        gemm(T(l, "attn_output.weight"), vout_, attn_raw_, H * g_.v_dim, E, R);
+        if (!gate_done) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
+        const DevTensor* wout = T(l, "attn_output.weight");
+        if (!win(R) && !diag(l) && R <= arows_ && q8_ok(wout, H * g_.v_dim, E, R)) {
+            namespace q8 = basalt::prefill::q8;
+            mul_sigmoid_q8_planes(gate_, vout_, R, H * g_.v_dim, mmq_xq_, stream_);
+            q8::gemm(static_cast<const int8_t*>(wout->ptr), q8_sc_get(wout, H * g_.v_dim, E),
+                     E, H * g_.v_dim, mmq_xq_, R, attn_raw_, E, q8::Epilogue::Store, stream_);
+        } else {
+            mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
+            if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
+            gemm(wout, vout_, attn_raw_, H * g_.v_dim, E, R);
+        }
         if (phases & kRaw) return true;
         bk::rms_norm_rows(attn_raw_, F(l, "post_attention_norm.weight"), attn_, R, E, g_.rms_eps, stream_);
         if (diag(l)) dump("attn_out-" + std::to_string(l), attn_, (int64_t) R * E);
@@ -3221,6 +3360,7 @@ private:
         if (!eng_ev_) cudaEventCreateWithFlags(&eng_ev_, cudaEventDisableTiming);
         cudaEventRecord(eng_ev_, stream_);
         engram_norm_e4m3(eraw_, F(l, "engram_lookup_norm.weight"), evalid_, R, n_cols, W, erows_, stream_);
+        if (off == 0) q8_sc_reset();
         gemm(T(l, "engram_kv.weight"), erows_, ekv_, n_cols * W, 5 * g_.n_embd, R);
         EngramArgs a;
         a.n_embd = g_.n_embd;
@@ -3230,20 +3370,41 @@ private:
     }
 
     bool ffn(int l, int R, std::string& err, bool fuse_tail = false) {
+        q8_sc_reset();
         const int E = g_.n_embd;
         if (l < g_.n_dense) {
             float *xn0 = xn_, *ml0 = mlp_;
+            const DevTensor* wg = T(l, "ffn_gate.weight");
+            const DevTensor* wu = T(l, "ffn_up.weight");
+            const DevTensor* wdn = T(l, "ffn_down.weight");
             for (int off = 0; off < R; off += arows_) {
                 const int n = std::min(arows_, R - off);
                 xn_ = xn0 + (size_t) off * E;
                 mlp_ = ml0 + (size_t) off * E;
                 float *gate = gu_, *up = gu_ + (size_t) n * g_.n_ff;
-                quant_n(n);
-                gemm_n(T(l, "ffn_gate.weight"), gate, g_.n_ff, n);
-                gemm_n(T(l, "ffn_up.weight"), up, g_.n_ff, n);
-                const DevTensor* wdn = T(l, "ffn_down.weight");
+                if (!win(n) && xq_xn_ && q8_ok(wg, E, g_.n_ff, n) && q8_ok(wu, E, g_.n_ff, n)) {
+                    namespace q8 = basalt::prefill::q8;
+                    q8::quantize(xn_, n, E, E, xq_xn_, stream_);
+                    const q8::Segment segs[2] = {
+                        {static_cast<const int8_t*>(wg->ptr), g_.n_ff, q8_sc_get(wg, E, g_.n_ff), gate, g_.n_ff},
+                        {static_cast<const int8_t*>(wu->ptr), g_.n_ff, q8_sc_get(wu, E, g_.n_ff), up, g_.n_ff},
+                    };
+                    q8::gemm_segmented(segs, 2, E, xq_xn_, n, q8::Epilogue::Store, stream_);
+                } else if (win(n) && q8p_pair(wg, wu)) {
+                    quant_n(n);
+                    q8p_mmvq_pair(wg, wu, xq_n_, gate, g_.n_ff, up, g_.n_ff, E, n);
+                } else {
+                    quant_n(n);
+                    gemm_n(wg, gate, g_.n_ff, n);
+                    gemm_n(wu, up, g_.n_ff, n);
+                }
                 namespace mmq = basalt::prefill::mmq;
-                if (n > kMaxWindow && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 && g_.n_ff <= 16384) {
+                if (!win(n) && q8_ok(wdn, g_.n_ff, E, n)) {
+                    namespace q8 = basalt::prefill::q8;
+                    swiglu_q8_planes(gate, up, n, g_.n_ff, mmq_xq_, stream_);
+                    q8::gemm(static_cast<const int8_t*>(wdn->ptr), q8_sc_get(wdn, g_.n_ff, E),
+                             E, g_.n_ff, mmq_xq_, n, mlp_, E, q8::Epilogue::Store, stream_);
+                } else if (n > kMaxWindow && !wdn->q8_planes && mmq::built() && mmq::fits(wdn->type, E) && g_.n_ff % 4 == 0 && g_.n_ff <= 16384) {
                     if (loaded_.insert({(int) wdn->type + 100 * card_, E}).second) mmq::load(wdn->type, E);
                     mmq::swiglu_clamped_quantize(gate, up, mmq_xq_, wdn->type, n, g_.n_ff, 0.0f, stream_, nullptr,
                                                  /*exact_exp=*/true);
@@ -3374,8 +3535,25 @@ private:
         const DevTensor* wrd = T(l, "ffn_routed_down.weight");
         const DevTensor* wsg = T(l, "ffn_gate_shexp.weight");
         const DevTensor* wsu = T(l, "ffn_up_shexp.weight");
-        if (prompt && xq_xn_ && wrd->type == wsg->type && wrd->type == wsu->type &&
-            mmq::fits(wrd->type, L) && mmq::fits(wsg->type, g_.n_ff_exp)) {
+        if (prompt && q8_ok(wrd, E, L, R) && q8_ok(wsg, E, g_.n_ff_exp, R) && q8_ok(wsu, E, g_.n_ff_exp, R)) {
+            namespace q8 = basalt::prefill::q8;
+            uint16_t* sc_rd = q8_sc_get(wrd, E, L);
+            uint16_t* sc_sg = q8_sc_get(wsg, E, g_.n_ff_exp);
+            uint16_t* sc_su = q8_sc_get(wsu, E, g_.n_ff_exp);
+            const int max_r = q8_max_rows(E);
+            for (int r0 = 0; r0 < R; r0 += max_r) {
+                const int nb = std::min(max_r, R - r0);
+                q8::quantize(xn_ + (size_t) r0 * E, nb, E, E, mmq_xq_, stream_);
+                const q8::Segment segs[3] = {
+                    {static_cast<const int8_t*>(wrd->ptr), L, sc_rd, xlat_ + (size_t) r0 * L, L},
+                    {static_cast<const int8_t*>(wsg->ptr), g_.n_ff_exp, sc_sg, sg + (size_t) r0 * g_.n_ff_exp, g_.n_ff_exp},
+                    {static_cast<const int8_t*>(wsu->ptr), g_.n_ff_exp, sc_su, su + (size_t) r0 * g_.n_ff_exp, g_.n_ff_exp},
+                };
+                q8::gemm_segmented(segs, 3, E, mmq_xq_, nb, q8::Epilogue::Store, stream_);
+            }
+        } else if (prompt && xq_xn_ && !wrd->q8_planes && !wsg->q8_planes && !wsu->q8_planes &&
+                   wrd->type == wsg->type && wrd->type == wsu->type &&
+                   mmq::fits(wrd->type, L) && mmq::fits(wsg->type, g_.n_ff_exp)) {
             if (loaded_.insert({(int) wrd->type + 100 * card_, L}).second) mmq::load(wrd->type, L);
             if (loaded_.insert({(int) wsg->type + 100 * card_, g_.n_ff_exp}).second) mmq::load(wsg->type, g_.n_ff_exp);
             for (int r0 = 0; r0 < R; r0 += arows_) {
@@ -3389,12 +3567,8 @@ private:
             quant_n(R);
             gemm_n(wrd, xlat_, L, R);
             if (!prompt) publish(0, bsegs_.empty() ? std::min(kMaxWindow, R) : R);   // a batch window's rows in one group
-            if (win(R) && E == 3072 && wsg->type == 8 && wsu->type == 8) {
-                const Q8xMat mats[2] = {
-                    {wsg->ptr, xq_n_, sg, g_.n_ff_exp},
-                    {wsu->ptr, xq_n_, su, g_.n_ff_exp},
-                };
-                q8x_rows(mats, 2, E, R);
+            if (win(R) && q8p_pair(wsg, wsu)) {
+                q8p_mmvq_pair(wsg, wsu, xq_n_, sg, g_.n_ff_exp, su, g_.n_ff_exp, E, R);
             } else {
                 gemm_n(wsg, sg, g_.n_ff_exp, R);
                 gemm_n(wsu, su, g_.n_ff_exp, R);
@@ -3405,7 +3579,18 @@ private:
             mmq::quantize(xlat_, nullptr, xq_lat_, el.gu_type, L, L, R, stream_);
         }
         const DevTensor* wsdn = T(l, "ffn_down_shexp.weight");
-        if (prompt && mmq::fits(wsdn->type, E) && g_.n_ff_exp % 4 == 0 && g_.n_ff_exp <= 16384) {
+        if (prompt && q8_ok(wsdn, g_.n_ff_exp, E, R)) {
+            namespace q8 = basalt::prefill::q8;
+            uint16_t* sc_dn = q8_sc_get(wsdn, g_.n_ff_exp, E);
+            const int max_r = q8_max_rows(g_.n_ff_exp);
+            for (int r0 = 0; r0 < R; r0 += max_r) {
+                const int nb = std::min(max_r, R - r0);
+                swiglu_q8_planes(sg + (size_t) r0 * g_.n_ff_exp, su + (size_t) r0 * g_.n_ff_exp,
+                                 nb, g_.n_ff_exp, mmq_xq_, stream_);
+                q8::gemm(static_cast<const int8_t*>(wsdn->ptr), sc_dn, E, g_.n_ff_exp, mmq_xq_, nb,
+                         sh_ + (size_t) r0 * E, E, q8::Epilogue::Store, stream_);
+            }
+        } else if (prompt && !wsdn->q8_planes && mmq::fits(wsdn->type, E) && g_.n_ff_exp % 4 == 0 && g_.n_ff_exp <= 16384) {
             if (loaded_.insert({(int) wsdn->type + 100 * card_, E}).second) mmq::load(wsdn->type, E);
             for (int r0 = 0; r0 < R; r0 += arows_) {
                 const int nb = std::min(arows_, R - r0);
@@ -5030,7 +5215,15 @@ private:
     bool big_bufs_ = false;   // the row buffers in use are big_'s (a prompt chunk), not the decode ones
     int tier_lo_c_ = 0, tier_n_c_ = 0;   // the current card's tier span: tl = l - tier_lo_c_, count tier_n_c_
     void *mmq_xq_ = nullptr, *xq_lat_ = nullptr, *xq_xn_ = nullptr;
+    uint16_t* q8_sc_t_ = nullptr;
+    size_t q8_sc_cap_ = 0, q8_act_bytes_ = 0;
+    static constexpr int kQ8ScCache = 8;
+    struct Q8ScEntry { const DevTensor* w = nullptr; uint16_t* sc_t = nullptr; };
+    Q8ScEntry q8_sc_cache_[kQ8ScCache] = {};
+    int q8_sc_n_ = 0;
+    size_t q8_sc_at_ = 0;
     int xq_n_type_ = -1;
+    bool xq_n_q8p_ = false;
     int32_t *hid_pin_ = nullptr;
     bool prompt_pinned_ = false;   // the pinned prompt staging is in use (every expert on the main card)
     int32_t *h_tok_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr};

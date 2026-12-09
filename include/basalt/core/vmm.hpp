@@ -16,8 +16,11 @@ bool supported();
 uint64_t granularity();
 /// The minimum host allocation granularity on the current device, or 0 without host VMM.
 uint64_t host_granularity();
-/// CUDA-pinned system memory accessible to the CPU and current GPU; other GPUs may copy through host endpoints.
-/// Returns the padded mapping size for free_host; no portable registration is involved.
+/// Whether GPU `dev` can be given access to host VMM memory.
+bool host_mappable(int dev);
+/// CUDA-pinned system memory accessible to the CPU, the current GPU and every other GPU host_mappable names (a layer
+/// split's later stages read the RAM copy's device aliases on their own cards).  Returns the padded mapping size for
+/// free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
 void free_host(uint8_t* ptr, uint64_t mapped);
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.

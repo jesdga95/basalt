@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <string_view>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -133,6 +134,45 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
 
+    // Tensors whose kernels read raw F32 (type 0) or BF16 (type 30) directly without a quantized matvec path.
+    // Keep in sync with F32_GLOBAL / F32_LAYER / F32_OR_BF16_LAYER / BF16_LAYER in tools/convert/arch/deepseek41.py.
+    const auto validate_tensor_type = [&](const std::string& name, int type) -> bool {
+        const char* want = nullptr;
+        bool ok = true;
+        if (name == "output_norm.weight") {
+            ok = type == 0;
+            want = "F32 (type 0)";
+        } else if (name.compare(0, 4, "blk.") == 0) {
+            size_t i = 4;
+            while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
+            if (i > 4 && i < name.size() && name[i] == '.') {
+                const std::string_view suf(name.data() + i + 1, name.size() - i - 1);
+                if (suf == "attn_norm.weight" || suf == "ffn_norm.weight" || suf == "attn_kv_a_norm.weight" ||
+                    suf == "attn_q_a_norm.weight" || suf == "attn_compressor_norm.weight" || suf == "indexer.k_norm.weight" ||
+                    suf == "attn_sinks.weight" || suf == "engram_gate.weight" || suf == "exp_probs_b.bias" ||
+                    suf == "exp_probs_b_vl.bias" || suf == "hc_attn_fn.weight" || suf == "hc_attn_scale.weight" ||
+                    suf == "hc_attn_base.weight" || suf == "hc_ffn_fn.weight" || suf == "hc_ffn_scale.weight" ||
+                    suf == "hc_ffn_base.weight") {
+                    ok = type == 0;
+                    want = "F32 (type 0)";
+                } else if (suf == "ffn_gate_inp.weight") {
+                    ok = type == 0 || type == 30;
+                    want = "F32 (type 0) or BF16 (type 30)";
+                } else if (suf == "attn_compressor_kv.weight" || suf == "attn_compressor_gate.weight" ||
+                           suf == "indexer.attn_k.weight" || suf == "indexer.attn_q_b.weight" ||
+                           suf == "indexer.proj.weight") {
+                    ok = type == 30;
+                    want = "BF16 (type 30)";
+                }
+            }
+        }
+        if (!ok) {
+            err = path + ": tensor " + name + " has ggml type " + std::to_string(type) + ", expected " + want;
+            return false;
+        }
+        return true;
+    };
+
     // tensors; offsets are relative to the section a tensor names (the GGUF section by default)
     for (const auto& [name, t] : tj->members) {
         if (!t.is_object()) {
@@ -147,6 +187,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         TensorRef r;
         r.name = name;
         r.type = (int) num_or(t.get("type_id"), 0);
+        if (!validate_tensor_type(name, r.type)) return false;
         if (const Json* sh = t.get("shape"); sh && sh->is_array())
             for (const Json& d : sh->items) r.shape.push_back(d.u64());
         const Json* bytes_j = t.get("bytes");

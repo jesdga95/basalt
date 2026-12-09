@@ -71,8 +71,14 @@ public:
     };
     struct Stats {
         size_t files = 0, written = 0, restored = 0, evicted = 0, dropped = 0;
+        size_t streamed = 0;      ///< of `written`: those write() put on disk from a source, with no image of it in RAM
+        size_t kv_in_files = 0;   ///< of `restored`: those whose K/V stayed in its files for a ConversationKvRead
+        size_t refused_budget = 0, refused_volume = 0, refused_queue = 0;   ///< writes refused before any was begun
         uint64_t bytes = 0, written_bytes = 0, read_bytes = 0;
         uint64_t whole_bytes = 0;   ///< what the written conversations hold, their shared files counted in full
+        uint64_t streamed_bytes = 0;   ///< what the streamed writes put in the folder
+        uint64_t counted = 0;   ///< every file the budget holds, other settings' files included
+        uint64_t budget = 0;    ///< the byte budget open() was given
     };
 
     ConversationStore();
@@ -174,6 +180,9 @@ private:
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
+    /// What the budget holds now: every indexed conversation's bytes and every shared file's, other settings' included.
+    /// The figure evict_locked() compares against `budget_`, and the one stats() reports.
+    uint64_t counted_bytes_locked() const;
     /// Whether the budget holds an image of `bytes` at all.  One larger would push every other conversation out and
     /// then itself: it is not written, which is said once until a conversation is written again.
     bool within_budget(uint64_t bytes) const;
@@ -185,6 +194,9 @@ private:
     mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
     mutable std::atomic<bool> over_said_{false};   ///< within_budget() said an image is larger than the budget
     mutable std::atomic<bool> queue_said_{false};  ///< within_queue() said an image is larger than the queue's cap
+    /// The writes each gate refused before a byte was copied, counted every time: the `*_said_` flags above say once,
+    /// which is enough for a log line and not enough for a figure.
+    mutable std::atomic<uint64_t> refused_budget_{0}, refused_volume_{0}, refused_queue_{0};
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;
     mutable std::mutex mu_;

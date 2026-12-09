@@ -96,10 +96,11 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             continue;
         }
         basalt::log::info("basalt", "gpu %zu is integrated: cudaMemGetInfo %llu MiB free of %llu MiB; host RAM %llu MiB available "
-                                    "of %llu MiB; --vram-reserve-mib %d",
+                                    "of %llu MiB; --vram-reserve-mib %s",
                           d, (unsigned long long) (free_b >> 20), (unsigned long long) (total_b >> 20),
                           (unsigned long long) (basalt::platform::available_memory() >> 20),
-                          (unsigned long long) (basalt::platform::total_physical_memory() >> 20), o.vram_reserve_mib);
+                          (unsigned long long) (basalt::platform::total_physical_memory() >> 20),
+                          o.vram_reserve_given ? std::to_string(o.vram_reserve_mib).c_str() : "unset (the model's default)");
     }
     // a split hands a window's activations from one card to the next and a peer reads its experts device to device: both
     // want peer access, which every pair opts into once per process

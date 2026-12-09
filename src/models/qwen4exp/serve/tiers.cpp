@@ -1,7 +1,7 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -103,7 +103,7 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
 }
 
 // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
-void QfnEngine::res_upload() {
+void Engine::res_upload() {
     if (d_res != nullptr)
         res_put(d_res);
     for (auto& st : stages) {
@@ -114,7 +114,7 @@ void QfnEngine::res_upload() {
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
 // holds or takes in this round; with one tier r0 is its whole view
-bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
+bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     const int swaps_each = o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps;
     if (xpeers.empty()) return peer.adapt(drive.d.usage.data(), r0.data(), swaps_each, perr);
     const size_t nt = 1 + xpeers.size();
@@ -135,7 +135,7 @@ bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     return true;
 }
 
-void QfnEngine::apply_pending(bool wait, bool exchanges) {
+void Engine::apply_pending(bool wait, bool exchanges) {
     if (peer.valid()) {
         if (!wait) peer.apply_pending(wait);
         else if (peer_landing) { peer.apply_pending(true); peer_landing = false; }
@@ -178,12 +178,12 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
     promoted.clear();
 }
 
-SwapRankInput QfnEngine::rank_input() {
+SwapRankInput Engine::rank_input() {
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
     return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
 }
 
-bool QfnEngine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
+bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                            std::vector<Swap>& swaps) {
     if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
@@ -191,7 +191,7 @@ bool QfnEngine::rank_swaps(const SwapRankInput& input, bool across, size_t base,
 
 // When the next round_begin starts a round, its ranking is made here, while the host waits on the lone slot's
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
-void QfnEngine::rank_ahead() {
+void Engine::rank_ahead() {
     ahead_ready_ = false;
     if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
     const SwapRankInput input = rank_input();
@@ -205,7 +205,7 @@ void QfnEngine::rank_ahead() {
     ahead_ready_ = true;
 }
 
-bool QfnEngine::adapt() {
+bool Engine::adapt() {
     const bool timing = basalt::core::diagnostics().decode_timing;
     if (!pending.empty()) return true;   // the previous swaps are still in flight
     const size_t cap = (size_t) o.adapt_swaps;
@@ -291,7 +291,7 @@ bool QfnEngine::adapt() {
     return true;
 }
 
-void QfnEngine::xq_settle() {
+void Engine::xq_settle() {
     if (!xq_unsettled) return;
     (void) sync_event(adapt_ev, "adaptive settle sync");
     for (const auto& [l, e] : xq_spare_released) src.spare_release(l, e);
@@ -302,7 +302,7 @@ void QfnEngine::xq_settle() {
     xq_unsettled = false;
 }
 
-bool QfnEngine::xq_round() {
+bool Engine::xq_round() {
     xq_settle();
     const bool timing = basalt::core::diagnostics().decode_timing;
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
@@ -417,7 +417,7 @@ bool QfnEngine::xq_round() {
 }
 
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
-bool QfnEngine::xq_advance(bool wait) {
+bool Engine::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
     if (xq_stage == 2) ver.flush_post_launch();
@@ -574,14 +574,14 @@ bool QfnEngine::xq_advance(bool wait) {
     return true;
 }
 
-bool QfnEngine::xq_drain() {
+bool Engine::xq_drain() {
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
     xq_settle();
     return true;
 }
 
-int QfnEngine::init_tiers() {
+int Engine::init_tiers() {
     all_experts_resident = !host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
     if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))

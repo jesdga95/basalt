@@ -394,17 +394,22 @@ void child_close(Child& c) {
     c.id = -1;
 }
 
+[[noreturn]] void hard_exit(int code) noexcept {
+#if defined(_WIN32)
+    (void) TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+    std::_Exit(code);
+#else
+    ::_exit(code);
+#endif
+}
+
 namespace {
 Child g_stop_child;   // the child a stop signal ends: the run's engine, while it is running
 
 void on_stop_signal(int) noexcept {
     if (g_stop_child.id > 0 || g_stop_child.handle != nullptr) child_terminate(g_stop_child);
     // The child has been told; this process does not wait for it to finish writing.
-#if defined(_WIN32)
-    _exit(130);
-#else
-    ::_exit(130);
-#endif
+    hard_exit(130);
 }
 }  // namespace
 
