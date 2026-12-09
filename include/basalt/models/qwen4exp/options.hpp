@@ -55,6 +55,10 @@ struct Options : CommonOptions {
     int peer_adapt_swaps = -1;
     /// The peer's experts are held only on the peer, not also in the RAM complement (needs --resident-experts).
     bool peer_exclusive = false;
+    /// gpu-mode peer: the room a peer has left after the experts the main card does not hold takes copies of the
+    /// main card's coldest experts, so those the elastic KV takes from the main card stay on a GPU (--no-peer-copies
+    /// turns it off; never with --peer-exclusive).
+    bool peer_copies = true;
     /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
     /// then the routing counted since the start; the format of data/profiles); on QUIT and every
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.

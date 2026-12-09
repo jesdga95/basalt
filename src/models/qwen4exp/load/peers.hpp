@@ -35,6 +35,10 @@ public:
         uint64_t reserve = 0;           ///< what every peer leaves free past its experts (--peer-reserve-mib, 128 MiB at least)
         std::function<uint64_t(size_t card)> keep;   ///< what a card keeps free besides: its prompt buffers and splits
         bool stages = false;            ///< a long prompt's chunk is read in stages over the cards
+        /// Room a peer has left after the experts the main card does not hold takes copies of the main card's
+        /// experts, coldest first: the elastic KV takes the main card's coldest slots as a context grows, and an
+        /// expert with a copy on a peer stays on a GPU instead of going back to RAM (off: --no-peer-copies).
+        bool copies = false;
     };
 
     /// The tiers: card 1's is `first`, card i's after it `more[i - 2]` (made as the cards open).
@@ -57,7 +61,8 @@ private:
     basalt::core::PeerExperts& first_;
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>& more_;
     Open in_;
-    std::vector<std::pair<int32_t, int32_t>> outside_;   ///< the ranked experts the main card does not hold
+    std::vector<std::pair<int32_t, int32_t>> outside_;   ///< the ranked experts the main card does not hold, then the copies
+    size_t own_ = 0;                                      ///< outside_'s first own_ entries: the experts the main card does not hold
 };
 
 }  // namespace basalt::models::qwen4exp::engine_local

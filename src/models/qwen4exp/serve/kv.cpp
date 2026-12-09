@@ -350,6 +350,12 @@ bool Engine::peer_take(const std::vector<int32_t>& off, std::string& e) {
         const float ua = used(a), ub = used(b);
         return ua != ub ? ua > ub : rank(a) < rank(b);
     };
+    // the same with an expert CUDA0 holds as unrouted: its peer copy is the first to give way
+    auto worth = [&](int32_t i) { return (size_t) i < host_res.size() && host_res[(size_t) i] >= 0 ? -1.0f : used(i); };
+    auto outranks = [&](int32_t a, int32_t b) {
+        const float ua = worth(a), ub = worth(b);
+        return ua != ub ? ua > ub : rank(a) < rank(b);
+    };
     peer.apply_pending(true);
     const std::vector<int32_t>& pres = peer.residency();
     // one pool when every layer's blobs are one size (a slot takes any layer's expert), else one per layer
@@ -367,9 +373,10 @@ bool Engine::peer_take(const std::vector<int32_t>& off, std::string& e) {
         const size_t n = std::min(a.size(), b.size());
         if (n == 0) continue;
         std::sort(a.begin(), a.end(), [&](int32_t x, int32_t y) { return better(x, y) || (!better(y, x) && x < y); });
+        // a peer copy of an expert CUDA0 still holds serves no route: it gives its slot first, whatever its routing
         std::partial_sort(b.begin(), b.begin() + (ptrdiff_t) n, b.end(),
-                          [&](int32_t x, int32_t y) { return better(y, x) || (!better(x, y) && x > y); });
-        for (size_t k = 0; k < n && better(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
+                          [&](int32_t x, int32_t y) { return outranks(y, x) || (!outranks(x, y) && x > y); });
+        for (size_t k = 0; k < n && outranks(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
     }
     if (due.empty()) return true;
     if (peer_defer) {   // the prompt read that follows lends the peer's coldest slots and refills them: no copy here

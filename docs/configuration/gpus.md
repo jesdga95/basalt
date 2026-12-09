@@ -114,6 +114,12 @@ or its room is gone) is refused too, with `use gpu 0`.
   - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)).
+- **Copies of the main card's experts (Flash-Next, Qwen4-35B-A3B).** A peer that holds every expert the main card does not, with
+  room left, fills that room with copies of the main card's experts, coldest first. The elastic KV takes the main card's coldest
+  slots as a context grows; an expert with a copy stays on a GPU, where without one it would be read from RAM. A copy serves no route
+  while the main card holds its expert, and it is the first to give its slot to an expert the adaptive rounds or the KV move to the
+  peer. The start line says how many there are (`peer GPU 1: N experts, ... M of them copies`). There are none with
+  `peer-exclusive`, and a peer is still refused when the main card holds every expert.
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM a peer keeps free beside its experts and prompt buffers; `peer-exclusive`
   keeps the peer's experts out of RAM when RAM is short; `gpu 0` keeps everything on the main card.
 

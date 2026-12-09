@@ -78,6 +78,7 @@ other slots' work and must not be summed across slots.
 |---|---|---|---|
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
+| `--no-peer-copies` | serve | off | Flash-Next: a peer leaves the room after its own experts free instead of filling it with copies of the main card's coldest experts ([GPUs](gpus.md#peer-mode)). For A/B runs. |
 
 ## Quality suite, KLD gate and bench
 
