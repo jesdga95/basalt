@@ -339,7 +339,7 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
         got = wr.ok() ? std::string("accepted") : wr.message;
         ok = !wr.ok() && got.find("released") != std::string::npos;
     }
-    std::string le;
+    le.clear();
     solo_leave(le);
     if (!zero_slot(ord[1], e)) ok = false;
     rebind(1);
