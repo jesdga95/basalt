@@ -369,6 +369,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if missing:                                     # the tokenizer is built at the first request: a pack without
             raise ModelError(f"tokenizer missing: {', '.join(missing)}" if cfg.get("tokenizer") is not None
                              else f"tokenizer missing: {a.tokenizer}/vocab.json")   # one fails here instead
+        try:
+            import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
+        except ModuleNotFoundError as e:
+            raise ModelError(f"the tokenizer needs the Python package {e.name} "
+                             f"({sys.executable} -m pip install -r requirements.txt)") from None
         tok = Lazy(lambda: tokenizer_of(files))
     else:
         tok = tokenizer_of(files)
