@@ -467,6 +467,11 @@ public:
     ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
         : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
+    /// --conversation-cache-total-mib: a cap on all parked RAM, the idle slots' images included (0 = none), and how
+    /// many parked conversations have left for it.
+    void total_cap(size_t bytes) { total_ = bytes; }
+    size_t total_cap() const { return total_; }
+    size_t total_sheds() const { return total_sheds_; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     std::shared_ptr<std::atomic<size_t>> prefault_counter() {
         if (!prefault_reserved_) prefault_reserved_ = std::make_shared<std::atomic<size_t>>(0);
@@ -679,6 +684,7 @@ public:
             if (spill_) spilled_.push_back(std::move(image));
             return;
         }
+        shed_to_total(n, 0, recycle_limit);
         image.from_slot = true;
         image.parked_at = image.last_hit = conversation_monotonic_ns();
         entries_.push_back(std::move(image));
@@ -776,6 +782,7 @@ public:
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
+        shed_to_total(n, held);
         image.from_slot = false;
         image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
         entries_.push_back(std::move(image));
@@ -827,32 +834,40 @@ private:
     }
     // the bookkeeping of an entry that has left `entries_`: its lock goes with it, whether the image goes back to a
     // session (take), to the tier below (a spill) or to the allocator (an eviction)
+    // The total cap: what bytes() reports, the prefault reserve, an image `held` through an exchange and the arriving
+    // one stay under it. The retained K/V buffer leaves first, as in make_room, then parked conversations of either
+    // kind in the eviction policy's order. The arriving image stays even when it alone is over the cap.
+    void shed_to_total(size_t incoming, size_t held = 0, size_t recycle_limit = 0) {
+        if (total_ == 0) return;
+        const size_t fixed = prefault_bytes() + held + incoming;
+        auto over = [&] { return fixed > total_ || bytes() > total_ - fixed; };
+        if (over()) reuse_ = {};
+        while (over() && evict_first(nullptr, recycle_limit)) ++total_sheds_;
+    }
+    // the bookkeeping of an entry that has left `entries_`
     void forget(const SavedConversation& e) {
         lock_image(e, false);
         const size_t n = e.bytes();
         bytes_ -= n;
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }
-    // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
-    // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
-    // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
-    // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
-    // that kind.
-    bool evict_oldest(bool from_slot, size_t recycle_limit = 0) {
+    // the entry that leaves first: under Lru the oldest; under the value policy the lowest score instead -- expected
+    // prefill tokens saved per MiB of RAM kept, (1 + hits) over the hours idle since the last take. evict_oldest
+    // picks within the kind asked for (an idle slot's or a budgeted one): each kind has its own limit, and an idle
+    // slot's park is usually the one the next turn makes room for. False when there is none of that kind.
+    bool evict_oldest(bool from_slot, size_t recycle_limit = 0) { return evict_first(&from_slot, recycle_limit); }
+    // `kind` null: of either kind (the total cap covers both)
+    bool evict_first(const bool* kind, size_t recycle_limit = 0) {
         size_t pick = entries_.size();
         double best = 0;
-        if (value_eviction_) {
-            for (size_t i = 0; i < entries_.size(); ++i) {
-                if (entries_[i].from_slot != from_slot) continue;
-                const double score = eviction_score(entries_[i]);
-                if (pick == entries_.size() || score < best) { pick = i; best = score; }
-            }
-        } else {
-            for (size_t i = 0; i < entries_.size(); ++i) {
-                if (entries_[i].from_slot != from_slot) continue;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (kind && entries_[i].from_slot != *kind) continue;
+            if (!value_eviction_) {
                 pick = i;
                 break;
             }
+            const double score = eviction_score(entries_[i]);
+            if (pick == entries_.size() || score < best) { pick = i; best = score; }
         }
         if (pick == entries_.size()) return false;
         SavedConversation gone = std::move(entries_[pick]);
@@ -870,7 +885,7 @@ private:
         const double mib = (double) e.bytes() / (1024.0 * 1024.0);
         return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
     }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, total_ = 0, total_sheds_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
     const HostRangeLock* range_lock_ = nullptr;   // parks K/V out of the OS's reach while it stays parked
     std::function<size_t()> cap_of_;              // the most bytes held locked at once, read at each park

@@ -166,6 +166,9 @@ struct CommonOptions {
     int64_t checkpoint_pool_mib = 4096;
     int64_t conversation_cache_prefault_mib = 0; // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
+    /// --serve: a cap in MiB on all parked RAM, the idle slots' conversations included (0 = none): past it parked
+    /// conversations of either kind leave in the eviction order; the arriving one is kept.
+    int64_t conversation_cache_total_mib = 0;
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)

@@ -102,6 +102,8 @@ void usage() {
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations, held page-locked\n"
                  "                       while they stay parked (default 0 = off)\n"
                  "  --conversation-cache-prefault-mib N  --serve: background RAM buffer budget for parking (default 0)\n"
+                 "  --conversation-cache-total-mib N  --serve: cap on all parked RAM, the idle slots' conversations included\n"
+                 "                       (default 0 = none); past it parked conversations leave in the eviction order\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
                  "  --conversation-cache-min-free-mib N  --serve: physical RAM floor when parking (default 2560)\n"
                  "  --ram-reserve-mib N  RAM left free for the rest of the system (default 2048); the expert tiers leave\n"

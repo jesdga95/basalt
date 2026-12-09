@@ -104,6 +104,13 @@ void last_look_dump(const char* why) {
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
     report_park_pool();
+    if (const size_t sheds = conversations->total_sheds(); sheds != total_sheds_reported) {
+        const size_t n = sheds - total_sheds_reported;
+        total_sheds_reported = sheds;
+        basalt::log::info("basalt serve", "conversation cache: the total cap shed %zu parked conversation%s (%zu MiB "
+                          "parked, cap %zu MiB)", n, n == 1 ? "" : "s", conversations->bytes() >> 20,
+                          conversations->total_cap() >> 20);
+    }
     // The disk tier's figures ride along, under their own names: a write or a read that went to disk is not the RAM
     // tier's, and a counter that mixes them cannot tell a tier that is working from one that is refused.
     basalt::protocol::DiskFigures df;

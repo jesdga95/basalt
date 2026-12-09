@@ -1122,6 +1122,63 @@ int run_conversation_cache_test() {
         check(cache.size() == 2, "RAM-shed: newest park and the slot survive");
     }
     {
+        // --conversation-cache-total-mib: every parked image counts, the idle slots' too.  They leave in the eviction
+        // policy's order, whichever kind they are, and the arriving image stays, also when it alone is over the cap.
+        const size_t one = 1u << 20;
+        auto sized = [&](std::initializer_list<int32_t> ids, size_t mib) {
+            SavedConversation s;
+            s.live.ids = ids;
+            s.live.state_a.resize(one * mib, 3);
+            s.cvec = true;
+            return s;
+        };
+        {
+            ConversationCache cache(one * 8, 4);                 // no cap: one image per batch slot stays
+            for (int32_t i = 0; i < 4; ++i) cache.put_slot(sized({i * 3 + 1, i * 3 + 2}, 1), 4);
+            check(cache.size() == 4 && cache.evictions() == 0, "total cap off: four slot images stay");
+        }
+        ConversationCache cache(one * 8, 4);
+        cache.total_cap(one * 2 + one / 2);
+        cache.put_slot(sized({1, 2}, 1), 4);
+        cache.put_slot(sized({4, 5}, 1), 4);
+        check(cache.size() == 2 && cache.evictions() == 0, "total cap: two images fit under it");
+        cache.put_slot(sized({7, 8}, 1), 4);
+        check(cache.size() == 2 && cache.slot_size() == 2 && cache.evictions() == 1,
+              "total cap: the oldest slot image leaves for the third");
+        check(cache.best(std::vector<int64_t>{1, 2, 3}, {}, true).tokens == 0, "total cap: the one that left was the oldest");
+        check(cache.best(std::vector<int64_t>{7, 8, 9}, {}, true).tokens == 2, "total cap: the arriving image is kept");
+        cache.put_slot(sized({10, 11}, 4), 4);
+        check(cache.size() == 1 && cache.bytes() > cache.total_cap(),
+              "total cap: an arriving image over the cap stays alone");
+        check(cache.put(sized({13, 14}, 1)), "total cap: a budgeted park is admitted");
+        check(cache.size() == 1 && cache.slot_size() == 0, "total cap: the older slot image leaves for a budgeted park");
+        cache.put_slot(sized({16, 17}, 1), 4);
+        cache.put_slot(sized({19, 20}, 1), 4);
+        check(cache.size() == 2 && cache.slot_size() == 2, "total cap: the oldest of either kind leaves, here the budgeted one");
+        check(cache.total_sheds() == 5 && cache.evictions() == 5, "total cap: what left for it is counted");
+        {
+            // an image held through an exchange counts toward the cap, as it does toward the budget
+            ConversationCache held(one * 8, 4);
+            held.total_cap(one * 2 + one / 2);
+            held.put_slot(sized({1, 2}, 1), 4);
+            check(held.put(sized({4, 5}, 1), one) && held.size() == 1 && held.total_sheds() == 1,
+                  "total cap: a held image counts, so the older park leaves");
+        }
+        {
+            // the value policy's order holds across both kinds: the sparse image leaves, though it is the newer one
+            ConversationCache value(one * 8, 4, true);
+            value.total_cap(one * 3 + one / 2);
+            check(value.put(sized({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, 1)), "total cap, value: a dense budgeted park");
+            value.put_slot(sized({21, 22}, 2), 4);
+            value.put_slot(sized({31, 32, 33, 34, 35, 36}, 1), 4);
+            check(value.size() == 2 && value.total_sheds() == 1, "total cap, value: one leaves for the third");
+            check(value.best(std::vector<int64_t>{21, 22, 23}, {}, true).tokens == 0,
+                  "total cap, value: the least prefill saved per MiB left");
+            check(value.best(std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, {}, true).tokens == 12,
+                  "total cap, value: the older, denser park stays");
+        }
+    }
+    {
         // A tier that holds only idle slots' parks (every park of a shared KV pool is one): the caller's RAM check
         // passes once the longest-parked one is gone, so it goes and the newer one stays.  Budgeted parks go first.
         const size_t one = 1u << 20;
