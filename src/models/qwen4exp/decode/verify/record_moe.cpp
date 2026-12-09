@@ -57,6 +57,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down) or v8 per-expert STQ-PAIR1
         const auto& f = lay.fmt[(size_t) l];
         if (v8_layer_descs != nullptr) {
+            PdlScope ps(pdl);
             exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, gp, gs, gn, p_dst, p_tok, cap, cap,
                                        (const float*) v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
             return;
@@ -159,6 +160,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         } else {
             v_.landed_glue_ = false;
             if (v8_layer_descs != nullptr) {
+                PdlScope ps(pdl);
                 exl3_expert_grouped_v8_dev(f.n_embd, f.n_ff, v8_layer_descs, v_.ids_, P->ptr, P->start, P->counts,
                                            P->dst, P->tok, cap, cap, (const float*) gx, v_.hit_scratch_, parts_out, cs);
             } else {

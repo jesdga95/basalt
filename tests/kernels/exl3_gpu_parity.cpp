@@ -17,6 +17,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "exl3_reference.hpp"
 
 #include <cuda_runtime.h>
@@ -726,8 +727,11 @@ int pair_v8_grouped_check(cudaStream_t s) {
     CK(cudaMemcpy(d_descs, h_descs.data(), (size_t) kG * sizeof(k::Exl3ExpertDesc), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_eids, h_eids.data(), (size_t) kE * 4, cudaMemcpyHostToDevice));
     CK(cudaMemset(d_out_dev, 0, (size_t) kE * H * 4));
-    k::exl3_expert_grouped_v8_dev(H, FF, d_descs, d_eids, d_ptr, d_start, d_ng, d_dst, d_tok, kG, kE, d_x, d_scr,
-                                  d_out_dev, s, 0, kLim);
+    {
+        k::PdlScope pdl(true);
+        k::exl3_expert_grouped_v8_dev(H, FF, d_descs, d_eids, d_ptr, d_start, d_ng, d_dst, d_tok, kG, kE, d_x, d_scr,
+                                      d_out_dev, s, 0, kLim);
+    }
     std::vector<float> h_dev((size_t) kE * H);
     CK(cudaMemcpyAsync(h_dev.data(), d_out_dev, h_dev.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaStreamSynchronize(s));

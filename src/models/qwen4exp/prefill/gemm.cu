@@ -212,6 +212,13 @@ cublasHandle_t g_prepared[16] = {};
 constexpr int64_t PIN_T = 512;
 const int64_t PIN_PROBE[] = {1, 7, 37, 64, 128, 300, 511, PIN_T, 700, 1024, 2048, 4096};
 
+struct PinnedWidth {
+    cublasLtMatrixLayout_t b = nullptr;
+    cublasLtMatrixLayout_t c = nullptr;
+    bool ok = false;
+    size_t need_ws = 0;
+};
+
 struct Pinned {
     bool tried = false;
     bool ok = false;                  // an algorithm valid at every probed width, split-K 1
@@ -220,7 +227,7 @@ struct Pinned {
     cublasLtMatrixLayout_t a = nullptr;   // W: K x N
     cublasLtMatmulAlgo_t algo{};
     bool warned = false;              // a width rejected the pinned algorithm and took cublasGemmEx: said once
-    std::map<int64_t, std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t>> bc;   // T -> (X, Y)
+    std::map<std::pair<int, int64_t>, PinnedWidth> bc;   // (device, T) -> (X, Y, algo_check)
 };
 
 std::mutex g_pin_mu;
@@ -293,19 +300,23 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     return p;
 }
 
-// (X, Y) layouts of one width of a shape, made once.
-std::pair<cublasLtMatrixLayout_t, cublasLtMatrixLayout_t> pinned_layouts(Pinned& p, int type, int64_t N, int64_t K, int64_t T,
-                                                                        int64_t ldy) {
+// (X, Y) layouts and algo check of one (device, width) of a shape, made once.
+PinnedWidth pinned_layouts(Pinned& p, cublasLtHandle_t lt, int device, int type, int64_t N, int64_t K, int64_t T,
+                           int64_t ldy) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
-    if (const auto it = p.bc.find(T); it != p.bc.end()) return it->second;
+    const auto key = std::make_pair(device, T);
+    if (const auto it = p.bc.find(key); it != p.bc.end()) return it->second;
     cublasLtMatrixLayout_t b = nullptr, c = nullptr;
     if (cublasLtMatrixLayoutCreate(&b, (cudaDataType_t) type, (uint64_t) K, (uint64_t) T, K) != CUBLAS_STATUS_SUCCESS ||
         cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) T, ldy) != CUBLAS_STATUS_SUCCESS) {
         if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
         if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
-        return {nullptr, nullptr};
+        return {};
     }
-    return p.bc.emplace(T, std::make_pair(b, c)).first->second;
+    cublasLtMatmulHeuristicResult_t chk{};
+    const bool ok = cublasLtMatmulAlgoCheck(lt, p.op, p.a, b, c, c, &p.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                    chk.state == CUBLAS_STATUS_SUCCESS;
+    return p.bc.emplace(key, PinnedWidth{b, c, ok, ok ? chk.workspaceSize : 0}).first->second;
 }
 
 // The pinned algorithm was valid at every probed width but not at this one: cublasGemmEx runs the chunk, so its bits can
@@ -541,12 +552,9 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         // unless the diagnostic asks it to read with the main card's bits, as before.
         Pinned& p = pinned(type, N, K, ldy, ws_bytes_);
         if (p.ok && p.need_ws <= ws_bytes_) {
-            const auto bc = pinned_layouts(p, type, N, K, T, ldy);
-            cublasLtMatmulHeuristicResult_t chk{};
-            if (bc.first != nullptr &&
-                cublasLtMatmulAlgoCheck((cublasLtHandle_t) lt_, p.op, p.a, bc.first, bc.second, bc.second, &p.algo, &chk) ==
-                    CUBLAS_STATUS_SUCCESS) {
-                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, bc.first, &beta, Y, bc.second, Y, bc.second,
+            const PinnedWidth w = pinned_layouts(p, (cublasLtHandle_t) lt_, device_, type, N, K, T, ldy);
+            if (w.b != nullptr && w.ok && w.need_ws <= ws_bytes_) {
+                ck(cublasLtMatmul((cublasLtHandle_t) lt_, p.op, &alpha, W, p.a, X, w.b, &beta, Y, w.c, Y, w.c,
                                   &p.algo, workspace_, ws_bytes_, (cudaStream_t) stream_),
                    "cublasLtMatmul");
                 return;

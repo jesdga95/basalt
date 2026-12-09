@@ -909,6 +909,26 @@ __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 8 : (NWARP == 5 ? 6 :
                     a.x.inv + (size_t) m * a.cap * (a.n_in / kHad)};
     float* om = a.out + (size_t) m * a.cap * a.n_out;
     pdl_launch_dependents();
+    // Prefetch the first active group's band weights into L2 while waiting for exl3_in / exl3_mid to finish; the plan
+    // arrays (n_groups, grp_start, ent_dst, ent_expert_ids, grp_ptr) and descriptors are immutable during the chain.
+    if ((band & 1) == 0) {
+        const int ng0 = *a.n_groups;
+        if ((int) blockIdx.y < ng0) {
+            const int e0 = a.grp_start[blockIdx.y];
+            if (e0 < a.grp_start[blockIdx.y + 1]) {
+                const int ex0 = a.ent_expert_ids[a.ent_dst[e0]];
+                if (ex0 >= 0) {
+                    const Exl3ExpertDesc& d0 = a.descs[ex0];
+                    const int n0 = a.is_down ? (int) d0.d_n : (int) d0.gu_n;
+                    const size_t moff0 = a.is_down ? (size_t) d0.down_off : (size_t) m * (size_t) d0.up_off;
+                    const char* t0 = (const char*) (a.grp_ptr[blockIdx.y] + moff0) +
+                                     ((size_t) (band >> 1) * (size_t) kt_n * (size_t) n0) * sizeof(uint32_t);
+                    for (int o = 128 * threadIdx.x; o < kt_n * n0 * 4; o += 128 * blockDim.x)
+                        asm volatile("prefetch.global.L2 [%0];" :: "l"(t0 + o));
+                }
+            }
+        }
+    }
     pdl_wait();
     const int ng = *a.n_groups;
     for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
@@ -984,7 +1004,6 @@ __device__ __forceinline__ void dq_bfly(float* v, int step = 1) {
 
 template<int K2, int N>
 __device__ void exl3_dequant_stage(const DqMat& M, int kb, int nb) {
-    constexpr int W = tile_words<K2, N>();
     const uint32_t* __restrict__ w = M.w;
     const __half* __restrict__ suh = M.suh;
     const __half* __restrict__ svh = M.svh;
@@ -1442,8 +1461,11 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     float* dn = (float*) take(c * (size_t) ne * f);
     const unsigned ce = (unsigned) cap_entries;
     const unsigned gg = (unsigned) ((grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups);
-    launch_pdl(exl3_in_v8_dev_kernel, dim3((unsigned) (2 * ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start,
-               n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf, (long long) cap_entries);
+    // Plain launch: exl3_in_stage has no pdl_wait and reads the plan arrays written before this call; the four
+    // dependent stages below use launch_pdl inside the caller's PdlScope (and prefetch weights ahead of pdl_wait).
+    exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
+        grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
+        (long long) cap_entries);
     {
         PairV8DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
                         (long long) cap_entries, 2, ne, nf, 0};
