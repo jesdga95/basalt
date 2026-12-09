@@ -1483,6 +1483,23 @@ EncodeFn encode_fn() {
     return f;
 }
 
+// cuGetErrorName through the same entry-point query as the encoder: the engine links the CUDA runtime, not
+// libcuda, so a direct driver call would add a link dependency this file does not have
+using ErrorNameFn = CUresult (*)(CUresult, const char**);
+ErrorNameFn error_name_fn() {
+    static const ErrorNameFn f = [] {
+        void* q = nullptr;
+        cudaDriverEntryPointQueryResult r{};
+        if (cudaGetDriverEntryPointByVersion("cuGetErrorName", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+            r != cudaDriverEntryPointSuccess) {
+            cudaGetLastError();
+            return (ErrorNameFn) nullptr;
+        }
+        return reinterpret_cast<ErrorNameFn>(q);
+    }();
+    return f;
+}
+
 // widths the TMA kernels take: whole stages, 16-byte weight rows
 bool fits(int n_embd, int ff) { return n_embd % kStep == 0 && ff % kStep == 0 && ff % 64 == 0 && n_embd % 128 == 0; }
 
@@ -1504,11 +1521,16 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
         }
         const cuuint64_t dim[2] = {row_bytes, (cuuint64_t) map_rows}, str[1] = {row_bytes};
         const cuuint32_t box[2] = {(cuuint32_t) kStepBytes, (cuuint32_t) S::features}, es[2] = {1, 1};
-        if (f(reinterpret_cast<CUtensorMap*>(&maps.w[j]), CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, str, box, es,
+        const CUresult enc = f(reinterpret_cast<CUtensorMap*>(&maps.w[j]), CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, str, box, es,
               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE,
               GATE ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B : CU_TENSOR_MAP_L2_PROMOTION_NONE,
-              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-            basalt::log::error("basalt", "prefill fp4: expert tensor map failed");
+              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        if (enc != CUDA_SUCCESS) {
+            // the code separates a sticky device error (an earlier fault wearing this label) from an argument failure
+            const ErrorNameFn en = error_name_fn();
+            const char* name = nullptr;
+            if (en != nullptr) (void) en(enc, &name);
+            basalt::log::error("basalt", "prefill fp4: expert tensor map failed (%s %d)", name != nullptr ? name : "?", (int) enc);
             std::exit(1);
         }
     }
