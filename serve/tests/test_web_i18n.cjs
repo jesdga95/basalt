@@ -119,12 +119,14 @@ const ctx2 = loadLoader();
 assert.equal(ctx2.textEl.textContent, "Decode");
 assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 
-// both pages load every dictionary before the loader and carry the language select
+// both pages load every dictionary before the loader and carry the language picker
 for (const f of ["index.html", "monitor.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
   assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-ru") > at("i18n-es") && at("i18n") > at("i18n-ru"), `${f}: dictionary scripts must precede i18n.js`);
-  assert.ok(src.includes('<select class="lang" id="lang"'), `${f}: language select missing`);
+  assert.ok(src.includes('<div class="ms lang" id="lang"'), `${f}: language picker missing`);
+  assert.ok(!src.includes("<select"), `${f}: the language picker is the shared dropdown, not a native select`);
+  assert.ok(src.indexOf('<script src="web/picker.js"></script>') >= 0 && src.indexOf("web/picker.js") < at("i18n-en"), `${f}: picker.js must precede the dictionaries`);
 }
 
 // selection order: stored choice, else browser language with a dictionary, else English
