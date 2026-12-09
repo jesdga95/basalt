@@ -61,7 +61,7 @@ beyond those 13 was not run on this branch.
 ## Measured speed — the same protocol upstream publishes (`community-1`)
 
 `basalt-bench --community`: three decode fixtures, a 16,384-token prefill and a 65,536-token prefill, each phase in
-its **own cold engine process**, `--kv int8`, one slot. Engine `0.7.1` at build `4e981b9aaf`, `--power-label 130W`.
+its **own cold engine process**, `--kv int8`, one slot. Engine `0.7.1` at build `8b42c05aa`, `--power-label 130W`.
 
 | Model | Quant | prefill 16K | prefill 64K | decode (mix) | `conv` | `struct` | `prose` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -80,11 +80,11 @@ The community rows for these runs (the `community-1` JSON upstream collects) are
 
 | Row | commit of the engine that ran it |
 | --- | --- |
-| `docs/community/runs/qwen3.8-flash-next/47229f2e9f99.json` (IQ1_S) | `4e981b9aaf` |
-| `docs/community/runs/qwen3.8-flash-next/ddd7e9ff247d.json` (IQ3_XXS) | `3aa6651022` |
-| `docs/community/runs/qwen4-35b-a3b/358bc793bf0a.json` (NVFP4) | `3aa6651022` |
-| `docs/community/runs/qwen3.6-35b-a3b/dca9665819fb.json` (NVFP4) | `4e981b9aaf` |
-| `docs/community/runs/inkling-2-mini/d374082f905c.json` (NVFP4) | `3aa6651022` |
+| `docs/community/runs/qwen3.8-flash-next/47229f2e9f99.json` (IQ1_S) | `8b42c05aa` |
+| `docs/community/runs/qwen3.8-flash-next/ddd7e9ff247d.json` (IQ3_XXS) | `8b42c05aa` |
+| `docs/community/runs/qwen4-35b-a3b/358bc793bf0a.json` (NVFP4) | `8b42c05aa` |
+| `docs/community/runs/qwen3.6-35b-a3b/dca9665819fb.json` (NVFP4) | `8b42c05aa` |
+| `docs/community/runs/inkling-2-mini/d374082f905c.json` (NVFP4) | `8b42c05aa` |
 
 Each records `cpu = 14x Arm 0x41:0xd83, 14 cores` (the topology fix), `ram_gib = 123`, `ram_gbps = 128.6`, and
 `gpus = [{name: Thor, vram_gib: 123, power_w: 130, h2d_gbps: 111.3}]`.
