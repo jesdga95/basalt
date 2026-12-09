@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/qfn_vision.cpp - pictures on Flash-Next's slots: the encoder on the expert cache's lent tail, the
+// src/models/qwen4exp/serve/vision.cpp - pictures on Flash-Next's slots: the encoder on the expert cache's lent tail, the
 // pictures' rows through the prompt path, and every slot's own rows of the image position table.
 //
 // The rope kernels read a cell's (t, h, w) from one table (basalt/kernels/mrope.hpp).  It holds an identity range, which
@@ -13,7 +13,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
-#include "qfn_session.hpp"
+#include "session.hpp"
 
 #include <cstring>
 
@@ -24,7 +24,7 @@ using basalt::model::Status;
 
 // ---- the table's rows
 
-bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
+bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
     SlotVision& sv = vis_slot[(size_t) b];
     const int64_t cells = mrope_cells();
     const int ranges = (int) ((int64_t) mrope_host.size() / 3 / cells);
@@ -79,7 +79,7 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
     return true;
 }
 
-bool QfnEngine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e) {
+bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e) {
     if (mrope_host.empty()) return true;
     SlotVision& sv = vis_slot[(size_t) b];
     if (sv.range == 0) return true;
@@ -163,7 +163,7 @@ bool QfnEngine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::strin
 // the prompt path's rope kernels read the slot's rows as their table, until vis_unselect.  A shift (a negative offset)
 // starts the table before the identity rows, but a read takes text cells past the slot's pictures only, and those
 // pictures hold at least as many cells as the shift takes away, so no cell reads before the table's start.
-void QfnEngine::vis_table_shift(int32_t off) {
+void Engine::vis_table_shift(int32_t off) {
     const int64_t shift = (int64_t) off * 3;
     {
         const basalt::core::OnDevice on0(0);
@@ -175,19 +175,19 @@ void QfnEngine::vis_table_shift(int32_t off) {
     }
 }
 
-void QfnEngine::vis_select(int b) {
+void Engine::vis_select(int b) {
     const int32_t off = vis_rope_offset(b);
     vis_table_shift(off);
     vis_sel_off_ = off;
 }
 
-void QfnEngine::vis_unselect() {
+void Engine::vis_unselect() {
     vis_table_shift(0);
     vis_sel_off_ = 0;
 }
 
 // the pictures a running state at `pos` names: those that start before it
-std::vector<QfnEngine::VisImg> QfnEngine::vis_head_imgs(int b, int64_t pos) const {
+std::vector<Engine::VisImg> Engine::vis_head_imgs(int b, int64_t pos) const {
     std::vector<VisImg> out;
     if (mrope_host.empty()) return out;
     for (const VisImg& im : vis_slot[(size_t) b].imgs)
@@ -197,7 +197,7 @@ std::vector<QfnEngine::VisImg> QfnEngine::vis_head_imgs(int b, int64_t pos) cons
 
 // ---- the picture rows through the prompt path
 
-Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
     if (mrope_host.empty()) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     if (n_rows <= 0) return {};
     if (pos < 0 || pos + n_rows > o.max_context) return {Status::Error, "qwen4exp: the picture passes the context"};
@@ -239,7 +239,7 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
 
 // The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
 // missing meanwhile, and vis_detach gives each its expert back from RAM.
-bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
+bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
     if (pf_parts.empty()) { e = "the in-engine image encoder needs an expert cache"; return false; }
     if (vis_attached_tokens >= tokens) return true;
@@ -300,7 +300,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
 }
 
 // the lent slots get their experts back from RAM, in the same slots, then the table goes up again
-void QfnEngine::vis_detach() {
+void Engine::vis_detach() {
     if (pf_parts.empty()) return;
     // the refill targets the main card's cache: its own device must be current while the copies are queued
     const basalt::core::OnDevice on_main(0);
@@ -327,7 +327,7 @@ void QfnEngine::vis_detach() {
     res_upload();
 }
 
-bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
+bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
@@ -338,9 +338,9 @@ bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Si
 
 // ---- the session's side
 
-bool QfnSession::reads_patches() const { return e_.o.vision_in_engine; }
+bool Session::reads_patches() const { return e_.o.vision_in_engine; }
 
-Result QfnSession::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     basalt::vision::Image img;
     std::string err;
@@ -356,15 +356,15 @@ Result QfnSession::encode_image(const uint8_t* data, size_t bytes, std::vector<f
     return {};
 }
 
-Result QfnSession::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
+Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
     std::string err;
     if (!e_.vis_encode(patches, basalt::vision::Size{w, h}, rows, err)) return {Status::Error, err};
     return {};
 }
 
-void QfnSession::images_done() { e_.vis_detach(); }
+void Session::images_done() { e_.vis_detach(); }
 
-Result QfnSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
     reading_ = true;
     return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
 }

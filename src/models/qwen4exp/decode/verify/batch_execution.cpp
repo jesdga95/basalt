@@ -63,14 +63,17 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
     const auto room_for = [&] {
         if (!refresh_ar(err)) return false;
-        if (!graph_room || (exec_bm_[bkey(R)] != nullptr && commit_bm_[R] != nullptr)) return true;
+        const int rb = batch_graph_rows(R);
+        if (!graph_room || (exec_bm_[bkey(rb)] != nullptr && commit_bm_[rb] != nullptr)) return true;
         if (graph_room(kBatchGraphBytes, err)) return true;
         err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
-        return evict_batch_graph(R);
+        return evict_batch_graph(rb);
     };
     if (!room_for() || !room_for()) return false;
-    if (!refresh_ar(err) || !capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
-    bm_used_[R] = ++bm_tick_;
+    if (!refresh_ar(err)) return false;
+    const int Rb = batch_graph_rows(R);
+    if (!capture_batch(Rb, err) || !capture_commit_batch(Rb, err)) return false;
+    bm_used_[Rb] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     const int64_t CB = 2 + max_t_;
@@ -118,8 +121,23 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         last_seg_len_[sg] = n;
         r0 += n;
     }
+    for (int t = R; t < Rb; ++t) {   // masked padding rows: valid token/pos for dense/MoE, slot -1 so GDN/QSA/PLE skip them
+        h_tok_[t] = 0;
+        int32_t* st = h_step_ + t * kStepCount;
+        st[kStepPos] = 0;
+        st[kStepNKv] = 0;
+        st[kStepNBid] = -1;
+        st[kStepWidth] = 0;
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = 0;
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = 0;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = 0;
+        h_segb_[t] = SegRow{};
+        h_segb_[t].j = 1;
+        h_segb_[t].slot = -1;
+    }
     for (int sg = S; sg < segf_cap_; ++sg) { h_segf_[sg] = SegRow{}; h_segf_[sg].j = 1; }   // no segment: its blocks exit
     ple_defer_n_ = 0;
+    if (do_ple && Rb > R) std::fill(h_ple_ + (size_t) R * (size_t) g.n_embd, h_ple_ + (size_t) Rb * (size_t) g.n_embd, 0.0f);
     if (do_ple && ar_on() && lb_ == 0) {   // gathered once the graph is launched (run_slot_segs)
         ple_defer_keys_.assign(ple_rows, ple_rows + (size_t) R * PLE_N_HEADS);
         ple_defer_n_ = (size_t) R;
@@ -130,6 +148,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     *(volatile uint32_t*) h_flagB_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = R;
+    last_cap_ = Rb;
     in_place_run_ = -1;
     last_nseg_ = S;
     last_batch_ = true;
@@ -151,7 +170,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
+    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
@@ -276,7 +295,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     order_after_commit();
-    const cudaError_t le = cudaGraphLaunch(commit_bm_[last_t_], cs_);
+    const cudaError_t le = cudaGraphLaunch(commit_bm_[last_cap_], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
     // (the PLE history the commit leaves is known from the tokens: it advances now, the graph runs beside the caller)
     if (ple_stage())

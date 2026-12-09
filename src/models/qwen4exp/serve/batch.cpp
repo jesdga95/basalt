@@ -5,11 +5,11 @@
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_session.hpp"
+#include "session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
-uint64_t QfnEngine::row_hash(int t) {
+uint64_t Engine::row_hash(int t) {
     lh_buf.resize((size_t) n_vocab);
     if (!ver.copy_logits(t, lh_buf.data())) return 0;
     uint64_t h = 1469598103934665603ull;
@@ -21,7 +21,7 @@ uint64_t QfnEngine::row_hash(int t) {
 // Before each round of the shared engine: the adaptive tier follows what all the slots' rows route (a round every
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
-bool QfnEngine::round_begin(int running, std::string& e) {
+bool Engine::round_begin(int running, std::string& e) {
     if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
     if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
         release_kept_own();
@@ -144,7 +144,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
 
 // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
 // commit lands first; each row's pick goes to win_out.
-bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
+bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     solo_leave(e);
     if (!commit_settle(e)) return false;
@@ -158,7 +158,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
         if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
-        QfnSession& s = *ss[i];
+        Session& s = *ss[i];
         slots[i] = s.b_;
         {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
             basalt::kernels::SamplerParams sp;
@@ -240,7 +240,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     return true;
 }
 
-void QfnEngine::measure_link() {
+void Engine::measure_link() {
     const std::vector<int32_t>& fg = drive.d.fetch_groups;
     if (o.reproducible || fg.empty() || win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
     std::vector<unsigned long long> st;
@@ -260,7 +260,7 @@ void QfnEngine::measure_link() {
 }
 
 // The last window's commit, when it ran beside the drafts, lands (once).
-bool QfnEngine::commit_settle(std::string& e) {
+bool Engine::commit_settle(std::string& e) {
     if (!commit_open) return true;
     commit_open = false;
     const Clock::time_point c0 = Clock::now();
@@ -269,7 +269,7 @@ bool QfnEngine::commit_settle(std::string& e) {
     return ok;
 }
 
-bool QfnEngine::window_parts(basalt::core::WindowParts& p) const {
+bool Engine::window_parts(basalt::core::WindowParts& p) const {
     // both chains' stages: the dedup guards against the two chains overlapping or a chain cycling (ver_same can be
     // its own next with split_same), so no Verifier is summed twice and a cycle stops the walk instead of looping
     const basalt::core::Verifier* seen[16];

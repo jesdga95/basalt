@@ -1,5 +1,6 @@
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../serve/admission.hpp"   // kSplitMinChunk
 #include "context.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -171,8 +172,9 @@ int prompt_split(Context& context) {
             sp0.why = why;
             return sp0;
         }
-        if (schunk < 4096) {
-            std::snprintf(why, sizeof why, "chunks of %lld tokens, below the 4096 minimum", (long long) schunk);
+        if (schunk < serve_loans::kSplitMinChunk) {
+            std::snprintf(why, sizeof why, "chunks of %lld tokens, below the %lld minimum", (long long) schunk,
+                          (long long) serve_loans::kSplitMinChunk);
             sp0.why = why;
             return sp0;
         }
