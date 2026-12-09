@@ -1,5 +1,6 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture, reads its
 // pack into the shared dense stack and hands out its sessions.
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/qwen35/adapter.hpp"
@@ -34,7 +35,7 @@ namespace {
 
 // --vram-reserve-mib on this model: given as it is, none when unset (program/flag_rules.hpp)
 program::VramReserve vram_reserve(const model::LoadRequest& req) {
-    return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, 0, 0);
+    return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kQwen35Reserve.mib, 0);
 }
 
 // the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)

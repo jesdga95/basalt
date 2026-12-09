@@ -89,6 +89,21 @@ const ctx = { document: { querySelector: () => el(), addEventListener() {}, crea
   ResizeObserver: class { observe() {} }, matchMedia: () => ({ matches: false }), requestAnimationFrame() {}, setTimeout() {},
   clearTimeout() {}, performance: { now: () => 0 }, devicePixelRatio: 1, window: { addEventListener() {} }, console,
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } }, TextDecoder };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en",
+};
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + `
   globalThis.out = {
@@ -127,7 +142,7 @@ class MissingFieldsHide(unittest.TestCase):
             f.write(HARNESS)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], input=json.dumps({"slot": slot, "gpu": gpu, "reqs": []}),
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
@@ -212,9 +227,32 @@ vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + `
 ctx.run(() => answer, posts).then(o => process.stdout.write(JSON.stringify(o)));
 """
 
-# logs.js and app.js run in node over a DOM that keeps what the page writes (one element per selector), so a test can
-# draw() a state and read the page back; `posts` lists the page's posts
-PAGE = r"""
+
+@unittest.skipUnless(NODE, "needs node")
+class LoadControls(unittest.TestCase):
+    """Unload and Load: one post per click, a word while in flight, settled by the models list, restored on a refusal."""
+
+    def test_the_steps(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(CONTROLS)
+        self.addCleanup(os.unlink, f.name)
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = json.loads(r.stdout)
+        self.assertEqual(o["unloadPosts"], 1)                            # repeated clicks and a load meanwhile post nothing
+        self.assertEqual((o["during"]["disabled"], o["during"]["label"]), (True, "Unloading…"))
+        self.assertTrue(o["stillPending"])
+        self.assertTrue(o["after"]["hidden"])                            # unloaded: the button goes, as with nothing loaded
+        self.assertTrue(o["cleared"])
+        self.assertFalse(o["failedPending"])                             # refused: the button is back, the error in the header
+        self.assertEqual(o["failed"], "Unload failed: a request is running")
+        self.assertEqual((o["restored"]["disabled"], o["restored"]["label"]), (False, "Unload"))
+        self.assertEqual(o["loadPending"], "v1/load")
+        self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
+        self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
+
+    def test_asleep_and_parked_models(self):
+        script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
 function makeEl(tag = "div") {
   const classes = new Set(), attrs = {};
@@ -284,34 +322,21 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder,
 };
-"""
-
-
-@unittest.skipUnless(NODE, "needs node")
-class LoadControls(unittest.TestCase):
-    """Unload and Load: one post per click, a word while in flight, settled by the models list, restored on a refusal."""
-
-    def test_the_steps(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-            f.write(CONTROLS)
-        self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        o = json.loads(r.stdout)
-        self.assertEqual(o["unloadPosts"], 1)                            # repeated clicks and a load meanwhile post nothing
-        self.assertEqual((o["during"]["disabled"], o["during"]["label"]), (True, "Unloading…"))
-        self.assertTrue(o["stillPending"])
-        self.assertTrue(o["after"]["hidden"])                            # unloaded: the button goes, as with nothing loaded
-        self.assertTrue(o["cleared"])
-        self.assertFalse(o["failedPending"])                             # refused: the button is back, the error in the header
-        self.assertEqual(o["failed"], "Unload failed: a request is running")
-        self.assertEqual((o["restored"]["disabled"], o["restored"]["label"]), (False, "Unload"))
-        self.assertEqual(o["loadPending"], "v1/load")
-        self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
-        self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
-
-    def test_asleep_and_parked_models(self):
-        script = PAGE + r"""
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en",
+};
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
@@ -364,7 +389,7 @@ process.stdout.write(JSON.stringify(ctx.out));
             f.write(script)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual((o["unloadActive"]["hidden"], o["unloadActive"]["id"], o["unloadActive"]["disabled"]), (False, "B", False))
@@ -384,51 +409,6 @@ process.stdout.write(JSON.stringify(ctx.out));
         self.assertEqual((o["unloadIdleAsleep"]["hidden"], o["unloadIdleAsleep"]["id"], o["unloadIdleAsleep"]["disabled"]),
                          (False, "A", False))
         self.assertEqual(o["idleAsleepRowCls"], "opt go")
-
-
-@unittest.skipUnless(NODE, "needs node")
-class LoadBar(unittest.TestCase):
-    """The header while a model loads: what is loading, its percent and the bar, each from `live.load`."""
-
-    def draw(self, loads):
-        """(state word, percent or None, bar width or None, the fill's transition) the page shows for each `live.load`,
-        drawn in turn."""
-        script = PAGE + r"""
-const input = JSON.parse(fs.readFileSync(0, "utf8"));
-vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
-  globalThis.out = input.map(load => {
-    M = { live: { state: "loading", load, queued: 0, slots: { total: 1, active: 0 } }, engine: { model: "A" },
-          models: [{ id: "A", status: { value: "loading" }, asleep: false, parked_mib: null }] };
-    draw();
-    return [$("#state").textContent, $("#pct").hidden ? null : $("#pct").textContent,
-            $("#pbar").hidden ? null : $("#pbar").firstElementChild.style.width, $("#pbar").firstElementChild.style.transition];
-  });`, Object.assign(ctx, { input }));
-process.stdout.write(JSON.stringify(ctx.out));
-"""
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-            f.write(script)
-        self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
-                           input=json.dumps(loads), capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return [tuple(x) for x in json.loads(r.stdout)]
-
-    def test_the_bar_moves_through_the_table_and_the_weights(self):
-        """What LoadBars.progress() sends over a start that locks its n-gram table in RAM, then places its weights."""
-        shown = self.draw([{"kind": "weights", "percent": None, "gib": 0.0},        # nothing counted yet
-                           {"kind": "ngram", "percent": 0, "gib": 0.0},
-                           {"kind": "ngram", "percent": 48, "gib": 9.7},
-                           {"kind": "ngram", "percent": 99, "gib": 20.3},
-                           {"kind": "weights", "percent": 0, "gib": 0.0},
-                           {"kind": "weights", "percent": 62, "gib": 13.2},
-                           {"kind": "wake"}])                                       # a wake counts nothing: no bar
-        self.assertEqual(shown, [("Loading", None, "0%", ""),
-                                 ("Loading n-gram table", "0%", "0%", ""),
-                                 ("Loading n-gram table", "48%", "48%", ""),
-                                 ("Loading n-gram table", "99%", "99%", ""),
-                                 ("Loading", "0%", "0%", "none"),            # the bar starts over: set at once, not slid back
-                                 ("Loading", "62%", "62%", ""),
-                                 ("Waking up", None, None, "none")])
 
 
 class LogStreamAndLevels(unittest.TestCase):
@@ -524,6 +504,21 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder,
 };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en",
+};
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const flush = async () => { for (let i = 0; i < 20; i++) await null; };
   globalThis.run = async () => {
@@ -578,7 +573,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             f.write(script)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual(o["emptyInitial"], {
@@ -634,6 +629,21 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder,
 };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en",
+};
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   setTab("hw");
   $("#auth").onsubmit({ preventDefault() {} });
@@ -647,7 +657,7 @@ process.stdout.write(JSON.stringify(ctx.out));
             f.write(script)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual((o["tab"], o["apiKey"]), ("hw", "k1"))

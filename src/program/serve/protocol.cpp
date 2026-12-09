@@ -103,9 +103,35 @@ void last_look_dump(const char* why) {
 
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
+    report_park_pool();
+    // The disk tier's figures ride along, under their own names: a write or a read that went to disk is not the RAM
+    // tier's, and a counter that mixes them cannot tell a tier that is working from one that is refused.
+    basalt::protocol::DiskFigures df;
+    const basalt::protocol::DiskFigures* disk_figures = nullptr;
+    if (disk.enabled()) {
+        const auto st = disk.stats();
+        df.files = st.files;
+        df.bytes = st.bytes;
+        df.counted = st.counted;
+        df.budget = st.budget;
+        df.written = st.written;
+        df.written_bytes = st.written_bytes;
+        df.whole_bytes = st.whole_bytes;
+        df.read_bytes = st.read_bytes;
+        df.restored = st.restored;
+        df.evicted = st.evicted;
+        df.dropped = st.dropped;
+        df.streamed = st.streamed;
+        df.streamed_bytes = st.streamed_bytes;
+        df.kv_in_files = st.kv_in_files;
+        df.refused_budget = st.refused_budget;
+        df.refused_volume = st.refused_volume;
+        df.refused_queue = st.refused_queue;
+        disk_figures = &df;
+    }
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
-                                                                    restored, restored_ms));
+                                                                    restored, restored_ms, disk_figures));
 }
 
 bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
@@ -120,7 +146,9 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
 bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
-    if (!conversations || !(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
+    if (!conversations) return false;
+    (void) shed_park_pool();
+    if (!(why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard))
         return false;   // (no telemetry is not a shortage: it never sheds)
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
@@ -133,13 +161,25 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
             for (auto& sc : conversations->take_spilled())
                 if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
-                    disk.put(std::move(sc), kDiskQueueCap))
+                    disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
         });
     if (shed)
         basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
                           shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
     return capture_admit(need, floor);
+}
+
+uint64_t Runtime::untiered_park_floor() const {
+    return std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
+}
+
+size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
+    basalt::core::Admission room;
+    if (!capture_admit(0, untiered_park_floor(), &room)) return 0;
+    const size_t headroom = (size_t) (room.available - room.floor);
+    return full_segments ? std::min(headroom, *full_segments * basalt::core::ConversationBuffer::segment_bytes)
+                         : headroom;
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
@@ -430,20 +470,22 @@ int Runtime::init_protocol() {
     ram_stop.store(false);
 
     after_input_start();
-    {
-        // what is left once everything is allocated: a GPU filled to the brim may not fail but page, and a page-in
-        // while the verify graph spins on a host flag stalls the request for good
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
-        const int64_t free_mib = (int64_t) (free_b >> 20);
-        if (free_mib >= vram_floor_mib()) {
-            basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
-        } else {
-            basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
-                                 "programs that use the GPU", (long long) free_mib);
-        }
-    }
     return 0;
+}
+
+// What is left once everything is allocated, which init_after_input calls after the start's last allocations: a GPU
+// filled to the brim may not fail but page, and a page-in while the verify graph spins on a host flag stalls the request
+// for good
+void Runtime::note_free_vram() {
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    const int64_t free_mib = (int64_t) (free_b >> 20);
+    if (free_mib >= vram_floor_mib()) {
+        basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
+    } else {
+        basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
+                             "programs that use the GPU", (long long) free_mib);
+    }
 }
 
 int Runtime::announce() {

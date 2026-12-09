@@ -267,8 +267,8 @@ public:
                 !c->alloc((void**) &c->oa, attn_out_scratch_floats(R) * 4) ||
                 !c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(kMaxT, kTopK) + 64) * 4) ||
                 !c->alloc(&c->cws, compress_workspace_bytes()) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
-                !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) kMaxT * kMaxCandBlocks * 4) ||
-                !c->alloc((void**) &c->cand_n, (size_t) kMaxT * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
+                !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
+                !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
                 !c->alloc((void**) &c->sh_g, (size_t) nf * R * 4) || !c->alloc((void**) &c->sh_u, (size_t) nf * R * 4) ||
                 !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
                 !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
@@ -648,16 +648,26 @@ public:
     bool attention_rows(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows, const int32_t* pos,
                         const float* x, float* out, void* stream, std::string& err) override {
         KernelOps* ops[kMaxRows];
-        if (n_segs < 1 || n_segs > kMaxRows || rows > m_.batch_rows()) {
+        if (n_segs < 1 || n_segs > kMaxRows || rows < 1 || rows > m_.batch_rows()) {
             err = "deepseek41: a batch window of " + std::to_string(rows) + " rows";
             return false;
         }
+        int covered = 0;
         for (int i = 0; i < n_segs; ++i) {
             ops[i] = static_cast<KernelOps*>(segs[i]);
+            if (n[i] < 1 || row0[i] != covered || covered + n[i] > rows) {
+                err = "deepseek41: window attention segment row range out of bounds";
+                return false;
+            }
             if (n[i] > ops[i]->staged_T_ || n[i] > kMaxT) {
                 err = "deepseek41: window attention called for a window that was not staged";
                 return false;
             }
+            covered += n[i];
+        }
+        if (covered != rows) {
+            err = "deepseek41: window attention segments do not cover every row";
+            return false;
         }
         return attn_rows(il, n_segs, ops, row0, n, rows, pos, x, out, stream, err);
     }
@@ -695,9 +705,17 @@ public:
         kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
         kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
-        for (int i = 0; i < n_segs; ++i)
-            kv_window(kvraw_ + (size_t) row0[i] * kLatent, (const float*) kvn->ptr, dpos(i), nr[i], g_.rms_eps, freq_[kind], nullptr,
-                      seg[i]->ring_[il], fmt_, br_[0]);
+        if (n_segs == 1) {
+            kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
+                      seg[0]->ring_[il], fmt_, br_[0]);
+        } else {
+            KvWindowBatch kb;
+            for (int i = 0; i < n_segs; ++i) {
+                kb.ring[i] = seg[i]->ring_[il];
+                for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+            }
+            kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
+        }
 
         // the compressor and the indexer's head weights read only x: beside the query path as well
         const int ks = ratio ? kv_source(il) : -1;
@@ -733,11 +751,11 @@ public:
             ia.w_q = (const uint16_t*) iqb->ptr;
             ia.w_proj = (const uint16_t*) ipj->ptr;
             ia.rope_freq = freq_[1];
-            ia.cand_ids = cand_;
-            ia.cand_n = cand_n_;
         }
         const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
             ia.comp_ik = seg[i]->comp_ik_[ks];
+            ia.cand_ids = cand_ + (size_t) row0[i] * kMaxCandBlocks;
+            ia.cand_n = cand_n_ + row0[i];
             ia.out_ids = ids_ + (size_t) row0[i] * kTopK;
             ia.out_n = idn_ + row0[i];
             indexer_weights(ia, x + (size_t) row0[i] * kAttnEmbd, nr[i], iws_, br_[1]);
@@ -760,28 +778,54 @@ public:
         if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
             return failed("attention branch");
         const int sel = ratio ? kTopK : 0;
-        for (int i = 0; i < n_segs; ++i) {
-            const int32_t* dp = dpos(i);
+        if (n_segs == 1) {
+            const int32_t* dp = dpos(0);
             MqaArgs a;
-            a.n_tokens = nr[i];
-            a.q = q_ + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
-            a.win = seg[i]->ring_[il];
+            a.n_tokens = nr[0];
+            a.q = q_;
+            a.win = seg[0]->ring_[il];
             a.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
             a.win_cap = kWindowSlots;
             a.win_start = dp + kMaxT;
             a.win_n = dp + 2 * kMaxT;
             if (ratio) {
-                a.comp = seg[i]->comp_kv_[kv_source(il)];
+                a.comp = seg[0]->comp_kv_[kv_source(il)];
                 a.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-                a.sel = ids_ + (size_t) row0[i] * kTopK;
+                a.sel = ids_;
                 a.n_sel = sel;
                 a.comp_limit = dp + 3 * kMaxT;
             }
             a.sinks = (const float*) sk->ptr;
             a.pos = dp;
             a.rope = rope_[kind];
-            a.out = attn_ + (size_t) row0[i] * kAttnHeads * kAttnHeadDim;
+            a.out = attn_;
             sparse_mqa(a, mws_, stream);
+        } else {
+            MqaBatchArgs ba;
+            ba.n_rows = R;
+            ba.n_segs = n_segs;
+            ba.pos_stride = kMaxT;
+            ba.win_cap = kWindowSlots;
+            ba.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+            ba.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
+            ba.n_sel = sel;
+            ba.q = q_;
+            ba.sel = ratio ? ids_ : nullptr;
+            ba.sinks = (const float*) sk->ptr;
+            ba.qpos = qpos;
+            ba.rope = rope_[kind];
+            ba.out = attn_;
+            const int kv_src = ratio ? kv_source(il) : -1;
+            for (int i = 0; i < n_segs; ++i) {
+                ba.seg[i].win = seg[i]->ring_[il];
+                ba.seg[i].comp = ratio ? seg[i]->comp_kv_[kv_src] : nullptr;
+                ba.seg[i].dpos = dpos(i);
+                for (int t = 0; t < nr[i]; ++t) {
+                    ba.row_seg[row0[i] + t] = (uint8_t) i;
+                    ba.row_local[row0[i] + t] = (uint8_t) t;
+                }
+            }
+            sparse_mqa_batch(ba, kMaxT, mws_, stream);
         }
 
         AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
@@ -1016,7 +1060,7 @@ public:
                                                    dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, stream);
         };
         // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
-        const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) {
+        const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
             unsigned long long ptr[core::ExpertTier::kMaxK];
             int32_t gstart[core::ExpertTier::kMaxK + 1];
             int32_t dst[kLookupK], tok_i[kLookupK];
@@ -1043,14 +1087,19 @@ public:
                 }
                 ++ng;
             }
-            if (ng == 0) return;
+            if (ng == 0) return true;
             gstart[ng] = ne;
             int32_t gu_idx[core::ExpertTier::kMaxK], d_idx[core::ExpertTier::kMaxK];
-            kernels::Exl3RateBucket gu_b[32], d_b[32];
+            constexpr int kMaxRateBuckets = 32;
+            kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
             int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
             bool gdone[core::ExpertTier::kMaxK] = {}, ddone[core::ExpertTier::kMaxK] = {};
             for (int g0 = 0; g0 < ng; ++g0) {
                 if (!gdone[g0]) {
+                    if (n_gu >= kMaxRateBuckets) {
+                        err = "deepseek41: too many distinct STQ gate/up rates in decode window";
+                        return false;
+                    }
                     const int t = gu_t_of[g0];
                     const int off = gpos;
                     for (int g = g0; g < ng; ++g)
@@ -1058,6 +1107,10 @@ public:
                     gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
                 }
                 if (!ddone[g0]) {
+                    if (n_d >= kMaxRateBuckets) {
+                        err = "deepseek41: too many distinct STQ down rates in decode window";
+                        return false;
+                    }
                     const int t = d_t_of[g0];
                     const int off = dpos;
                     for (int g = g0; g < ng; ++g)
@@ -1095,12 +1148,10 @@ public:
                                             dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
                                             (const int32_t*) (dp + off_di), d_b, n_d, ne, (const float*) act_buf,
                                             ex_scr_, ex_rows_, stream, g_.clamp_exp[(size_t) il]);
+            return true;
         };
-        const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
-            if (layer_is_exl3(el)) {
-                dispatch_v8_exl3(fetched, dev_plan_base);
-                return;
-            }
+        const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) -> bool {
+            if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base);
             bool done[core::ExpertTier::kMaxK] = {};
             int bucket = 0;
             for (int i0 = 0; i0 < nu; ++i0) {
@@ -1129,13 +1180,18 @@ public:
                 gpu_share_L(lb, pl, slot_dev, ng, ne);
                 ++bucket;
             }
+            return true;
         };
         if (per_expert) {
-            dispatch_v8(false, ex_plan_);
+            if (!dispatch_v8(false, ex_plan_)) {
+                if (n_fetched) tier_->release_fetch(st);
+                return false;
+            }
             if (n_fetched) {
                 tier_->await_fetch(st);
-                dispatch_v8(true, ex_plan2_);
+                const bool ok = dispatch_v8(true, ex_plan2_);
                 tier_->release_fetch(st);
+                if (!ok) return false;
             }
         } else {
             const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries) {
@@ -1231,6 +1287,10 @@ public:
         const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         const int K = g_.n_used;
+        if (K > kMaxK) {
+            err = "deepseek41: routed expert count exceeds single-token decode capacity";
+            return false;
+        }
         const bool per_expert = el.has_per_expert();
         const void* act_buf = layer_is_exl3(el) ? ex_xf32_ : ex_xq_;
         const kernels::NativeExpertLayout L =
@@ -1288,11 +1348,11 @@ public:
         if (per_expert) {
             const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
                 if (layer_is_exl3(el)) {
-                    unsigned long long ptr[8];
-                    int32_t gstart[9], dst[8], tok_i[8];
-                    uint32_t vec_off[8], dn_off[8];
-                    int gu_t_of[8], d_t_of[8];
-                    size_t up_off_of[8];
+                    unsigned long long ptr[kMaxK];
+                    int32_t gstart[kMaxK + 1], dst[kMaxK], tok_i[kMaxK];
+                    uint32_t vec_off[kMaxK], dn_off[kMaxK];
+                    int gu_t_of[kMaxK], d_t_of[kMaxK];
+                    size_t up_off_of[kMaxK];
                     const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(g_.n_embd, g_.n_ff_exp);
                     int ng = 0;
                     for (int k = 0; k < K; ++k) {
@@ -1313,10 +1373,10 @@ public:
                     }
                     if (ng == 0) return;
                     gstart[ng] = ng;
-                    int32_t gu_idx[8], d_idx[8];
-                    kernels::Exl3RateBucket gu_b[8], d_b[8];
+                    int32_t gu_idx[kMaxK], d_idx[kMaxK];
+                    kernels::Exl3RateBucket gu_b[kMaxK], d_b[kMaxK];
                     int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
-                    bool gdone[8] = {}, ddone[8] = {};
+                    bool gdone[kMaxK] = {}, ddone[kMaxK] = {};
                     for (int g0 = 0; g0 < ng; ++g0) {
                         if (!gdone[g0]) {
                             const int t = gu_t_of[g0], off = gpos;
@@ -1331,7 +1391,7 @@ public:
                             d_b[n_d++] = {t, off, dpos - off, 0};
                         }
                     }
-                    uint32_t words[9 * 8 + 4];
+                    uint32_t words[9 * kMaxK + 4];
                     const int off_start = 2 * ng;
                     const int off_ng = off_start + ng + 1;
                     const int off_dst = off_ng + 1;
@@ -1361,7 +1421,7 @@ public:
                                                     g_.clamp_exp[(size_t) il]);
                     return;
                 }
-                bool done[8] = {};
+                bool done[kMaxK] = {};
                 int bucket = 0;
                 for (int k0 = 0; k0 < K; ++k0) {
                     if (done[k0] || !lk.dev[k0] || lk.fetched[k0] != fetched) continue;

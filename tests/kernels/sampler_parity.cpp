@@ -1145,6 +1145,102 @@ int drawn_parity() {
                     keep_want, ok ? "" : "  FAIL");
         bad += ok ? 0 : 1;
     }
+    // Wide drawn drafts (top_k > 64 and top_k = 0 across 248,320 logits): verified against sample_wide's qprob over
+    // multi-pass windows (rows = 15 > kWideRows = 8), plus per-call timing on 8 rows vs plain sample_wide.
+    {
+        std::vector<float> wone = one;
+        const int wtop[10] = {101, 2002, 30003, 77, 123456, 248000, 5, 6, 7, 8};
+        const float wboost[10] = {16.2f, 15.8f, 15.4f, 15.0f, 14.5f, 14.1f, 13.5f, 13.0f, 12.4f, 11.8f};
+        for (int i = 0; i < 10; ++i) wone[(size_t) wtop[i]] = wboost[i];
+        std::vector<float> wl((size_t) rows * vocab);
+        for (int t = 0; t < rows; ++t) std::copy(wone.begin(), wone.end(), wl.begin() + (size_t) t * vocab);
+        check(cudaMemcpy(dl, wl.data(), wl.size() * sizeof(float), cudaMemcpyHostToDevice), "wide drawn logits upload");
+        for (const int top_k : {256, 0}) {
+            basalt::kernels::SamplerParams p;
+            p.top_k = top_k; p.top_p = 0.90f; p.temperature = 0.9f; p.seed = 137;
+            std::vector<int> ids = qid;
+            std::vector<double> pw(ids.size(), 0.0);
+            for (size_t i0 = 0; i0 < ids.size(); i0 += rows) {
+                std::vector<int> qq((size_t) rows, ids[0]);
+                for (int t = 0; t < rows && i0 + t < ids.size(); ++t) qq[(size_t) t] = ids[i0 + t];
+                std::vector<float> pr((size_t) rows);
+                check(cudaMemcpy(dquery, qq.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "wide query upload");
+                basalt::kernels::sample_tokens_split(3, dl, rows, vocab, nullptr, 0, p, dout, dquery, rows, dprob, nullptr);
+                check(cudaMemcpy(pr.data(), dprob, rows * sizeof(float), cudaMemcpyDeviceToHost), "wide prob read");
+                for (int t = 0; t < rows && i0 + t < ids.size(); ++t) pw[i0 + t] = pr[(size_t) t];
+            }
+            double pin = 0, keep_want = 0;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                pin += pw[i];
+                if (i < qp.size()) keep_want += std::min(pw[i], (double) qp[i]);
+            }
+            if (pin < 0.999) { std::printf("drawn wide: ids hold only %.4f of p\n", pin); ++bad; continue; }
+            p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows;
+            const int calls = 12000;
+            std::vector<double> hist(ids.size(), 0.0);
+            double kept = 0, other = 0, n = 0;
+            std::vector<int> dr((size_t) rows), out((size_t) rows);
+            for (int c = 0; c < calls; ++c) {
+                for (int t = 0; t < rows; ++t) dr[(size_t) t] = qid[(size_t) qdraw(rng)];
+                check(cudaMemcpy(dd, dr.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "wide drafts upload");
+                p.counter = (uint64_t) c * rows;
+                basalt::kernels::sample_tokens_split(3, dl, rows, vocab, nullptr, 0, p, dout, nullptr, 0, nullptr, nullptr);
+                check(cudaMemcpy(out.data(), dout, rows * sizeof(int), cudaMemcpyDeviceToHost), "wide out read");
+                for (int t = 0; t < rows; ++t) {
+                    n += 1;
+                    kept += out[(size_t) t] == dr[(size_t) t];
+                    const auto it = std::find(ids.begin(), ids.end(), out[(size_t) t]);
+                    if (it == ids.end()) other += 1;
+                    else hist[(size_t) (it - ids.begin())] += 1;
+                }
+            }
+            double tv = other / n;
+            for (size_t i = 0; i < ids.size(); ++i) tv += std::fabs(hist[i] / n - pw[i]);
+            tv *= 0.5;
+            const double keep = kept / n;
+            cudaStream_t gs = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            check(cudaStreamCreate(&gs), "wide bench stream");
+            check(cudaEventCreate(&e0), "e0");
+            check(cudaEventCreate(&e1), "e1");
+            const int b_rows = 8, iters = 400;
+            basalt::kernels::sampler_wide_reserve(vocab, gs);
+            basalt::kernels::SamplerParams pb = p;
+            pb.n_drawn = b_rows - 1;
+            for (int w = 0; w < 20; ++w) basalt::kernels::sample_tokens(dl, b_rows, vocab, nullptr, 0, pb, dout, gs);
+            check(cudaStreamSynchronize(gs), "warm couple");
+            check(cudaEventRecord(e0, gs), "rec0");
+            for (int it = 0; it < iters; ++it) {
+                pb.counter = (uint64_t) it * b_rows;
+                basalt::kernels::sample_tokens(dl, b_rows, vocab, nullptr, 0, pb, dout, gs);
+            }
+            check(cudaEventRecord(e1, gs), "rec1");
+            check(cudaEventSynchronize(e1), "sync1");
+            float ms_couple = 0.0f, ms_plain = 0.0f;
+            check(cudaEventElapsedTime(&ms_couple, e0, e1), "el couple");
+            pb.n_drawn = 0;
+            for (int w = 0; w < 20; ++w) basalt::kernels::sample_tokens(dl, b_rows, vocab, nullptr, 0, pb, dout, gs);
+            check(cudaStreamSynchronize(gs), "warm plain");
+            check(cudaEventRecord(e0, gs), "rec2");
+            for (int it = 0; it < iters; ++it) {
+                pb.counter = (uint64_t) it * b_rows;
+                basalt::kernels::sample_tokens(dl, b_rows, vocab, nullptr, 0, pb, dout, gs);
+            }
+            check(cudaEventRecord(e1, gs), "rec3");
+            check(cudaEventSynchronize(e1), "sync3");
+            check(cudaEventElapsedTime(&ms_plain, e0, e1), "el plain");
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            cudaStreamDestroy(gs);
+            const double us_couple = (double) ms_couple * 1000.0 / iters;
+            const double us_plain = (double) ms_plain * 1000.0 / iters;
+            const double gbps = ((double) b_rows * vocab * sizeof(float)) / (us_couple * 1e3);
+            const bool ok = tv < 0.008 && std::fabs(keep - keep_want) < 0.006 && other == 0;
+            std::printf("drawn: top_k %d split 3  TV %.4f  kept %.4f (sum min(p,q) %.4f)  %.1f us/call (%.1f GB/s, plain %.1f us)%s\n",
+                        top_k, tv, keep, keep_want, us_couple, gbps, us_plain, ok ? "" : "  FAIL");
+            bad += ok ? 0 : 1;
+        }
+    }
     cudaFree(dl); cudaFree(dq); cudaFree(dqp); cudaFree(dd); cudaFree(dout); cudaFree(dquery); cudaFree(dprob); cudaFree(dtop);
     return bad;
 }
@@ -2085,6 +2181,141 @@ int main(int argc, char** argv) {
             compare(T > 64 ? "70 rows (one block)" : "64 rows (split)", rows.sample(p, nullptr), lists, k, p);
         }
         std::printf("  %-34s %s (%d of %d draws differ)\n", "fallbacks: graph capture, row cap",
+                    wrong ? "*** WRONG ***" : "matches", wrong, draws);
+        bad += wrong;
+    }
+
+    // 19. Packed uint32_t allow_mask: bitwise identical to equivalent -inf entries in logit_bias across greedy,
+    //     one-block (captured graph), two-launch split, fused, bitonic sort, wide sort, penalties, -inf user_bias on
+    //     allowed tokens, and an all-zero mask.
+    {
+        int wrong = 0, draws = 0;
+        cudaStream_t cap_stream = nullptr;
+        check(cudaStreamCreate(&cap_stream), "fixture 19 stream");
+        for (int nv : {248320, 4099}) {
+            const int T = 4, H = 32;
+            const size_t n_words = ((size_t) nv + 31u) / 32u;
+            std::mt19937 rng(1919u + (unsigned) nv);
+            std::normal_distribution<float> g(0.0f, 1.5f);
+            std::uniform_real_distribution<float> ub(-2.0f, 2.0f);
+            std::vector<float> l((size_t) nv * T, 0.0f);
+            for (auto& v : l) v = std::floor(g(rng) * 2.0f) / 2.0f;
+            std::vector<int> hist((size_t) T * H, 0);
+            for (auto& h : hist) h = (int) (rng() % (unsigned) nv);
+            std::vector<uint32_t> h_mask(n_words, 0u);
+            std::vector<uint32_t> h_zero(n_words, 0u);
+            std::vector<float> h_user((size_t) nv, 0.0f);
+            std::vector<float> h_comb_only((size_t) nv, -std::numeric_limits<float>::infinity());
+            std::vector<float> h_comb_user((size_t) nv, -std::numeric_limits<float>::infinity());
+            std::vector<float> h_all_inf((size_t) nv, -std::numeric_limits<float>::infinity());
+            for (int v = 0; v < nv; ++v) {
+                if (v == 3) h_user[(size_t) v] = -std::numeric_limits<float>::infinity();
+                else h_user[(size_t) v] = (v % 11 == 0) ? ub(rng) : 0.0f;
+                if ((v % 19) == 3 || v == nv - 1) {
+                    h_mask[(size_t) v >> 5] |= 1u << ((unsigned) v & 31u);
+                    h_comb_only[(size_t) v] = 0.0f;
+                    h_comb_user[(size_t) v] = h_user[(size_t) v];
+                }
+            }
+            uint32_t* d_mask = nullptr;
+            uint32_t* d_zero = nullptr;
+            float* d_user = nullptr;
+            float* d_comb_only = nullptr;
+            float* d_comb_user = nullptr;
+            float* d_all_inf = nullptr;
+            check(cudaMalloc(&d_mask, n_words * sizeof(uint32_t)), "fixture 19 d_mask");
+            check(cudaMalloc(&d_zero, n_words * sizeof(uint32_t)), "fixture 19 d_zero");
+            check(cudaMalloc(&d_user, (size_t) nv * sizeof(float)), "fixture 19 d_user");
+            check(cudaMalloc(&d_comb_only, (size_t) nv * sizeof(float)), "fixture 19 d_comb_only");
+            check(cudaMalloc(&d_comb_user, (size_t) nv * sizeof(float)), "fixture 19 d_comb_user");
+            check(cudaMalloc(&d_all_inf, (size_t) nv * sizeof(float)), "fixture 19 d_all_inf");
+            check(cudaMemcpy(d_mask, h_mask.data(), n_words * sizeof(uint32_t), cudaMemcpyHostToDevice), "fixture 19 mask h2d");
+            check(cudaMemcpy(d_zero, h_zero.data(), n_words * sizeof(uint32_t), cudaMemcpyHostToDevice), "fixture 19 zero h2d");
+            check(cudaMemcpy(d_user, h_user.data(), (size_t) nv * sizeof(float), cudaMemcpyHostToDevice), "fixture 19 user h2d");
+            check(cudaMemcpy(d_comb_only, h_comb_only.data(), (size_t) nv * sizeof(float), cudaMemcpyHostToDevice), "fixture 19 comb0 h2d");
+            check(cudaMemcpy(d_comb_user, h_comb_user.data(), (size_t) nv * sizeof(float), cudaMemcpyHostToDevice), "fixture 19 combu h2d");
+            check(cudaMemcpy(d_all_inf, h_all_inf.data(), (size_t) nv * sizeof(float), cudaMemcpyHostToDevice), "fixture 19 allinf h2d");
+            DeviceRows rows(l, T, hist, H);
+            check(basalt::kernels::sampler_wide_reserve(nv, nullptr) ? cudaSuccess : cudaErrorMemoryAllocation, "fixture 19 wide reserve");
+            auto run_one_block = [&](const basalt::kernels::SamplerParams& p, int use_pen) {
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ex = nullptr;
+                check(cudaMemset(rows.o, 0xFF, (size_t) T * sizeof(int)), "fixture 19 ob fill");
+                check(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal), "fixture 19 ob begin");
+                basalt::kernels::sample_tokens(rows.l, T, nv, use_pen ? rows.h : nullptr, use_pen ? H : 0, p, rows.o, cap_stream);
+                check(cudaStreamEndCapture(cap_stream, &gr), "fixture 19 ob end");
+                check(cudaGraphInstantiate(&ex, gr, 0), "fixture 19 ob inst");
+                check(cudaGraphLaunch(ex, cap_stream), "fixture 19 ob launch");
+                check(cudaStreamSynchronize(cap_stream), "fixture 19 ob sync");
+                std::vector<int> out((size_t) T);
+                check(cudaMemcpy(out.data(), rows.o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "fixture 19 ob d2h");
+                cudaGraphExecDestroy(ex);
+                cudaGraphDestroy(gr);
+                return out;
+            };
+            for (int use_user : {0, 1}) {
+                for (int use_pen : {0, 1}) {
+                    auto run_pair = [&](basalt::kernels::SamplerParams base, int split_mode, bool all_zero = false) {
+                        if (use_pen) {
+                            base.penalty_last_n = H;
+                            base.penalty_repeat = 1.25f;
+                            base.penalty_freq = 0.25f;
+                            base.penalty_present = 0.5f;
+                        }
+                        basalt::kernels::SamplerParams p_ref = base;
+                        p_ref.logit_bias = all_zero ? d_all_inf : (use_user ? d_comb_user : d_comb_only);
+                        p_ref.allow_mask = nullptr;
+                        basalt::kernels::SamplerParams p_bit = base;
+                        p_bit.logit_bias = use_user ? d_user : nullptr;
+                        p_bit.allow_mask = all_zero ? d_zero : d_mask;
+                        std::vector<int> ref((size_t) T), got((size_t) T);
+                        if (split_mode == -2) {
+                            ref = run_one_block(p_ref, use_pen);
+                            got = run_one_block(p_bit, use_pen);
+                        } else if (split_mode < 0) {
+                            ref = rows.sample(p_ref, nullptr);
+                            got = rows.sample(p_bit, nullptr);
+                        } else {
+                            basalt::kernels::sample_tokens_split(split_mode, rows.l, T, nv, use_pen ? rows.h : nullptr,
+                                                                 use_pen ? H : 0, p_ref, rows.o, nullptr, 0, nullptr, nullptr);
+                            check(cudaDeviceSynchronize(), "fixture 19 ref sync");
+                            check(cudaMemcpy(ref.data(), rows.o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "fixture 19 ref d2h");
+                            basalt::kernels::sample_tokens_split(split_mode, rows.l, T, nv, use_pen ? rows.h : nullptr,
+                                                                 use_pen ? H : 0, p_bit, rows.o, nullptr, 0, nullptr, nullptr);
+                            check(cudaDeviceSynchronize(), "fixture 19 bit sync");
+                            check(cudaMemcpy(got.data(), rows.o, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "fixture 19 bit d2h");
+                        }
+                        for (int t = 0; t < T; ++t) {
+                            ++draws;
+                            if (got[(size_t) t] != ref[(size_t) t]) ++wrong;
+                        }
+                    };
+                    basalt::kernels::SamplerParams gp;
+                    gp.greedy = true;
+                    gp.temperature = 0.0f;
+                    run_pair(gp, -1);
+                    run_pair(gp, -1, true);
+
+                    basalt::kernels::SamplerParams sp;
+                    sp.top_k = 20; sp.top_p = 0.95f; sp.temperature = 0.8f; sp.seed = 19; sp.counter = 42;
+                    run_pair(sp, -2);
+                    run_pair(sp, 0);
+                    run_pair(sp, 1);
+                    run_pair(sp, 2);
+                    run_pair(sp, 2, true);
+                    sp.top_k = 0;
+                    run_pair(sp, 3);
+                }
+            }
+            cudaFree(d_mask);
+            cudaFree(d_zero);
+            cudaFree(d_user);
+            cudaFree(d_comb_only);
+            cudaFree(d_comb_user);
+            cudaFree(d_all_inf);
+        }
+        cudaStreamDestroy(cap_stream);
+        std::printf("  %-34s %s (%d of %d draws differ)\n", "allow_mask bitmask parity",
                     wrong ? "*** WRONG ***" : "matches", wrong, draws);
         bad += wrong;
     }

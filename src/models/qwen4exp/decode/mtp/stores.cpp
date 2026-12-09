@@ -1,6 +1,8 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 
+#include <cstring>
+
 namespace basalt::core {
 
 using namespace mtp_detail;
@@ -187,6 +189,49 @@ bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::str
         }
     }
     return cur_ == prev || use_store(prev, err);
+}
+
+bool MtpDrafter::store_source(int id, int64_t cells, ConversationKvSource& out, std::string& err) {
+    if (n_stores_ == 0) return conversation_kv_source(out, st_, *g_, cells, false, err);
+    if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }
+    const int prev = cur_;
+    if (!pend_tok_[(size_t) id].empty()) {
+        // its deferred rows are computed in the working state, which then goes back to the sequence it held
+        note_cells(0, store_hi_[(size_t) prev]);
+        if (!flush(id, err) || !use_store(prev, err)) return false;
+        // the readers copy on other streams than the one those rows and page copies run on
+        const OnDevice on_device(device_);
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
+    }
+    // The sequence is read from its own store, which keeps the pages a window reads: its pages go back there, and the
+    // working state (a whole K/V, or the ring over the host copy that every sequence shares) moves to another
+    // sequence, which the windows do anyway.
+    if (cur_ == id && !use_store(id == n_stores_ ? 0 : n_stores_, err)) return false;
+    if (!conversation_kv_source(out, st_, *g_, cells, false, err)) return false;
+    KvArr lay[4];
+    const int na = kv_layout(lay);
+    const int64_t ps = shapes_of(*g_).page_size, ring = store_ring_[(size_t) id];
+    const int64_t n1 = std::min<int64_t>({store_pages_[(size_t) id], (cells + ps - 1) / ps, store_mapped(id) < ring ? store_mapped(id) : INT64_MAX});
+    // The pages below the store's ring are past the drafter's window and read as zeros, which no window changes; a tail
+    // the store has not mapped is read from the working state, where the windows write.
+    out.shared = n1 < (cells + ps - 1) / ps;
+    out.held_from = image_held_from(store_lo_[(size_t) id], true, n1, ring, ps);   // as save_store: its store is not the working state
+    const int64_t below = std::max<int64_t>(0, n1 - ring);
+    for (int i = 0; i < na; ++i) {
+        ConversationBytes& part = out.parts[(size_t) i];
+        if (const uint64_t z = (uint64_t) below * lay[i].page_bytes; z > 0)
+            part.read = [read = std::move(part.read), z](uint64_t o, uint8_t* d, uint64_t n) {
+                const uint64_t k = o < z ? std::min(n, z - o) : 0;
+                std::memset(d, 0, (size_t) k);
+                return k == n || read(o + k, d + k, n - k);
+            };
+        part = conversation_bytes_over_ring(std::move(part), store_at((int) id, i, 0), lay[i].page_bytes, store_ps_, ring, below, n1);
+        part.read = [read = std::move(part.read), device = device_](uint64_t o, uint8_t* d, uint64_t n) {
+            const OnDevice on_device(device);
+            return read(o, d, n);
+        };
+    }
+    return true;
 }
 
 bool MtpDrafter::ring_to_host(std::string& err) {

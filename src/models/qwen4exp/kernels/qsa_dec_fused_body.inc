@@ -351,6 +351,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n,
 __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl) {
     a.k_q = sl.k_q; a.v_q = sl.v_q; a.k_scale = sl.k_scale; a.v_scale = sl.v_scale;
     a.k_q80 = sl.k_q80; a.v_q51 = sl.v_q51;
+    a.k_q4 = sl.k_q4; a.v_q4 = sl.v_q4; a.kv_fp4 = sl.kv_fp4;   // the row's slot's own 4-bit pools, over the args'
     a.k_pool = sl.k_pool; a.v_pool = sl.v_pool; a.page_table = sl.page_table;
     a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.block_pos = sl.block_pos;
     a.max_cells = sl.max_cells; a.pooled_stride = sl.pooled_stride;
@@ -363,7 +364,9 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
                                                               int page_size, RopeArgs ra) {
     const int b = blockIdx.x + (a.part == 2 ? n * n_kv : 0);
     if (b < n * n_kv) {
-        take_slot(a, t.slots[t.rows[b / n_kv].slot]);
+        const int sl = t.rows[b / n_kv].slot;
+        if (sl < 0) return;
+        take_slot(a, t.slots[sl]);
         a.tail_snap = nullptr;
         kv_post_dev<TAB, KV8>(a, n, n_kv, page_size, ra, b);
         return;

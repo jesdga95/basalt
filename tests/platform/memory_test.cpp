@@ -1,6 +1,7 @@
 // tests/platform/memory_test.cpp - lock_resident on 256 MiB (or what the locked-memory limit allows), the RAM floor, the
 // file cache decisions and the read-ahead hint on a mapped file view (CPU only, no GPU, no model; one temp file).
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
 
@@ -940,11 +941,68 @@ int collapse_cases() {
     free_aligned(buf);
     return fail;
 }
+
+// The working-set minimum as regions are locked and released in any order: it follows the bytes held now.
+int working_set_ledger_cases() {
+    using basalt::platform::WorkingSetLedger;
+    constexpr uint64_t MiB = uint64_t(1) << 20, GiB = uint64_t(1) << 30, slack = WorkingSetLedger::kSlack;
+    int fail = 0;
+    auto check = [&](bool ok, const char* what) {
+        if (!ok) { std::printf("working-set ledger: %s   <-- WRONG\n", what); fail = 1; }
+    };
+    const uint64_t base = 64 * MiB;
+    {   // regions held and released in a different order
+        WorkingSetLedger l(base);
+        check(l.minimum() == base && l.held() == 0, "a fresh ledger leaves the process minimum alone");
+        check(l.hold(17 * GiB) && l.minimum() == base + 17 * GiB + slack, "the first region raises the minimum with slack");
+        check(l.hold(10 * GiB) && l.minimum() == base + 27 * GiB + slack, "a second adds its own bytes, not another slack");
+        check(l.hold(4 * GiB) && l.minimum() == base + 31 * GiB + slack, "a third the same");
+        check(l.release(17 * GiB) && l.minimum() == base + 14 * GiB + slack, "the first, released last-but-not-least, gives its room back");
+        check(l.release(4 * GiB) && l.minimum() == base + 10 * GiB + slack, "the third");
+        check(l.release(10 * GiB) && l.minimum() == base && l.held() == 0, "the last restores the process's own minimum");
+    }
+    {   // a region locked and released again and again, as a parked conversation is, stays inside the band
+        WorkingSetLedger l(base);
+        l.hold(20 * GiB);
+        const uint64_t steady = l.minimum();
+        int changes = 0;
+        for (int i = 0; i < 1000; ++i) {
+            changes += l.hold(128 * MiB);
+            changes += l.release(128 * MiB);
+            check(l.minimum() == steady, "the minimum does not move for a park inside the slack");
+        }
+        check(changes == 0 && l.held() == 20 * GiB, "no change is asked for, and nothing is left held");
+        for (int i = 0; i < 1000; ++i) {   // many ranges of one park, then all of them released
+            for (int r = 0; r < 100; ++r) l.hold(2 * MiB);
+            for (int r = 0; r < 100; ++r) l.release(2 * MiB);
+        }
+        check(l.held() == 20 * GiB && l.minimum() <= base + l.held() + 2 * slack, "the minimum stays within the band over many parks");
+    }
+    {   // a park larger than the slack raises the minimum once and gives it back when released
+        WorkingSetLedger l(base);
+        l.hold(1 * GiB);
+        const uint64_t before = l.minimum();
+        check(l.hold(8 * GiB) && l.minimum() == base + 9 * GiB + slack, "a large park raises the minimum");
+        check(l.release(8 * GiB) && l.minimum() == before, "and releasing it lowers the minimum to where it was");
+    }
+    {   // over-release is clamped; a refused raise leaves the old minimum in force and is retried by the next hold
+        WorkingSetLedger l(base);
+        l.hold(1 * GiB);
+        check(l.release(5 * GiB) && l.held() == 0 && l.minimum() == base, "releasing more than is held releases what is");
+        const uint64_t prev = l.minimum();
+        l.hold(2 * GiB);
+        l.refused(prev);
+        check(l.minimum() == prev && l.held() == 2 * GiB, "a refused minimum stays at what was in force");
+        check(l.hold(1 * MiB) && l.minimum() == base + 2 * GiB + 1 * MiB + slack, "the next hold asks again");
+    }
+    std::printf("working-set ledger: %s\n", fail ? "FAILED" : "OK");
+    return fail;
+}
 }  // namespace
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
-                    guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
+                    working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)
                     memlock_limit_cases() |
@@ -967,7 +1025,6 @@ int main() {
     std::printf("lock_resident: ok=%d locked=%llu KiB of %llu KiB (%s)\n", (int) r.ok,
                 (unsigned long long) (r.locked_bytes >> 10), (unsigned long long) (bytes >> 10), r.note.c_str());
     int fail = !(r.ok && r.locked_bytes == bytes) || fail_keeps;
-    basalt::platform::unlock_resident(p, bytes);
 #if defined(_WIN32)
     // A successful lock proves nothing on its own: an elevated token locks the region with a soft minimum too. The
     // flag readback is what shows the quota call set the minimum as hard, and only a hard minimum keeps the locked
@@ -979,6 +1036,17 @@ int main() {
     std::printf("working set: min=%llu KiB max=%llu KiB hard-min=%d%s\n", (unsigned long long) (ws_min >> 10),
                 (unsigned long long) (ws_max >> 10), (int) hard_min, hard_min ? "" : "   <-- WRONG");
     fail |= r.ok && !hard_min;
+#endif
+    basalt::platform::unlock_resident(p, bytes);
+#if defined(_WIN32)
+    // Released, the process's own minimum is back: the locked bytes took their room with them.
+    SIZE_T back_min = 0, back_max = 0;
+    DWORD back_flags = 0;
+    const bool restored = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &back_min, &back_max, &back_flags) &&
+                          back_min < ws_min && !(back_flags & QUOTA_LIMITS_HARDWS_MIN_ENABLE);
+    std::printf("working set after unlock: min=%llu KiB%s\n", (unsigned long long) (back_min >> 10),
+                restored ? "" : "   <-- WRONG");
+    fail |= !restored;
 #endif
     // With a progress callback the lock runs in chunks: the counts only rise and the last one is the whole region.
     std::vector<uint64_t> seen;

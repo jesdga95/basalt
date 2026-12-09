@@ -122,7 +122,6 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0,
                                                              QsaSegTable tab = {}) {
-    if constexpr (SEG) p = tab.slots[tab.rows[blockIdx.z].slot].pools();
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -142,6 +141,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     if (n_here <= 0) {
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
+    }
+    if constexpr (SEG) {
+        const int sl = tab.rows[blockIdx.z].slot;
+        if (sl < 0) {
+            if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+            return;
+        }
+        p = tab.slots[sl].pools();
     }
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
     if (t < CHUNK) {

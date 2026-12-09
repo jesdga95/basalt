@@ -45,6 +45,7 @@ struct Seg {
     int rows, tile0;
     const int32_t* ids;   // the few-token form's row map, or null
     int part_off;         // split K: the segment's first row in a split's sums
+    int wide;             // the tile epilogue stores 16-byte runs (wide_stores)
 };
 struct Args {
     TmaDesc tm[1 + kMaxSegments];   // activations, then each segment's weights
@@ -78,6 +79,19 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
     }
     *o = v;
 }
+// a quad's 4 x 4 words transposed: lane q's word j becomes lane j's word q
+__device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
+#pragma unroll
+    for (int x = 2; x >= 1; x >>= 1)
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            if (a & x) continue;
+            const bool hi = (q & x) != 0;
+            const unsigned got = __shfl_xor_sync(0xffffffffu, hi ? w[a] : w[a | x], x);
+            if (hi) w[a] = got;
+            else w[a | x] = got;
+        }
+}
 
 // The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
 template <int BT_, int BR_, int WT_, int WR_, int ST_>
@@ -87,7 +101,8 @@ struct Cfg {
     static constexpr int WTOK = BT / WT, WROW = BR / WR;
     static constexpr int MT = WTOK / 16, MR = WROW / 8;
     static constexpr int ACT = ST * BT * BK, WGT = ST * BR * BK;
-    static constexpr int SMEM = ACT + WGT + 2 * ST * 8;
+    static constexpr int SCALES = (BT + BR) * 4;   // a tile's token scales, then its row scales
+    static constexpr int SMEM = ACT + WGT + (2 * ST + 1) * 8 + SCALES;   // the ring's barriers, then `landed`
     static_assert(WTOK % 16 == 0 && WROW % 8 == 0 && BR <= 256 && BT <= 256 && SMEM <= 99 * 1024);
 };
 using Big = Cfg<128, 256, 2, 4, 2>;     // NInfer's 128x256x128, warps 2x4, two stages
@@ -121,6 +136,17 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int 
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
 }
+__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
+}
+// the barrier's arrival once every cp.async this thread issued has landed
+__device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
+}
+// the consumer warps alone (the producer warp has its own loop): named barrier 1
+template <class C> __device__ __forceinline__ void consumers_sync() {
+    asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory");
+}
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
@@ -131,6 +157,9 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     unsigned char* wt = raw + C::ACT;
     unsigned long long* full = reinterpret_cast<unsigned long long*>(raw + C::ACT + C::WGT);
     unsigned long long* empty = full + C::ST;
+    unsigned long long* landed = empty + C::ST;   // a tile's scales are in shared memory (one phase a tile)
+    float* sc_tok = reinterpret_cast<float*>(landed + 1);
+    float* sc_row = sc_tok + C::BT;
     // a piece: the stages [kt0, kt0 + kn) of one output tile. A tile CTA runs one piece (its tile, or its split's share of
     // it); a stream-K CTA runs its share of the sk units, a piece per tile the share touches
     struct Piece {
@@ -182,6 +211,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(full + s, 1);
             mb_init(empty + s, C::WT * C::WR);
         }
+        mb_init(landed, C::NT - 32);   // every consumer thread's copies
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
@@ -206,11 +236,35 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
     static_assert(C::MR % 2 == 0);
     int n = 0;
+    // the epilogue applies the scales itself (not a split's or a stream-K share's sums): the consumer threads copy the
+    // tile's token and row scales into shared memory by cp.async during its stages; the epilogue waits on `landed`
+    const bool scaled = !skc && p.part == nullptr;
+    unsigned landed_phase = 0;
     for_pieces([&](const Piece& pc) {
+        // The copy overwrites the last tile's scales, so every consumer must be past that tile's epilogue. At stage
+        // kt >= ST it is: this stage's full wait returns only after the producer refilled the slot, which waited for every
+        // consumer warp to release stage kt - ST of this tile, and each warp released that stage after its last
+        // epilogue. A piece of at most ST stages has no such stage: the consumers meet at a barrier and copy at stage 0.
+        // The same holds for `landed`: a thread arrives for this tile only past that point, after every thread's wait on
+        // the last tile's phase.
+        const int copy_kt = pc.kn > C::ST ? C::ST : 0;
+        if (scaled && copy_kt == 0) consumers_sync<C>();
         int acc[C::MT][C::MR][4] = {};
         for (int kt = 0; kt < pc.kn; ++kt, ++n) {
             const int st = n % C::ST;
             mb_wait(full + st, (n / C::ST) & 1u);
+            if (scaled && kt == copy_kt) {
+                const int rows = p.seg[pc.si].rows;
+                const float* row_scale = p.seg[pc.si].scale;
+                for (int i = tid; i < C::BT + C::BR; i += C::NT - 32) {
+                    if (i < C::BT) {
+                        if (pc.tok0 + i < p.ntok) cp_async4(sc_tok + i, p.a_scale + pc.tok0 + i);
+                    } else if (pc.row0 + i - C::BT < rows) {
+                        cp_async4(sc_row + (i - C::BT), row_scale + pc.row0 + i - C::BT);
+                    }
+                }
+                cp_async_arrive(landed);
+            }
             const unsigned char* as = act + st * C::BT * BK;
             const unsigned char* ws = wt + st * C::BR * BK;
             unsigned af[2][C::MT][4], bf[2][C::MR][2];
@@ -240,13 +294,64 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
         }
+        if (scaled) {
+            mb_wait(landed, landed_phase);   // every consumer's copies are in
+            landed_phase ^= 1u;
+        }
         const Seg sg = p.seg[pc.si];
-        const int g = lane >> 2, c2 = 2 * (lane & 3);
+        const int g = lane >> 2, q = lane & 3, c2 = 2 * q;
+        // a token's 16-byte runs of columns: the quad transposes its pairs so a lane stores an 8-column group (BF16) or
+        // half of one (FP32) at once; every lane takes part, a token past the end stores nothing
+        const bool bf = p.epi == (int) Epilogue::StoreBF16;
+        const bool wide = !skc && p.part == nullptr && sg.wide;
 #pragma unroll
         for (int mt = 0; mt < C::MT; ++mt)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                if (wide) {
+                    // a token or row past the end takes a defined scale: its copy was skipped
+                    const float sa = tk < p.ntok ? sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8] : 0.0f;
+                    const int rw = pc.row0 + wrw * C::WROW;
+                    float2 v[C::MR];
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const float2 swv = rw + mr * 8 < sg.rows
+                                               ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
+                                               : make_float2(0.0f, 0.0f);
+                        v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
+                    }
+                    static_assert(C::MR % 4 == 0, "the BF16 runs store four row pairs at a time");
+                    if (bf) {
+#pragma unroll
+                        for (int j = 0; j < C::MR; j += 4) {
+                            unsigned w[4];
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const __nv_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
+                                w[i] = *reinterpret_cast<const unsigned*>(&b);
+                            }
+                            quad_transpose(w, q);
+                            const int r = rw + (j + q) * 8;
+                            if (tk >= p.ntok || r >= sg.rows) continue;
+                            *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
+                                make_uint4(w[0], w[1], w[2], w[3]);
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < C::MR; j += 2) {
+                            const bool odd = (q & 1) != 0;
+                            const float2 v0 = v[j], v1 = v[j + 1], send = odd ? v0 : v1;
+                            const float2 got =
+                                make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
+                            const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
+                            const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
+                            if (tk >= p.ntok || r >= sg.rows) continue;
+                            *reinterpret_cast<float4*>(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r) = o;
+                        }
+                    }
+                    continue;
+                }
                 if (tk >= p.ntok) continue;
                 if (skc) {   // the share's exact sums, added in any order (int32): i8_finish stores the total
                     int* prow = p.sk + (int64_t) (tk - p.sk_tok0 * C::BT) * sg.rows;
@@ -269,12 +374,12 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                     }
                     continue;
                 }
-                const float sa = p.a_scale[tk];
+                const float sa = sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8];
 #pragma unroll
                 for (int mr = 0; mr < C::MR; ++mr) {
                     const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
                     if (r >= sg.rows) continue;   // the segment's last tile past its rows
-                    const float2 swv = *reinterpret_cast<const float2*>(sg.scale + r);
+                    const float2 swv = *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2);
                     i8_store2(sg.dst, sg.ld, tk, r,
                               make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y)),
                               p.epi);
@@ -476,6 +581,11 @@ int tiles_of(const Segment* seg, int nseg) {
     for (int i = 0; i < nseg; ++i) tiles += (int) ((seg[i].rows + C::BR - 1) / C::BR);
     return tiles;
 }
+// the tile epilogue stores 16-byte runs: a Store or StoreBF16 output whose rows start 16-byte aligned
+bool wide_stores(const Segment& s, Epilogue epi) {
+    const int64_t esz = epi == Epilogue::StoreBF16 ? 2 : 4;
+    return epi != Epilogue::Add && ((uintptr_t) s.dst & 15) == 0 && (s.ld_dst * esz) % 16 == 0;
+}
 // stream-K: the token tiles before sk_tok0 as tiles, the rest shared by sk_ctas CTAs through the int32 sums in sk
 struct StreamK {
     int tok0 = 0, ctas = 0;
@@ -502,7 +612,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         const Segment& s = seg[i];
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
-                    tiles, nullptr, p.part_ld};
+                    tiles, nullptr, p.part_ld, wide_stores(s, epi)};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
@@ -573,6 +683,91 @@ void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void
     quantize_into(x, in, rows, cols, ld, static_cast<int8_t*>(plane), plane_scales(plane, rows, cols), stream);
 }
 
+namespace {
+// gemm_segmented's schedule for a product of more than kGemvMaxT tokens: the tile (bt x br), its K splits, stream-K,
+// persistent CTAs. `ws_bytes` 0: no workspace.
+struct Plan {
+    int bt = 0, br = 0, splits = 1;
+    StreamK sk;
+    bool persist = false;
+};
+Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t rows, size_t ws_bytes) {
+    const int64_t sms = sm_count(), k_tiles = w_cols / BK;
+    const auto waves = [&](int64_t ctas) { return (ctas + sms - 1) / sms; };
+    // K split where the output tiles leave SMs idle (a window of a few hundred tokens): the cost in stage times, a
+    // split's waves times its stages plus its ring's fill, and the pass that adds the splits (its int32 sums written and
+    // read, in the stages' bytes over every SM)
+    const auto split_of = [&](int64_t tiles, int bt, int br) {
+        double best = (double) waves(tiles) * (double) (k_tiles + 1);
+        int split = 1;
+        for (int sp = 2; ws_bytes > 0 && sp <= 16; sp *= 2) {
+            if (k_tiles % sp != 0 || k_tiles / sp < 2 || (size_t) sp * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
+            const double fin = 8.0 * (double) sp * (double) tokens * (double) rows / ((double) sms * (double) (bt + br) * BK);
+            const double c = (double) waves(tiles * sp) * (double) (k_tiles / sp + 1) + fin;
+            if (c < 0.85 * best) { best = c; split = sp; }
+        }
+        return split;
+    };
+    if (tokens <= 32)
+        return {Tiny::BT, Tiny::BR, split_of(tiles_of<Tiny>(seg, nseg) * ((tokens + Tiny::BT - 1) / Tiny::BT), Tiny::BT, Tiny::BR)};
+    if (tokens < 128)
+        return {Small::BT, Small::BR,
+                split_of(tiles_of<Small>(seg, nseg) * ((tokens + Small::BT - 1) / Small::BT), Small::BT, Small::BR)};
+    // NInfer's routing: the 128 x 256 tile, or 128 x 128 where it fills the card in fewer waves, and K split (the splits'
+    // int32 sums in ws) where the tiles leave SMs idle. The cost in a 128 x 256 tile's stage times: the waves
+    // times the stages a CTA runs (plus one to fill its ring); a 128 x 128 stage takes about 0.77 of one.
+    const int64_t tok_big = (tokens + Big::BT - 1) / Big::BT;
+    const int64_t t_big = tiles_of<Big>(seg, nseg) * tok_big, t_mid = tiles_of<Mid>(seg, nseg) * ((tokens + Mid::BT - 1) / Mid::BT);
+    double best = (double) waves(t_big) * (double) (k_tiles + 1);
+    int split = 1;
+    bool mid = false;
+    if (const double c = 0.77 * (double) waves(t_mid) * (double) (k_tiles + 1); c < best) { best = c; mid = true; }
+    if (ws_bytes > 0)
+        for (int s = 2; s <= 16; s *= 2) {
+            if (k_tiles % s != 0 || k_tiles / s < 2 || (size_t) s * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
+            const double c = (double) waves(t_big * s) * (double) (k_tiles / s + 1);
+            if (c < 0.85 * best) { best = c; split = s; mid = false; }
+        }
+    // stream-K where the tiles leave a part wave: the whole waves' token tiles as tiles, the rest shared evenly by every
+    // SM (the stages over the SMs, plus the ring's fill and the zeroing and finishing of the shared tiles' sums)
+    StreamK sk;
+    if (nseg == 1 && ws_bytes > 0) {
+        const int64_t rt = tiles_of<Big>(seg, nseg), dp_tok = t_big / sms * sms / rt;
+        const int64_t sk_tiles = t_big - dp_tok * rt, sk_tok = tokens - dp_tok * Big::BT;
+        if (dp_tok > 0 && sk_tiles > 0 && (size_t) sk_tok * (size_t) rows * 4 <= ws_bytes) {
+            const double c = (double) waves(dp_tok * rt) * (double) (k_tiles + 1) +
+                             std::ceil((double) (sk_tiles * k_tiles) / (double) sms) + 2.0 + 8.0 * (double) sk_tiles / (double) sms;
+            if (c < 0.85 * best) {
+                best = c;
+                split = 1;
+                mid = false;
+                sk = {(int) dp_tok, (int) std::min<int64_t>(sms, sk_tiles * k_tiles), nullptr};
+            }
+        }
+    }
+    if (sk.ctas > 0) return {Big::BT, Big::BR, 1, sk};
+    if (split > 1) return {Big::BT, Big::BR, split};
+    if (mid) return {Mid::BT, Mid::BR};
+    // a short K (a few stages a tile) over many waves: persistent CTAs, each tile's stores under the next tile's loads
+    return {Big::BT, Big::BR, 1, {}, t_big > sms};
+}
+}  // namespace
+
+Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes) {
+    Route r;
+    if (tokens <= kGemvMaxT) return r;
+    int64_t rows = 0;
+    check(seg, nseg, w_cols, tokens, rows);
+    const Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, ws_bytes);
+    r.bt = pl.bt;
+    r.br = pl.br;
+    r.splits = pl.splits;
+    r.sk_ctas = pl.sk.ctas;
+    r.persistent = pl.persist;
+    for (int i = 0; i < nseg && pl.splits == 1; ++i) r.wide += wide_stores(seg[i], epi);
+    return r;
+}
+
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
                     void* ws, size_t ws_bytes) {
     if (tokens <= 0 || nseg < 1) return;
@@ -585,67 +780,16 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
-    const int64_t sms = sm_count(), k_tiles = w_cols / BK;
-    const auto waves = [&](int64_t ctas) { return (ctas + sms - 1) / sms; };
-    // K split where the output tiles leave SMs idle (a window of a few hundred tokens): the cost in stage times, a
-    // split's waves times its stages plus its ring's fill, and the pass that adds the splits (its int32 sums written and
-    // read, in the stages' bytes over every SM)
-    const auto split_of = [&](int64_t tiles, int bt, int br) {
-        double best = (double) waves(tiles) * (double) (k_tiles + 1);
-        int split = 1;
-        for (int sp = 2; ws != nullptr && sp <= 16; sp *= 2) {
-            if (k_tiles % sp != 0 || k_tiles / sp < 2 || (size_t) sp * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
-            const double fin = 8.0 * (double) sp * (double) tokens * (double) rows / ((double) sms * (double) (bt + br) * BK);
-            const double c = (double) waves(tiles * sp) * (double) (k_tiles / sp + 1) + fin;
-            if (c < 0.85 * best) { best = c; split = sp; }
-        }
-        return split;
-    };
-    if (tokens <= 32) {
-        const int sp = split_of(tiles_of<Tiny>(seg, nseg) * ((tokens + Tiny::BT - 1) / Tiny::BT), Tiny::BT, Tiny::BR);
-        return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, sp, static_cast<int*>(ws));
+    int* part = static_cast<int*>(ws);
+    Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
+    if (pl.sk.ctas > 0) {
+        pl.sk.sums = part;
+        return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, pl.sk);
     }
-    if (tokens < 128) {
-        const int sp = split_of(tiles_of<Small>(seg, nseg) * ((tokens + Small::BT - 1) / Small::BT), Small::BT, Small::BR);
-        return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, sp, static_cast<int*>(ws));
-    }
-    // NInfer's routing: the 128 x 256 tile, or 128 x 128 where it fills the card in fewer waves, and K split (the splits'
-    // int32 sums in ws) where the tiles leave SMs idle. The cost in a 128 x 256 tile's stage times: the waves
-    // times the stages a CTA runs (plus one to fill its ring); a 128 x 128 stage takes about 0.77 of one.
-    const int64_t tok_big = (tokens + Big::BT - 1) / Big::BT;
-    const int64_t t_big = tiles_of<Big>(seg, nseg) * tok_big, t_mid = tiles_of<Mid>(seg, nseg) * ((tokens + Mid::BT - 1) / Mid::BT);
-    double best = (double) waves(t_big) * (double) (k_tiles + 1);
-    int split = 1;
-    bool mid = false;
-    if (const double c = 0.77 * (double) waves(t_mid) * (double) (k_tiles + 1); c < best) { best = c; mid = true; }
-    if (ws != nullptr)
-        for (int s = 2; s <= 16; s *= 2) {
-            if (k_tiles % s != 0 || k_tiles / s < 2 || (size_t) s * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
-            const double c = (double) waves(t_big * s) * (double) (k_tiles / s + 1);
-            if (c < 0.85 * best) { best = c; split = s; mid = false; }
-        }
-    // stream-K where the tiles leave a part wave: the whole waves' token tiles as tiles, the rest shared evenly by every
-    // SM (the stages over the SMs, plus the ring's fill and the zeroing and finishing of the shared tiles' sums)
-    StreamK sk;
-    if (nseg == 1 && ws != nullptr) {
-        const int64_t rt = tiles_of<Big>(seg, nseg), dp_tok = t_big / sms * sms / rt;
-        const int64_t sk_tiles = t_big - dp_tok * rt, sk_tok = tokens - dp_tok * Big::BT;
-        if (dp_tok > 0 && sk_tiles > 0 && (size_t) sk_tok * (size_t) rows * 4 <= ws_bytes) {
-            const double c = (double) waves(dp_tok * rt) * (double) (k_tiles + 1) +
-                             std::ceil((double) (sk_tiles * k_tiles) / (double) sms) + 2.0 + 8.0 * (double) sk_tiles / (double) sms;
-            if (c < 0.85 * best) {
-                best = c;
-                split = 1;
-                mid = false;
-                sk = {(int) dp_tok, (int) std::min<int64_t>(sms, sk_tiles * k_tiles), static_cast<int*>(ws)};
-            }
-        }
-    }
-    if (sk.ctas > 0) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, sk);
-    if (split > 1) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, split, static_cast<int*>(ws));
-    if (mid) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
-    // a short K (a few stages a tile) over many waves: persistent CTAs, each tile's stores under the next tile's loads
-    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, {}, t_big > sms);
+    if (pl.bt == Tiny::BT) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
+    if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part);
+    if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
+    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, pl.splits, part, {}, pl.persist);
 }
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {

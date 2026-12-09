@@ -12,7 +12,8 @@
 namespace basalt::program::cli {
 
 /// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
-/// over this binary.  The server gets `--engine-bin` and what was typed; a MODEL.basalt argument stands for `--model MODEL.basalt`.
+/// over this binary.  The server gets `--engine-bin` and the arguments with their model and config paths made absolute;
+/// a MODEL.basalt argument stands for `--model MODEL.basalt`.
 /// Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
     std::string python;
@@ -33,7 +34,14 @@ int serve_subcommand(int argc, char** argv) {
             if (i + 1 >= argc) { basalt::log::error("basalt serve", "%s needs a value", a.c_str()); std::exit(2); }
             return argv[++i];
         };
-        if (a == "--python") python = value();
+        // the `--config=FILE` and `--model=FILE` spellings take the same path handling as the two-word forms
+        auto joined = [&](const char* flag) -> const char* {
+            const size_t n = std::strlen(flag);
+            return a.size() > n && a.compare(0, n, flag) == 0 && a[n] == '=' ? a.c_str() + n + 1 : nullptr;
+        };
+        if (const char* v = joined("--model")) { extra.insert(extra.end(), {"--model", absolute(v)}); have_model = true; }
+        else if (const char* v = joined("--config")) extra.insert(extra.end(), {"--config", absolute(v)});
+        else if (a == "--python") python = value();
         else if (a == "--model") { extra.insert(extra.end(), {a, absolute(value())}); have_model = true; }
         else if (a == "--config") extra.insert(extra.end(), {a, absolute(value())});
         // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it

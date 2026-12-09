@@ -122,6 +122,13 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--grammar: on or off"); return 2; }
             o.grammar = v == "on";
         }
+        else if (a == "--script-filter") {
+            const std::string v = next("--script-filter");
+            if (v == "auto") o.script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
+            else if (v == "ban-cjk") o.script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
+            else if (v == "off") o.script_filter = basalt::program::CommonOptions::ScriptFilter::off;
+            else { basalt::log::error("basalt", "--script-filter: auto, ban-cjk or off"); return 2; }
+        }
         else if (a == "--more-samplers") {
             const std::string v = next("--more-samplers");
             if (v != "on" && v != "off") { basalt::log::error("basalt", "--more-samplers: on or off"); return 2; }
@@ -195,10 +202,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
-        else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
+        else if (a == "--conversation-cache-prefault-mib" || a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
                  a == "--conversation-cache-min-tokens" || a == "--conversation-cache-disk-min-tokens" ||
-                 a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib") {
+                 a == "--conversation-cache-disk-queue-mib" || a == "--ram-reserve-mib" ||
+                 a == "--checkpoint-pool-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
@@ -209,9 +217,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 basalt::log::error("basalt", "%s needs a nonnegative integer within range", a.c_str());
                 return 2;
             }
-            if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
+            if (a == "--conversation-cache-prefault-mib") o.conversation_cache_prefault_mib = number;
+            else if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-cache-disk-mib") o.conversation_cache_disk_mib = number;
+            else if (a == "--conversation-cache-disk-queue-mib") o.conversation_cache_disk_queue_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
             else if (a == "--conversation-cache-disk-min-tokens") o.conversation_cache_disk_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;

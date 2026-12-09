@@ -24,6 +24,7 @@ from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
+from serve.engine.process import WakeEvent
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -324,7 +325,7 @@ def make_handler(target: Service | Router):
         def _client_cancel(self) -> threading.Event:
             """The event set when this request's client hangs up, watched from the first call."""
             if self.cancel is None:
-                self.cancel = threading.Event()
+                self.cancel = WakeEvent()
                 self._watch_client(self.cancel)
             return self.cancel
 
@@ -365,19 +366,57 @@ def make_handler(target: Service | Router):
             self.svc = self.turn.replica
 
         def _watch_client(self, cancel: threading.Event) -> None:
-            """Cancel the request when its client hangs up, polling every 0.5 s: a readable socket with nothing to
-            read is EOF (the request is fully read, so data is not a hang-up)."""
-            done = self.watch_done = threading.Event()
+            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the
+            request is fully read, so data is not a hang-up). Uses a socketpair to wake on done/cancel without polling."""
+            done = self.watch_done = WakeEvent()
             sock = self.connection
 
             def watch():
+                wake_r = wake_w = None
+                detach_done = detach_cancel = None
+                try:
+                    wake_r, wake_w = socket.socketpair()
+                    def wake():
+                        try:
+                            wake_w.send(b"\x00")
+                        except OSError:
+                            pass
+                    done.add_callback(wake)
+                    detach_done = lambda: done.remove_callback(wake)
+                    if hasattr(cancel, "add_callback"):
+                        cancel.add_callback(wake)
+                        detach_cancel = lambda: cancel.remove_callback(wake)
+                    while not done.is_set() and not cancel.is_set():
+                        readable, _, _ = select.select([sock, wake_r], [], [])
+                        if wake_r in readable:
+                            return
+                        if sock in readable and sock.recv(1, socket.MSG_PEEK) == b"":
+                            cancel.set()
+                            return
+                except (ConnectionError, TimeoutError):
+                    cancel.set()
+                    return
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    if detach_done is not None:
+                        detach_done()
+                    if detach_cancel is not None:
+                        detach_cancel()
+                    for s in (wake_r, wake_w):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+                # Fallback if socketpair/select is unavailable (e.g. a mock connection without a socket fd)
                 while not done.wait(0.5) and not cancel.is_set():
                     try:
                         readable, _, _ = select.select([sock], [], [], 0)
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
-                    except (OSError, ValueError):            # socket closed: the request has ended
+                    except (OSError, ValueError):
                         return
                     if gone:
                         cancel.set()
@@ -503,7 +542,7 @@ def make_handler(target: Service | Router):
                 return
             if path == "/api/monitor":
                 if not self._authorized():
-                    return self._json(401, {"error": {"message": "unauthorized"}})
+                    return
                 q = parse_qs(urlsplit(self.path).query)
                 rid = (q.get("id") or [None])[0]
                 data = gather(router.services, rid)
@@ -561,10 +600,20 @@ def make_handler(target: Service | Router):
                                             "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
                 shown = router.shown()
                 load = shown.load_progress()
-                self._json(200, {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
-                                 "images": shown.vision is not None, "api_key": bool(shared.api_key),
-                                 "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
-                                 "percent": load.get("percent") if load else None, "swap": router.swap_status()})
+                body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
+                        "images": shown.vision is not None, "api_key": bool(shared.api_key),
+                        "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                        "percent": load.get("percent") if load else None, "swap": router.swap_status()}
+                if shown.loading and getattr(shared, "health_loading_503", False):
+                    # --health-loading 503: a proxy in front takes any 200 as ready; this is the load, in the shape it reads
+                    pct = body["percent"]
+                    message = {"ngram": "loading the n-gram table", "wake": "waking the model"}.get(
+                        (load or {}).get("kind"), "loading the model's weights")
+                    return self._json(503, {**body, "status": "loading",
+                                            "progress": pct / 100.0 if isinstance(pct, (int, float)) else None,
+                                            "message": message},
+                                      {"Retry-After": str(RETRY_AFTER_S)})
+                self._json(200, body)
             elif path == "/status":
                 if not self._authorized():                  # it shows the last answer's tail
                     return
@@ -653,7 +702,7 @@ def make_handler(target: Service | Router):
                     self._take_turn()
                     router.load(self.svc)
                     self._json(200, {"status": "loaded"})
-                except (GpuBusy, EngineDied) as e:
+                except (GpuBusy, EngineStuck, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 except ClientGone:
                     pass
@@ -884,7 +933,7 @@ def make_handler(target: Service | Router):
             try:
                 if not router.multi:
                     svc.wait_load()                          # a load in progress is waited for, not refused
-            except (GpuBusy, EngineDied) as e:
+            except (GpuBusy, EngineStuck, EngineDied) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
@@ -1281,7 +1330,7 @@ def make_handler(target: Service | Router):
             for k in ("temperature", "top_p", "min_p", "top_k", "presence_penalty", "frequency_penalty",
                       "repetition_penalty", "penalty_last_n", "seed", "tfs", "typical", "top_a",
                       "xtc_threshold", "xtc_probability", "dynatemp_min", "dynatemp_max", "dynatemp_exponent",
-                      "smoothing_factor", "smoothing_curve"):
+                      "smoothing_factor", "smoothing_curve", "thinking_temperature"):
                 v = g(k)
                 if v is not None:
                     s[k] = v

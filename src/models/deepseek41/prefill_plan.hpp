@@ -132,4 +132,12 @@ inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, in
     return order;
 }
 
+/// Tokens to plan a chunk's workspaces and tier-loan policy for. When the caller supplies remaining `total_tokens`,
+/// plan for `max(total_tokens, n_tokens)` so trailing remainders stay on the short-prompt path instead of lending
+/// and reclaiming the VRAM tier again; fall back to `reopen_plan` only on intermediate chunks with no `total_tokens`.
+inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bool more) {
+    if (total_tokens > 0) return std::max(total_tokens, n_tokens);
+    return (more && reopen_plan > 0) ? std::max(reopen_plan, n_tokens) : n_tokens;
+}
+
 }  // namespace basalt::models::deepseek41::prefillp
