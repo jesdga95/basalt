@@ -635,6 +635,7 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
         if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
     }
     if (!ok) { err = "dmtp: out of device memory for its workspace"; return false; }
+    kernels::gqa_warmup();   // opt HD=256 NTL=2 into extended dynamic SMEM before draft graph capture
     if (cudaGetLastError() != cudaSuccess) { err = "dmtp: load failed on the device"; return false; }
     if (wf == DmtpWeights::Nvfp4)
         basalt::log::info("basalt dmtp", "dmtp: projections rounded at load to NVFP4 (fc, convolutions, mixers and conditioner Q8)");
