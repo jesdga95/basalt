@@ -615,8 +615,13 @@ private:
                    std::string& err, int fault);
     bool slot_check(const SlotDraft* s, int n, std::string& err, int mode);
     void slot_check_line() const;
-    /// passes, slots drafted; rounds slot by slot: the layer's paths, a slot's route, a chain past a first draft
-    uint64_t pass_count_[5] = {};
+    /// passes, slots drafted; rounds slot by slot: the layer's paths, a slot's route, a chain past a first draft, a slot
+    /// whose last draft chained, rounds of the size chaining
+    uint64_t pass_count_[7] = {};
+    std::vector<uint8_t> chained_;   ///< per sequence: its last draft_seq drafted past the first draft
+    std::vector<int> guess_ids_;     ///< the slots of the last round the chain guess let through
+    int guess_n_ = 0;
+    float guess_[kPassSlots + 1] = {};   ///< by slot count: the recent share of such rounds that chained
     /// checked rounds, slot drafts; differing: drafts, probabilities, K/V cells, drafter state, published outputs; rounds
     /// the pass's chain test sent slot by slot (compared up to the first draft); planted faults, the ones caught
     uint64_t check_count_[10] = {};

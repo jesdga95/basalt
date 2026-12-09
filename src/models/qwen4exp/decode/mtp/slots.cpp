@@ -89,6 +89,22 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
         for (int j = 0; j < i; ++j)
             if (s[j].id == d.id) { ++pass_count_[3]; return false; }
     }
+    // A pass whose round a slot's chain sends slot by slot is wasted: no pass when a slot that may chain chained on
+    // its last draft, nor when the recent rounds of this many slots that got that far chained.
+    const int max_steps = std::min(max_t_ - 1, max_drafts_), size = std::min(n, kPassSlots);
+    if (!guess_ids_.empty()) {   // the outcome of the last round that got that far, from its slots' drafts since
+        bool chained = false;
+        for (int id : guess_ids_) chained = chained || ((size_t) id < chained_.size() && chained_[(size_t) id]);
+        guess_[guess_n_] = 0.875f * guess_[guess_n_] + (chained ? 0.125f : 0.0f);
+        guess_ids_.clear();
+    }
+    for (int i = 0; i < n; ++i) {
+        const int lim_i = s[i].cap > 0 ? std::min(max_steps, s[i].cap) : max_steps;
+        if (lim_i > 1 && (size_t) s[i].id < chained_.size() && chained_[(size_t) s[i].id]) { ++pass_count_[5]; return false; }
+    }
+    for (int i = 0; i < n; ++i) guess_ids_.push_back(s[i].id);
+    guess_n_ = size;
+    if (guess_[size] >= 0.5f) { ++pass_count_[6]; return false; }
     if (pass_arena_ == nullptr && !pass_tried_) {   // the buffers on the first round that can use them
         pass_tried_ = true;
         const OnDevice on_device(device_);
@@ -305,6 +321,8 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
     std::vector<int> tier((size_t) n);
     const int run = slots_run(s, n, outs.data(), probs.data(), lim.data(), tier.data(), err, 0, false);
     if (run == 1 && slots_publish(s, n, outs.data(), probs.data(), err, false)) {
+        for (int i = 0; i < n; ++i)
+            if ((size_t) s[i].id < chained_.size()) chained_[(size_t) s[i].id] = 0;
         ++pass_count_[0];
         pass_count_[1] += (uint64_t) n;
         return true;
