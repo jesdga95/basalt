@@ -5,6 +5,7 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 void MtpDrafter::kv_restore(int64_t upto) {
+    if (dead_) return;
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them

@@ -9,6 +9,7 @@ using namespace mtp_detail;
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (relay_src_ != nullptr && T >= 1 && T <= max_t_) {
         const OnDevice on_device(device_);
         if (cudaMemcpyAsync(own_R_, relay_src_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
@@ -218,6 +219,7 @@ int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
 }
 
 bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     *staged = R_rows;
     if (relay_ == nullptr) return true;
     if (n < 1 || n > kRelayRows) { err = "mtp: staging rows out of range"; return false; }
@@ -234,6 +236,7 @@ bool MtpDrafter::stage_rows(const float* R_rows, int n, const float** staged, st
 
 bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                             std::string& err, float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (R_rows != window_R_) {
         const OnDevice on_device(device_);
         if (cudaMemcpyAsync((void*) window_R_, R_rows, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
@@ -247,6 +250,7 @@ bool MtpDrafter::draft_from(const float* R_rows, int T, const int32_t* tokens, i
 
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                              float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     const OnDevice on_device(device_);
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;

@@ -52,6 +52,7 @@ void MtpDrafter::note_cells(int64_t lo, int64_t hi, bool wrote) {
 }
 
 void MtpDrafter::restored_main(int64_t cells, int64_t held) {
+    if (dead_) return;
     if (!store_lo_.empty()) store_lo_[(size_t) n_stores_] = restored_held_from(held, cells);
 }
 
@@ -120,6 +121,7 @@ bool MtpDrafter::enter_view(int id, std::string& err) {
 }
 
 bool MtpDrafter::use_store(int id, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (work_holds(id)) return true;
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }
     const OnDevice on_device(device_);

@@ -5,6 +5,7 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 const float* MtpDrafter::keep_rows(const float* R_rows, int rows, std::string& err) {
+    if (dead_) { err = kDeadMsg; return nullptr; }
     if (rkeep_ == nullptr || rows > basalt::kernels::kVerifyMaxT) { err = "mtp: no room to keep the window rows"; return nullptr; }
     const OnDevice on_device(device_);
     if (cudaMemcpyAsync(rkeep_, R_rows, (size_t) rows * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
@@ -38,6 +39,7 @@ bool MtpDrafter::draft_seq(int id, const float* R_rows, int T, const int32_t* to
 }
 
 bool MtpDrafter::flush(int id, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (id < 0 || id >= (int) pend_tok_.size() || pend_tok_[(size_t) id].empty()) return true;
     std::vector<int32_t> tk;
     tk.swap(pend_tok_[(size_t) id]);
@@ -48,6 +50,7 @@ bool MtpDrafter::flush(int id, std::string& err) {
 }
 
 bool MtpDrafter::defer_rows(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (id < 0 || id >= (int) pend_tok_.size()) { err = "mtp: no such K/V store"; return false; }
     std::vector<int32_t>& tk = pend_tok_[(size_t) id];
     if (!tk.empty() && (pend_cell0_[(size_t) id] + (int64_t) tk.size() != cell0 || (int64_t) tk.size() + n > kPendRows)) {
