@@ -135,11 +135,6 @@ public:
         }
         return n;
     }
-    static_assert(batch_graph_bucket(1, 256) == 1 && batch_graph_bucket(32, 256) == 32);
-    static_assert(batch_graph_bucket(33, 256) == 40 && batch_graph_bucket(64, 256) == 64);
-    static_assert(batch_graph_bucket(65, 256) == 80 && batch_graph_bucket(255, 256) == 256);
-    static_assert(batch_graph_bucket(65, 70) == 70 && batch_graph_count(16) == 16);
-    static_assert(batch_graph_count(64) == 36 && batch_graph_count(128) == 40 && batch_graph_count(256) == 48);
     /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
     /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
     int batch_graph_rows(int R) const {
@@ -930,6 +925,12 @@ private:
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
+
+static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);
+static_assert(Verifier::batch_graph_bucket(33, 256) == 40 && Verifier::batch_graph_bucket(64, 256) == 64);
+static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_graph_bucket(255, 256) == 256);
+static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
+static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
 
 /// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.
 bool hc8_table_has(const std::string& name, int rows, int cols);
