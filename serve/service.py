@@ -261,6 +261,7 @@ class Service:
         self.waiting: dict[int, dict] = {}              # single stream: requests waiting for the turn
         self.best: dict[str, dict] = {}                 # fastest whole request of this engine: "decode", "prefill"
         self._best_gen = getattr(self.engine, "gen", 0)  # the engine process the figures came from
+        self.pool_gpu = None
         self.history = collections.deque(maxlen=500)    # finished requests, newest last
         self.requests_done = 0                           # finished requests since start
         self.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}   # their sums
@@ -296,6 +297,8 @@ class Service:
 
     def share_model_state(self, primary: Service) -> None:
         """Share request bookkeeping across replicas of one model."""
+        self.pool_gpu = self.gpu_index
+        primary.pool_gpu = primary.gpu_index
         self.accounting = primary
         self.status_lock = primary.status_lock
         self.history = primary.history
@@ -1113,7 +1116,7 @@ class Service:
         with self.status_lock:      # each slot's last request's start, for an idle slot's console figures
             last_start = {}
             for r in self.history:
-                if r.get("slot") is not None:
+                if r.get("slot") is not None and r.get("gpu") == self.pool_gpu:
                     last_start[r["slot"]] = r["time"]
         rows = []
         for i in range(total):
@@ -2357,6 +2360,7 @@ class Service:
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
                             self.history.append({
+                                **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
                                 "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
@@ -2629,6 +2633,7 @@ class Service:
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
                             self.history.append({
+                                **({"gpu": self.pool_gpu} if self.pool_gpu is not None else {}),
                                 "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
