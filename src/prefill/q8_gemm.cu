@@ -336,6 +336,10 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
     const int am = lane >> 3;
     const int a_row = (lane & 7) + ((am & 1) << 3);
     const int a_col = (am >> 1) * 16;
+    // ldsm4's four matrices of a pair of 8-row weight blocks: (block, k 0-15), (block, k 16-31), (block + 1, k 0-15), (block + 1, k 16-31),
+    // so each block's B fragment is two adjacent registers
+    const int b_row = (lane & 7) + ((am >> 1) << 3);
+    const int b_col = (am & 1) * 16;
     const int g = lane >> 2, c2 = 2 * (lane & 3);
     const int t_off = wtk * WTOK + g, r_off = wrw * WROW + c2;
 
@@ -359,7 +363,7 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
                 ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * WTOK + mt * 16 + a_row, ks * 32 + a_col)));
 #pragma unroll
             for (int m2 = 0; m2 < MR; m2 += 2)
-                ldsm4(b[m2][0], b[m2 + 1][0], b[m2][1], b[m2 + 1][1], su(ws + sw(wrw * WROW + m2 * 8 + a_row, ks * 32 + a_col)));
+                ldsm4(b[m2][0], b[m2][1], b[m2 + 1][0], b[m2 + 1][1], su(ws + sw(wrw * WROW + m2 * 8 + b_row, ks * 32 + b_col)));
         };
         ld(0, af[0], bf[0]);
 #pragma unroll
