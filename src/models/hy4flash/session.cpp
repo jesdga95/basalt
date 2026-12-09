@@ -628,8 +628,10 @@ public:
                 b.h_w_dn[i] = (const void**) pin((int64_t) g_.n_expert * (int64_t) (sizeof(void*) / 4));
             }
         }
+        const int64_t engram_in = m_.pack().engram.present
+                                      ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
         const int64_t max_q8_in = std::max<int64_t>(
-            {E, (int64_t) max_heads_ * g_.v_dim, g_.n_ff, g_.n_ff_exp, g_.n_latent, g_.q_lora, 16384});
+            {E, (int64_t) max_heads_ * g_.v_dim, g_.n_ff, g_.n_ff_exp, g_.n_latent, g_.q_lora, engram_in, 16384});
         const size_t mmq_xq_b = std::max<size_t>({
             basalt::prefill::mmq::q8_bytes(A, 16384),
             basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim)),
@@ -1911,7 +1913,8 @@ private:
     bool q8_ok(const DevTensor* w, int n_in, int n_out, int R) const {
         return w && w->q8_planes && mmq_xq_ && q8_sc_t_ && R > kMaxWindow &&
                (n_in % 64) == 0 && (n_out % 2) == 0 &&
-               basalt::prefill::q8::scale_plane_bytes(n_out, n_in) <= q8_sc_cap_;
+               basalt::prefill::q8::scale_plane_bytes(n_out, n_in) <= q8_sc_cap_ &&
+               basalt::prefill::q8::act_bytes(std::min(R, arows_), n_in) <= q8_act_bytes_;
     }
     int q8_max_rows(int n_in) const {
         const size_t per_row = (size_t) n_in + (size_t) (n_in >> 5) * sizeof(float);
@@ -2094,23 +2097,6 @@ private:
     // A decode row's products (a session's window, or a batch window of any rows) take the single-row kernels' arithmetic; a
     // prompt chunk of more rows takes MMQ. The class, not the count, picks it: a row's bits are the same in any window.
     bool win(int R) const { return R <= kMaxWindow || !bsegs_.empty(); }
-    // q8x_mmvq over R rows of the quantized xn_, 8 columns a launch (a column's dots are its own)
-    void q8x_rows(const Q8xMat* mats, int n, int n_in, int R) {
-        if (R <= kMaxWindow) {
-            q8x_mmvq(mats, n, n_in, R, stream_);
-            return;
-        }
-        const size_t xrow = bk::native_q8_1_bytes(n_in, 1);
-        for (int c0 = 0; c0 < R; c0 += kMaxWindow) {
-            Q8xMat m[kQ8xMats];
-            for (int i = 0; i < n; ++i) {
-                m[i] = mats[i];
-                m[i].x = (const uint8_t*) mats[i].x + (size_t) c0 * xrow;
-                m[i].y = mats[i].y + (size_t) c0 * mats[i].n_out;
-            }
-            q8x_mmvq(m, n, n_in, std::min(kMaxWindow, R - c0), stream_);
-        }
-    }
     const DevTensor* T(int l, const char* s) const { return m_.tensor(l, s); }
     const float* F(int l, const char* s) const { return (const float*) m_.tensor(l, s)->ptr; }
 
@@ -2266,14 +2252,6 @@ private:
             const DevTensor* wgate = (phases & kOutput) ? T(l, "attn_gate.weight") : nullptr;
             if (win(R) && q8p_pair(wqa, wkv)) {
                 q8p_mmvq_pair(wqa, wkv, xq_n_, qa_, g_.q_lora, kvraw_, rank + g_.rope_dim, E, R);
-                bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
-                gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
-            } else if (win(R) && E == 3072 && wqa->type == 8 && wkv->type == 8 && !wqa->q8_planes && !wkv->q8_planes) {
-                const Q8xMat mats[2] = {
-                    {wqa->ptr, xq_n_, qa_, g_.q_lora},
-                    {wkv->ptr, xq_n_, kvraw_, rank + g_.rope_dim},
-                };
-                q8x_rows(mats, 2, E, R);
                 bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
                 gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
             } else if (!win(R) && R <= arows_ && xq_xn_ && q8_ok(wqa, E, g_.q_lora, R) && q8_ok(wkv, E, rank + g_.rope_dim, R)) {
@@ -3591,12 +3569,6 @@ private:
             if (!prompt) publish(0, bsegs_.empty() ? std::min(kMaxWindow, R) : R);   // a batch window's rows in one group
             if (win(R) && q8p_pair(wsg, wsu)) {
                 q8p_mmvq_pair(wsg, wsu, xq_n_, sg, g_.n_ff_exp, su, g_.n_ff_exp, E, R);
-            } else if (win(R) && E == 3072 && wsg->type == 8 && wsu->type == 8 && !wsg->q8_planes && !wsu->q8_planes) {
-                const Q8xMat mats[2] = {
-                    {wsg->ptr, xq_n_, sg, g_.n_ff_exp},
-                    {wsu->ptr, xq_n_, su, g_.n_ff_exp},
-                };
-                q8x_rows(mats, 2, E, R);
             } else {
                 gemm_n(wsg, sg, g_.n_ff_exp, R);
                 gemm_n(wsu, su, g_.n_ff_exp, R);
