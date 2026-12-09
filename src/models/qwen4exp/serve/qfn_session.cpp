@@ -67,6 +67,11 @@ int QfnSession::batch_rows() const {
     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
 }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+// fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
+// decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo and turns stay on slot_read)
+int QfnSession::prompt_fold_window() const {
+    return !e_.solo() && !e_.turns && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
+}
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
 cudaStream_t QfnSession::batch_stream() const { return e_.ver.stream(); }
