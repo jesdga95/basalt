@@ -293,6 +293,7 @@ void Verifier::fold_commit_end(bool ok) {
 
 bool Verifier::fold_confirm_commit(std::string& err) {
     if (!fold_->commit_open) return true;
+    order_after_commit(true);   // the GDN commit and its stash run on the commit stream
     const cudaError_t se = cudaStreamSynchronize(cs_);
     fold_commit_end(se == cudaSuccess);
     if (se != cudaSuccess) { err = std::string("gdn fold: the batch commit: ") + cudaGetErrorString(se); return false; }
