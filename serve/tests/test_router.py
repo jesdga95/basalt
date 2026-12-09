@@ -744,7 +744,7 @@ class Preload(Base):
         self.wait_until(lambda: ("start", "A") in self.events)
         later = {}
         t = self.chat_later("A", later)
-        self.wait_until(lambda: self.queued() == ["A"])
+        self.wait_until(lambda: self.queued() == ["A", "A"])   # the preload's turn stays queued while A loads
         self.engines["A"].gate.set()
         t.join(10)
         self.assertEqual(later["A"][0], 200)
