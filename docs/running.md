@@ -172,6 +172,20 @@ The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) whil
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
 no line when it parks (DeepSeek) shows them after its first restore, without evictions.
 
+## Parked conversations hold their RAM
+
+The tier `--conversation-cache-mib` parks conversations in is ordinary host memory, and left alone the OS compresses it to swap the
+moment the machine needs room: the resident expert copy is page-locked through the driver and the checkpoint pool is page-locked for
+its device copies, so parked K/V was the one large host region here that reclaim was free to take. On a 59 GiB box serving one
+220k-token chat beside a 24 GiB resident expert copy, 8.63 of the engine's own 10.64 GiB in swap were parked K/V, and each conversation
+switch came back as 0.45-0.81 GiB/s of major faults for a few seconds (peak 212k pages/s), with memory pressure `full` at up to 33 %
+and the audio daemons faulting beside it. Parked K/V is now page-locked for as long as it stays parked, up to the tier's own size less
+whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
+locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
+pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
+total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+more; what stops hurting is the switch.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave

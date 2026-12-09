@@ -73,6 +73,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
     __shared__ float part[S / 32];
     const int t = blockIdx.y;
     const SegRow r = rows[t];
+    if (r.slot < 0) return;
     const float* hist = r.gdn + hist_off;
     const int c = blockIdx.x * S + threadIdx.x;
     float win[3];
@@ -666,6 +667,7 @@ __global__ void ple_hist_seg_kernel(float* __restrict__ work, float* const* __re
                                     const SegRow* __restrict__ rows, int64_t n, int dir) {
     const int t = blockIdx.y;
     const SegRow r = rows[t];
+    if (r.slot < 0) return;
     float* slot = slots[r.slot];
     const float* src = nullptr;
     float* dst = nullptr;

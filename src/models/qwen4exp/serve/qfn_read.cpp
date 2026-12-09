@@ -616,8 +616,27 @@ bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
 }
 
 void QfnEngine::release_kept_own() {
-    QfnRead rd(*this, nullptr, nullptr, 0);
-    for (PfPart& p : pf_parts) rd.free_own(p);
+    // a read claims its slot before it can lend a kept region, so the reclaim is ordered against the claim: swap the
+    // regions out under the claim's lock - a read that claims after this finds them gone and lends fresh ones - then
+    // give them back off the lock, where the device sync and the free run.
+    struct Freed { void* ptr; int dev; const basalt::core::ExpertCache* cache; };
+    std::vector<Freed> freed;
+    if (!reading_claims.reclaim_if_no_read([&] {
+            for (PfPart& p : pf_parts) {
+                if (p.own == nullptr) continue;
+                freed.push_back({p.own, p.dev, p.cache});
+                p.own = nullptr;
+                p.own_bytes = 0;
+                p.own_now = false;
+                p.first_now = -1;   // laid out again at the next loan
+            }
+        })) return;
+    for (const Freed& f : freed) {
+        const basalt::core::OnDevice on(f.dev);
+        (void) cudaDeviceSynchronize();
+        (void) cudaFree(f.ptr);
+        repro_prompt_note(f.cache, 0);
+    }
 }
 
 bool QfnRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool release_own) {

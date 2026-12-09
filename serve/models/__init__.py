@@ -4,6 +4,8 @@ The server picks one from the model file's architecture; a file of an unknown ar
 """
 from __future__ import annotations
 
+from serve import frontend
+
 
 CHAT_PROTOCOL_KEY = "tokenizer.chat_protocol"      # the pack's gguf_kv key naming the protocol its chat is written in
 PROTOCOL_PRETOKENIZERS = {"qwen4": "qwen4"}         # a pre-tokenizer only one chat protocol's models use -> that protocol
@@ -56,6 +58,24 @@ class Dialect:
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return "xhigh" if level in ("high", "max") else level
+
+    def supported_efforts(self) -> list[str]:
+        """The reasoning effort tiers a client may name for this model, as /v1/models lists them in
+        `reasoning.supported_efforts`: the frontend tiers the template takes a level for, highest first as
+        OpenRouter's /models lists them, then `none` (thinking off, every model's switch) last. `minimal` is one
+        only where the template has that level, elsewhere it is thinking off, which `none` already is. An aliased
+        tier (Qwen4's `medium` runs as its `high`) is listed as the client spells it; `effort_level` normalizes at
+        request time."""
+        if not self.caps["supports_reasoning_effort"]:
+            return ["none"]                       # the thinking switch only, no levels to name (Gemma 4)
+        tiers = []
+        for tier in ("max", "xhigh", "high", "medium", "low", "minimal"):
+            if tier == "minimal" and not self.minimal_effort:
+                continue
+            self.effort_level(frontend.EFFORT[tier])    # a tier the template refuses raises here
+            tiers.append(tier)
+        tiers.append("none")                      # thinking off last, where OpenRouter's descending order ends
+        return tiers
 
     def template(self, source: str):
         """The prompt renderer: an object with `render(messages, tools=, add_generation_prompt=, **kwargs)` and

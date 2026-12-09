@@ -124,7 +124,9 @@ int cache_size(Context& context) {
             ((!o.mtp.empty() && draft_head.loaded())
                  ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab) : 0) +
             ((o.serve && *context.df_on && native_head.loaded())
-                 ? (int64_t) context.dflash2->bind_bytes(native_head, n_vocab) : 0);
+                 ? (int64_t) context.dflash2->bind_bytes(native_head, n_vocab) : 0) +
+            ((o.serve && *context.dm_on && native_head.loaded())
+                 ? (int64_t) context.dmtp->bind_bytes(native_head, n_vocab) : 0);
         // What loads after the cache is sized.  The reserve is the VRAM this card keeps free while the engine serves, so
         // everything the card still allocates is counted here, beside the reserve: what the rest of the start
         // allocates, and what the first requests add (`first_b` of it).  A buffer is counted from its shape by the code
@@ -180,10 +182,11 @@ int cache_size(Context& context) {
             o.window_rows = rows;
             context.window_arena_planned = (uint64_t) arena_b(rows);
             late_b += window_b(rows);
-            // the start's graphs of the batch windows' row counts (every count to 64, then multiples of 16): what is left
-            // beside every expert, up to about 8 MiB a count; never a slot of the expert cache
-            constexpr int64_t kGraphBytesPerCount = 8ll << 20;
-            const int64_t counts = rows <= 64 ? rows : 64 + (rows - 64) / 16;
+            // the start's graphs of the batch windows' bucketed row counts (1..32, step 8 to 64, step 16 past 64): what
+            // is left beside every expert, up to ~22 MiB a count; never a slot of the expert cache
+            constexpr int64_t kGraphBytesPerCount = 22ll << 20;
+            constexpr int64_t kGraphReservePerCount = 8ll << 20;
+            const int64_t counts = basalt::core::Verifier::batch_graph_count(rows);
             const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
             o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
             late_b += o.window_graph_bytes;
@@ -191,7 +194,8 @@ int cache_size(Context& context) {
             // cannot shrink, so the room is left now for what the slots' first use allocates: the graphs of the row
             // counts the start did not capture, and the other slots' drafter rings
             if (batch_windows && kv_floor <= 0) {
-                if (slot_windows) first_b += counts * kGraphBytesPerCount - o.window_graph_bytes;
+                const int64_t reserve = counts * kGraphReservePerCount;
+                if (slot_windows && reserve > o.window_graph_bytes) first_b += reserve - o.window_graph_bytes;
                 if (*context.df_on) {
                     const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
                     first_b += (int64_t) ((context.dflash2->ring_set_bytes() + gran - 1) / gran * gran) * (o.batch - 1);

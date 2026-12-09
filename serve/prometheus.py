@@ -272,6 +272,60 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
             b.add("basalt_conversation_parking_refused_total", "counter",
                   "Conversation-cache parkings refused by RAM admission since the engine started.",
                   ml, int(conv["refused"]))
+        # The disk tier's own figures: a write or a read that went to disk is not the RAM tier's business, and a
+        # counter that mixes the two cannot tell a tier that is working from one that is being refused.
+        if conv.get("disk_files") is not None:
+            b.add("basalt_conversation_disk_conversations", "gauge",
+                  "Conversations of this model the disk tier keeps.", ml, int(conv["disk_files"]))
+            b.add("basalt_conversation_disk_bytes", "gauge",
+                  "Bytes of this model's conversation files on disk.", ml, int(conv["disk_bytes"]))
+        if conv.get("disk_counted") is not None:
+            b.add("basalt_conversation_disk_counted_bytes", "gauge",
+                  "Bytes the disk tier's budget holds, every setting's files included.",
+                  ml, int(conv["disk_counted"]))
+        if conv.get("disk_budget") is not None:
+            b.add("basalt_conversation_disk_budget_bytes", "gauge",
+                  "The disk tier's byte budget (--conversation-cache-disk-mib).", ml, int(conv["disk_budget"]))
+        if conv.get("disk_written") is not None:
+            b.add("basalt_conversation_disk_writes_total", "counter",
+                  "Conversations the disk tier wrote since the engine started.", ml, int(conv["disk_written"]))
+        if conv.get("disk_written_bytes") is not None:
+            b.add("basalt_conversation_disk_written_bytes_total", "counter",
+                  "Bytes the disk tier's writes put in its folder since the engine started.",
+                  ml, int(conv["disk_written_bytes"]))
+        if conv.get("disk_whole_bytes") is not None:
+            b.add("basalt_conversation_disk_whole_bytes_total", "counter",
+                  "Bytes those conversations hold, the shared files they reuse counted in full.",
+                  ml, int(conv["disk_whole_bytes"]))
+        if conv.get("disk_read_bytes") is not None:
+            b.add("basalt_conversation_disk_read_bytes_total", "counter",
+                  "Bytes read back from the disk tier since the engine started.", ml, int(conv["disk_read_bytes"]))
+        if conv.get("disk_restored") is not None:
+            b.add("basalt_conversation_disk_restores_total", "counter",
+                  "Conversations the disk tier read back since the engine started.", ml, int(conv["disk_restored"]))
+        if conv.get("disk_evicted") is not None:
+            b.add("basalt_conversation_disk_evictions_total", "counter",
+                  "Conversations the disk tier evicted for its budget since the engine started.",
+                  ml, int(conv["disk_evicted"]))
+        if conv.get("disk_dropped") is not None:
+            b.add("basalt_conversation_disk_dropped_total", "counter",
+                  "Conversation files the disk tier dropped since the engine started.", ml, int(conv["disk_dropped"]))
+        if conv.get("disk_streamed") is not None:
+            b.add("basalt_conversation_disk_streamed_writes_total", "counter",
+                  "Of the disk tier's writes, those written a piece at a time from the session, with no image of the "
+                  "conversation in RAM.", ml, int(conv["disk_streamed"]))
+        if conv.get("disk_streamed_bytes") is not None:
+            b.add("basalt_conversation_disk_streamed_written_bytes_total", "counter",
+                  "Bytes those streamed writes put in the disk tier's folder.", ml, int(conv["disk_streamed_bytes"]))
+        if conv.get("disk_kv_in_files") is not None:
+            b.add("basalt_conversation_disk_kv_in_files_reads_total", "counter",
+                  "Of the disk tier's reads, those whose K/V stayed in its files until the model took it.",
+                  ml, int(conv["disk_kv_in_files"]))
+        for gate in ("budget", "volume", "queue"):
+            if conv.get("disk_refused_" + gate) is not None:
+                b.add("basalt_conversation_disk_refusals_total", "counter",
+                      "Times a disk-tier gate refused a write before it began, by gate: the budget, the volume's free "
+                      "space, or the write queue.", ml + [("gate", gate)], int(conv["disk_refused_" + gate]))
         ct = p.get("conversation_totals")
         if isinstance(ct, dict):
             b.add("basalt_conversation_cache_restores_total", "counter",

@@ -743,6 +743,11 @@ bool Runtime::batch_round() {
         std::printf("ERR %s\n", m.c_str());
         return false;
     };
+    const auto use_draft_cost = [&](const basalt::model::ModelSession& s) {
+        if (o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
+        if (s.full_draft_windows()) return draft_cost_on();
+        return s.measured_rounds() && s.routed_experts().first > 0;
+    };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
                                   std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident) {
         constexpr int kShortSpecCap = 16;
@@ -755,7 +760,7 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
-        if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
+        if (use_draft_cost(slot_session(slots_in[0])) && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
@@ -764,7 +769,7 @@ bool Runtime::batch_round() {
                 double all = 1.0;
                 for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = dcost.shares(joint, most, cap * n_local / std::max(1, total_act));
+            const std::vector<int> share = dcost.shares(joint, most, cap);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -1067,11 +1072,15 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
-    if (draft_cost_on()) {
+    const bool dcost_on = use_draft_cost(slot_session(act[0]));
+    if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
-    const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
+    // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
+    // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
+    const bool bandits = measured && !dcost_on;
+    const bool spec = !bandits || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
@@ -1111,7 +1120,7 @@ bool Runtime::batch_round() {
     }
 
     const std::vector<std::vector<size_t>> groups =
-        measured ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
     for (const std::vector<size_t>& group : groups) {
@@ -1135,10 +1144,11 @@ bool Runtime::batch_round() {
     }
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
-    if (measured && n_act > 1 && ++gp_rounds_ % 256 == 0)
+    if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
-    if (draft_cost_on() && ++dc_rounds_ % 256 == 0) basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
+    if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
+        basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0;
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
@@ -1190,7 +1200,10 @@ bool Runtime::batch_round() {
         if (have_parts) gap_offload_ms += std::min(win_ms, std::max(0.0, gp.cpu_offload_ms));
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
-        if (draft_cost_on() && !group_busy_reading(group)) dcost.observe(group_rows, win_ms);
+        if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
+            const double obs_ms = win_ms - ss[0]->window_capture_ms();
+            if (obs_ms > 0.0) dcost.observe(group_rows, obs_ms);
+        }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
@@ -1245,10 +1258,10 @@ bool Runtime::batch_round() {
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
-    if (measured && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
+    if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (measured) spolicy.observe(round_tokens, round_ms);
-    if (draft_cost_on() && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    if (bandits) spolicy.observe(round_tokens, round_ms);
+    if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }
 
