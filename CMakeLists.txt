@@ -279,6 +279,7 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_meta_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen4exp_meta_test COMMAND qwen4exp_meta_test)
+
   # which card holds each int8 projection (meta.dense_i8) and where in its block (host only)
   add_executable(qwen4exp_dense_i8_test tests/models/qwen4exp/dense_i8_test.cpp)
   target_include_directories(qwen4exp_dense_i8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -313,6 +314,12 @@ if(BUILD_TESTING)
     src/models/qwen4exp/decode/native_head.cpp)
   target_include_directories(qwen4exp_dmtp_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model CUDA::cudart ${_gpu_runtime_target})
+# per-phase sampling (thinking temperature until the closing token), host only
+  add_executable(qwen4exp_phase_sampler_test tests/models/qwen4exp/phase_sampler_test.cpp)
+  target_include_directories(qwen4exp_phase_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_phase_sampler_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_phase_sampler_test COMMAND qwen4exp_phase_sampler_test)
+
 endif()
 endif()
 
