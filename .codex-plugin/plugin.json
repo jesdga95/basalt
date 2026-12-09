@@ -30,7 +30,7 @@
       "Write"
     ],
     "websiteURL": "https://basalt.jgulfo.com",
-    "logo": "./assets/basalt-mark.svg",
+    "logo": "./.claude-plugin/icon.png",
     "brandColor": "#F2662B",
     "defaultPrompt": [
       "Build Basalt for the models I need and run the relevant tests.",

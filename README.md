@@ -109,9 +109,9 @@ This repository ships an agent-skills marketplace plugin (agent-agnostic first u
 From a clone of this repo (or after adding the GitHub repo as a marketplace source):
 
 ```sh
-# Codex: add this repository as a marketplace, then enable basalt@basalt
+# Codex
 codex plugin marketplace add jesdga95/basalt
-# then enable basalt@basalt in the Plugins Directory
+codex plugin add basalt@basalt
 
 # Claude Code
 claude plugin marketplace add jesdga95/basalt

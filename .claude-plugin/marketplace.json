@@ -4,8 +4,7 @@
     "name": "jesdga95"
   },
   "metadata": {
-    "description": "Claude Code marketplace for Basalt agent skills.",
-    "version": "0.1.0"
+    "description": "Claude Code marketplace for Basalt agent skills."
   },
   "plugins": [
     {

@@ -21,5 +21,6 @@
     "./skills/basalt-serve/",
     "./skills/basalt-benchmark/",
     "./skills/basalt-contribute/"
-  ]
+  ],
+  "icon": "./.claude-plugin/icon.png"
 }
