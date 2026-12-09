@@ -402,6 +402,9 @@ public:
     bool fold_check_failed() const;   ///< check mode's verdict is not a pass (fold_summary reads the counts first)
     /// The slot's pending rows (0 when its state is current), for the fold self-test.
     int fold_pending(int slot) const;
+    /// Check mode, the fold self-test: hashes of a sampled slot's live GDN state, its shadow and its rows of P (the
+    /// device idle).
+    bool fold_digest(int slot, uint64_t d[3], std::string& err);
     /// The next batch window's staging fails right after its outstanding ticket died (the fold self-test).
     void fold_fail_next_stage();
     /// Check mode's counts for a sampled slot (slot -1: both): window comparisons, differing words; boundary

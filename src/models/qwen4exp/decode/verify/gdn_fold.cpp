@@ -7,9 +7,10 @@
 //   window after a settle or an abandoned window, 5 the fold table indexed per row instead of per segment.
 //
 // Check mode stops at the first difference (the window that shows it fails, every later staging, keep and settle is
-// refused); with a planted fault it counts on.  A check that cannot run or be read always stops it.  Its verdict at
-// teardown passes only on evidence: each sampled slot compared in its windows and at each of its boundaries, nothing
-// different; with a fault, the fault planted and a difference found.
+// refused); with a planted fault it counts on.  A check that cannot run or be read always stops it.  Each window a
+// sampled slot takes part in must compare every layer, and each of its boundaries once (a shortfall is a check
+// error).  The teardown verdict passes only on evidence: each sampled slot compared in some window, nothing different;
+// with a fault, the fault in a launched graph (or a skipped settle) and a difference found.
 #include "common.hpp"
 #include "gdn_fold.hpp"
 #include "basalt/core/diag.hpp"
@@ -174,6 +175,29 @@ uint64_t Verifier::fold_ticket() const { return fold_ ? fold_->book.ticket().id 
 int Verifier::fold_pending(int slot) const {
     return fold_ && slot >= 0 && slot < fold_->book.n_slots() ? fold_->book.fold_k(slot) : 0;
 }
+bool Verifier::fold_digest(int slot, uint64_t d[3], std::string& err) {
+    if (fold_ == nullptr || fold_->mode < 2) { err = "gdn fold: not in check mode"; return false; }
+    GdnFold& f = *fold_;
+    int i = 0;
+    while (i < GdnFold::kShadow && f.sample[i] != slot) ++i;
+    if (slot < 0 || i == GdnFold::kShadow) { err = "gdn fold: slot " + std::to_string(slot) + " is not sampled"; return false; }
+    const OnDevice on_device(device_);
+    const size_t words[3] = {(size_t) f.n_gdn * f.gdn_floats, (size_t) f.n_gdn * f.gdn_floats, f.p_slot};
+    const float* src[3] = {fold_gdn_base(slot), f.sh_state[i], f.P + (size_t) slot * f.p_slot};
+    std::vector<uint32_t> h;
+    for (int j = 0; j < 3; ++j) {
+        h.resize(words[j]);
+        if (const cudaError_t ce = cudaMemcpy(h.data(), src[j], words[j] * 4, cudaMemcpyDeviceToHost); ce != cudaSuccess) {
+            err = std::string("gdn fold: a digest copy: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        uint64_t x = 1469598103934665603ull;   // FNV-1a over the words
+        for (const uint32_t w : h) x = (x ^ w) * 1099511628211ull;
+        d[j] = x;
+    }
+    return true;
+}
+
 uint32_t Verifier::fold_gen(int slot) const {
     return fold_ && slot >= 0 && slot < fold_->book.n_slots() ? fold_->book.owner(slot).gen : 0;
 }
@@ -349,6 +373,7 @@ bool Verifier::fold_stage(const int* slots, const int* lens, int S, std::string&
         }
     }
     lens = f.seg_len;
+    f.fault_staged = 0;
     for (int i = 0; i < segf_cap_; ++i) f.h_tab[i] = GdnFoldSeg{};
     for (int sg = 0, r0 = 0; sg < S; r0 += lens[sg], ++sg) {
         const int slot = slots[sg];
@@ -358,10 +383,10 @@ bool Verifier::fold_stage(const int* slots, const int* lens, int S, std::string&
             if (f.fault == 1) k = 0;
             else if (f.fault == 3 && k > 0) k -= 1;
             else if (f.fault == 4 && k == 0) k = f.last_k[(size_t) slot];
-            f.fault_hits += k != k0 ? 1 : 0;
+            f.fault_staged += k != k0 ? 1 : 0;
         }
         const int at = f.fault == 5 ? r0 : sg;
-        f.fault_hits += at != sg ? 1 : 0;
+        f.fault_staged += at != sg ? 1 : 0;
         if (at < segf_cap_) f.h_tab[at] = GdnFoldSeg{f.P + (size_t) slot * f.p_slot, k, 0};
     }
     if (f.mode < 2) return true;
@@ -397,6 +422,8 @@ void Verifier::fold_launched(const int* slots, int S) {
     for (int sg = 0; sg < S; ++sg) f.folded += (uint64_t) f.book.fold_k(slots[sg]);
     f.book.launched(slots, f.seg_len, S);
     ++f.windows;
+    f.fault_hits += f.fault_staged;   // a fault counts once it is in a launched graph
+    f.fault_staged = 0;
 }
 
 // check mode: the window's comparisons read and any difference noted
@@ -409,14 +436,24 @@ bool Verifier::fold_window_read(std::string& err) {
     return true;
 }
 
-// check mode, the window finished: it owes each active sample a comparison a layer; a difference fails the window
-// unless a fault is planted
+// check mode, the window finished: each active sample compared every layer in it (a shortfall is a check error); a
+// difference fails the window unless a fault is planted
 bool Verifier::fold_window_check(std::string& err) {
     GdnFold& f = *fold_;
     if (f.mode < 2) return true;
+    uint64_t before[GdnFold::kShadow];
+    for (int i = 0; i < GdnFold::kShadow; ++i) before[i] = f.cnt[i][0];
     if (!fold_window_read(err)) return false;
-    for (int i = 0; i < GdnFold::kShadow; ++i)
-        if (f.sh_active[i]) f.win_due[i] += (uint64_t) f.n_gdn;
+    for (int i = 0; i < GdnFold::kShadow; ++i) {
+        if (!f.sh_active[i]) continue;
+        if (const uint64_t ran = f.cnt[i][0] - before[i]; ran != (uint64_t) f.n_gdn) {
+            if (f.check_err.empty())
+                f.check_err = "slot " + std::to_string(f.sample[i]) + ": a window compared " + std::to_string(ran) + " of " +
+                              std::to_string(f.n_gdn) + " layers";
+            continue;
+        }
+        ++f.win_checked[i];
+    }
     return fold_check_ok(err);
 }
 
@@ -494,7 +531,6 @@ bool Verifier::fold_boundary_check(int slot, std::string& err) {
     GdnFold& f = *fold_;
     for (int i = 0; i < GdnFold::kShadow; ++i) {
         if (f.sample[i] != slot || !f.sh_valid[i]) continue;
-        ++f.bnd_due[i];
         f.h_bnd[0] = SegRow{fold_gdn_base(slot), 0, 0, 0, 0, slot, 0, nullptr};
         f.h_bnd[1] = SegRow{f.sh_state[i], 0, 0, 0, 0, slot, 0, nullptr};
         GdnFoldCheck c;
@@ -510,6 +546,11 @@ bool Verifier::fold_boundary_check(int slot, std::string& err) {
         uint64_t before[4];
         std::copy(f.cnt[i], f.cnt[i] + 4, before);
         if (!fold_poll(err)) return false;
+        if (f.cnt[i][2] != before[2] + 1) {   // the boundary's one comparison did not run
+            err = "gdn fold check: slot " + std::to_string(slot) + "'s boundary was not compared";
+            if (f.check_err.empty()) f.check_err = err;
+            return false;
+        }
         fold_note(i, before, 3, "the settled GDN state");
     }
     return true;
@@ -621,9 +662,7 @@ std::string Verifier::fold_verdict() const {
     for (int i = 0; i < GdnFold::kShadow; ++i) {
         if (f.sample[i] < 0) continue;
         const std::string sl = "slot " + std::to_string(f.sample[i]) + ": ";
-        if (f.win_due[i] == 0) return sl + "no window compared";
-        if (f.cnt[i][0] < f.win_due[i]) return sl + std::to_string(f.cnt[i][0]) + " of " + std::to_string(f.win_due[i]) + " window comparisons ran";
-        if (f.cnt[i][2] < f.bnd_due[i]) return sl + std::to_string(f.cnt[i][2]) + " of " + std::to_string(f.bnd_due[i]) + " boundary comparisons ran";
+        if (f.win_checked[i] == 0) return sl + "no window compared";   // (a short window or boundary is a check error)
     }
     return {};
 }

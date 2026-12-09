@@ -53,9 +53,9 @@ struct Verifier::GdnFold {
     unsigned int* d_cnt = nullptr;   // [kShadow][4], device: window comparisons, mismatches; boundary comparisons, mismatches
     unsigned int cnt_seen[kShadow][4] = {};   // the device counters at the last read (they wrap; the totals do not)
     uint64_t cnt[kShadow][4] = {};            // the totals, each sampled slot's
-    uint64_t win_due[kShadow] = {};   // comparisons the confirmed windows owe each sampled slot (a layer each)
-    uint64_t bnd_due[kShadow] = {};   // boundary comparisons the settles owe each sampled slot
-    uint64_t fault_hits = 0;          // the times the planted fault changed what ran
+    uint64_t win_checked[kShadow] = {};   // confirmed windows whose every layer each sampled slot compared
+    uint64_t fault_staged = 0;            // the staged window's planted changes (fault_hits once it is launched)
+    uint64_t fault_hits = 0;              // the times the planted fault changed what ran
     std::string mismatch;    // the first difference found: fatal unless a fault is planted
     std::string check_err;   // a check that could not run or be read: always fatal
 };
