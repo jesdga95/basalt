@@ -1,5 +1,6 @@
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -512,7 +513,8 @@ struct MemoryWatchdog {
                     basalt::log::error("basalt", "%s",
                                        ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
                                                              reserve).c_str());
-                    _exit(1);
+                    std::fflush(basalt::log::stream());
+                    hard_exit(1);
                 }
                 std::unique_lock<std::mutex> lk(wait_mu);
                 if (cv.wait_for(lk, std::chrono::milliseconds(100), [this] { return stop; })) return;

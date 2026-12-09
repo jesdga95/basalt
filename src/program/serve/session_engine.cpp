@@ -316,6 +316,9 @@ public:
         }
         set_active(active);
         if (at_exit) disk.flush();
+        // the disk tier's figures leave the engine on report_conversations()'s line and nowhere else: a conversation
+        // this wrote from the session is otherwise counted in the store and absent from every figure outside it.
+        if (written > 0) report_conversations();
         return written;
     }
 
@@ -449,6 +452,7 @@ public:
         basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",
                           who.c_str(), (long long) positions, where,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) freed);
+        if (to_ram || written) report_conversations();   // the tier's figures leave the engine only on this line
         return freed > 0;
     }
 
@@ -1165,7 +1169,7 @@ public:
         basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                           (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                           sessions_[0]->kv_pool_line().c_str());
-        if (to_ram) report_conversations();
+        if (to_ram || written || to_disk) report_conversations();
         return true;
     }
     /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
