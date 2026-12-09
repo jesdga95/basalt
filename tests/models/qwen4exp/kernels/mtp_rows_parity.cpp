@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/kernels/mtp_rows_parity.cpp - the MTP draft layer's kernels that a batch draft runs over several
 // slots' rows at once give each row the bits it gets alone: native_mmvq (Q8_0, 1..8 columns, and the streamed one-column
-// read), the W8A8 head's subset rows, the grouped resident experts, and the head's greedy pick with its probability.
+// read), the q8_1 quantization, the W8A8 head's subset rows, the grouped resident experts, the head's greedy pick with
+// its probability, and the input branches' sum over the hc streams.
 // Synthetic weights at Qwen4-35B-A3B's MTP widths.  Exits 77 without a CUDA device.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/quantize_act.hpp"
@@ -9,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
@@ -153,6 +155,52 @@ void w8a8_rows(int n_in, int n_out, int n_rows, cudaStream_t s, std::mt19937& rn
     cudaFree(plane); cudaFree(dids); cudaFree(dx); cudaFree(key); cudaFree(y);
 }
 
+// the q8_1 quantization of 2..8 columns against each column alone (the bytes the projections read)
+void quant_rows(int n_in, cudaStream_t s, std::mt19937& rng) {
+    const std::vector<float> x = normal((size_t) n_in * 8, rng);
+    float* dx = dev<float>(x.size());
+    put(dx, x);
+    const size_t cb = k::native_q8_1_bytes(n_in, 1);
+    uint8_t* xq = dev<uint8_t>(cb * 8);
+    std::vector<std::vector<uint8_t>> alone(8);
+    for (int j = 0; j < 8; ++j) {
+        k::native_quantize_q8_1(dx + (size_t) j * n_in, xq, n_in, 1, s);
+        alone[j] = get(xq, cb);
+    }
+    bool ok = true;
+    for (int c = 2; c <= 8 && ok; ++c) {
+        k::native_quantize_q8_1(dx, xq, n_in, c, s);
+        const std::vector<uint8_t> h = get(xq, cb * c);
+        for (int j = 0; j < c && ok; ++j) ok = std::memcmp(h.data() + (size_t) j * cb, alone[j].data(), cb) == 0;
+    }
+    char name[96];
+    std::snprintf(name, sizeof name, "native_quantize_q8_1 %d: ncols 2..8 == each column alone", n_in);
+    verdict(name, ok);
+    cudaFree(dx); cudaFree(xq);
+}
+
+// the hidden and embedding branches' sum broadcast over the hc streams, T rows against each row alone
+void broadcast_rows(int n_embd, int hc, int T, cudaStream_t s, std::mt19937& rng) {
+    const std::vector<float> h = normal((size_t) T * hc * n_embd, rng), e = normal((size_t) T * n_embd, rng);
+    float* dh = dev<float>(h.size());
+    float* de = dev<float>(e.size());
+    float* R = dev<float>(h.size());
+    put(dh, h);
+    put(de, e);
+    k::add_streams_broadcast(dh, de, R, n_embd, hc, T, s);
+    const std::vector<float> all = get(R, h.size());
+    const size_t row = (size_t) hc * n_embd;
+    bool ok = true;
+    for (int t = 0; t < T && ok; ++t) {
+        k::add_streams_broadcast(dh + (size_t) t * row, de + (size_t) t * n_embd, R, n_embd, hc, 1, s);
+        ok = get(R, row) == std::vector<float>(all.begin() + (size_t) t * row, all.begin() + (size_t) (t + 1) * row);
+    }
+    char name[96];
+    std::snprintf(name, sizeof name, "add_streams_broadcast %d rows of %d x %d: each row == the row alone", T, hc, n_embd);
+    verdict(name, ok);
+    cudaFree(dh); cudaFree(de); cudaFree(R);
+}
+
 // the weighted RMS norm over T rows against each row alone
 void norm_rows(int n_cols, int T, cudaStream_t s, std::mt19937& rng) {
     const std::vector<float> x = normal((size_t) T * n_cols, rng), w = normal((size_t) n_cols, rng);
@@ -281,12 +329,18 @@ int main() {
     mmvq_rows(2048, 2048, s, rng);
     // the draft head: the int8 main head's tier-0 subset (base rows and context rows) of the whole vocabulary
     w8a8_rows(2048, 248320, 40794, s, rng);
+    w8a8_rows(2048, 248320, 106568, s, rng);   // tier 1: every subset row
     // the norms over the embedding rows and over hc x n_embd hidden rows
     norm_rows(2048, 8, s, rng);
     norm_rows(4 * 2048, 8, s, rng);
     // the draft layer's routed experts: 256, top 8, width 512, over 2..8 rows (a pass plans at most 128 picks)
     for (int T = 2; T <= 8; ++T) moe_rows(2048, 512, 256, 8, T, s, rng);
     pick_rows(40794, 8, s, rng);
+    pick_rows(106568, 8, s, rng);
+    // the slot pass's quantizations (embedding and hidden width, the attention output's) and the branches' sum
+    quant_rows(2048, s, rng);
+    quant_rows(4096, s, rng);
+    broadcast_rows(2048, 4, 64, s, rng);
     ck(cudaStreamSynchronize(s), "sync");
     std::printf("%s: %d failed\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
