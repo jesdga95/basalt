@@ -191,19 +191,19 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/prefill.cpp
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
-  src/models/qwen4exp/serve/qfn_commands.cpp
+  src/models/qwen4exp/serve/commands.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
   src/models/qwen4exp/serve/memory.cpp
   src/models/qwen4exp/serve/prompt.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
-  src/models/qwen4exp/serve/qfn_session.cpp
-  src/models/qwen4exp/serve/qfn_slots.cpp
-  src/models/qwen4exp/serve/qfn_read.cpp
-  src/models/qwen4exp/serve/qfn_serve.cpp
-  src/models/qwen4exp/serve/qfn_solo.cpp
-  src/models/qwen4exp/serve/qfn_vision.cpp
+  src/models/qwen4exp/serve/session.cpp
+  src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/prompt_read.cpp
+  src/models/qwen4exp/serve/serve.cpp
+  src/models/qwen4exp/serve/solo.cpp
+  src/models/qwen4exp/serve/vision.cpp
   src/models/qwen4exp/serve/tier_profile.cpp
   src/models/qwen4exp/serve/tiers.cpp
   src/models/qwen4exp/serve/verify.cpp
@@ -212,7 +212,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/control_vectors.cpp
   src/models/qwen4exp/cli/report.cpp
-  src/models/qwen4exp/load/qfn_run.cpp)
+  src/models/qwen4exp/load/engine_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
@@ -1224,6 +1224,9 @@ if(BUILD_TESTING AND NOT WIN32)
   add_executable(flag_rules_test src/program/cli/flag_rules_test.cpp)
   target_include_directories(flag_rules_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME flag_rules_test COMMAND flag_rules_test)
+  add_executable(vram_reserve_test tests/models/vram_reserve_test.cpp)
+  target_include_directories(vram_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME vram_reserve_test COMMAND vram_reserve_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/configuration/index.md)
   basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
   set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}\r?\n$")
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
@@ -2231,6 +2234,12 @@ target_include_directories(trace_reply_test PRIVATE src/program/serve include)
 target_link_libraries(trace_reply_test PRIVATE warnings)
 basalt_cpu_test(NAME trace_reply_test COMMAND trace_reply_test)
 set_tests_properties(trace_reply_test PROPERTIES TIMEOUT 60)
+# how far a request's KV may take the expert cache down: admission.hpp (CPU only)
+add_executable(admission_floor_test tests/program/admission_floor_test.cpp)
+target_include_directories(admission_floor_test PRIVATE src/models/qwen4exp/serve)
+target_link_libraries(admission_floor_test PRIVATE warnings)
+basalt_cpu_test(NAME admission_floor_test COMMAND admission_floor_test)
+set_tests_properties(admission_floor_test PROPERTIES TIMEOUT 60)
 # the order of a SLEEP's and a WAKE's steps: sleep_order.hpp over recording steps (CPU only)
 add_executable(sleep_order_test tests/program/sleep_order_test.cpp)
 target_include_directories(sleep_order_test PRIVATE src/program/serve include)

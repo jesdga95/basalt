@@ -1,5 +1,6 @@
 // src/models/inkling2/model.cpp - loads an Inkling 2 pack: every weight to the main card (with the layer split the later
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -61,7 +62,7 @@ constexpr uint64_t kQ8Row = (uint64_t) kWidth / 32 * 34;   // bytes of a Q8_0 ro
 // kernels' modules and the driver; what the sessions share once is charged by shared_bytes, whose fixed part and
 // batch-width slab come from plan_charge.hpp
 constexpr uint64_t kSessionMargin = 12 * kMiB;   // a session's small buffers and the allocator's rounding
-constexpr uint64_t kCardSpare = 1024 * kMiB;
+constexpr uint64_t kCardSpare = (uint64_t) models::kInkling2Reserve.mib * kMiB;   // the default reserve
 // a batch window's graph on the main card (its kernel nodes): a batch of slots keeps up to BatchShared::graph_cap(slots) of
 // them, instantiated as compositions come, so the plan holds them beside the KV pool
 constexpr uint64_t kBatchGraphBytes = kBatchGraphMiB * kMiB;
@@ -243,7 +244,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     elastic_keep_ = inkling2::elastic_keep(1, batch_graphs_bytes(std::max(req.sessions, 1)), driver_floor());
     {
         const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
-                                                                           (int) (kCardSpare / kMiB), (int) (driver_floor() / kMiB));
+                                                                           models::kInkling2Reserve.mib, (int) (driver_floor() / kMiB));
         program::log_vram_reserve("basalt inkling2", reserve);
         spare_ = reserve.how == program::VramReserve::How::Default ? 0 : (uint64_t) reserve.mib * kMiB;   // (0: each step's own default)
     }

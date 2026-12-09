@@ -74,6 +74,10 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .ms .opt:disabled { cursor: default; opacity: .5; }
 /* the landing page's .btn: 1px accent-line border, accent text, 8px radius, Geist 500, brightness on hover; toolbar-sized */
 .unload { flex: none; display: inline-flex; align-items: center; min-height: 32px; padding: 0 14px; border: 1px solid var(--accent-line); border-radius: 8px; font: 500 13px/1 var(--font-sans); color: var(--accent); }
+.lang { flex: none; min-height: 32px; padding: 0 30px 0 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 3.5 5 6.5 8 3.5' fill='none' stroke='%237E8993' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center / 10px 10px; -webkit-appearance: none; appearance: none; font: 500 13px/1 var(--font-sans); color: var(--fg-2); cursor: pointer; }
+.lang:hover { color: var(--fg); border-color: var(--fg-3); }
+.lang:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.lang option { background: var(--surface); color: var(--fg); }
 .unload:hover:not(:disabled) { filter: brightness(1.1); }
 .unload:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .unload:disabled { cursor: default; opacity: .4; }
@@ -404,7 +408,8 @@ table.mini td { padding: 4px 8px 4px 0; font-size: 12px; line-height: 16px; bord
 .pane.logs { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
 .lstat { flex: none; padding: 12px 2px 0; font: 400 12px/1 var(--font-mono); color: var(--fg-3); }
 #log { flex: 1; min-height: 0; overflow: auto; padding: 12px 0; -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px); mask-image: linear-gradient(to bottom, transparent 0, #000 14px); font: 400 14px/1.7 var(--font-mono); color: var(--fg-2); }
-#log > div { display: grid; grid-template-columns: 76px 60px minmax(0, 1fr); gap: 10px; padding: 0 4px; border-radius: 3px; }
+/* the source column is as wide as the longest source label in any language (servidor) */
+#log > div { display: grid; grid-template-columns: 76px 8ch minmax(0, 1fr); gap: 10px; padding: 0 4px; border-radius: 3px; }
 #log > div:hover { background: rgba(255, 255, 255, .025); }
 #log i { font-style: normal; color: var(--fg-3); }
 #log u { text-decoration: none; color: var(--fg-3); }
