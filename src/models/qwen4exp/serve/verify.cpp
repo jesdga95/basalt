@@ -59,6 +59,15 @@ int Engine::init_verify() {
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
     pipe_batch_on = pipe_batch_want && n_stages == 2;
+    stage_alt_ = pipe_batch_on && basalt::core::exp_flag("qwen4_pipe_chain", 0) != 0;
+    d_hist_b = nullptr;
+    if (pipe_batch_on) {
+        const basalt::core::OnDevice on_h(hist_dev);
+        if (cudaMalloc(&d_hist_b, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+            basalt::log::error("basalt serve", "the penalty-history allocation failed");
+            return 1;
+        }
+    }
 
     if (n_stages > 1) {
         const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
@@ -195,6 +204,9 @@ int Engine::init_verify() {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
+    // the window chains: chain A is ver with its stage partner; chain B is ver_b with stages[0]->ver_b (pipe_batch_on only)
+    chains_[0] = Chain{&ver, n_stages > 1 ? &stage_ver(1) : nullptr};
+    if (pipe_batch_on) chains_[1] = Chain{&ver_b, &stages[0]->ver_b};
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
     turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
     if (turns && o.batch >= 2)

@@ -174,6 +174,8 @@ Engine::~Engine() {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);
         d_hist = nullptr;
+        if (d_hist_b != nullptr) cudaFree(d_hist_b);
+        d_hist_b = nullptr;
     }
     for (auto& [d, p] : fixed_res_d) {
         if (p == nullptr) continue;
