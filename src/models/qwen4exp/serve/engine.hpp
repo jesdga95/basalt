@@ -455,7 +455,7 @@ private:
     bool stage_alt_{};   ///< the staged batch windows alternate the two chains (staged call k runs chain k%2)
     /// The chain the next staged batch window takes (batch_reserve_stage0 and batch_forward_stage0 agree on it).
     int stage_chain() const { return stage_alt_ ? (int) (stage_calls_ & 1) : 0; }
-    // serve's two-group pipeline (qwen4_pipe_batch=1): the standing conditions as round_begin last found them, the pipelined
+    // serve's two-group pipeline (chain B on, pipe_batch_on): the standing conditions as round_begin last found them, the pipelined
     // jobs since that round_begin, and the counters of the `basalt batch:` line. The windows' thread owns all of them but
     // bt_s1, which the stage-1 thread adds to and round_begin reads with nothing in flight. The upkeep (round_begin: the
     // batch line, room_take, the adaptive round, the gate check) runs once per kPipeUpkeepJobs pipelined jobs, and at once

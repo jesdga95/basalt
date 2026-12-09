@@ -18,6 +18,7 @@
 #include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 namespace basalt::models::qwen4exp {
@@ -238,11 +239,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }
-    // chain B for batch windows (batch > 1 takes no pair): the same first-card reserve as the solo pipeline
-    const bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
-                                 basalt::core::exp_flag("qwen4_pipe_batch", 0) != 0;
-    if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
+    // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
+    // and taken back by chain_b_off when the experts would not fit beside it.
+    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && !o.mtp.empty() && o.serve && o.batch > 1 &&
+                           o.dflash2.empty() && o.dmtp.empty() && !o.reproducible && !o.vision &&
+                           cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
         if (o.expert_profile.empty()) {
@@ -451,6 +454,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.dense_i8 = &dense_i8;
     context.multi_gpu = &multi_gpu;
     context.pipe_batch_want = &pipe_batch_want;
+    context.kPairMib0 = &kPairMib0;
     context.kPairMibLater = &kPairMibLater;
     context.no_spec = &no_spec;
     context.rope_cfg = &rope_cfg;
