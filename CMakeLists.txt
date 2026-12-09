@@ -2079,6 +2079,12 @@ add_executable(s2_expert_grouped_parity tests/models/qwen4exp/kernels/s2_expert_
 target_include_directories(s2_expert_grouped_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(s2_expert_grouped_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
+# The MTP draft layer's shared-weight kernels give a row in a several-row pass its bits alone (GPU, synthetic).
+add_executable(mtp_rows_parity tests/models/qwen4exp/kernels/mtp_rows_parity.cpp)
+target_include_directories(mtp_rows_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mtp_rows_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mtp_rows_parity COMMAND mtp_rows_parity)
+set_tests_properties(mtp_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # working-set lock of a host region (CPU only).
