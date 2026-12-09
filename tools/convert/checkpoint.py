@@ -206,9 +206,45 @@ def _scales(ent) -> np.ndarray:
     return csf_decode(fixed, np.fromfile(ep, dtype="<u4", count=n, offset=eo))
 
 
+def _unpack_bits(words2d, bits, cols):
+    """Dense-packed fields from int32 words (element i at global bit i*bits, little-endian), sign-restored."""
+    rows = words2d.shape[0]
+    bitstream = np.unpackbits(words2d.view(np.uint8).reshape(rows, -1), axis=1, bitorder="little")
+    chunks = bitstream[:, :cols * bits].reshape(rows, cols, bits)
+    return (chunks @ (1 << np.arange(bits))).astype(np.float32) - float(1 << (bits - 1))
+
+
+def _fused_dequant(packed_loc, scale_loc, zp_loc, rows, cols, gs, bits):
+    """One expert matrix from llm-compressor pack-quantized INT slices (see CheckpointExperts): packed codes,
+    BF16 scales per group of `gs` columns, and zero-points packed on the row axis. Codes and zero-points carry
+    the same packing offset, so their signed difference is what compressed-tensors dequantizes."""
+    words, groups = -(-cols * bits // 32), cols // gs
+    pp, po = packed_loc
+    w = np.fromfile(pp, dtype="<u4", count=rows * words, offset=po).reshape(rows, words)
+    if bits == 4:
+        byt = w.view(np.uint8).reshape(rows, words * 4)
+        codes = np.stack([byt & 15, byt >> 4], axis=-1).reshape(rows, cols).astype(np.float32) - 8.0
+        zp_path, zp_off = zp_loc
+        zw = np.fromfile(zp_path, dtype="<u4", count=(rows // 8) * groups, offset=zp_off).reshape(rows // 8, groups)
+        zb = zw.view(np.uint8).reshape(rows // 8, groups, 4)
+        zp = np.stack([zb & 15, zb >> 4], axis=-1).transpose(0, 2, 3, 1).reshape(rows, groups).astype(np.float32) - 8.0
+    else:
+        codes = _unpack_bits(w, bits, cols)
+        zp_path, zp_off = zp_loc
+        zw = np.fromfile(zp_path, dtype="<u4", count=-(-rows * bits // 32) * groups, offset=zp_off).reshape(-1, groups)
+        zp = _unpack_bits(zw.T.copy(), bits, rows).T
+    sp, so = scale_loc
+    sc = S._bf16_to_f32(np.fromfile(sp, dtype="<u2", count=rows * groups, offset=so).reshape(rows, groups))
+    return (codes - np.repeat(zp, gs, axis=1)) * np.repeat(sc, gs, axis=1)
+
+
 def _source_matrix(ent):
     """A BF16 or block-FP8 expert matrix as float32, or a message when it holds a non-finite value."""
-    if ent[0] == "bf16":
+    if ent[0] == "fused4":
+        _, packed_loc, scale_loc, zp_loc, rows, cols, gs, bits = ent
+        x = _fused_dequant(packed_loc, scale_loc, zp_loc, rows, cols, gs, bits)
+        wp, wo = packed_loc
+    elif ent[0] == "bf16":
         _, (wp, wo, (rows, cols)) = ent
         x = S._bf16_to_f32(np.fromfile(wp, dtype="<u2", count=rows * cols, offset=wo).reshape(rows, cols))
     else:
@@ -234,7 +270,7 @@ def _expert_job(args):
     for e in range(n):
         parts, tail = [], []
         for r, ent in enumerate(entries[e]):
-            if ent[0] in ("bf16", "fp8b"):     # a BF16 or block-FP8 matrix, quantized here
+            if ent[0] in ("bf16", "fp8b", "fused4"):     # a BF16, block-FP8 or fused INT4 matrix, quantized here
                 x = _source_matrix(ent)
                 if isinstance(x, str):
                     return x
@@ -334,7 +370,7 @@ class CheckpointExperts:
         self.gu_type = self.d_type = NVFP4
         known = {f"{r}.{k}" for r in self.ROLES for k in ("weight", "weight_scale", "weight_scale_2", "input_scale",
                                                           "weight_scale" + CSF_FIXED, "weight_scale" + CSF_EXC,
-                                                          "weight_scale_inv")}
+                                                          "weight_scale_inv", "weight_shape")}
         for k in ck.t:
             m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(.+)", k)
             if m and (int(m.group(1)) >= self.n_layers or int(m.group(2)) >= self.n_expert or m.group(3) not in known):
@@ -343,7 +379,8 @@ class CheckpointExperts:
         self.entries, self.csf = [], False
         self.quantized = self._bf16_source(shapes)
         self.source_form = None if not self.quantized else \
-            "fp8" if any(ex[r][0] == "fp8b" for ex in self.quantized[0] for r in self.ROLES) else "bf16"
+            "fp8" if any(ex[r][0] == "fp8b" for ex in self.quantized[0] for r in self.ROLES) else \
+            "int4" if any(ex[r][0] == "fused4" for ex in self.quantized[0] for r in self.ROLES) else "bf16"
         for l in range(self.n_layers):
             layer = []
             for e in range(self.n_expert):
@@ -380,6 +417,52 @@ class CheckpointExperts:
         out = []
         for l in range(self.n_layers):
             p = f"model.language_model.layers.{l}.mlp.experts."
+            if p + "gate_up_proj_packed" in ck.t:
+                # llm-compressor pack-quantized INT experts, fused per layer (bit width and group size vary by
+                # layer group in the checkpoint's quantization_config): int32-packed codes, BF16 group scales
+                # and packed zero-points; gate rows then up rows in gate_up, as transformers' fused BF16.
+                h = shapes["gate_proj"][1]
+                groups_cfg = (ck.config.get("quantization_config") or {}).get("config_groups") or {}
+                def grp(nm):
+                    for g in groups_cfg.values():
+                        if p + nm in (g.get("targets") or []):
+                            w = g.get("weights") or {}
+                            return int(w["num_bits"]), int(w["group_size"])
+                    raise S.ConvertError(f"{p}{nm}: no quantization group in the checkpoint config")
+                specs = {}
+                for nm, total_rows, cols in (("gate_up_proj", 2 * ff, h), ("down_proj", h, ff)):
+                    bits, gs = grp(nm)
+                    if cols % gs or cols % 8 or (cols * bits) % 32 or (total_rows * bits) % 32:
+                        raise S.ConvertError(f"{p}{nm}: {bits}-bit packing of {cols} columns in groups of {gs} "
+                                             "does not land on whole int32 words")
+                    words, groups = -(-cols * bits // 32), cols // gs
+                    locs = []
+                    for suf, dt, shp in (("_packed", "I32", [self.n_expert, total_rows, words]),
+                                         ("_scale", "BF16", [self.n_expert, total_rows, groups]),
+                                         ("_zero_point", "I32", [self.n_expert, -(-total_rows * bits // 32), groups])):
+                        t = ck.t.get(p + nm + suf)
+                        if t is None or t[2] != dt or t[3] != shp:
+                            raise S.ConvertError(f"{p}{nm}{suf} is {None if t is None else (t[2], t[3])}, "
+                                                 f"expected {dt} {shp}")
+                        locs.append(t)
+                    specs[nm] = (bits, gs, words, groups, locs)
+                def ent(nm, cols, e, row0, rows):
+                    bits, gs, words, groups, (loc_p, loc_s, loc_z) = specs[nm]
+                    if (row0 * bits) % 32:
+                        raise S.ConvertError(f"{p}{nm}: row slice {row0} is not word-aligned at {bits} bits")
+                    total_rows = loc_p[3][1]
+                    return ("fused4",
+                            (loc_p[0], loc_p[1] + (e * total_rows + row0) * words * 4),
+                            (loc_s[0], loc_s[1] + (e * total_rows + row0) * groups * 2),
+                            (loc_z[0], loc_z[1] + (e * (-(-total_rows * bits // 32)) + row0 * bits // 32) * groups * 4),
+                            rows, cols, gs, bits)
+                layer = []
+                for e in range(self.n_expert):
+                    layer.append({"gate_proj": ent("gate_up_proj", h, e, 0, ff),
+                                  "up_proj": ent("gate_up_proj", h, e, ff, ff),
+                                  "down_proj": ent("down_proj", ff, e, 0, h)})
+                out.append(layer)
+                continue
             fused = p + "gate_up_proj" in ck.t
             per = p + "0.gate_proj.weight" in ck.t and ck.t[p + "0.gate_proj.weight"][2] == "BF16"
             fp8 = p + "0.gate_proj.weight_scale_inv" in ck.t

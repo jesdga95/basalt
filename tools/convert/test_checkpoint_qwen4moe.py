@@ -258,6 +258,51 @@ class Bf16ExpertsTest(unittest.TestCase):
         tail = np.frombuffer(per[ex.blob * 2 - S.NVFP4_TAIL:ex.blob * 2], "<f4")
         self.assertEqual(tail[1], s2)
 
+    def test_fused_int4_dequant(self):
+        # llm-compressor pack-quantized INT experts (fused tensors): codes and zero-points packed densely
+        # into int32 words (element i at bit i*bits), BF16 scales per group; the reader returns (code - zp) * scale.
+        def pack(vals, bits):
+            words, acc, nbits = [], 0, 0
+            for v in vals:
+                acc |= (int(v) + (1 << (bits - 1))) << nbits
+                nbits += bits
+                while nbits >= 32:
+                    words.append(acc & 0xFFFFFFFF)
+                    acc >>= 32
+                    nbits -= 32
+            if nbits:
+                words.append(acc & 0xFFFFFFFF)
+            return np.array(words, dtype="<u4")
+
+        for bits, gs, rows, cols in ((4, 64, 24, 128), (5, 128, 32, 256)):
+            with self.subTest(bits=bits, gs=gs):
+                rng = np.random.default_rng(bits)
+                lo = -(1 << (bits - 1))
+                codes = rng.integers(lo, -lo, (rows, cols)).astype(np.int32)
+                zp = rng.integers(lo, -lo, (rows, cols // gs)).astype(np.int32)
+                scale = rng.uniform(0.001, 0.05, (rows, cols // gs)).astype(np.float32)
+                packed = np.stack([pack(codes[r], bits) for r in range(rows)])
+                zpw = np.zeros((-(-rows * bits // 32), cols // gs), dtype="<u4")
+                for g in range(cols // gs):
+                    zpw[:, g] = pack(zp[:, g], bits)
+                with tempfile.TemporaryDirectory() as tmp:
+                    locs = []
+                    for name, arr in (("p", packed), ("z", zpw)):
+                        path = Path(tmp) / name
+                        with open(path, "wb") as f:
+                            f.write(b"J" * 100)
+                            arr.tofile(f)
+                        locs.append((path, 100))
+                    scale_b = (scale.view(np.uint32) >> 16).astype("<u2")
+                    spath = Path(tmp) / "s"
+                    with open(spath, "wb") as f:
+                        f.write(b"J" * 100)
+                        scale_b.tofile(f)
+                    got = C._fused_dequant(locs[0], (spath, 100), locs[1], rows, cols, gs, bits)
+                want = (codes.astype(np.float32) - np.repeat(zp.astype(np.float32), gs, axis=1)) \
+                    * np.repeat(S._bf16_to_f32(scale_b.reshape(rows, cols // gs)), gs, axis=1)
+                self.assertTrue(np.array_equal(got, want))
+
     def test_expert_stats_weigh_each_column(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)

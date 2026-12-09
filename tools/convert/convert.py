@@ -1558,7 +1558,10 @@ def from_checkpoint(a) -> None:
                                        + "), weight_scale_2 (FP32); input_scale unused",
                                        "bf16": "weight (BF16)",
                                        "fp8": "weight (E4M3 codes), weight_scale_inv (one scale per 128 x 128 block, "
-                                              "the factor the codes are multiplied by)"}[experts.source_form],
+                                              "the factor the codes are multiplied by)",
+                                       "int4": "gate_up_proj_packed/down_proj_packed (INT4 codes packed in int32), "
+                                               "weight_scale (BF16 per group), weight_zero_point (packed); dequantized "
+                                               "and quantized to NVFP4"}[experts.source_form],
                             "repack": "codes and scales unchanged, nibbles moved into 64-value blocks"
                             if not experts.quantized else experts.repack_text(),
                             "tail": "fp32 {s_gate, s_up, s_down, 0} per expert"},
