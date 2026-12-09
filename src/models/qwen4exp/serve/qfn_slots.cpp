@@ -50,7 +50,7 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
             ver.fold_zeroed(b, false);
             return false;
         }
-        ver.fold_zero_check(b);
+        if (!ver.fold_zero_check(b, e)) return false;   // check mode: the outgoing state compared before it is erased
     }
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {

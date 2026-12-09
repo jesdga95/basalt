@@ -393,13 +393,15 @@ public:
     /// The slot was zeroed (ok: the zero's own sync succeeded) - a new owner.
     void fold_zeroed(int slot, bool ok);
     /// Check mode, before a zero: the outgoing owner's state settled and compared with the shadow (a state boundary).
-    void fold_zero_check(int slot);
+    bool fold_zero_check(int slot, std::string& err);
     /// The last window, confirmed here, failed in its caller (its experts' pool): its keep is refused and its slots are
     /// indeterminate until a zero or a restore.
     void fold_revoke_window();
     /// The teardown line's part: windows, rows folded, stashed and settled, settles by reason, check counts and verdict.
     std::string fold_summary();
-    bool fold_check_failed() const;   ///< check mode found a difference or could not run a check
+    bool fold_check_failed() const;   ///< check mode's verdict is not a pass (fold_summary reads the counts first)
+    /// The slot's pending rows (0 when its state is current), for the fold self-test.
+    int fold_pending(int slot) const;
     /// The next batch window's staging fails right after its outstanding ticket died (the fold self-test).
     void fold_fail_next_stage();
     /// Check mode's counts for a sampled slot (slot -1: both): window comparisons, differing words; boundary
@@ -609,6 +611,9 @@ private:
     bool fold_stage(const int* slots, const int* lens, int S, std::string& err);   // stage_batch's fold half
     void fold_launched(const int* slots, int S);   // the staged lengths
     void fold_window_end(bool ok);
+    bool fold_window_read(std::string& err);
+    bool fold_window_check(std::string& err);
+    std::string fold_verdict() const;
     bool fold_keep(const int* n_keep, const FoldKeep* keep, std::string& err);
     void fold_commit_launched(const int* n_keep, bool ok);
     bool fold_boundary_check(int slot, std::string& err);

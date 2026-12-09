@@ -6,8 +6,10 @@
 //   1 the prologue skipped, 2 a settle skipped, 3 one pending row dropped, 4 the last stashed rows replayed again by a
 //   window after a settle or an abandoned window, 5 the fold table indexed per row instead of per segment.
 //
-// Check mode stops at the first difference (every later staging, keep and settle is refused); with a planted fault it
-// counts on.  A check that cannot run or be read always stops it.
+// Check mode stops at the first difference (the window that shows it fails, every later staging, keep and settle is
+// refused); with a planted fault it counts on.  A check that cannot run or be read always stops it.  Its verdict at
+// teardown passes only on evidence: each sampled slot compared in its windows and at each of its boundaries, nothing
+// different; with a fault, the fault planted and a difference found.
 #include "common.hpp"
 #include "gdn_fold.hpp"
 #include "basalt/core/diag.hpp"
@@ -169,6 +171,9 @@ float* Verifier::fold_gdn_base(int slot) const {
 }
 
 uint64_t Verifier::fold_ticket() const { return fold_ ? fold_->book.ticket().id : 0; }
+int Verifier::fold_pending(int slot) const {
+    return fold_ && slot >= 0 && slot < fold_->book.n_slots() ? fold_->book.fold_k(slot) : 0;
+}
 uint32_t Verifier::fold_gen(int slot) const {
     return fold_ && slot >= 0 && slot < fold_->book.n_slots() ? fold_->book.owner(slot).gen : 0;
 }
@@ -227,7 +232,7 @@ void Verifier::fold_note(int i, const uint64_t before[4], int at, const char* wh
 }
 
 bool Verifier::fold_check_failed() const {
-    return fold_ != nullptr && (!fold_->check_err.empty() || !fold_->mismatch.empty());
+    return fold_ != nullptr && fold_->mode >= 2 && !fold_verdict().empty();
 }
 
 void Verifier::fold_revoke_window() {
@@ -349,11 +354,14 @@ bool Verifier::fold_stage(const int* slots, const int* lens, int S, std::string&
         const int slot = slots[sg];
         int k = f.book.fold_k(slot);
         if (slot == f.sample[0]) {
+            const int k0 = k;
             if (f.fault == 1) k = 0;
             else if (f.fault == 3 && k > 0) k -= 1;
             else if (f.fault == 4 && k == 0) k = f.last_k[(size_t) slot];
+            f.fault_hits += k != k0 ? 1 : 0;
         }
         const int at = f.fault == 5 ? r0 : sg;
+        f.fault_hits += at != sg ? 1 : 0;
         if (at < segf_cap_) f.h_tab[at] = GdnFoldSeg{f.P + (size_t) slot * f.p_slot, k, 0};
     }
     if (f.mode < 2) return true;
@@ -391,9 +399,32 @@ void Verifier::fold_launched(const int* slots, int S) {
     ++f.windows;
 }
 
+// check mode: the window's comparisons read and any difference noted
+bool Verifier::fold_window_read(std::string& err) {
+    GdnFold& f = *fold_;
+    uint64_t before[GdnFold::kShadow][4];
+    std::copy(&f.cnt[0][0], &f.cnt[0][0] + GdnFold::kShadow * 4, &before[0][0]);
+    if (!fold_poll(err)) return false;
+    for (int i = 0; i < GdnFold::kShadow; ++i) fold_note(i, before[i], 1, "a window's GDN state or outputs");
+    return true;
+}
+
+// check mode, the window finished: it owes each active sample a comparison a layer; a difference fails the window
+// unless a fault is planted
+bool Verifier::fold_window_check(std::string& err) {
+    GdnFold& f = *fold_;
+    if (f.mode < 2) return true;
+    if (!fold_window_read(err)) return false;
+    for (int i = 0; i < GdnFold::kShadow; ++i)
+        if (f.sh_active[i]) f.win_due[i] += (uint64_t) f.n_gdn;
+    return fold_check_ok(err);
+}
+
 void Verifier::fold_window_end(bool ok) {
     GdnFold& f = *fold_;
     if (!ok) {
+        std::string e;
+        if (f.mode >= 2 && !fold_window_read(e)) basalt::log::error("basalt verify", "%s", e.c_str());   // what it compared counts
         const FoldBook::Ticket& tk = f.book.ticket();
         f.book.window_failed();
         for (int i = 0; i < GdnFold::kShadow; ++i)
@@ -402,12 +433,6 @@ void Verifier::fold_window_end(bool ok) {
         return;
     }
     f.book.confirmed();
-    if (f.mode < 2) return;
-    uint64_t before[GdnFold::kShadow][4];
-    std::copy(&f.cnt[0][0], &f.cnt[0][0] + GdnFold::kShadow * 4, &before[0][0]);
-    std::string e;
-    if (!fold_poll(e)) { basalt::log::error("basalt verify", "%s", e.c_str()); return; }
-    for (int i = 0; i < GdnFold::kShadow; ++i) fold_note(i, before[i], 1, "a window's GDN state or outputs");
 }
 
 // ---- the graphs ----
@@ -469,6 +494,7 @@ bool Verifier::fold_boundary_check(int slot, std::string& err) {
     GdnFold& f = *fold_;
     for (int i = 0; i < GdnFold::kShadow; ++i) {
         if (f.sample[i] != slot || !f.sh_valid[i]) continue;
+        ++f.bnd_due[i];
         f.h_bnd[0] = SegRow{fold_gdn_base(slot), 0, 0, 0, 0, slot, 0, nullptr};
         f.h_bnd[1] = SegRow{f.sh_state[i], 0, 0, 0, 0, slot, 0, nullptr};
         GdnFoldCheck c;
@@ -507,7 +533,8 @@ bool Verifier::fold_settle(const int* slots, int n, const char* why, bool writes
             err = std::string("gdn fold: slot ") + std::to_string(b) + "'s GDN state is " + FoldBook::name(p) + " (" + why + ")";
             return false;
         }
-        if (!f.book.needs_settle(b) || (f.fault == 2 && b == f.sample[0])) continue;
+        if (!f.book.needs_settle(b)) continue;
+        if (f.fault == 2 && b == f.sample[0]) { ++f.fault_hits; continue; }
         f.h_set[items++] = GdnFoldSettle{fold_gdn_base(b), f.P + (size_t) b * f.p_slot, f.book.owner(b).k, 0};
     }
     if (items > 0) {
@@ -517,6 +544,7 @@ bool Verifier::fold_settle(const int* slots, int n, const char* why, bool writes
         if (se != cudaSuccess) {
             for (int b : list) if (f.book.needs_settle(b)) f.book.settle_failed(b);
             err = std::string("gdn fold: a settle failed: ") + cudaGetErrorString(se);
+            if (f.mode >= 2 && f.check_err.empty()) f.check_err = err;   // its boundaries go uncompared
             return false;
         }
         ++f.settles;
@@ -565,12 +593,39 @@ void Verifier::fold_zeroed(int slot, bool ok) {
         if (f.sample[i] == slot) f.sh_valid[i] = false;
 }
 
-void Verifier::fold_zero_check(int slot) {
-    if (fold_ == nullptr || fold_->mode < 2 || slot < 0 || slot >= fold_->book.n_slots()) return;
-    const FoldBook::Pend p = fold_->book.owner(slot).pend;
-    if (p != FoldBook::Pend::None && p != FoldBook::Pend::Pending) return;   // nothing current to compare
-    std::string e;
-    if (!fold_settle(&slot, 1, "zero", true, e)) basalt::log::warn("basalt verify", "%s", e.c_str());
+bool Verifier::fold_zero_check(int slot, std::string& err) {
+    if (fold_ == nullptr || fold_->mode < 2 || slot < 0 || slot >= fold_->book.n_slots()) return true;
+    GdnFold& f = *fold_;
+    const FoldBook::Pend p = f.book.owner(slot).pend;
+    if (p != FoldBook::Pend::None && p != FoldBook::Pend::Pending) return true;   // nothing current to compare
+    if (fold_settle(&slot, 1, "zero", true, err)) return true;
+    if (f.check_err.empty() && (f.mismatch.empty() || f.fault != 0))   // (not check mode's own stop)
+        f.check_err = "slot " + std::to_string(slot) + "'s outgoing state: " + err;
+    return false;
+}
+
+// the check's verdict on the totals as last read: empty when it passed
+std::string Verifier::fold_verdict() const {
+    const GdnFold& f = *fold_;
+    if (!f.check_err.empty()) return f.check_err;
+    uint64_t differ = 0;
+    for (int i = 0; i < GdnFold::kShadow; ++i) differ += f.sample[i] < 0 ? 0 : f.cnt[i][1] + f.cnt[i][3];
+    if (f.fault != 0) {
+        const std::string pl = "fault " + std::to_string(f.fault) + " planted " + std::to_string(f.fault_hits) + " times";
+        if (f.fault_hits == 0) return "fault " + std::to_string(f.fault) + " not exercised";
+        if (differ == 0) return pl + ", no difference found";
+        return (f.mismatch.empty() ? std::to_string(differ) + " words differ" : f.mismatch) + " (" + pl + ")";
+    }
+    if (!f.mismatch.empty()) return f.mismatch;
+    if (differ > 0) return std::to_string(differ) + " words differ";
+    for (int i = 0; i < GdnFold::kShadow; ++i) {
+        if (f.sample[i] < 0) continue;
+        const std::string sl = "slot " + std::to_string(f.sample[i]) + ": ";
+        if (f.win_due[i] == 0) return sl + "no window compared";
+        if (f.cnt[i][0] < f.win_due[i]) return sl + std::to_string(f.cnt[i][0]) + " of " + std::to_string(f.win_due[i]) + " window comparisons ran";
+        if (f.cnt[i][2] < f.bnd_due[i]) return sl + std::to_string(f.cnt[i][2]) + " of " + std::to_string(f.bnd_due[i]) + " boundary comparisons ran";
+    }
+    return {};
 }
 
 std::string Verifier::fold_summary() {
@@ -596,7 +651,7 @@ std::string Verifier::fold_summary() {
         }
         s += "; check: " + std::to_string(c[0]) + " window comparisons, " + std::to_string(c[1]) + " words differ; " +
              std::to_string(c[2]) + " boundary comparisons, " + std::to_string(c[3]) + " words differ (" + per + ")";
-        const std::string& bad = !f.check_err.empty() ? f.check_err : f.mismatch;
+        const std::string bad = fold_verdict();
         s += bad.empty() ? "; check passed" : "; check FAILED: " + bad;
     }
     return s;

@@ -250,6 +250,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         return false;
     }
     if (!ar_plan_intact(err)) return false;
+    if (fold_ != nullptr && !fold_window_check(err)) return false;   // check mode: a difference fails the window
     fold_end.ok = true;
     if (prof_on_) collect_profile();
     ++windows;
