@@ -18,12 +18,19 @@ struct BackingSweep {
     uint64_t released_regions = 0;
     uint64_t kept_bytes = 0;         ///< new backing regions with pages in RAM (evicted content): left committed
     uint64_t total_released = 0;     ///< every region released and still decommitted
+    bool evictions = false;          ///< the process had an eviction since the last sweep (or its count is unreadable): new regions kept
 };
 
 /// Decommits the eviction backing of the GPU allocations made since the last sweep: committed private regions with
-/// PAGE_READWRITE | PAGE_WRITECOMBINE none of whose pages is in the working set.  A region is judged once, on the
-/// first sweep that sees it, so content an eviction wrote and the OS paged out later is never discarded.
+/// PAGE_READWRITE | PAGE_WRITECOMBINE none of whose pages is in the working set, and only while the video memory
+/// manager reports no eviction from the process since the last sweep (none at all before the first).  A page an
+/// eviction wrote and the OS then paged out is outside the working set like an untouched one; the eviction count is
+/// what tells them apart.  A region is judged once, on the first sweep that sees it.
 BackingSweep release_vram_backing();
+
+/// A sweep may release new regions only when the process's eviction count was read and has not moved since the last
+/// sweep (`last` is 0 before the first): any eviction since then may have written a region first seen now.
+inline bool backing_quiet(bool read, uint64_t evicted, uint64_t last) { return read && evicted == last; }
 
 /// Commits every released region again.  Returns the bytes committed; `refused` gets those the commit limit refused.
 uint64_t restore_vram_backing(uint64_t* refused = nullptr);

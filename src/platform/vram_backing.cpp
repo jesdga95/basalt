@@ -11,8 +11,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winternl.h>
 #include <psapi.h>
 #include <powrprof.h>
+#include <d3dkmthk.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -33,8 +35,50 @@ constexpr DWORD kBackingProtect = PAGE_READWRITE | PAGE_WRITECOMBINE;
 std::mutex g_mu;
 std::map<uintptr_t, SIZE_T> g_released;   // base -> size of the regions a sweep decommitted
 std::set<uintptr_t> g_judged;             // allocation bases of backing regions a sweep has already looked at
+uint64_t g_evicted = 0;                   // the process's evicted bytes at the last sweep (0 before the first)
 
-// Every page outside the working set: the CPU never touched the region and no eviction wrote into it.
+// The bytes the video memory manager has evicted from this process's allocations, summed over the adapters.  gdi32's
+// D3DKMT entry points are looked up when asked, not linked.
+bool evicted_now(uint64_t& bytes) {
+    using Enum = NTSTATUS(APIENTRY*)(D3DKMT_ENUMADAPTERS2*);
+    using Query = NTSTATUS(APIENTRY*)(const D3DKMT_QUERYSTATISTICS*);
+    using Close = NTSTATUS(APIENTRY*)(const D3DKMT_CLOSEADAPTER*);
+    static HMODULE dll = LoadLibraryA("gdi32.dll");
+    static const auto enum2 = dll ? (Enum) (void*) GetProcAddress(dll, "D3DKMTEnumAdapters2") : nullptr;
+    static const auto query = dll ? (Query) (void*) GetProcAddress(dll, "D3DKMTQueryStatistics") : nullptr;
+    static const auto close = dll ? (Close) (void*) GetProcAddress(dll, "D3DKMTCloseAdapter") : nullptr;
+    if (!enum2 || !query || !close) return false;
+    D3DKMT_ENUMADAPTERS2 en{};
+    if (enum2(&en) != 0 || en.NumAdapters == 0) return false;
+    std::vector<D3DKMT_ADAPTERINFO> ad(en.NumAdapters);
+    en.pAdapters = ad.data();
+    if (enum2(&en) != 0) return false;
+    // An adapter the process holds no device on answers STATUS_INVALID_PARAMETER: it has nothing of the process to
+    // evict.  Any other failure leaves the count unknown.
+    constexpr NTSTATUS kNoDeviceHere = (NTSTATUS) 0xC000000DL;
+    bool known = true, any = false;
+    bytes = 0;
+    for (ULONG i = 0; i < en.NumAdapters; ++i) {
+        D3DKMT_QUERYSTATISTICS q{};
+        q.Type = D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER;
+        q.AdapterLuid = ad[i].AdapterLuid;
+        q.hProcess = GetCurrentProcess();
+        const NTSTATUS st = query(&q);
+        if (st == 0) {
+            bytes += q.QueryResult.ProcessAdapterInformation.CommitmentData.TotalBytesEvictedFromProcess;
+            any = true;
+        } else if (st != kNoDeviceHere) {
+            known = false;
+        }
+        D3DKMT_CLOSEADAPTER c{};
+        c.hAdapter = ad[i].hAdapter;
+        close(&c);
+    }
+    return known && any;
+}
+
+// Every page outside the working set: the CPU never touched the region.  Whether an eviction wrote into it is the
+// caller's test (evicted_now): an evicted page the OS paged out is outside the working set too.
 bool untouched(uint8_t* base, SIZE_T size, SIZE_T page, std::vector<PSAPI_WORKING_SET_EX_INFORMATION>& q) {
     constexpr SIZE_T kBatch = 16384;
     const SIZE_T pages = size / page;
@@ -78,6 +122,14 @@ BackingSweep release_vram_backing() {
     const SIZE_T page = si.dwPageSize;
     std::vector<PSAPI_WORKING_SET_EX_INFORMATION> q;
     std::set<uintptr_t> alive;
+    // A region first seen now was allocated after the last sweep: with no eviction from the process since then,
+    // nothing but the CPU could have written it.  After an eviction, or when the count cannot be read, new regions
+    // are judged and kept.
+    uint64_t evicted = 0;
+    const bool read = evicted_now(evicted);
+    const bool quiet = backing_quiet(read, evicted, g_evicted);
+    s.evictions = !quiet;
+    if (read) g_evicted = evicted;
     MEMORY_BASIC_INFORMATION m{};
     for (uint8_t* p = nullptr; VirtualQuery(p, &m, sizeof m) == sizeof m; p = (uint8_t*) m.BaseAddress + m.RegionSize) {
         if (m.Type != MEM_PRIVATE || m.AllocationProtect != kBackingProtect) continue;
@@ -92,7 +144,7 @@ BackingSweep release_vram_backing() {
             g_released.erase(was);
         }
         uint8_t* base = (uint8_t*) m.BaseAddress;
-        if (untouched(base, m.RegionSize, page, q) && VirtualFree(base, m.RegionSize, MEM_DECOMMIT)) {
+        if (quiet && untouched(base, m.RegionSize, page, q) && VirtualFree(base, m.RegionSize, MEM_DECOMMIT)) {
             g_released[key] = m.RegionSize;
             s.released_bytes += m.RegionSize;
             ++s.released_regions;

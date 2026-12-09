@@ -31,6 +31,9 @@ uint64_t private_bytes() {
 
 int main() {
     using namespace basalt::platform;
+    check(backing_quiet(true, 0, 0) && backing_quiet(true, 4096, 4096), "no eviction since the last sweep: new regions may go");
+    check(!backing_quiet(true, 4096, 0) && !backing_quiet(true, 8192, 4096), "an eviction since the last sweep keeps them");
+    check(!backing_quiet(false, 0, 0), "an unreadable eviction count keeps them");
     if (!vram_backing_supported()) {
         const BackingSweep s = release_vram_backing();
         check(s.released_bytes == 0 && s.total_released == 0, "no backing off Windows: a sweep releases nothing");
@@ -48,6 +51,7 @@ int main() {
     check(cudaMemset(d, 0x5A, n) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess, "fill");
     const uint64_t charged = private_bytes();
     const BackingSweep s = release_vram_backing();
+    check(!s.evictions, "the eviction count reads and nothing was evicted from this process");
     const uint64_t after = private_bytes();
     std::printf("     released %.3f GiB in %llu regions, kept %.3f GiB; private %.3f -> %.3f GiB\n",
                 (double) s.released_bytes / 1073741824.0, (unsigned long long) s.released_regions,
