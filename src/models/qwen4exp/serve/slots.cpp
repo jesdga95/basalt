@@ -346,7 +346,7 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
                                basalt::core::ConversationSegmentPool* pool,
                                basalt::core::ConversationKvReuse* reuse, size_t* reused_bytes) {
     solo_leave(e);
-    if (!pipe_land(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("saving cells", e))
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("saving cells", e))
         return false;
     if (reused_bytes) *reused_bytes = 0;
     size_t layers = 0;
@@ -426,7 +426,7 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
         return false;
     }
     solo_leave(e);
-    if (!pipe_land(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
         return false;
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
