@@ -295,15 +295,20 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
            " words differ); a settle after it: " + (refused ? why : std::string("not refused"));
     ok = ok && ra[1][2] == rb[1][2] + 1 && ra[1][3] == rb[1][3] && refused && why.find("released") != std::string::npos &&
          !ver.fold_check_failed();
-    if (const basalt::model::Result kb = slot_kv_back(ord[1], 64); !kb.ok()) {
+    const basalt::model::Result back4 = slot_kv_back(ord[1], 64);
+    if (!back4.ok()) {
         ok = false;
-        note += "; " + kb.message;
+        note += "; " + back4.message;
     } else if (!zero_slot(ord[1], e)) {
         ok = false;
         note += "; " + e;
     }
     rebind(1);
     report("a kept slot's conversation leaves: its outgoing state matches its shadow and its rows go with it", ok, ok ? note : e + "; " + note);
+    if (!back4.ok()) {   // no later case can run on a slot without state
+        std::printf("fold self-test: %d failed (stopped: slot %d has no state)\n", failed, ord[1]);
+        return 1;
+    }
 
     // (5) the slot runs solo windows, its conversation leaves, its cells come back: a window past position 0 is refused
     // (the solo binding went with the release), and a zero takes the slot back
@@ -325,9 +330,10 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
         if (ok) pos[1] += 2;
     }
     pair[1]->kv_trim(0);
-    if (const basalt::model::Result kb = slot_kv_back(ord[1], 64); ok && !kb.ok()) {
+    const basalt::model::Result back = slot_kv_back(ord[1], 64);
+    if (ok && !back.ok()) {
         ok = false;
-        e = kb.message;
+        e = back.message;
     }
     std::string got;
     if (ok) {
@@ -341,6 +347,12 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
     }
     le.clear();
     solo_leave(le);
+    if (!back.ok()) {   // the slot has no state to zero, and no later case can run on it
+        report("a solo slot's conversation leaves: a window past position 0 after its cells return is refused", false,
+               "the cells did not come back: " + back.message);
+        std::printf("fold self-test: %d failed (stopped: slot %d has no state)\n", failed, ord[1]);
+        return 1;
+    }
     if (!zero_slot(ord[1], e)) ok = false;
     rebind(1);
     report("a solo slot's conversation leaves: a window past position 0 after its cells return is refused", ok,
