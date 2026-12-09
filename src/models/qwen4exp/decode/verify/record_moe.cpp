@@ -54,6 +54,22 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
     };
+    // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
+    // or company (expert_tile.cuh), so the same entry gives the same row on every path below
+    const int tty = v_.tile_type(l);
+    auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
+                     const int32_t* gt, float* dst_buf) {
+        const auto& f = lay.fmt[(size_t) l];
+        basalt::kernels::moe::Experts ex;
+        ex.n_expert = (int) g.n_expert;
+        ex.hidden = (int) f.n_embd;
+        ex.ff = (int) f.n_ff;
+        ex.type = tty;
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+        basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
+        basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
+    };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
         const auto& f = lay.fmt[(size_t) l];
@@ -109,7 +125,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
-        if (glue_on) {
+        if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
+            v_.landed_glue_ = false;
+            PdlScope ps(false);
+            tiles(P->ptr, P->start, P->counts, P->dst, P->tok, parts_out);
+        } else if (glue_on) {
             DmGlueArgs ga;
             ga.ids = v_.ids_; ga.ptab = v_.dm_->ptab0 + l * g.n_expert;
             ga.n_tok = n; ga.k = (int) K; ga.n_expert = (int) g.n_expert;
@@ -135,17 +155,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 22);
     } else if (v_.ar_on()) {
         stamp(l, 19);
-        if (v_.tile_layer(l)) {   // every entry's bits are its own at any window size (expert_tile.cuh)
-            const auto& f = lay.fmt[(size_t) l];
-            basalt::kernels::moe::Experts ex;
-            ex.n_expert = (int) g.n_expert;
-            ex.hidden = (int) f.n_embd;
-            ex.ff = (int) f.n_ff;
-            const basalt::kernels::moe::TilePlan tp{p_ptr, p_start, p_counts, p_dst, p_tok, n * (int) K};
-            uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
-            PdlScope ps(pdl);   // after the plan's kernel; gate/up and down wait for their inputs (moe_tile.cu)
-            basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
-            basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
+        if (tty != 0) {
+            PdlScope ps(pdl);   // after the plan's kernel; the tiles wait for their inputs (moe_tile.cu)
+            tiles(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out);
         } else {
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
         }
@@ -159,7 +171,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
         }
         stamp(l, 19);
-        grouped(p_ptr, p_start, p_counts, 0, hit_out);
+        if (tty != 0) tiles(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out);
+        else grouped(p_ptr, p_start, p_counts, 0, hit_out);
         stamp(l, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
@@ -175,7 +188,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-        grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
+        if (tty != 0) tiles(p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, hit_out);
+        else grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
         stamp(l, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);

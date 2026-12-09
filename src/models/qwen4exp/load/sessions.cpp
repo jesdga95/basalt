@@ -502,8 +502,8 @@ int sessions(Context& context) {
     // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
     basalt::core::DmtpDrafter dmtp;
     if (!o.dmtp.empty() && o.spec >= 2 &&
-        !dmtp.load(srcs.dmtp, model_file.meta(), g, std::max(o.batch, 1), std::min(o.max_context, (int64_t) 262144),
-                   basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
+        !dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
+                   std::min(o.max_context, (int64_t) 262144), basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
     }

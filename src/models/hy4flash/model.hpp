@@ -30,6 +30,11 @@ struct DevTensor {
     int type = 0;
     uint64_t bytes = 0;
     int device = 0;
+    bool q8_planes = false;   ///< Q8_0 repacked to wgemm::q8_planes (int8 codes [n_out][n_in], fp16 scales [n_out][n_in/32])
+    void* q8_planes_base = nullptr;            ///< shared packed allocation when paired (owned by the q8_planes_row0 == 0 slice)
+    const uint16_t* q8_planes_scales = nullptr;///< slice's fp16 scale plane inside q8_planes_base (null when standalone)
+    int q8_planes_row0 = 0;                    ///< row offset inside q8_planes_base
+    int q8_planes_total = 0;                   ///< total rows in q8_planes_base (0 when standalone)
     std::vector<uint64_t> shape;
 };
 

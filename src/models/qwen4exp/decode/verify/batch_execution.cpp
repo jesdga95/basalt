@@ -245,6 +245,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
     for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
     progress_at("decode");
     progress_beat();
     return true;
@@ -312,6 +313,7 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     bool pen_any = false;
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+
         const int j = h_segb_[t].j;
         if (sp.n_drawn > 0 && j < sp.n_drawn) {
             sp.n_drawn = 1;
@@ -325,6 +327,8 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
             sp.q_p = nullptr;
             sp.q_n = 0;
         }
+        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
+
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
         if (!pen) sp.penalty_last_n = 0;

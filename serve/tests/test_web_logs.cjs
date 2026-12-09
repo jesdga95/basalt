@@ -57,6 +57,23 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder, createLogParser,
 };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary.
+{
+  const enCtx = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/i18n-en.js"), "utf8"), enCtx);
+  const en = enCtx.window.BASALT_LOCALES.en;
+  ctx.BTI18N = {
+    t: (key, params) => {
+      let s = en.strings[key] || key;
+      if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+      return s;
+    },
+    stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+    num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+    date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+    tag: "en-US", lang: "en",
+  };
+}
 vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8") + `
   clearLog("No log lines yet.");
   append([]);

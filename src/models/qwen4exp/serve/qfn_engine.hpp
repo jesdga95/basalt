@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "reading_claims.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
@@ -97,7 +98,6 @@ namespace basalt::models::qwen4exp { std::shared_ptr<basalt::program::ProbePeerP
 #include <iterator>
 #include <sstream>
 #include <string>
-#include <set>
 #include <tuple>
 #include <vector>
 #include "basalt/log.hpp"
@@ -360,6 +360,9 @@ private:
         int range = 0;                 ///< the table's rows this slot's rotary positions read (0: the identity rows)
         int32_t off = 0;               ///< its rotary offset: range * cells with a range, else its pictures' shift
         std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
+        int64_t dirty_from = 0;        ///< earliest cell in [0, cells) needing host fill and upload for `range`
+        int64_t uploaded_to = 0;       ///< cells [0, uploaded_to) of `range` are already valid on device (up to dirty_from)
+        bool needs_sync = false;       ///< true after acquiring or rewinding `range`: sync once before overwriting device rows
     };
     static constexpr int kVisMaxImages = basalt::core::kRunningMaxImages;   ///< pictures a slot's running state names
     static constexpr size_t kHeadBytes = basalt::core::kRunningHeadBytes;
@@ -375,6 +378,8 @@ private:
     /// The slot's pictures as given. `rows`: a read of picture rows is ahead, so the slot takes a range of the table; else
     /// it gives its range back and reads the identity rows shifted by its pictures (the rows of every text cell past them).
     bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
+    /// Fill and upload [min(dirty_from, uploaded_to), need_end) of slot b's M-RoPE range.
+    bool vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e);
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();
     /// Moves every device's table pointer by `off` rows: the body of vis_select/vis_unselect, and the way the drafter's
@@ -599,7 +604,7 @@ private:
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
     int solo_b_ = -1;
-    bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
+    std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
     basalt::model::Result solo_kept(int keep);
@@ -680,7 +685,7 @@ private:
     std::vector<basalt::model::ModelSession::CardExperts> cards_experts();
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
-    std::set<int> reading_{};          ///< the slots whose prompt read is open
+    ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     Clock::time_point last_window_end_{};
