@@ -148,6 +148,77 @@ void test_native_variable_layout() {
     source.close();
 }
 
+void test_v8_mixed_layout() {
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 2;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2560;
+    constexpr int64_t feed_forward = 640;
+    TempDirectory dir;
+
+    NativeFmt wide_fmt, narrow_fmt, uniform_fmt;
+    std::string err;
+    require(native_fmt(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, embedding, feed_forward, wide_fmt, err),
+            "IQ3_XXS/IQ4_NL format failed: " + err);
+    err.clear();
+    require(native_fmt(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, embedding, feed_forward, narrow_fmt, err),
+            "IQ2_XS/IQ4_NL format failed: " + err);
+    err.clear();
+    require(native_fmt(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL, embedding, feed_forward, uniform_fmt, err),
+            "IQ2_XXS/IQ4_NL format failed: " + err);
+    require(wide_fmt.bytes > narrow_fmt.bytes, "per-expert test formats need distinct sizes");
+
+    // Layer 0: per-expert v8 (wide, narrow, wide); Layer 1: uniform (no e-lines).
+    const uint64_t l0_bytes = wide_fmt.bytes + narrow_fmt.bytes + wide_fmt.bytes;
+    const uint64_t l1_bytes = uniform_fmt.bytes * (uint64_t) experts;
+    const uint64_t total = l0_bytes + l1_bytes;
+    std::ostringstream layout_text;
+    layout_text << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert 3, total " << total
+                << ")\n";
+    layout_text << "0 " << GGML_TYPE_IQ3_XXS << ' ' << GGML_TYPE_IQ4_NL << " 0 " << wide_fmt.bytes << ' '
+                << GGML_TYPE_IQ3_XXS << '\n';
+    layout_text << "1 " << GGML_TYPE_IQ2_XXS << ' ' << GGML_TYPE_IQ4_NL << ' ' << l0_bytes << ' '
+                << uniform_fmt.bytes << ' ' << GGML_TYPE_IQ2_XXS << '\n';
+    layout_text << "e 0 0 " << GGML_TYPE_IQ3_XXS << ' ' << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ3_XXS << ' '
+                << wide_fmt.bytes << '\n';
+    layout_text << "e 0 1 " << GGML_TYPE_IQ2_XS << ' ' << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ2_XS << ' '
+                << narrow_fmt.bytes << '\n';
+    layout_text << "e 0 2 " << GGML_TYPE_IQ3_XXS << ' ' << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ3_XXS << ' '
+                << wide_fmt.bytes << '\n';
+
+    const uint64_t o00 = 0, o01 = wide_fmt.bytes, o02 = wide_fmt.bytes + narrow_fmt.bytes;
+    const uint64_t o10 = l0_bytes, o11 = l0_bytes + uniform_fmt.bytes, o12 = l0_bytes + 2 * uniform_fmt.bytes;
+    create_experts(dir.path, total,
+                   {{o00, 'A'}, {o01, 'B'}, {o02, 'C'}, {o10, 'D'}, {o11, 'E'}, {o12, 'F'}, {total - 1, 'Z'}});
+
+    require(expert_layout_load_text(layout_text.str(), layers, experts, err, embedding, feed_forward),
+            "mixed v8 layout failed to load: " + err);
+    FileExpertSource source;
+    require(source.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "mixed v8 FileExpertSource::open failed: " + err);
+    require(source.expert_bytes() == total, "mixed v8 expert_bytes() did not match exact total");
+
+    const uint8_t* p00 = source.blob(0, 0);
+    const uint8_t* p01 = source.blob(0, 1);
+    const uint8_t* p02 = source.blob(0, 2);
+    const uint8_t* p10 = source.blob(1, 0);
+    const uint8_t* p11 = source.blob(1, 1);
+    const uint8_t* p12 = source.blob(1, 2);
+    require(p00 && p01 && p02 && p10 && p11 && p12, "mixed v8 blob() returned null on per-expert or uniform layer");
+    require(p00[0] == 'A' && p01[0] == 'B' && p02[0] == 'C' && p10[0] == 'D' && p11[0] == 'E' && p12[0] == 'F',
+            "mixed v8 blob() markers mismatched");
+    require((uint64_t) (p01 - p00) == o01 && (uint64_t) (p02 - p00) == o02 &&
+                (uint64_t) (p10 - p00) == o10 && (uint64_t) (p11 - p00) == o11 && (uint64_t) (p12 - p00) == o12,
+            "mixed v8 blob offsets mismatched");
+
+    int fd = -1;
+    uint64_t off = 0;
+    require(source.file_extent(0, 2, fd, off) && off == o02, "mixed v8 file_extent wrong on per-expert layer");
+    require(source.file_extent(1, 2, fd, off) && off == o12, "mixed v8 file_extent wrong on uniform layer");
+    source.close();
+}
+
 void test_complement_plan() {
     using namespace basalt::core::detail;
     std::vector<uint64_t> offsets;
@@ -644,7 +715,8 @@ int main() {
         test_host_memory();
         test_host_memory_namespaced();
         test_native_variable_layout();
-            std::cout << "file_expert_source_test: PASS\n";
+        test_v8_mixed_layout();
+        std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "file_expert_source_test: " << error.what() << '\n';

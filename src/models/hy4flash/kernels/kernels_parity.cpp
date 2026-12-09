@@ -3,12 +3,16 @@
 // preparation and attention with a sink, the router and the Engram apply. Exit 77 without a GPU.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -1695,6 +1699,283 @@ void test_prompt_vs_decode_nvfp4() {
     cudaFree(d_dn_ptrs);
 }
 
+// 2-term W4A8 FP4 expert pipeline (1536x1536, NE=140, clamped & unclamped SwiGLU, fp16 H/down + weighted_sum_tokens_f16)
+// against the MMQ NVFP4 prompt chain.
+void test_fp4_batch_nvfp4() {
+    namespace fp4 = basalt::prefill::fp4;
+    namespace mmq = basalt::prefill::mmq;
+    const int kNvfp4 = 40, L = 1536, F = 1536, NE = 140, R = 64, K = 4, NP = R * K;
+    if (!mmq::built()) return;
+    const bk::NativeExpertLayout lay = bk::native_expert_layout(kNvfp4, kNvfp4, L, F, 10.0f);
+    const size_t stride = (lay.bytes + 255) & ~(size_t) 255;
+    constexpr int kTemplates = 4;
+    std::vector<uint8_t> blobs(stride * kTemplates, 0);
+    std::uniform_int_distribution<int> sd(0x18, 0x20), code(0, 255);
+    for (int t = 0; t < kTemplates; ++t) {
+        uint8_t* b = blobs.data() + stride * t;
+        for (size_t o = 0; o + 36 <= lay.bytes - 16; o += 36) {
+            for (int i = 0; i < 4; ++i) b[o + i] = (uint8_t) sd(rng);
+            for (int i = 4; i < 36; ++i) b[o + i] = (uint8_t) code(rng);
+        }
+        const float tail[4] = {1.5f + 0.25f * t, 1.25f + 0.25f * t, 0.5f + 0.1f * t, 0.f};
+        std::memcpy(b + lay.bytes - 16, tail, 16);
+    }
+    // Scale inputs so some gate/up values exceed 10.0 (exercising clamped SwiGLU) while keeping fp16 intermediates well in range;
+    // row 0 stays all-zero to test zero-scale guards.
+    std::vector<float> x = randn((size_t) R * L, 1.0f);
+    std::fill(x.begin(), x.begin() + L, 0.0f);
+    std::vector<int32_t> h_ids(NP);
+    std::vector<float> h_rw(NP);
+    std::uniform_int_distribution<int> edist(0, NE - 1);
+    for (int r = 0; r < R; ++r) {
+        for (int k = 0; k < K; ++k) {
+            h_ids[r * K + k] = (k == 0 && (r & 1)) ? (128 + (r % (NE - 128))) : edist(rng);
+            h_rw[r * K + k] = 0.25f + 0.1f * k;
+        }
+    }
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    uint8_t* dw = dev(blobs);
+    float *dx = dev(x), *drw = dev(h_rw);
+    int32_t* dids = dev(h_ids);
+
+    std::vector<unsigned long long> h_blobs(NE);
+    for (int e = 0; e < NE; ++e) h_blobs[e] = (unsigned long long) (uintptr_t) (dw + stride * (e % kTemplates));
+    unsigned long long* d_blobs = dev(h_blobs);
+
+    void *a4x = nullptr, *a4h = nullptr, *sort_scr = nullptr;
+    uint16_t* h16 = nullptr;
+    float *gsx = devf(R), *gsh = devf(fp4::scale_count(NP, NE)), *out_fp4 = devf((size_t) R * L);
+    int32_t *bounds = nullptr, *tile_off = nullptr, *blk_off = nullptr;
+    int32_t *tok = nullptr, *dst = nullptr, *exp_arr = nullptr;
+    cudaMalloc(&a4x, 2 * fp4::token_bytes(R, L));
+    cudaMalloc(&a4h, fp4::a4_bytes(NP, 2 * F, NE));
+    cudaMalloc(&h16, (size_t) NP * F * 2);
+    cudaMalloc(&sort_scr, bk::moe_sort_scratch(NP, NE));
+    cudaMalloc(&bounds, (NE + 1) * 4);
+    cudaMalloc(&tile_off, (NE + 1) * 4);
+    cudaMalloc(&blk_off, (NE + 1) * 4);
+    cudaMalloc(&tok, NP * 4);
+    cudaMalloc(&dst, NP * 4);
+    cudaMalloc(&exp_arr, NP * 4);
+
+    auto run_fp4_chain = [&](float limit) {
+        fp4::quantize_tokens(dx, R, L, L, a4x, gsx, st, /*two=*/true);
+        bk::moe_sort(dids, R, K, NE, sort_scr, bounds, tok, dst, exp_arr, st);
+        fp4::plan_blocks(bounds, NE, tile_off, blk_off, st);
+        fp4::Product gu;
+        gu.blobs = d_blobs; gu.blk_off = blk_off; gu.blocks = fp4::max_blocks(NP, NE); gu.n = NE;
+        gu.w_rows = 2 * F; gu.w_cols = L; gu.a4 = a4x; gu.gs = gsx; gu.bounds = bounds;
+        gu.ids = tok; gu.tokens = R; gu.swiglu = true; gu.tail_off = lay.bytes - 16;
+        gu.swiglu_limit = limit; gu.dst_f16 = h16; gu.ld_dst = F; gu.two = true;
+        fp4::run(gu, st);
+        fp4::quantize_f16(h16, bounds, tile_off, NE, a4h, gsh, F, F, NP, st);
+        fp4::Product dn = gu;
+        dn.swiglu = false; dn.ids = nullptr; dn.w_off = lay.down_off; dn.w_rows = L; dn.w_cols = F;
+        dn.a4 = a4h; dn.gs = gsh; dn.tile_off = tile_off; dn.dst_f16 = h16; dn.dst_ids = dst; dn.ld_dst = L;
+        fp4::run(dn, st);
+        weighted_sum_tokens_f16(h16, drw, R, K, L, out_fp4, st);
+        cudaStreamSynchronize(st);
+        return host(out_fp4, (size_t) R * L);
+    };
+
+    // Reference MMQ chain using the exact same sorted order and weights
+    mmq::load(kNvfp4, 2 * F);
+    mmq::load(kNvfp4, L);
+    mmq::Context ctx;
+    void *xq1 = nullptr, *xq2 = nullptr;
+    cudaMalloc(&xq1, mmq::q8_bytes(NP, L));
+    cudaMalloc(&xq2, mmq::q8_bytes(NP, F));
+    float *gu = devf((size_t) NP * 2 * F), *dm_ref = devf((size_t) NP * L), *out_ref = devf((size_t) R * L);
+    int32_t *ident = nullptr, *pair_map = nullptr;
+    cudaMalloc(&ident, (NP + 128) * 4);
+    cudaMalloc(&pair_map, NP * 4);
+    mmq::iota(ident, NP + 128, st);
+    std::vector<const void*> h_gu_ptrs(NE), h_dn_ptrs(NE);
+    for (int e = 0; e < NE; ++e) {
+        h_gu_ptrs[e] = dw + stride * (e % kTemplates);
+        h_dn_ptrs[e] = dw + stride * (e % kTemplates) + lay.down_off;
+    }
+    const void** d_gu_ptrs = dev(h_gu_ptrs);
+    const void** d_dn_ptrs = dev(h_dn_ptrs);
+
+    auto run_mmq_chain = [&](float limit) {
+        bk::moe_sort(dids, R, K, NE, sort_scr, bounds, tok, dst, exp_arr, st);
+        const std::vector<int32_t> hb = host(bounds, NE + 1);
+        const std::vector<int32_t> hdst = host(dst, NP);
+        std::vector<int32_t> hmap(NP);
+        for (int i = 0; i < NP; ++i) hmap[hdst[i]] = i;
+        basalt::core::device_copy(pair_map, hmap.data(), NP * 4, cudaMemcpyHostToDevice);
+        int64_t maxr = 0;
+        for (int e = 0; e < NE; ++e) maxr = std::max<int64_t>(maxr, hb[e + 1] - hb[e]);
+        mmq::quantize(dx, tok, xq1, kNvfp4, L, L, NP, st);
+        mmq::Product p;
+        p.w_ptrs = d_gu_ptrs; p.type = kNvfp4; p.w_rows = 2 * F; p.w_cols = L; p.n = NE; p.xq = xq1; p.bounds = bounds;
+        p.ids = ident; p.total_rows = NP; p.max_rows = maxr; p.dst = gu; p.ld_dst = 2 * F;
+        ctx.run(p, st);
+        mmq::ClampedTails ct;
+        ct.ptrs = (const uint8_t* const*) d_gu_ptrs;
+        ct.tail_off = lay.bytes - 16;
+        ct.bounds = bounds;
+        ct.n = NE;
+        mmq::swiglu_clamped_quantize(gu, nullptr, xq2, kNvfp4, NP, F, limit, st, &ct, /*exact_exp=*/true);
+        mmq::Product d = p;
+        d.w_ptrs = d_dn_ptrs; d.w_rows = L; d.w_cols = F; d.xq = xq2; d.dst = dm_ref; d.ld_dst = L;
+        ctx.run(d, st);
+        weighted_sum_tokens(dm_ref, pair_map, drw, R, K, L, out_ref, st);
+        cudaStreamSynchronize(st);
+        return host(out_ref, (size_t) R * L);
+    };
+
+    auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double dot = 0, na = 0, nb = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += (double) a[i] * b[i];
+            na += (double) a[i] * a[i];
+            nb += (double) b[i] * b[i];
+        }
+        return dot / std::max(std::sqrt(na * nb), 1e-30);
+    };
+
+    const std::vector<float> fp4_c = run_fp4_chain(10.0f);
+    const std::vector<float> ref_c = run_mmq_chain(10.0f);
+    const std::vector<float> fp4_u = run_fp4_chain(0.0f);
+    const std::vector<float> ref_u = run_mmq_chain(0.0f);
+    bool finite_zero_ok = true;
+    for (int i = 0; i < L; ++i)
+        if (!std::isfinite(fp4_c[i]) || fp4_c[i] != 0.0f) finite_zero_ok = false;
+    for (float v : fp4_c) if (!std::isfinite(v)) finite_zero_ok = false;
+    for (float v : fp4_u) if (!std::isfinite(v)) finite_zero_ok = false;
+    const double cos_c = cos_sim(fp4_c, ref_c);
+    const double cos_u = cos_sim(fp4_u, ref_u);
+    double diff_cu = 0;
+    for (size_t i = 0; i < fp4_c.size(); ++i) diff_cu = std::max(diff_cu, std::fabs((double) fp4_c[i] - fp4_u[i]));
+    const bool ok_c = finite_zero_ok && cos_c > 0.998;
+    const bool ok_u = finite_zero_ok && cos_u > 0.998;
+    const bool ok_clamp = diff_cu > 1e-2;
+    std::printf("%-30s cos=%.6f  %s\n", "fp4 2term 1536x1536 clamped", cos_c, ok_c ? "ok" : "FAIL");
+    std::printf("%-30s cos=%.6f  %s\n", "fp4 2term 1536x1536 unclamped", cos_u, ok_u ? "ok" : "FAIL");
+    std::printf("%-30s max|c-u|=%.3e  %s\n", "fp4 2term swiglu_limit active", diff_cu, ok_clamp ? "ok" : "FAIL");
+    failures += (!ok_c) + (!ok_u) + (!ok_clamp);
+
+    cudaFree(dw); cudaFree(dx); cudaFree(drw); cudaFree(dids); cudaFree(d_blobs);
+    cudaFree(a4x); cudaFree(a4h); cudaFree(h16); cudaFree(sort_scr);
+    cudaFree(gsx); cudaFree(gsh); cudaFree(out_fp4);
+    cudaFree(bounds); cudaFree(tile_off); cudaFree(blk_off);
+    cudaFree(tok); cudaFree(dst); cudaFree(exp_arr);
+    cudaFree(xq1); cudaFree(xq2); cudaFree(gu); cudaFree(dm_ref); cudaFree(out_ref);
+    cudaFree(ident); cudaFree(pair_map); cudaFree(d_gu_ptrs); cudaFree(d_dn_ptrs);
+    cudaStreamDestroy(st);
+}
+
+void test_fused_q8_planes() {
+    namespace q8 = basalt::prefill::q8;
+    const int R = 131, R_sub = 17, M = 128;
+    auto check_case = [&](const char* label, bool swiglu, int C) {
+        const std::vector<float> hg = randn((size_t) R * C, 1.5f);
+        const std::vector<float> hx = randn((size_t) R * C, 1.5f);
+        const Q8 w = make_q8(M, C);
+        float *dg = dev(hg), *dx = dev(hx), *dtmp = devf((size_t) R * C);
+        float *dy_f = devf((size_t) R * M), *dy_r = devf((size_t) R * M), *dy_sub = devf((size_t) R_sub * M);
+        void *act_f = nullptr, *act_r = nullptr, *act_sub = nullptr, *dw_raw = nullptr, *dw_pl = nullptr;
+        uint16_t* dsc = nullptr;
+        const size_t act_b = q8::act_bytes(R, C), act_sub_b = q8::act_bytes(R_sub, C);
+        cudaMalloc(&act_f, act_b);
+        cudaMalloc(&act_r, act_b);
+        cudaMalloc(&act_sub, act_sub_b);
+        cudaMalloc(&dw_raw, w.bytes.size());
+        cudaMalloc(&dw_pl, w.bytes.size());
+        cudaMalloc(&dsc, q8::scale_plane_bytes(M, C));
+        basalt::core::device_copy(dw_raw, w.bytes.data(), w.bytes.size(), cudaMemcpyHostToDevice);
+        bk::wgemm::q8_planes(dw_raw, M, C, dw_pl, nullptr);
+        q8::transpose_scales(reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(dw_pl) + (size_t) M * C), M, C, dsc, nullptr);
+        cudaMemset(act_f, 0, act_b);
+        cudaMemset(act_r, 0, act_b);
+        cudaMemset(act_sub, 0, act_sub_b);
+        if (swiglu) {
+            swiglu_q8_planes(dg, dx, R, C, act_f, nullptr);
+            swiglu_q8_planes(dg, dx, R_sub, C, act_sub, nullptr);
+            bk::swiglu_scaled(dg, dx, nullptr, nullptr, dtmp, R, C, C, nullptr);
+        } else {
+            mul_sigmoid_q8_planes(dg, dx, R, C, act_f, nullptr);
+            mul_sigmoid_q8_planes(dg, dx, R_sub, C, act_sub, nullptr);
+            basalt::core::device_copy(dtmp, dx, (size_t) R * C * 4, cudaMemcpyDeviceToDevice);
+            mul_sigmoid(dg, dtmp, R * C, nullptr);
+        }
+        q8::quantize(dtmp, R, C, C, act_r, nullptr);
+        q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_f, R, dy_f, M, q8::Epilogue::Store, nullptr);
+        q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_r, R, dy_r, M, q8::Epilogue::Store, nullptr);
+        q8::gemm(static_cast<const int8_t*>(dw_pl), dsc, M, C, act_sub, R_sub, dy_sub, M, q8::Epilogue::Store, nullptr);
+        cudaDeviceSynchronize();
+        const std::vector<uint8_t> af = host(static_cast<const uint8_t*>(act_f), act_b);
+        const std::vector<uint8_t> ar = host(static_cast<const uint8_t*>(act_r), act_b);
+        const std::vector<float> yf = host(dy_f, (size_t) R * M);
+        const std::vector<float> yr = host(dy_r, (size_t) R * M);
+        const std::vector<float> ys = host(dy_sub, (size_t) R_sub * M);
+        const bool bit_eq = (af == ar) && (yf == yr);
+        const bool row_inv = std::equal(ys.begin(), ys.end(), yf.begin());
+        double max_abs = 0.0, max_ref = 0.0;
+        for (int r = 0; r < R_sub; ++r) {
+            std::vector<double> gated((size_t) C);
+            for (int c = 0; c < C; ++c) {
+                const double g = hg[(size_t) r * C + c], x = hx[(size_t) r * C + c];
+                gated[(size_t) c] = swiglu ? (g / (1.0 + std::exp(-g))) * x : x / (1.0 + std::exp(-g));
+            }
+            for (int m = 0; m < M; ++m) {
+                double acc = 0.0;
+                for (int c = 0; c < C; ++c) acc += (double) w.vals[(size_t) m * C + c] * gated[(size_t) c];
+                max_abs = std::max(max_abs, std::fabs((double) yf[(size_t) r * M + m] - acc));
+                max_ref = std::max(max_ref, std::fabs(acc));
+            }
+        }
+        const double max_rel = max_ref > 0.0 ? max_abs / max_ref : 0.0;
+        const bool ok = bit_eq && row_inv && max_rel < 1e-2;
+        std::printf("%-30s C=%-5d bitwise=%s row_inv=%s fp64_abs=%.3e fp64_rel=%.3e  %s\n",
+                    label, C, bit_eq ? "exact" : "DIFF", row_inv ? "exact" : "DIFF",
+                    max_abs, max_rel, ok ? "ok" : "FAIL");
+        failures += !ok;
+        cudaFree(dg); cudaFree(dx); cudaFree(dtmp); cudaFree(dy_f); cudaFree(dy_r); cudaFree(dy_sub);
+        cudaFree(act_f); cudaFree(act_r); cudaFree(act_sub); cudaFree(dw_raw); cudaFree(dw_pl); cudaFree(dsc);
+    };
+    check_case("mul_sigmoid_q8_planes", false, 16384);
+    check_case("swiglu_q8_planes", true, 1536);
+
+    auto bench_fused = [&](const char* label, bool swiglu, int rows, int cols) {
+        const std::vector<float> hg = randn((size_t) rows * cols, 1.0f);
+        const std::vector<float> hx = randn((size_t) rows * cols, 1.0f);
+        float *dg = dev(hg), *dx = dev(hx);
+        void* act = nullptr;
+        const size_t act_b = q8::act_bytes(rows, cols);
+        cudaMalloc(&act, act_b);
+        cudaStream_t st = nullptr;
+        cudaStreamCreate(&st);
+        cudaEvent_t t0, t1;
+        cudaEventCreate(&t0); cudaEventCreate(&t1);
+        const int iters = 40;
+        for (int i = 0; i < 5; ++i) {
+            if (swiglu) swiglu_q8_planes(dg, dx, rows, cols, act, st);
+            else mul_sigmoid_q8_planes(dg, dx, rows, cols, act, st);
+        }
+        cudaStreamSynchronize(st);
+        cudaEventRecord(t0, st);
+        for (int i = 0; i < iters; ++i) {
+            if (swiglu) swiglu_q8_planes(dg, dx, rows, cols, act, st);
+            else mul_sigmoid_q8_planes(dg, dx, rows, cols, act, st);
+        }
+        cudaEventRecord(t1, st);
+        cudaEventSynchronize(t1);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, t0, t1);
+        const double us = (double) ms * 1e3 / iters;
+        const double bytes = 2.0 * (double) rows * cols * 4.0 + (double) rows * cols + (double) rows * (cols / 32) * 4.0;
+        std::printf("bench: %-22s %dx%d: %.1f us (%.1f GB/s)\n", label, rows, cols, us, bytes / (us * 1e3));
+        cudaEventDestroy(t0); cudaEventDestroy(t1); cudaStreamDestroy(st);
+        cudaFree(dg); cudaFree(dx); cudaFree(act);
+    };
+    bench_fused("mul_sigmoid_q8_planes", false, 2048, 16384);
+    bench_fused("swiglu_q8_planes", true, 2048, 1536);
+}
+
 }  // namespace
 
 int main() {
@@ -1728,6 +2009,8 @@ int main() {
     test_mmq_expert(12, "mmq experts Q4_K");
     test_mmq_expert(14, "mmq experts Q6_K");
     test_prompt_vs_decode_nvfp4();
+    test_fp4_batch_nvfp4();
+    test_fused_q8_planes();
     test_read_ahead();
     bench_hc_plain();
     bench_mla();

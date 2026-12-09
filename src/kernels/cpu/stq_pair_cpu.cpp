@@ -3,10 +3,11 @@
 // AVX-512 kernels are in stq_pair_avx2.cpp and stq_pair_avx512.cpp and compute the same floats.
 //
 // PAIR1 is EXL3's trellis with a pair codebook: one codeword (the odd weight's 16-bit window) decodes to two fp16
-// weights, and the tiles are stored pair-major [OT/2][IT][2][n].  The activation is the EXL3 one, H (suh * x) as int16
-// with a scale per 128-value block; the weight is the fp16 value itself, so a row is
-//   acc[o] = fma(w[16 i + o], qi[16 kt + i], acc[o]) over the block's inputs in order, then fma(acc[o], d[b], ...)
-// and the per-output addition order is input 0 .. 127 in block order, then the block scale, then the next block.
+// weights (each an exact integer multiple of 1/4096 with |w * 4096| <= 15464), and the tiles are stored pair-major
+// [OT/2][IT][2][n].  The activation is prepared by stq_prep: H (suh * x) quantized directly to signed 15-bit q15
+// (|qi| <= 16384) with a scale d[b] = amax / 16384 per 128-value block.  Every ISA (scalar, AVX2, AVX2-VNNI, AVX-512)
+// accumulates the same 4-quarter int32 sums (8 products/lane, strictly overflow-free) and reduces them in identical
+// order before fma(s, d[b] / 4096, acc), making all CPU ISAs bit-exact with one another.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
@@ -91,26 +92,73 @@ inline const uint8_t* tile_at(const uint8_t* w, int n, int n_in, int kt, int nt)
     return w + (size_t) ((nt / 2) * it + kt) * 4 * n + (size_t) (nt % 2) * 2 * n;
 }
 
+// Pure-integer exact FP16 half decode scaled by 2^24 (matches half_signed_from_raw in AVX2 / AVX-512 bit-for-bit).
+inline int32_t int_half_signed(uint16_t raw, uint16_t mask_abs) noexcept {
+    const int32_t x = (int32_t) (raw & mask_abs);
+    const int32_t u = x + (x > 2048 ? x - 2048 : 0);
+    const int32_t mag = u + (u > 4096 ? u - 4096 : 0);
+    return (raw & 0x8000u) ? -mag : mag;
+}
+
+void decode_tile_i32(const uint8_t* tile, int n, const StqPair& p, int32_t wq[256]) {
+    uint16_t cw[128];
+    stq_tile_codewords(tile, n, cw);
+    const uint16_t m0_lo = (uint16_t) (p.mask0 & 0x0fffu);
+    const uint16_t m0_hi = (uint16_t) ((p.mask0 >> 16) & 0x0fffu);
+    const uint16_t m1_lo = (uint16_t) (p.mask1 & 0x0fffu);
+    const uint16_t m1_hi = (uint16_t) ((p.mask1 >> 16) & 0x0fffu);
+    for (int j = 0; j < 128; ++j) {
+        const uint32_t prod = (uint32_t) cw[j] * p.mult;
+        const uint32_t rot = rotl32(prod, p.rot);
+        const int32_t w0 = int_half_signed((uint16_t) prod, m0_lo) + int_half_signed((uint16_t) (prod >> 16), m0_hi);
+        const int32_t w1 = int_half_signed((uint16_t) rot, m1_lo) + int_half_signed((uint16_t) (rot >> 16), m1_hi);
+        const int in = 2 * ((j / 4) % 4) + 8 * (j % 2), out = j / 16 + 8 * ((j % 4) / 2);
+        wq[16 * in + out] = w0;
+        wq[16 * (in + 1) + out] = w1;
+    }
+}
+
 void rows_scalar(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
+    constexpr float kInvBlockScale = 1.0f / 4096.0f;
     const int it = n_in / 16;
     const StqPair& p = stq_pair_row(n);
     for (int band = r0 / 16; band < r1 / 16; ++band) {
         float acc[kExl3MaxTokens][16] = {};
         for (int b = 0; b < it / 8; ++b) {
-            float bacc[kExl3MaxTokens][16] = {};
-            for (int kt = 8 * b; kt < 8 * b + 8; ++kt) {
-                float wv[256];
-                decode_tile(tile_at(w, n, n_in, kt, band), n, p, wv);
-                for (int i = 0; i < 16; ++i) {
-                    const float* wr = wv + 16 * i;
+            float blk[kExl3MaxTokens][16][4] = {};
+            // Match the SIMD 4-quarter int32 accumulation (8 products/lane, |w*4096| <= 15464, |qi| <= 16384)
+            // and 4-lane horizontal pair reduction so scalar is bit-exact with AVX2 / AVX2-VNNI / AVX-512.
+            for (int kh = 0; kh < 4; ++kh) {
+                int32_t qacc[kExl3MaxTokens][16][4] = {};
+                for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
+                    const int kt = 8 * b + k;
+                    int32_t wq[256];
+                    decode_tile_i32(tile_at(w, n, n_in, kt, band), n, p, wq);
                     for (int t = 0; t < nt; ++t) {
-                        const float q = (float) a[t]->qi[16 * kt + i];
-                        for (int o = 0; o < 16; ++o) bacc[t][o] = std::fma(wr[o], q, bacc[t][o]);
+                        const int16_t* q = a[t]->qi + 16 * kt;
+                        for (int o = 0; o < 16; ++o) {
+                            qacc[t][o][0] += wq[16 * 0 + o] * q[0] + wq[16 * 1 + o] * q[1] +
+                                             wq[16 * 4 + o] * q[4] + wq[16 * 5 + o] * q[5];
+                            qacc[t][o][1] += wq[16 * 2 + o] * q[2] + wq[16 * 3 + o] * q[3] +
+                                             wq[16 * 6 + o] * q[6] + wq[16 * 7 + o] * q[7];
+                            qacc[t][o][2] += wq[16 * 8 + o] * q[8] + wq[16 * 9 + o] * q[9] +
+                                             wq[16 * 12 + o] * q[12] + wq[16 * 13 + o] * q[13];
+                            qacc[t][o][3] += wq[16 * 10 + o] * q[10] + wq[16 * 11 + o] * q[11] +
+                                             wq[16 * 14 + o] * q[14] + wq[16 * 15 + o] * q[15];
+                        }
                     }
                 }
+                for (int t = 0; t < nt; ++t)
+                    for (int o = 0; o < 16; ++o)
+                        for (int lane = 0; lane < 4; ++lane) blk[t][o][lane] += (float) qacc[t][o][lane];
             }
-            for (int t = 0; t < nt; ++t)
-                for (int o = 0; o < 16; ++o) acc[t][o] = std::fma(bacc[t][o], a[t]->d[b], acc[t][o]);
+            for (int t = 0; t < nt; ++t) {
+                const float d = a[t]->d[b] * kInvBlockScale;
+                for (int o = 0; o < 16; ++o) {
+                    const float s = (blk[t][o][0] + blk[t][o][2]) + (blk[t][o][1] + blk[t][o][3]);
+                    acc[t][o] = std::fma(s, d, acc[t][o]);
+                }
+            }
         }
         for (int t = 0; t < nt; ++t)
             for (int o = 0; o < 16; ++o) out[t][16 * band + o] = acc[t][o];
@@ -151,7 +199,8 @@ void stq_dequant_inner(int type, const uint8_t* w, int n_in, int n_out, float* o
 void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out,
               int r0, int r1) {
     const int n = stq_pair_n(type);
-    if (n == 0 || !exl3_isa_ok(isa) || nt > kExl3MaxTokens || n_in > kExl3MaxN || n_in % kExl3Had || (r0 | r1) % 16) {
+    if (n == 0 || !exl3_isa_ok(isa) || nt < 1 || nt > kExl3MaxTokens || n_in > kExl3MaxN || n_in % kExl3Had ||
+        (r0 | r1) % 16) {
         basalt::log::error("basalt", "stq_rows: type %d, isa %d, %d tokens, n_in %d, rows [%d, %d) are not supported", type,
                            (int) isa, nt, n_in, r0, r1);
         std::abort();
@@ -190,7 +239,7 @@ void gu_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float*
         const Exl3Act* ap[kExl3MaxTokens];
         float* vp[kExl3MaxTokens];
         for (int t = 0; t < nt; ++t) {
-            exl3_prep(isa, x[t], suh[m], ne, s.a[t]);
+            stq_prep(isa, x[t], suh[m], ne, s.a[t]);
             ap[t] = &s.a[t];
             vp[t] = s.v[m][t];
         }
@@ -209,7 +258,7 @@ void down_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const floa
     Scratch& s = scratch();
     const Exl3Act* ap[kExl3MaxTokens];
     for (int t = 0; t < nt; ++t) {
-        exl3_prep(isa, h[t], vec, nf, s.a[t]);
+        stq_prep(isa, h[t], vec, nf, s.a[t]);
         ap[t] = &s.a[t];
     }
     stq_rows(isa, f.d_type, blob + f.down_off, nf, ap, nt, out, r0, r1);
@@ -241,7 +290,7 @@ void stq_gu_rows_raw(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const
         for (int m = 0; m < 2; ++m) {
             const Exl3Act* ap[kExl3MaxTokens];
             for (int t = 0; t < n; ++t) {
-                exl3_prep(isa, x[t0 + t], suh[m], ne, s.a[t]);
+                stq_prep(isa, x[t0 + t], suh[m], ne, s.a[t]);
                 ap[t] = &s.a[t];
             }
             stq_rows(isa, f.gu_type, blob + (m ? f.up_off : 0), ne, ap, n, (m ? u_out : g_out) + t0, r0, r1);

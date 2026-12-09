@@ -64,6 +64,7 @@ public:
         maxgen_ = lib_.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetMaxPcieLinkGeneration");
         maxwid_ = lib_.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetMaxPcieLinkWidth");
         plim_ = lib_.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetPowerManagementLimit");
+        enf_ = lib_.sym<int (*)(void*, unsigned*)>("nvmlDeviceGetEnforcedPowerLimit");
         clk_ = lib_.sym<int (*)(void*, int, unsigned*)>("nvmlDeviceGetClockInfo");
         ok_ = init_ != nullptr && by_bus_ != nullptr && init_() == 0;
     }
@@ -86,6 +87,7 @@ public:
         if (maxgen_ && maxgen_(h, &v) == 0) r.max_gen = (int) v;
         if (maxwid_ && maxwid_(h, &v) == 0) r.max_width = (int) v;
         if (plim_ && plim_(h, &v) == 0) r.power_w = v / 1000.0;
+        else if (enf_ && enf_(h, &v) == 0) r.power_w = v / 1000.0;
         if (clk_ && clk_(h, 1, &v) == 0) r.sm_mhz = (int) v;
         return r;
     }
@@ -101,6 +103,7 @@ private:
     int (*maxgen_)(void*, unsigned*) = nullptr;
     int (*maxwid_)(void*, unsigned*) = nullptr;
     int (*plim_)(void*, unsigned*) = nullptr;
+    int (*enf_)(void*, unsigned*) = nullptr;
     int (*clk_)(void*, int, unsigned*) = nullptr;
 };
 

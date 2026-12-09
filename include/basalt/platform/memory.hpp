@@ -146,8 +146,9 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
                 uint32_t node_mask = 0, bool shared_mapping = false);
 
-// Portable registrations consume each WDDM adapter's non-local budget. Host VMM instead backs the CPU tier
-// without registering the same pages on every adapter; other platforms keep their existing allocation path.
+// Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
+// dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
+// CPU tier without registering the same pages on every adapter; other platforms keep their existing allocation path.
 #if defined(_WIN32)
 inline constexpr bool kBoundHostRegistration = true;
 inline constexpr bool kPreferHostVmm = true;
@@ -231,7 +232,7 @@ inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
-/// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
+/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
 void start_memory_watchdog(uint64_t floor_bytes);
 /// Tells the watchdog the load builds a resident RAM copy of the experts (`resident`) and how big it is so far, so
 /// its error names the copy's cap instead of the resident mode.

@@ -211,7 +211,21 @@ void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Ac
         exl3_detail::prep_stq_avx2(x, suh_f16, n, a);
         return;
     }
-    exl3_prep(isa, x, suh_f16, n, a);
+    alignas(64) float v[kExl3MaxN];
+    for (int i = 0; i < n; ++i) v[i] = x[i] * f16(suh_f16, i);
+    hadamard128(v, n);
+    for (int b = 0; b < n / kExl3Had; ++b) {
+        const float* vb = v + b * kExl3Had;
+        float amax = 0.0f;
+        for (int i = 0; i < kExl3Had; ++i) {
+            const float m = std::fabs(vb[i]);
+            if (m > amax) amax = m;
+        }
+        const bool live = amax >= kExl3MinAmax;
+        const float inv = live ? 16384.0f / amax : 0.0f;
+        a.d[b] = live ? amax / 16384.0f : 0.0f;
+        for (int i = 0; i < kExl3Had; ++i) a.qi[b * kExl3Had + i] = (int16_t) std::lrintf(vb[i] * inv);
+    }
 }
 
 void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1) {

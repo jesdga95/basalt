@@ -174,6 +174,67 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             r_narrow(m.Rb, T * D, m.cs);
         }
     }
+    // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
+    // final norm), what the drafter's context rows hold at their positions
+    if (l + 1 == LE && owner.df_taps_ != nullptr)
+        for (size_t k = 0; k < owner.df_layers_.size(); ++k)
+            if (owner.df_layers_[k] + 1 == LE) {
+                const int64_t nt = owner.dflash2_tap_rows(T);
+                const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
+                                      *hu = m.wt->find("output_hc_up.weight");
+                if (nt > 0 && hn && hd && hu) {
+                    const int64_t off = (T - nt) * D;
+                    uint16_t* rb = m.Rb + off;
+                    const bool f8 = hd->fp8_scales != nullptr;
+                    const bool bf = !f8 && hd->i8 == nullptr;
+                    // output_hc has no inject matrix; pass m.mixed_bf as a valid device dummy for w_inj (m.inj is dead)
+                    if (f8)
+                        hc_read_f8(rb, nullptr, m.inj, (const float*) hn->data, m.mixed_bf, EPS, m.grs,
+                                   (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, D), nt, m.cs);
+                    else if (bf)
+                        hc_read(rb, nullptr, m.inj, (const float*) hn->data, m.mixed_bf, EPS, m.grs, m.xn16,
+                                nullptr, nullptr, nt, m.cs);
+                    else
+                        hc_read(rb, nullptr, m.inj, (const float*) hn->data, m.mixed_bf, EPS, m.grs, nullptr,
+                                (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, D), nt, m.cs);
+                    bool down_ok = true;
+                    if (f8) {
+                        basalt::kernels::Fp8A8Gemm fg;
+                        fg.x = (const uint8_t*) m.gemm.i8_plane();
+                        fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), nt, D);
+                        fg.w = (const uint8_t*) hd->data;
+                        fg.w_scales = (const uint16_t*) hd->fp8_scales;
+                        fg.rows = (int) LR;
+                        fg.k = (int) D;
+                        fg.tokens = (int) nt;
+                        basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
+                    } else if (bf) {
+                        down_ok = bf16_proj(m.gemm, hd, m.xn16, m.lo, nt, "output_hc_down.weight", err);
+                        if (down_ok) gr_silu(m.lo, m.lo16, nt, m.cs);
+                    } else {
+                        const Gemm::I8Out o{hd->i8, hd->i8_scales, LR, m.lo, 0};
+                        m.gemm.i8_multi(nullptr, 2, nt, D, &o, 1);
+                    }
+                    if (down_ok) {
+                        float* mx = m.mixed + (T - nt) * N;
+                        if (bf)
+                            up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, (const uint16_t*) rb, m.grs,
+                                   (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                        else if (f8)
+                            gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
+                                         (const uint8_t*) hu->data, (const uint16_t*) hu->fp8_scales, rb, m.grs,
+                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                        else
+                            gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
+                                        (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
+                                        (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                        cudaMemcpy2DAsync(owner.df_taps_ + (size_t) k * N, (size_t) owner.df_ld_ * sizeof(float), mx,
+                                          (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) nt,
+                                          cudaMemcpyDeviceToDevice, m.cs);
+                    }
+                }
+                break;
+            }
     return true;
 }
 

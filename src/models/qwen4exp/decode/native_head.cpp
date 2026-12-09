@@ -122,6 +122,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
     }
 }
 
+bool NativeHead::planes_planned() const { return loaded() && type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1); }
+
 bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err) {
     const Json* rec = mf.meta().get("head_i8");
     const Json *in = rec->get("in"), *out = rec->get("out"), *so = rec->get("scales_offset");
@@ -165,7 +167,7 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
 bool NativeHead::finish(std::string& err) {
     if (!loaded()) return true;
     // a Q8_0 head in bit planes, rewritten in place: the same bytes per row, read by every kernel of this head
-    if (type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1)) {
+    if (planes_planned()) {
         basalt::kernels::q80p_pack(weights_, n_in_, n_out_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             err = "native head: the bit planes failed";

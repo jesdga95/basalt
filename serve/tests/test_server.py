@@ -1152,7 +1152,7 @@ class SamplingChecked(unittest.TestCase):
                ("top_p", 1.5), ("top_k", -2), ("top_k", 2.5), ("top_k", True), ("min_p", 1.5),
                ("repetition_penalty", 0), ("presence_penalty", float("inf")), ("penalty_last_n", 4097),
                ("penalty_last_n", -1), ("seed", 1.5), ("seed", 2 ** 64), ("relaxed_drafting", 1.5),
-               ("relaxed_drafting", True)]
+               ("relaxed_drafting", True), ("script_filter", "bogus")]
         for key, value in bad:
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, f"^{key}: expected"):
                 checked_sampling({key: value})
@@ -1792,7 +1792,7 @@ class LoadProgress(unittest.TestCase):
     def test_parse(self):
         from serve.engine.progress import engine_warning, load_progress, load_total
         self.assertEqual(load_progress("basalt load: weights 10 100"), ("weights", 10, 100))
-        self.assertEqual(load_progress("basalt load: ngram 1073741824 3221225472"), ("ngram", 1 << 30, 3 << 30))
+        self.assertIsNone(load_progress("basalt load: ngram 1073741824 3221225472"))   # no phase beside the weights
         self.assertIsNone(load_progress("basalt load: total 100"))
         self.assertIsNone(load_progress("basalt load: weights ten 100"))
         self.assertIsNone(load_progress("basalt load: cuda0 10 100"))        # no per-device lines any more
@@ -1842,7 +1842,8 @@ class LoadProgress(unittest.TestCase):
         from serve.engine.progress import LoadBars, load_into
         self.assertEqual(load_into("basalt load: into cuda0"), "cuda0")
         self.assertEqual(load_into("basalt load: into ram"), "ram")
-        self.assertIsNone(load_into("basalt load: into disk"))
+        self.assertEqual(load_into("basalt load: into n-gram table"), "n-gram table")   # a part the engine names
+        self.assertIsNone(load_into("basalt load: into 5"))
         self.assertIsNone(load_into("basalt load: weights 1 2"))
         out = Tty()
         bars = LoadBars(out, gpus=[2, 3])                               # CUDA ordinals 0, 1 are nvidia-smi 2, 3
@@ -1868,9 +1869,10 @@ class LoadProgress(unittest.TestCase):
 
     def test_four_cards_then_ram_on_one_bar_that_never_shifts(self):
         from serve.engine.progress import LoadBars, load_stages
-        stages = load_stages("basalt load: stages cuda0 cuda1 cuda2 cuda3 ram")
+        stages = load_stages("basalt load: stages cuda0, cuda1, cuda2, cuda3, ram")
         self.assertEqual(stages, ["cuda0", "cuda1", "cuda2", "cuda3", "ram"])
-        self.assertIsNone(load_stages("basalt load: stages disk"))
+        self.assertEqual(load_stages("basalt load: stages cuda0, n-gram table, ram"), ["cuda0", "n-gram table", "ram"])
+        self.assertIsNone(load_stages("basalt load: stages 5"))
         bars = LoadBars(Tty(), gpus=[3, 10, 1, 0])                      # nvidia-smi numbers: cuda10 is the widest
         bars.set_total(10 << 30)
         bars.set_stages(stages)
@@ -1974,7 +1976,8 @@ class LoadProgress(unittest.TestCase):
         from serve.engine.progress import load_progress, load_share
         self.assertEqual(load_share("basalt load: share cuda0 0 13421772800"), ("cuda0", 0, 13421772800))
         self.assertEqual(load_share("basalt load: share ram 5 9"), ("ram", 5, 9))
-        self.assertIsNone(load_share("basalt load: share disk 5 9"))
+        self.assertEqual(load_share("basalt load: share n-gram table 5 9"), ("n-gram table", 5, 9))   # a part by name
+        self.assertIsNone(load_share("basalt load: share 5 9"))
         self.assertIsNone(load_share("basalt load: share cuda0 x 9"))
         self.assertIsNone(load_share("basalt load: share cuda0 9"))
         self.assertIsNone(load_progress("basalt load: share cuda0 0 9"))
@@ -1984,98 +1987,37 @@ class LoadProgress(unittest.TestCase):
         bars = LoadBars(io.StringIO())
         bars.update("weights", 2 << 30, 4 << 30)
         bars.update("weights", 3 << 30, 8 << 30)                        # a stage's share was added
-        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 37, "gib": 3.0})
+        self.assertEqual(bars.progress(), {"percent": 37, "gib": 3.0})
         bars.update("weights", 4 << 30, 4 << 30)                        # a part was left on the file
         self.assertEqual(bars.progress()["gib"], 4.0)
 
-    def test_the_page_bar_is_the_table_while_it_goes_in_before_the_weights(self):
-        """A start that locks the table while it plans: the table's lines come before the total is announced."""
-        from serve.engine.progress import LoadBars
-        G = 1 << 30
-        bars = LoadBars(io.StringIO())
-        self.assertEqual(bars.progress(), {"kind": "weights", "percent": None, "gib": 0.0})   # no line yet
-        bars.update("ngram", 0, 20 * G)
-        self.assertEqual(bars.progress(), {"kind": "ngram", "percent": 0, "gib": 0.0})
-        seen = []
-        for k in range(1, 21):
-            bars.update("ngram", k * G, 20 * G)
-            seen.append(bars.progress())
-        self.assertEqual({p["kind"] for p in seen}, {"ngram"})
-        self.assertEqual([p["percent"] for p in seen], [min(99, 5 * k) for k in range(1, 21)])   # it moves, never 100
-        self.assertEqual(seen[9]["gib"], 10.0)
-        bars.set_total(40 * G)                                           # the plan is announced: the weights' turn
-        self.assertEqual(bars.progress()["kind"], "ngram")               # until the weights report
-        bars.update("weights", 0, 40 * G)
-        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 0, "gib": 0.0})
-        bars.update("weights", 10 * G, 40 * G)
-        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 25, "gib": 10.0})
-        bars.update("weights", 40 * G, 40 * G)
-        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 99, "gib": 40.0})
-
-    def test_the_page_bar_is_the_table_while_it_goes_in_after_the_weights(self):
-        """A start that locks the table once its weights are placed: the weights' last line may come short of the
-        total (the engine prints per 1% or 250 ms) and its closing line comes after the table's."""
-        from serve.engine.progress import LoadBars
-        G = 1 << 30
-        bars = LoadBars(io.StringIO())
-        bars.set_total(40 * G)
-        bars.update("weights", 0, 40 * G)
-        bars.update("weights", 40 * G - (G >> 2), 40 * G)
-        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 99, "gib": 39.8})
-        bars.update("ngram", 0, 8 * G)
-        self.assertEqual(bars.progress(), {"kind": "ngram", "percent": 0, "gib": 0.0})
-        bars.update("ngram", 2 * G, 8 * G)
-        self.assertEqual(bars.progress(), {"kind": "ngram", "percent": 25, "gib": 2.0})
-        bars.update("ngram", 8 * G, 8 * G)
-        self.assertEqual(bars.progress(), {"kind": "ngram", "percent": 99, "gib": 8.0})
-        bars.update("weights", 40 * G, 40 * G)                           # the start's closing line
-        self.assertEqual(bars.progress(), {"kind": "weights", "percent": 99, "gib": 40.0})
-
-    def test_the_narrator_hands_the_page_the_table_then_the_weights(self):
-        """The statuses a start's log gives the page (on_progress), read as the engine writes it."""
-        from serve.engine.progress import narrate_start
-        G = 1 << 30
-        steps = (["basalt load: planning", f"basalt load: ngram 0 {20 * G}"],
-                 [f"basalt load: ngram {5 * G} {20 * G}"],
-                 [f"basalt load: ngram {15 * G} {20 * G}"],
-                 [f"basalt load: ngram {20 * G} {20 * G}", "basalt generate: PLE table locked in RAM (--ple-io ram) in 6.0 s"],
-                 [f"basalt load: total {40 * G}", f"basalt load: weights 0 {40 * G}", f"basalt load: share cuda0 0 {40 * G}",
-                  "basalt load: stages cuda0", "basalt load: into cuda0"],
-                 [f"basalt load: weights {20 * G} {40 * G}", f"basalt load: share cuda0 {20 * G} {40 * G}"],
-                 [f"basalt load: share cuda0 {40 * G} {40 * G}", f"basalt load: weights {40 * G} {40 * G}"])
-        with tempfile.TemporaryDirectory() as d:
-            log = Path(d) / "engine.log"
-            log.touch()
-            got, done = [], threading.Event()
-            t = threading.Thread(target=narrate_start, args=(str(log), 0, done),
-                                 kwargs={"out": io.StringIO(), "on_progress": got.append}, daemon=True)
-            t.start()
-            with open(log, "a", encoding="utf-8") as f:
-                for n, lines in enumerate(steps, 1):
-                    f.write("".join(x + "\n" for x in lines))
-                    f.flush()
-                    deadline = time.time() + 5
-                    while len(got) < n and time.time() < deadline:
-                        time.sleep(0.01)
-            done.set()
-            t.join(5)
-        self.assertEqual([(p["kind"], p["percent"], p["gib"]) for p in got], [
-            ("ngram", 0, 0.0), ("ngram", 25, 5.0), ("ngram", 75, 15.0), ("ngram", 99, 20.0),
-            ("weights", 0, 0.0), ("weights", 50, 20.0), ("weights", 99, 40.0)])
-
-    def test_the_ngram_table_lock_is_its_own_row_outside_the_total(self):
-        from serve.engine.progress import LoadBars
+    def test_a_named_part_is_a_share_of_the_one_bar(self):
+        """An n-gram table kept in RAM is a part of the start's total under the name the engine gives it: the one row's
+        label while the pass places it, and a part of the result line, with no row of its own."""
+        from serve.engine.progress import LoadBars, load_into, load_share
+        self.assertEqual(load_share("basalt load: share n-gram table 0 3221225472"), ("n-gram table", 0, 3 << 30))
+        self.assertEqual(load_share("basalt load: share cuda0 5 10"), ("cuda0", 5, 10))
+        self.assertIsNone(load_share("basalt load: share cuda0 5"))
+        self.assertEqual(load_into("basalt load: into n-gram table"), "n-gram table")
+        self.assertIsNone(load_into("basalt load: into"))
         out = Tty()
         bars = LoadBars(out, gpus=[2, 3])
-        bars.set_total(2 << 30)
-        bars.update("weights", 2 << 30, 2 << 30)
-        bars.update("ngram", 1 << 30, 3 << 30)
-        rows = [r.split("\x1b[2K")[-1] for r in out.getvalue().splitlines()[-2:]]
-        self.assertEqual(rows[0], "[server] loading model weights".ljust(49) + " [" + "=" * 24 + "]   2.0/2.0 GiB")
-        self.assertEqual(rows[1], "[server] loading the n-gram table into system ram [" + "=" * 8 + ">" + " " * 15 + "]   1.0/3.0 GiB")
-        bars.update("ngram", 3 << 30, 3 << 30)
+        bars.set_total(5 << 30)
+        for target, total in (("cuda0", 2 << 30), ("n-gram table", 3 << 30)):
+            bars.set_share(target, 0, total)
+        bars.set_into("cuda0")
+        bars.set_share("cuda0", 2 << 30, 2 << 30)
+        bars.update("weights", 2 << 30, 5 << 30)
+        bars.set_into("n-gram table")
+        bars.set_share("n-gram table", 1 << 30, 3 << 30)
+        bars.update("weights", 3 << 30, 5 << 30)
+        rows = self._screen(out.getvalue())
+        self.assertEqual(rows, ["[server] loading model weights: n-gram table 1.0/3.0 [" + "=" * 14 + ">" + " " * 9 + "]   3.0/5.0 GiB"])
+        self.assertEqual(bars.progress(), {"percent": 60, "gib": 3.0})
+        bars.set_share("n-gram table", 3 << 30, 3 << 30)
+        bars.update("weights", 5 << 30, 5 << 30)
         bars.finish()
-        self.assertIn("[server] loaded   2.0GiB ", out.getvalue())     # the table is not part of the loaded bytes
+        self.assertRegex(out.getvalue(), r"\[server\] loaded   5\.0GiB \S+s  cuda2=2\.0GiB n-gram table=3\.0GiB\n")
 
     @staticmethod
     def _screen(raw: str) -> list[str]:
@@ -2094,20 +2036,23 @@ class LoadProgress(unittest.TestCase):
         return [x for x in rows if x]
 
     def _ple_ram_start(self, out, foreign):
-        """The line sequence of a start with the n-gram table in RAM: the table row comes while the weights load."""
+        """The line sequence of a start with the n-gram table in RAM: the table is a part of the one total."""
         from serve.engine import progress
         from serve.engine.progress import LoadBars
         G = 1 << 30
         bars = progress._active = LoadBars(out, gpus=[0, 1])
         try:
-            bars.set_total(40 * G)
-            for k in range(1, 6):
-                bars.update("weights", 5 * G * k, 40 * G)
-            for k in range(0, 4):
-                bars.update("ngram", 18 * G * k // 3 * 1, 18 * G)
-                bars.update("weights", (25 + k) * G, 40 * G)
-            bars.update("weights", 40 * G, 40 * G)
-            bars.update("ngram", 18 * G, 18 * G)
+            bars.set_total(58 * G)
+            bars.set_share("cuda0", 0, 40 * G)
+            bars.set_share("n-gram table", 0, 18 * G)
+            bars.set_into("cuda0")
+            for k in range(1, 9):
+                bars.set_share("cuda0", 5 * G * k, 40 * G)
+                bars.update("weights", 5 * G * k, 58 * G)
+            bars.set_into("n-gram table")
+            for k in range(1, 4):
+                bars.set_share("n-gram table", 6 * G * k, 18 * G)
+                bars.update("weights", (40 + 6 * k) * G, 58 * G)
             if foreign:
                 progress.server_line("[server] auto flags: spec 7")
             bars.finish()
@@ -2123,33 +2068,25 @@ class LoadProgress(unittest.TestCase):
             self.assertTrue(shown[0].startswith("[server] auto ") if foreign else shown[0].startswith("[server] loaded"), shown)
             self.assertTrue(any(x.startswith("[server] loaded") for x in shown), shown)
 
-    def test_the_ngram_row_is_drawn_while_the_table_loads(self):
-        out = Tty()
-        from serve.engine.progress import LoadBars
-        bars = LoadBars(out)
-        bars.update("weights", 3 << 30, 4 << 30)
-        bars.update("ngram", 1 << 30, 3 << 30)
-        shown = self._screen(out.getvalue())
-        self.assertEqual([x.split(" [")[0].rstrip() for x in shown],
-                         ["[server] loading model weights", "[server] loading the n-gram table into system ram"])
-
     def test_off_a_terminal_only_the_result_line_prints(self):
         out = io.StringIO()
         self._ple_ram_start(out, True)
         lines = out.getvalue().splitlines()
-        self.assertEqual(len(lines), 3, lines)
-        self.assertTrue(lines[0].startswith("[server] placed   n-gram table 18.0GiB "), lines)
-        self.assertTrue(lines[1].startswith("[server] auto ") and lines[2].startswith("[server] loaded   40.0GiB"))
+        self.assertEqual(len(lines), 4, lines)
+        self.assertTrue(lines[0].startswith("[server] placed   cuda0 40.0GiB "), lines)
+        self.assertTrue(lines[1].startswith("[server] placed   n-gram table 18.0GiB "), lines)
+        self.assertTrue(lines[2].startswith("[server] auto "), lines)
+        self.assertRegex(lines[3], r"^\[server\] loaded   58\.0GiB \S+s  cuda0=40\.0GiB n-gram table=18\.0GiB$")
         self.assertNotIn("\x1b", out.getvalue())
 
     def test_kv_is_a_line_after_the_result_and_not_a_load(self):
         from serve.engine.progress import LoadBars, load_kv, load_progress
-        self.assertEqual(load_kv("basalt load: kv cuda0 4509715660 262144"), ("cuda0", 4509715660, 262144, "", 4509715660))
-        self.assertEqual(load_kv("basalt load: kv slot cuda1 100 5"), ("cuda1", 100, 5, "slot", 100))
-        self.assertEqual(load_kv("basalt load: kv slot cuda1 100 5 900"), ("cuda1", 100, 5, "slot", 900))
-        self.assertEqual(load_kv("basalt load: kv draft cuda0 100 5"), ("cuda0", 100, 5, "draft", 100))
+        self.assertEqual(load_kv("basalt load: kv cuda0 4509715660 262144"), ("cuda0", 4509715660, 262144, ""))
+        self.assertEqual(load_kv("basalt load: kv slot cuda1 100 5"), ("cuda1", 100, 5, "slot"))
+        self.assertEqual(load_kv("basalt load: kv draft cuda0 100 5"), ("cuda0", 100, 5, "draft"))
         self.assertIsNone(load_kv("basalt load: kv cuda0 x 1"))
         self.assertIsNone(load_kv("basalt load: kv other cuda0 1 2"))
+        self.assertIsNone(load_kv("basalt load: kv slot cuda1 100 5 900"))      # a line states one size: what is backed
         self.assertIsNone(load_progress("basalt load: kv cuda0 100 5"))
         out = io.StringIO()
         bars = LoadBars(out, gpus=[2, 3])
@@ -2173,16 +2110,53 @@ class LoadProgress(unittest.TestCase):
             "[server] kv       12.5GiB cuda2 solo=262144 slots=2x262144 draft=0.5GiB",
             "[server] kv       1.0GiB cuda3 slots=1x1000"])
 
-    def test_an_elastic_kv_line_reads_backed_over_most(self):
+    def test_an_elastic_kv_line_reads_backed_over_the_ceiling(self):
+        """A state that grows with its conversations: what it backs now over the ceiling (that and the room the engine
+        states for the device, never the sessions' whole contexts added up), and the tokens the sessions hold together."""
+        from serve.engine.process import info_kv_rooms
         from serve.engine.progress import LoadBars, load_kv
+        self.assertEqual(info_kv_rooms("INFO kv=int8 kv_room=cuda0:4080218931:262144 spec=8"), [("cuda0", 4080218931, 262144)])
+        self.assertEqual(info_kv_rooms("INFO kv_room=cuda0:1:2 kv_room=cuda1:3:4"), [("cuda0", 1, 2), ("cuda1", 3, 4)])
+        self.assertEqual(info_kv_rooms("INFO kv=int8 kv_room=cuda0:x:1 kv_room=cuda0:1 kv_room=:1:2 elastic_kv_ceiling=5"), [])
         bars = LoadBars(io.StringIO(), gpus=[2, 3])
-        bars.set_kv(*load_kv("basalt load: kv cuda0 536870912 262144 4294967296"))
-        bars.set_kv(*load_kv("basalt load: kv draft cuda0 107374182 262144 429496729"))
-        self.assertEqual(bars.kv_lines(), ["[server] kv       0.6/4.4GiB cuda2 elastic"])
+        bars.set_kv(*load_kv("basalt load: kv cuda0 536870912 262144"))
+        bars.set_kv(*load_kv("basalt load: kv draft cuda0 107374182 262144"))
+        bars.set_kv_room(*info_kv_rooms("INFO kv_room=cuda0:4080218931:262144")[0])
+        self.assertEqual(bars.kv_lines(), ["[server] kv       0.6/4.4GiB cuda2 elastic ceiling=262144"])
         slots = LoadBars(io.StringIO())
-        slots.set_kv("cuda0", 1 << 29, 262144, "slot", 4 << 30)
-        slots.set_kv("cuda0", 1 << 29, 262144, "slot", 4 << 30)
-        self.assertEqual(slots.kv_lines(), ["[server] kv       1.0/8.0GiB cuda0 elastic slots=2"])
+        for _ in range(16):                                    # 16 slots of a 1M context each: 12 GiB a slot when full
+            slots.set_kv("cuda0", 1 << 26, 1048576, "slot")
+        slots.set_kv_room("cuda0", 10 << 30, 962560)
+        self.assertEqual(slots.kv_lines(), ["[server] kv       1.0/11.0GiB cuda0 elastic slots=16 ceiling=962560"])
+
+    def test_a_kv_room_marks_only_its_own_device(self):
+        from serve.engine.progress import LoadBars
+        bars = LoadBars(io.StringIO())
+        bars.set_kv("cuda0", 1 << 29, 262144)
+        bars.set_kv("cuda1", 1 << 30, 262144)
+        bars.set_kv_room("cuda0", 5 << 29, 200000)
+        bars.set_kv_room("cuda2", 2 << 30, 150000)             # a device whose state backs nothing at start
+        self.assertEqual(bars.kv_lines(), ["[server] kv       0.5/3.0GiB cuda0 elastic ceiling=200000",
+                                           "[server] kv       1.0GiB cuda1 tokens=262144",
+                                           "[server] kv       0.0/2.0GiB cuda2 elastic ceiling=150000"])
+
+    def test_the_kv_room_said_before_ready_reaches_the_kv_line(self):
+        """The room comes with the INFO facts, which all precede READY: the narrator takes what its caller gathered once
+        `done` is set, so the line never depends on when the engine's log lines land."""
+        from serve.engine.progress import narrate_start
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "engine.log")
+            with open(log, "w") as f:
+                f.write("basalt load: kv slot cuda0 120712704 1048576\nbasalt load: kv slot cuda0 0 1048576\n")
+            done = threading.Event()
+            rooms = [("cuda0", 11282677760, 936960)]
+            done.set()
+            out = io.StringIO()
+            narrate_start(log, 0, done, out=out, kv_rooms=rooms)
+            plain = io.StringIO()
+            narrate_start(log, 0, done, out=plain)
+        self.assertEqual(out.getvalue().splitlines(), ["[server] kv       0.1/10.6GiB cuda0 elastic slots=2 ceiling=936960"])
+        self.assertEqual(plain.getvalue().splitlines(), ["[server] kv       0.1GiB cuda0 slots=2x1048576"])
 
     def test_names_follow_the_picked_cards(self):
         from serve.engine.progress import LoadBars
@@ -3330,6 +3304,37 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_thinking_max_codeblocks_wraps_after_nth_block(self):
+        self.svc.thinking_loop_tokens = 0
+        self.svc.thinking_max_codeblocks = 3
+        self.svc.answer_room = 0
+        blk = "```python\nx = 1\n```\n"
+        self.engine.THOUGHT = "Drafting:\n" + blk * 5
+        self.engine.ANSWER = "Final answer."
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(msg["reasoning_content"].count("```"), 6)
+        self.assertEqual(msg["content"], "Final answer.")
+
+    def test_thinking_max_codeblocks_off_by_default_and_ignores_answer(self):
+        self.svc.thinking_loop_tokens = 0
+        self.svc.answer_room = 0
+        blk = "```python\nx = 1\n```\n"
+        self.engine.THOUGHT = "Drafting:\n" + blk * 5
+        self.engine.ANSWER = "Answer:\n" + blk * 5
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.svc.thinking_max_codeblocks = 2
+        self.engine.THOUGHT = "Short plan:\n" + blk
+        self.engine.ANSWER = "Answer:\n" + blk * 5
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(b["choices"][0]["message"]["content"], self.engine.ANSWER)
 
     def test_a_looped_thinking_that_fills_the_cap_is_length(self):
         """No room left after the end of the thinking: finish_reason stays "length"."""

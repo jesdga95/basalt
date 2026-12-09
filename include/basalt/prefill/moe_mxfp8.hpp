@@ -23,6 +23,20 @@ inline int64_t max_blocks(int64_t rows, int n) { return (rows + kBlockTokens - 1
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP16 rows (`ld` halfs apart) into MXFP8 activation planes.
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes FP32 rows [*first, *end) of x (`ld` floats apart; first and end on the device, end - first <= max_rows)
+/// into the same rows of planes holding `act_rows` rows: the rows a product wrote, where the host does not know them.
+void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t act_rows, const int32_t* first,
+                    const int32_t* end, int64_t max_rows, void* stream);
+
+/// Expert blob addresses a write_table launch carries in its arguments.
+constexpr int kTableMax = 128;
+struct BlobTable {
+    int n = 0;
+    const uint8_t* blob[kTableMax] = {};
+};
+/// dst[0, t.n) = t.blob with a one-block kernel on `stream`: the table travels in the launch's arguments, so it never
+/// queues behind the copy engine's expert copies (as a host-to-device copy would).
+void write_table(const BlobTable& t, unsigned long long* dst, void* stream);
 
 struct Product {
     const uint8_t* base = nullptr;      ///< expert 0's blob; expert j is at base + j * stride

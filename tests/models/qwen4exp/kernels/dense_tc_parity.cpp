@@ -12,6 +12,7 @@
 //     RMS of the diff over the RMS of ref, per case; it fails above 1e-3 RMS.
 // --bench: native_mmvq and dense_tc timed per T as CUDA graphs over enough weight copies that the L2 holds none
 // (launched as programmatic dependents under PDL=1).
+#include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -80,6 +81,13 @@ const Case CASES[] = {
     {"out I8ROW", 1001, 4096, 2048, 32, {-1, -1}},
     {"qkv I8ROW", 1001, 2048, 8192, 32, {-1, -1}},
     {"z I8ROW", 1001, 2048, 4096, 32, {-1, -1}},
+    {"qkv IQ3_S", 21, 2560, 10240, 110, {0, -1}},
+    {"q IQ3_S", 21, 2560, 12288, 110, {0, -1}},
+    {"kv2 IQ3_S", 21, 2560, 512, 110, {0, -1}},
+    {"split IQ3_S", 21, 2048, 3999, 110, {0, -1}},
+    {"tail IQ3_S", 21, 1536, 999, 110, {0, -1}},
+    {"wide IQ3_S", 21, 7168, 512, 110, {0, -1}},
+    {"ring IQ3_S", 21, 7680, 999, 110, {0, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -115,15 +123,16 @@ std::vector<uint8_t> make_weights(const Case& c, std::mt19937& rng) {
     return w;
 }
 
+double h2f(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const double v = e == 0 ? std::ldexp((double) m, -24) : std::ldexp((double) (1024 + m), e - 25);
+    return (h >> 15) ? -v : v;
+}
+
 // float64 reference for Q8_0: sum over blocks of d_w * d_x * (exact integer dot), from the same q8_1 columns
 std::vector<double> cpu_q8_0(const Case& c, const std::vector<uint8_t>& w, const std::vector<uint8_t>& xq, int cols) {
     const int nb = c.n_in / 32;
     const std::size_t qcol = (std::size_t) nb * 36;
-    auto h2f = [](uint16_t h) {
-        const int e = (h >> 10) & 31, m = h & 1023;
-        const double v = e == 0 ? std::ldexp((double) m, -24) : std::ldexp((double) (1024 + m), e - 25);
-        return (h >> 15) ? -v : v;
-    };
     std::vector<double> y((std::size_t) cols * c.n_out);
     for (int j = 0; j < cols; ++j)
         for (int r = 0; r < c.n_out; ++r) {
@@ -140,6 +149,34 @@ std::vector<double> cpu_q8_0(const Case& c, const std::vector<uint8_t>& w, const
             }
             y[(std::size_t) j * c.n_out + r] = sum;
         }
+    return y;
+}
+
+// float64 reference via ggml row dequantization and double accumulation over the q8_1 columns
+std::vector<double> cpu_dequant_dot(const Case& c, const std::vector<uint8_t>& w, const std::vector<uint8_t>& xq,
+                                    int cols) {
+    const int nb = c.n_in / 32;
+    const std::size_t qcol = (std::size_t) nb * 36, rb = w.size() / (std::size_t) c.n_out;
+    std::vector<double> xd((std::size_t) cols * c.n_in);
+    for (int j = 0; j < cols; ++j)
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* xb = &xq[j * qcol + (std::size_t) b * 36];
+            uint16_t dxh;
+            std::memcpy(&dxh, xb, 2);
+            const double dx = h2f(dxh);
+            for (int k = 0; k < 32; ++k) xd[(std::size_t) j * c.n_in + b * 32 + k] = dx * (double) (int8_t) xb[4 + k];
+        }
+    const auto* tr = ggml_get_type_traits((ggml_type) c.type);
+    std::vector<float> row(c.n_in);
+    std::vector<double> y((std::size_t) cols * c.n_out);
+    for (int r = 0; r < c.n_out; ++r) {
+        tr->to_float(&w[(std::size_t) r * rb], row.data(), c.n_in);
+        for (int j = 0; j < cols; ++j) {
+            double sum = 0;
+            for (int e = 0; e < c.n_in; ++e) sum += (double) row[e] * xd[(std::size_t) j * c.n_in + e];
+            y[(std::size_t) j * c.n_out + r] = sum;
+        }
+    }
     return y;
 }
 
@@ -160,11 +197,18 @@ bool parity(const Case& c, cudaStream_t s) {
         return false;
     cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-    // IQ3_S has only the one-tile path; the engine takes it where dense_tc_supported says so, so does the test
-    if (c.type == 21 && !basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, dw)) {
-        std::printf("%-12s %5d x %5d  skipped: shape outside the one-tile path on this device\n", c.name, c.n_in, c.n_out);
+    const auto lay = basalt::kernels::dense_tc_layout(c.type, c.n_in, c.n_out, dw);
+    if (!basalt::kernels::dense_tc_supported(c.type, c.n_in) ||
+        !basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, dw) ||
+        basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, nullptr) ||
+        basalt::kernels::dense_tc_layout(c.type, c.n_in, c.n_out, nullptr) != basalt::kernels::DenseTcLayout::none ||
+        basalt::kernels::dense_tc_supported(c.type, c.n_in, c.n_out, (const uint8_t*) dw + 1) ||
+        basalt::kernels::dense_tc_layout(c.type, c.n_in, c.n_out, (const uint8_t*) dw + 1) !=
+            basalt::kernels::DenseTcLayout::none ||
+        (c.type != 1001 && lay == basalt::kernels::DenseTcLayout::none)) {
+        std::printf("%-12s %5d x %5d  FAIL: unexpected dense_tc_supported/layout predicate\n", c.name, c.n_in, c.n_out);
         cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yt);
-        return true;
+        return false;
     }
     cudaDeviceSynchronize();   // pageable copies may still be in flight for a non-blocking stream
     basalt::kernels::native_quantize_q8_1(dx, xq, c.n_in, TM, s);
@@ -205,16 +249,18 @@ bool parity(const Case& c, cudaStream_t s) {
     }
     const double rms = std::sqrt(sd / std::max(sr, 1e-300));
     bool ok = bits == 0 && nonfinite == 0 && rms < 1e-3;
-    if (c.type == 8) {   // against float64, for every T's columns; native_mmvq's own error alongside
+    if (c.type == 8 || c.type == 21) {   // against float64, for every T's columns; native_mmvq's own error alongside
         std::vector<uint8_t> xh(qcol * TM);
         cudaMemcpy(xh.data(), xq, xh.size(), cudaMemcpyDeviceToHost);
-        const std::vector<double> ex = cpu_q8_0(c, w, xh, TM);
-        double dd = 0, dn = 0, rr = 0, mx = 0;
+        const std::vector<double> ex = c.type == 8 ? cpu_q8_0(c, w, xh, TM) : cpu_dequant_dot(c, w, xh, TM);
+        double dd = 0, dn = 0, rr = 0, mx = 0, max_ref_abs = 0;
         for (std::size_t i = 0; i < ex.size(); ++i) {
-            dd += (g8[i] - ex[i]) * (g8[i] - ex[i]);
+            const double de = std::fabs((double) g8[i] - ex[i]);
+            dd += de * de;
             dn += (ref[i] - ex[i]) * (ref[i] - ex[i]);
             rr += ex[i] * ex[i];
             mx = std::max(mx, std::fabs(ex[i]));
+            max_ref_abs = std::max(max_ref_abs, de);
         }
         const double rd = std::sqrt(dd / std::max(rr, 1e-300)), rn = std::sqrt(dn / std::max(rr, 1e-300));
         double tmax = 0;   // every T's column j against float64 too
@@ -223,15 +269,78 @@ bool parity(const Case& c, cudaStream_t s) {
                 for (int r = 0; r < c.n_out; ++r)
                     tmax = std::max(tmax, std::fabs(got[((std::size_t) T * TM + j) * c.n_out + r] -
                                                     ex[(std::size_t) j * c.n_out + r]));
-        const bool k = rd < 1e-5 && tmax < 1e-4 * mx;
-        std::printf("   %s float64: dense_tc rms %.3e  native_mmvq rms %.3e  worst |d| over all T %.3e  %s\n", c.name, rd,
-                    rn, tmax, k ? "PASS" : "FAIL");
+        // column position invariance (even/odd mma lanes) and, for IQ3_S, 4-byte-aligned ring fallback
+        long long pos_bits = 0, off4_bits = 0;
+        bool off4_layout_ok = true;
+        if (c.type == 21) {
+            void *xrep = nullptr, *dw4 = nullptr;
+            if (!ck(cudaMalloc(&xrep, qcol * TM), "malloc") || !ck(cudaMalloc(&dw4, w.size() + 32), "malloc")) {
+                cudaFree(xrep); cudaFree(dw4);
+                cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yt);
+                return false;
+            }
+            std::vector<uint8_t> hrep(qcol * TM);
+            for (int j = 0; j < TM; ++j) std::memcpy(&hrep[j * qcol], xh.data(), qcol);
+            cudaMemcpy(xrep, hrep.data(), hrep.size(), cudaMemcpyHostToDevice);
+            cudaDeviceSynchronize();
+            cudaMemsetAsync(yt, 0xff, ybytes, s);
+            basalt::kernels::dense_tc(c.type, dw, xrep, yt, c.n_in, c.n_out, TM, s);
+            cudaStreamSynchronize(s);
+            std::vector<float> ypos((std::size_t) TM * c.n_out);
+            cudaMemcpy(ypos.data(), yt, ypos.size() * 4, cudaMemcpyDeviceToHost);
+            for (int j = 0; j < TM; ++j)
+                for (int r = 0; r < c.n_out; ++r) {
+                    const float vp = ypos[(std::size_t) j * c.n_out + r];
+                    if (!std::isfinite(vp)) ++nonfinite;
+                    if (std::memcmp(&vp, &g8[r], 4) != 0) ++pos_bits;
+                }
+            cudaMemset(dw4, 0xff, w.size() + 32);
+            uint8_t* w4 = static_cast<uint8_t*>(dw4) + 4;
+            cudaMemcpy(w4, w.data(), w.size(), cudaMemcpyHostToDevice);
+            cudaDeviceSynchronize();
+            const auto lay4 = basalt::kernels::dense_tc_layout(c.type, c.n_in, c.n_out, w4);
+            off4_layout_ok = (lay4 == basalt::kernels::DenseTcLayout::split2 ||
+                              lay4 == basalt::kernels::DenseTcLayout::split1);
+            cudaMemsetAsync(yt, 0xff, ybytes * (TM + 1), s);
+            const int off4_ts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, TM};
+            for (int T : off4_ts)
+                basalt::kernels::dense_tc(c.type, w4, xq, yt + (std::size_t) T * TM * c.n_out,
+                                          c.n_in, c.n_out, T, s);
+            cudaStreamSynchronize(s);
+            std::vector<float> got4((std::size_t) (TM + 1) * TM * c.n_out);
+            cudaMemcpy(got4.data(), yt, got4.size() * 4, cudaMemcpyDeviceToHost);
+            const float* g4_tm = got4.data() + (std::size_t) TM * TM * c.n_out;
+            for (int T : off4_ts)
+                for (int j = 0; j < T; ++j)
+                    for (int r = 0; r < c.n_out; ++r) {
+                        const float v4 = got4[((std::size_t) T * TM + j) * c.n_out + r];
+                        if (!std::isfinite(v4)) ++nonfinite;
+                        if (std::memcmp(&v4, &g4_tm[(std::size_t) j * c.n_out + r], 4) != 0) ++off4_bits;
+                    }
+            for (std::size_t i = 0; i < ex.size(); ++i) {
+                if (!std::isfinite(g4_tm[i])) ++nonfinite;
+                else tmax = std::max(tmax, std::fabs((double) g4_tm[i] - ex[i]));
+            }
+            cudaFree(xrep);
+            cudaFree(dw4);
+        }
+        const bool k = nonfinite == 0 && rd < 1e-5 && tmax < 1e-4 * mx && pos_bits == 0 && off4_bits == 0 &&
+                       off4_layout_ok;
+        if (c.type == 21)
+            std::printf("   %s float64: max|d| %.3e  max|d|/max|ref| %.3e  dense_tc rms %.3e  native_mmvq rms %.3e  "
+                        "worst |d| over all T %.3e  pos/off4 diff %lld/%lld  %s\n",
+                        c.name, max_ref_abs, max_ref_abs / std::max(mx, 1e-30), rd, rn, tmax, pos_bits, off4_bits,
+                        k ? "PASS" : "FAIL");
+        else
+            std::printf("   %s float64: max|d| %.3e  max|d|/max|ref| %.3e  dense_tc rms %.3e  native_mmvq rms %.3e  "
+                        "worst |d| over all T %.3e  %s\n",
+                        c.name, max_ref_abs, max_ref_abs / std::max(mx, 1e-30), rd, rn, tmax, k ? "PASS" : "FAIL");
         ok = ok && k;
     }
-    std::printf("%-12s %5d x %5d  T-columns bitwise: %s (%lld diff, %lld nonfinite)  vs native: max|d|/max|ref| "
-                "%.3e  rms %.3e  %s\n",
-                c.name, c.n_in, c.n_out, bits == 0 ? "yes" : "NO", bits, nonfinite, maxd / std::max(maxr, 1e-30), rms,
-                ok ? "PASS" : "FAIL");
+    std::printf("%-12s %5d x %5d  T-columns bitwise: %s (%lld diff, %lld nonfinite)  vs native: max|d| %.3e  "
+                "max|d|/max|ref| %.3e  rms %.3e  %s\n",
+                c.name, c.n_in, c.n_out, bits == 0 ? "yes" : "NO", bits, nonfinite, maxd, maxd / std::max(maxr, 1e-30),
+                rms, ok ? "PASS" : "FAIL");
     cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yt);
     return ok;
 }
@@ -339,22 +448,25 @@ double time_graph(F&& call, int NL, cudaStream_t s, int reps = 7) {
     return 1000.0 * ms[ms.size() / 2] / NL;
 }
 
+bool match_cases(const char* name, const char* pick) {
+    if (pick == nullptr) return true;
+    const std::string all(pick), nm(name);
+    for (std::size_t a = 0; a <= all.size();) {
+        std::size_t b = all.find(',', a);
+        if (b == std::string::npos) b = all.size();
+        if (b > a && nm.find(all.substr(a, b - a)) != std::string::npos) return true;
+        a = b + 1;
+    }
+    return false;
+}
+
 // --bench-cases NAMES (comma-separated substrings) picks the cases; --bench-warm replays one weight copy (L2-warm)
 void bench(cudaStream_t s, const char* pick, bool warm) {
     std::vector<const Case*> sel;
     for (const Case& c : CASES) {
-        bool on = pick == nullptr ? (&c == &CASES[0] || &c == &CASES[1] || &c == &CASES[3] || &c == &CASES[4] ||
-                                     &c == &CASES[7] || &c == &CASES[12])
-                                  : false;
-        if (pick != nullptr) {
-            std::string all(pick), name(c.name);
-            for (std::size_t a = 0; a <= all.size();) {
-                std::size_t b = all.find(',', a);
-                if (b == std::string::npos) b = all.size();
-                if (b > a && name.find(all.substr(a, b - a)) != std::string::npos) on = true;
-                a = b + 1;
-            }
-        }
+        const bool on = pick == nullptr ? (&c == &CASES[0] || &c == &CASES[1] || &c == &CASES[3] || &c == &CASES[4] ||
+                                           &c == &CASES[7] || &c == &CASES[12])
+                                        : match_cases(c.name, pick);
         if (on) sel.push_back(&c);
     }
     std::printf("\nbench: us per call (median of 7 graph replays), GB/s of the weight bytes%s\n", warm ? ", L2-warm" : "");
@@ -568,7 +680,7 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
     bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false;
-    const char* pick = nullptr;
+    const char *pick = nullptr, *parity_pick = nullptr;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench-only") only_bench = run_bench = true;
@@ -576,10 +688,11 @@ int main(int argc, char** argv) {
         else if (a == "--pair-only") pair_only = true;          // only the dense_tc_pair checks
         else if (a == "--bench-pair") bench_pair_on = true;
         else if (a == "--bench-warm") warm = true;
+        else if (a == "--cases" && i + 1 < argc) parity_pick = argv[++i];
         else if (a == "--bench-cases" && i + 1 < argc) pick = argv[++i];
         else {
-            std::printf("usage: dense_tc_parity [--bench | --bench-only] [--bench-cases NAMES] [--bench-warm] "
-                        "[--bench-pair] [--pair-only]\n");
+            std::printf("usage: dense_tc_parity [--cases NAMES] [--bench | --bench-only] [--bench-cases NAMES] "
+                        "[--bench-warm] [--bench-pair] [--pair-only]\n");
             return 2;
         }
     }
@@ -587,22 +700,26 @@ int main(int argc, char** argv) {
     if (!only_bench) {
         if (!pair_only)
             for (const Case& c : CASES)
-                if (c.type != 21 || c.n_in % 2048 == 0) ok = parity(c, s) && ok;
+                if (match_cases(c.name, parity_pick)) ok = parity(c, s) && ok;
         const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
                                 {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}};
-        for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
-        ok = swiglu_down_identity(512, 2048, s) && ok;
-        ok = swiglu_down_identity(1024, 4096, s) && ok;
-        for (const Case& c : CASES)
-            if (c.type == 1001) ok = i8_wide_identity(c, nullptr, s) && ok;
-        const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
-        for (const Case& c : CASES) {
-            if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
-            if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
-            if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
+        for (const auto& pr : pairs)
+            if (match_cases(CASES[pr[0]].name, parity_pick) || match_cases(CASES[pr[1]].name, parity_pick))
+                ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+        if (parity_pick == nullptr) {
+            ok = swiglu_down_identity(512, 2048, s) && ok;
+            ok = swiglu_down_identity(1024, 4096, s) && ok;
+            for (const Case& c : CASES)
+                if (c.type == 1001) ok = i8_wide_identity(c, nullptr, s) && ok;
+            const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
+            for (const Case& c : CASES) {
+                if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
+                if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
+                if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
+            }
+            ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
+            ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
         }
-        ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
-        ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
     }
     if (run_bench) {
         if (bench_pair_on) bench_pair(s, warm);
