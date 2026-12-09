@@ -454,6 +454,7 @@ private:
     bool slot_windows(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
     bool slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, WinArgs& w, std::string& e);
     bool slot_windows_s1(WinArgs& w, std::string& e);
+    WinArgs split_w_{};   ///< the batch check's staged window (batch_forward_stage0 -> batch_forward_stage1); serve never stages
     bool commit_settle(std::string& e);
     /// After a batch window: the rate the staged copies reached beside the pool (the GPU's own stamps and the host planner's copy counts),
     /// a running mean that sets the bus share of both planners.

@@ -100,6 +100,30 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
     if (r.logits != nullptr) e_.ver.copy_logits(r0_ + rows_ - 1, r.logits);
 }
 
+// The 2-card split-pipeline hooks (batch_driver.hpp). Capable only in the batch check on two cards with the drafter on
+// card 0: the serve path never calls them, so it never pipelines.
+bool Session::batch_stage0_capable() const {
+    static const bool on = basalt::core::exp_flag("qwen4_pipe_batch", 0) != 0;
+    return on && e_.o.diag_batch_check && e_.n_stages == 2 && e_.mtp_on && !e_.df_on && e_.ver.zero_doorbell() &&
+           e_.stage_ver(1).zero_doorbell() && !e_.turns;
+}
+cudaStream_t Session::batch_stream_stage0() const { return e_.ver.stream(); }
+cudaStream_t Session::batch_stream_stage1() const { return e_.stage_ver(1).stream(); }
+bool Session::batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) { return batch_reserve(r, err); }
+bool Session::batch_reserve_stage1(const basalt::model::DecodeRequest&, std::string&) { return true; }
+
+// stage 0 is the card-0 half of a batch window (its segments' state, the rings, the card-0 layers); stage 1 is the rest
+bool Session::batch_forward_stage0(const basalt::model::BatchView& v, std::string& err) {
+    Session* ss[basalt::kernels::kVerifyMaxT] = {};
+    if (v.n > basalt::kernels::kVerifyMaxT) { err = "a batch of more slots than the verifier's window"; return false; }
+    for (int i = 0; i < v.n; ++i) {
+        ss[i] = static_cast<Session*>(v.ss[i]);
+        ss[i]->solo_win_ = false;
+    }
+    return e_.slot_windows_s0(ss, v.reqs, v.n, e_.split_w_, err);
+}
+bool Session::batch_forward_stage1(const basalt::model::BatchView&, std::string& err) { return e_.slot_windows_s1(e_.split_w_, err); }
+
 // the window's picks are on the host already (the verifier draws every row with the slot's sampling)
 const int32_t* Session::batch_draw(const basalt::model::BatchView& v, int i, std::string&) {
     return e_.win_out + r0_ + rows_ - v.head[i];
