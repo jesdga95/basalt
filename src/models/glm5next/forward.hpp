@@ -57,6 +57,8 @@ public:
     /// many of the window's last rows get logits: 1, the pick after the window, is what a plain decode asks for; more is
     /// what a drafted window needs, one pick per row.
     bool run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows = 1);
+    /// Same as `run`, reading pre-computed FP32 embedding rows [n_tokens][n_embd] instead of token_embd.
+    bool run_embeddings(int seq, const float* emb_rows, int n_tokens, int64_t pos, std::string& err, int logit_rows = 1);
 
     /// The session's device logits into host `out` (n_vocab floats).
     bool copy_logits(float* out, std::string& err);
@@ -138,6 +140,8 @@ private:
     /// Sizes the wide window's activation and row-map block for `rows` tokens, outside the window's scratch budget.
     bool grow_mmq(int rows, std::string& err);
 
+    bool run_impl(int seq, const int32_t* tokens, const float* emb_rows, int n_tokens, int64_t pos, std::string& err,
+                  int logit_rows);
     bool embed(const int32_t* tokens, int T, float* out, std::string& err);
     bool kda_attention(int layer, int kda_layer, float* normed, int T, std::string& err);
     bool mla_attention(int layer, int mla_layer, float* normed, int T, int64_t pos, std::string& err);

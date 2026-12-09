@@ -222,6 +222,7 @@ class Glm5Next(Dialect):
     stop_texts = ("<|endoftext|>", "<|user|>", "<|observation|>")
     reasoning_close = "</think>"                              # closes a <think> the model left open
     call_newlines = 1                             # one newline between the answer and the first call, none inside
+    in_engine_vision = True
     image_pad = "<|image|>"                       # the pad the template's emit_image() writes, between its own pair
     image_start = "<|begin_of_image|>"
     video_pad = "<|video|>"
