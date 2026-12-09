@@ -53,6 +53,8 @@ Protocol (one line each):
 """
 from __future__ import annotations
 
+import os
+
 import io
 import json
 import math
@@ -1092,6 +1094,13 @@ class ProcessEngine:
             # the window the penalties count over: the request's, else llama.cpp's default
             pln = sampling.get("penalty_last_n")
             keys += f" penalty_last_n={int(pln) if _number(pln) else PENALTY_LAST_N_DEFAULT}"
+        tt = sampling.get("thinking_temperature")
+        tc = sampling.get("think_close")
+        if _number(tt) and _number(tc) and float(tt) >= 0.0 and int(tc) >= 0:
+            keys += f" think_temp={float(tt)!r} think_close={int(tc)}"
+            seq = sampling.get("think_close_seq")
+            if seq:
+                keys += f" think_close_seq={seq}"
         seed = sampling.get("seed")
         if _number(seed) and seed == int(seed):
             keys += f" seed={int(seed)}"

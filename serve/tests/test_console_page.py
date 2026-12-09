@@ -89,6 +89,21 @@ const ctx = { document: { querySelector: () => el(), addEventListener() {}, crea
   ResizeObserver: class { observe() {} }, matchMedia: () => ({ matches: false }), requestAnimationFrame() {}, setTimeout() {},
   clearTimeout() {}, performance: { now: () => 0 }, devicePixelRatio: 1, window: { addEventListener() {} }, console,
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } }, TextDecoder };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en",
+};
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + `
   globalThis.out = {
@@ -127,7 +142,7 @@ class MissingFieldsHide(unittest.TestCase):
             f.write(HARNESS)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], input=json.dumps({"slot": slot, "gpu": gpu, "reqs": []}),
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
@@ -221,7 +236,7 @@ class LoadControls(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
             f.write(CONTROLS)
         self.addCleanup(os.unlink, f.name)
-        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual(o["unloadPosts"], 1)                            # repeated clicks and a load meanwhile post nothing
@@ -307,6 +322,21 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder,
 };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en",
+};
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
@@ -359,7 +389,7 @@ process.stdout.write(JSON.stringify(ctx.out));
             f.write(script)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual((o["unloadActive"]["hidden"], o["unloadActive"]["id"], o["unloadActive"]["disabled"]), (False, "B", False))
@@ -474,6 +504,21 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder,
 };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en",
+};
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const flush = async () => { for (let i = 0; i < 20; i++) await null; };
   globalThis.run = async () => {
@@ -528,7 +573,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             f.write(script)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual(o["emptyInitial"], {
@@ -584,6 +629,21 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder,
 };
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary, as test_web_logs.cjs does
+const enCtx = { window: {} };
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "i18n-en.js"), "utf8"), enCtx);
+const en = enCtx.window.BASALT_LOCALES.en;
+ctx.BTI18N = {
+  t: (key, params) => {
+    let s = en.strings[key] || key;
+    if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+    return s;
+  },
+  stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+  num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+  date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+  tag: "en-US", lang: "en",
+};
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   setTab("hw");
   $("#auth").onsubmit({ preventDefault() {} });
@@ -597,7 +657,7 @@ process.stdout.write(JSON.stringify(ctx.out));
             f.write(script)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "logs.js"), str(ROOT / "serve" / "web" / "app.js")],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         o = json.loads(r.stdout)
         self.assertEqual((o["tab"], o["apiKey"]), ("hw", "k1"))

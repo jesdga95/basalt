@@ -73,7 +73,10 @@ public:
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                               o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
-            basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
+            basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
+        // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
+        // and every restore is paid for in major faults.
+        conversations->enable_default_lock();
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
@@ -171,8 +174,9 @@ public:
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
-                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s engine=" BASALT_VERSION "\n",
+                    (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
+                    slots.c_str());
     }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
@@ -459,9 +463,10 @@ public:
         if (b == 0 && slot0_solo()) clear_solo_book();
 
         const int64_t freed = session().trim_kv(0);
-        char where[64];
+        char where[96];
         if (!has_conv) std::snprintf(where, sizeof where, "uncached");
-        else if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        else if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
+                                       (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
         else if (written) std::snprintf(where, sizeof where, "to disk from the session (%.0f MiB)", (double) written_bytes / 1048576.0);
         else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");
         else std::snprintf(where, sizeof where, "dropped, below the %d token minimum", o.conversation_cache_min_tokens);
@@ -1177,8 +1182,10 @@ public:
         imgs.clear();
         cks.clear();
         if (b == 0 && slot0_solo()) clear_solo_book();
-        char where[64];
-        if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        char where[96];
+        // The tier's locked total after this park: what the OS cannot take back while the conversation stays parked.
+        if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
+                                  (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
         else if (written) std::snprintf(where, sizeof where, "to disk from the session");
         else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
         else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");

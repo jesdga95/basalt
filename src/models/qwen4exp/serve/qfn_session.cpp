@@ -50,11 +50,14 @@ int QfnSession::round_rows(int slots) const {
     return std::min(batch_rows(), std::max(slots, dm));
 }
 
-// the batch windows' row counts captured at the start (QfnEngine::warm_batch_graphs): every count up to
-// kBatchGraphDense, then multiples of kBatchGraphStep
+// the batch windows' bucketed row counts captured at the start (Verifier::batch_graph_bucket): trim speculative
+// drafts down to a warmed count so decode avoids padding, while un-trimmable windows (prompt folding, C > 32)
+// pad up in Verifier::stage_batch with zero mid-run captures
 int QfnSession::window_rows_class(int rows) const {
-    if (!e_.batch_graphs_warm || rows <= QfnEngine::kBatchGraphDense) return rows;
-    return std::max(QfnEngine::kBatchGraphDense, rows / QfnEngine::kBatchGraphStep * QfnEngine::kBatchGraphStep);
+    if (!e_.batch_graphs_warm || rows <= basalt::core::Verifier::kBatchGraphDense) return rows;
+    const int step = rows <= basalt::core::Verifier::kBatchGraphMid ? basalt::core::Verifier::kBatchGraphMidStep
+                                                                    : basalt::core::Verifier::kBatchGraphStep;
+    return rows / step * step;
 }
 
 std::pair<int, int> QfnSession::routed_experts() const {
@@ -67,6 +70,11 @@ int QfnSession::batch_rows() const {
     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
 }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+// fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
+// decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
+int QfnSession::prompt_fold_window() const {
+    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
+}
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
 cudaStream_t QfnSession::batch_stream() const { return e_.ver.stream(); }
@@ -126,11 +134,13 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         nk[i] = s.kept_ = kept[i];
         const int a = kept[i] - 1, Tw = s.rows_;
         if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
-        if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
+        if (Tw > 1 && !s.reading_win_) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
         rt.bt_slotwin += 1;
         rt.bt_tokens += kept[i];
-        rt.bt_dr_off += Tw - 1;
-        rt.bt_dr_acc += a;
+        if (!s.reading_win_) {
+            rt.bt_dr_off += Tw - 1;
+            rt.bt_dr_acc += a;
+        }
         if (rt.logit_hash)
             for (int e = 0; e < kept[i]; ++e)
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
@@ -229,6 +239,9 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         return {};
     }
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
+        // Order the selected drafting slots canonically by slot id so the batch draft CUDA graph key depends
+        // only on the active slot set, not their fluctuating acceptance-rate sort order.
+        sort_small(ord, nfull, [&](int x1, int x2) { return ss[x1]->b_ < ss[x2]->b_; });
         const cudaStream_t st = rt.ver.stream();
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];

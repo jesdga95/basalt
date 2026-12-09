@@ -34,6 +34,7 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int prompt_fold_window() const override;
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -127,6 +128,7 @@ private:
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;
     bool own_ = false;
+    bool reading_win_ = false;   ///< the last batch window was a forced prompt-fold read (not speculative drafts)
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};

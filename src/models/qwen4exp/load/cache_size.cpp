@@ -5,6 +5,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "window_rows.hpp"
@@ -182,10 +183,11 @@ int cache_size(Context& context) {
             o.window_rows = rows;
             context.window_arena_planned = (uint64_t) arena_b(rows);
             late_b += window_b(rows);
-            // the start's graphs of the batch windows' row counts (every count to 64, then multiples of 16): what is left
-            // beside every expert, up to about 8 MiB a count; never a slot of the expert cache
-            constexpr int64_t kGraphBytesPerCount = 8ll << 20;
-            const int64_t counts = rows <= 64 ? rows : 64 + (rows - 64) / 16;
+            // the start's graphs of the batch windows' bucketed row counts (1..32, step 8 to 64, step 16 past 64): what
+            // is left beside every expert, up to ~22 MiB a count; never a slot of the expert cache
+            constexpr int64_t kGraphBytesPerCount = 22ll << 20;
+            constexpr int64_t kGraphReservePerCount = 8ll << 20;
+            const int64_t counts = basalt::core::Verifier::batch_graph_count(rows);
             const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
             o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
             late_b += o.window_graph_bytes;
@@ -193,7 +195,8 @@ int cache_size(Context& context) {
             // cannot shrink, so the room is left now for what the slots' first use allocates: the graphs of the row
             // counts the start did not capture, and the other slots' drafter rings
             if (batch_windows && kv_floor <= 0) {
-                if (slot_windows) first_b += counts * kGraphBytesPerCount - o.window_graph_bytes;
+                const int64_t reserve = counts * kGraphReservePerCount;
+                if (slot_windows && reserve > o.window_graph_bytes) first_b += reserve - o.window_graph_bytes;
                 if (*context.df_on) {
                     const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
                     first_b += (int64_t) ((context.dflash2->ring_set_bytes() + gran - 1) / gran * gran) * (o.batch - 1);
@@ -286,7 +289,7 @@ int cache_size(Context& context) {
         // shrinks to what leaves exactly that cache, down to kSmallReserveMib, so the cache gets no more than it needs.
         // A reserve given on the command line is kept.  No slot at all: the start stops, saying what is short and what
         // makes room.  A card the default reserve leaves that much is sized as before.
-        constexpr int kSmallReserveMib = 300;
+        constexpr int kSmallReserveMib = basalt::models::kQwen4expSmallCardReserveMib;
         const int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
             ? ((int64_t) basalt::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + 128 : 1;
         if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
