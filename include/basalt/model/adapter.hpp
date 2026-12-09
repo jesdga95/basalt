@@ -440,6 +440,8 @@ public:
         (void) total; (void) homes; (void) routed;
         return false;
     }
+    /// The configured MTP window cap for the startup INFO line; zero if uncapped or unused.
+    virtual int mtp_window_cap() const { return 0; }
     /// Facts for the engine's INFO lines once the session is prepared: `key=value` words.
     virtual std::string info_words() const { return {}; }
     /// The shared KV pool (core/kv_pool.hpp): a session that backs its per-position cells from one pool as its conversation
