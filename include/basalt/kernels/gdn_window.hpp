@@ -100,6 +100,18 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
 /// as y (it may be a.y: each value is read and then written by one thread).
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                            void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates);
+/// Pending rows of a segment for dec_gdn_rec_seg_split_fold: `k` (at most kFoldMaxK) rows a GDN layer, the layer's at
+/// p + fold_off: k [kFoldMaxK][h_k * 128], v [kFoldMaxK][h_v * 128], gate [kFoldMaxK][h_v], beta [kFoldMaxK][h_v], as the
+/// commit reads them from a window's h, gate and beta.  One entry per entry of `rows`.
+constexpr int kFoldMaxK = 8;
+struct GdnFoldSeg {
+    const float* p = nullptr;
+    int32_t k = 0;
+};
+/// dec_gdn_rec_seg_split with each segment's pending rows replayed on its state first, as the commit replays them
+/// (the same bits), and the state written back; then the window's rows from that state.
+void dec_gdn_rec_seg_split_fold(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                                void* stream, const float* gates, const GdnFoldSeg* fold, size_t fold_off);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
 /// the recurrence kernels compute.  Reads a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a only.
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);

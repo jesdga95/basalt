@@ -670,10 +670,13 @@ struct SegRecSmem {
     float red_kv[2][RG][32], red_o[2][RG][32];
     float g[MAXT], b[MAXT], gt[MAXT];
 };
-template<int MAXT>
+// FOLD: before the window's rows, the segment's pending rows (GdnFoldSeg) replayed on the state as the commit replays
+// them (gdn_commit.cuh's commit_pre_run, the same tile and order), and the state written back.
+template<int MAXT, bool FOLD = false>
 __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                              const SegDst* dst, size_t off_c, size_t off_hv,
-                                                             const float* gates, int n_tok) {
+                                                             const float* gates, int n_tok, const GdnFoldSeg* fold,
+                                                             size_t fold_off) {
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     __shared__ SegRecSmem<MAXT> sm;
@@ -687,6 +690,35 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     const size_t row_stride = (size_t) a.h_v * S;
 #pragma unroll
     for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+    if constexpr (FOLD) {
+        const GdnFoldSeg f = fold[blockIdx.y];
+        if (f.k > 0) {
+            __shared__ float fk[kFoldMaxK][S];
+            __shared__ float fred[2][RG][32];
+            const int K = min(f.k, kFoldMaxK);
+            const float* pk = f.p + fold_off;
+            const float* pv = pk + (size_t) kFoldMaxK * a.h_k * S;
+            const float* pg = pv + (size_t) kFoldMaxK * a.h_v * S;
+            const float* pb = pg + (size_t) kFoldMaxK * a.h_v;
+            for (int t = 0; t < K; ++t) fk[t][tid] = pk[(size_t) t * a.h_k * S + qh * S + tid];
+            __syncthreads();
+            for (int t = 0; t < K; ++t) {
+                const float gt = __expf(pg[(size_t) t * a.h_v + gh]);
+                float kv = 0.0f;
+#pragma unroll
+                for (int i = 0; i < RPG; ++i) kv = fmaf(s[i], fk[t][rg * RPG + i], kv);
+                fred[t & 1][rg][lane] = kv;
+                __syncthreads();
+                const float kv_col = fred[t & 1][0][lane] + fred[t & 1][1][lane] + fred[t & 1][2][lane] + fred[t & 1][3][lane];
+                const float delta = (pv[(size_t) t * a.h_v * S + gh * S + col] - gt * kv_col) * pb[(size_t) t * a.h_v + gh];
+#pragma unroll
+                for (int i = 0; i < RPG; ++i) s[i] = fmaf(gt, s[i], fk[t][rg * RPG + i] * delta);
+            }
+            float* sb = const_cast<float*>(base);
+#pragma unroll
+            for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+        }
+    }
     if (a.early_trigger) pdl_launch_dependents();   // the norm may launch
     pdl_wait();
     const float* ga = gates + (size_t) r.row0 * a.h_v;
@@ -903,11 +935,13 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_gates: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
-void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+template<bool FOLD>
+static void rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                          void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
+                          const GdnFoldSeg* fold, size_t fold_off, const char* what) {
     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
-        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
-        basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
+        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0 || (FOLD && !fold)) {
+        basalt::log::error("basalt", "%s: invalid arguments", what);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -915,15 +949,27 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
         launch_pdl(conv, dim3((unsigned) (a.h_k + a.h_v), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv,
                    gates, n_tok);
         launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
-                   n_tok);
+                   n_tok, fold, fold_off);
     };
-    if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2>);
-    else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4>);
-    else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8>);
-    else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16>);
+    if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2, FOLD>);
+    else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4, FOLD>);
+    else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8, FOLD>);
+    else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16, FOLD>);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
     dec_gdn_rec_norm(a, n_tok, stream);
+}
+
+void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+    rec_seg_split<false>(a, rows, state_off, n_rows, max_n, n_tok, stream, dst, off_c, off_hv, gates, nullptr, 0,
+                         "dec_gdn_rec_seg_split");
+}
+
+void dec_gdn_rec_seg_split_fold(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                                void* stream, const float* gates, const GdnFoldSeg* fold, size_t fold_off) {
+    rec_seg_split<true>(a, rows, state_off, n_rows, max_n, n_tok, stream, nullptr, 0, 0, gates, fold, fold_off,
+                        "dec_gdn_rec_seg_split_fold");
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
