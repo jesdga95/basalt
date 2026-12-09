@@ -718,12 +718,11 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         if (!res.ok()) { e = res.message; return false; }
         if (!commit_settle(e)) return false;
         if (mtp_on) {
-            // a window that ran in a batch is the slot's own: its draft rows go to the slot's K/V, and the draft layer's
-            // PLE rows follow the slot's state
+            // The slot owns its draft K/V even when its short read runs alone. Only a batch window switches the PLE session.
             const bool own = !self.solo_now();
             if (own) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
-            const bool ok = own && batch_spec ? mtp.prefill_store(self.slot(), ver.final_R_all(), nxt.data(), T, q, e)
-                                              : mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
+            const bool ok = batch_spec ? mtp.prefill_store(self.slot(), ver.final_R_all(), nxt.data(), T, q, e)
+                                       : mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
             if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
         }
