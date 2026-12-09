@@ -112,7 +112,7 @@ void QfnEngine::warm_batch_graphs() {
     int n = 0, last = 0;
     std::string err;
     for (int R = 1; R <= ver.max_t(); ++R) {
-        if (R > kBatchGraphDense && R % kBatchGraphStep != 0) continue;
+        if (R != basalt::core::Verifier::batch_graph_bucket(R, ver.max_t())) continue;
         size_t fr = 0;
         basalt::core::gpu_mem_info(&fr, &total_b);
         if ((int64_t) fr < keep + step || (int64_t) f0 - (int64_t) fr + step > o.window_graph_bytes) break;
@@ -128,7 +128,7 @@ void QfnEngine::warm_batch_graphs() {
         last = R;
     }
     basalt::core::gpu_mem_info(&f1, &total_b);
-    batch_graphs_warm = last == ver.max_t() || (last >= kBatchGraphDense && last + kBatchGraphStep > ver.max_t());
+    batch_graphs_warm = last == ver.max_t();
     basalt::log::info("basalt serve", "batch window graphs: %d row counts up to %d captured at the start in %.1f s, %.0f MiB%s", n,
                       last, std::chrono::duration<double>(Clock::now() - t0).count(),
                       f0 > f1 ? (double) (f0 - f1) / 1048576.0 : 0.0,

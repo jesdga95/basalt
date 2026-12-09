@@ -60,7 +60,9 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSe
                                                                            int64_t max_blocks, float* __restrict__ out) {
     const int qi = blockIdx.y;
     if (qi >= nq) return;
-    const QsaSegSlot& sl = tab.slots[tab.rows[qi].slot];
+    const int slot = tab.rows[qi].slot;
+    if (slot < 0) return;
+    const QsaSegSlot& sl = tab.slots[slot];
     const int32_t* st = steps + (size_t) qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
     const int lane = threadIdx.x & 31;

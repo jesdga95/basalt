@@ -182,10 +182,10 @@ int cache_size(Context& context) {
             o.window_rows = rows;
             context.window_arena_planned = (uint64_t) arena_b(rows);
             late_b += window_b(rows);
-            // the start's graphs of the batch windows' row counts (every count to 64, then multiples of 16): what is left
-            // beside every expert, up to about 8 MiB a count; never a slot of the expert cache
-            constexpr int64_t kGraphBytesPerCount = 8ll << 20;
-            const int64_t counts = rows <= 64 ? rows : 64 + (rows - 64) / 16;
+            // the start's graphs of the batch windows' bucketed row counts (1..32, step 8 to 64, step 16 past 64): what
+            // is left beside every expert, up to ~22 MiB a count; never a slot of the expert cache
+            constexpr int64_t kGraphBytesPerCount = 22ll << 20;
+            const int64_t counts = basalt::core::Verifier::batch_graph_count(rows);
             const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
             o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
             late_b += o.window_graph_bytes;
