@@ -185,6 +185,36 @@ void failed_zero_and_revoked_window() {
     CHECK(!b.keep_ok(a, slots, gens, 2, nk, why));
 }
 
+void released_slot() {
+    FoldBook b(2);
+    std::string why;
+    const int slots[2] = {0, 1}, lens[2] = {3, 3}, nk[2] = {2, 2};
+    CHECK(keep(b, window(b, slots, lens, 2), slots, 2, nk, why));
+    CHECK(b.needs_settle(1));
+    // slot 1's conversation leaves with rows pending: they are dropped with its state, never replayed
+    const uint32_t g1 = b.owner(1).gen;
+    b.released(1);
+    CHECK(b.owner(1).pend == Pend::Released && b.fold_k(1) == 0 && !b.needs_settle(1));
+    CHECK(!b.exposable(1, why) && why == "slot 1's GDN state is released");
+    CHECK(b.owner(1).gen == g1);
+    // a window naming it is refused; the other slot goes on
+    CHECK(!b.usable(slots, 2, why) && why == "slot 1's GDN state is released");
+    const int one[1] = {0}, l1[1] = {3}, k1[1] = {2};
+    CHECK(keep(b, window(b, one, l1, 1), one, 1, k1, why));
+    // a release under a confirmed window of its slot: the window's keep is refused
+    b.zeroed(1);
+    const uint32_t gens[2] = {b.owner(0).gen, b.owner(1).gen};
+    const uint64_t a = window(b, slots, lens, 2);
+    CHECK(a != 0);
+    b.released(1);
+    CHECK(!b.keep_ok(a, slots, gens, 2, nk, why));
+    // a zero or a restore takes it back
+    b.zeroed(1);
+    CHECK(b.owner(1).pend == Pend::None && b.owner(1).gen == g1 + 2 && b.exposable(1, why));
+    b.released(1);
+    CHECK(b.restore_begin(1, why) && b.restored(1, why) && b.owner(1).pend == Pend::None);
+}
+
 }  // namespace
 
 int main() {
@@ -196,6 +226,7 @@ int main() {
     stale_views();
     restores();
     failed_zero_and_revoked_window();
+    released_slot();
     std::printf("fold_book_test: %s (%d failures)\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
 }

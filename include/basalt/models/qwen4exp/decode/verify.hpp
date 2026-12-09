@@ -390,6 +390,9 @@ public:
     /// A restore writes the slot's state: settled, then nothing uses it until fold_restored.
     bool fold_restore_begin(int slot, std::string& err);
     bool fold_restored(int slot, std::string& err);
+    /// The slot's state memory goes back with its cells: in check mode its outgoing state is compared first; then nothing
+    /// uses it until a zero or a restore.  False when that check failed (the slot is released either way).
+    bool fold_release(int slot, std::string& err);
     /// The slot was zeroed (ok: the zero's own sync succeeded) - a new owner.
     void fold_zeroed(int slot, bool ok);
     /// Check mode, before a zero: the outgoing owner's state settled and compared with the shadow (a state boundary).

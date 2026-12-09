@@ -6,7 +6,8 @@
 // A slot's pending rows: a commit's kept rows of a multi-row segment go to the slot's rows in P (STAGED while the
 // commit graph runs, PENDING once it is confirmed) instead of into its state; the slot's next fold window replays them
 // first (INFLIGHT, NONE once confirmed), or a settle does.  A failure that may have left some layers replayed and others
-// not is INDET; a restore's destination is RESTORING until the restore completes.  Neither is ever replayed or exposed.
+// not is INDET; a restore's destination is RESTORING until the restore completes; a slot whose state memory went back
+// with its cells is RELEASED until a zero or a restore.  None of them is ever replayed or exposed.
 #pragma once
 
 #include <algorithm>
@@ -20,7 +21,7 @@ class FoldBook {
 public:
     static constexpr int kMaxSeg = 64;   // segments a window (kMaxBatchSlots)
     static constexpr int kMaxK = 8;      // pending rows a slot (kFoldMaxK)
-    enum class Pend : uint8_t { None, Staged, Pending, Inflight, Restoring, Indet };
+    enum class Pend : uint8_t { None, Staged, Pending, Inflight, Restoring, Indet, Released };
     enum class Tk : uint8_t { None, Launched, Confirmed, Consumed, Dead };
     struct Owner {
         uint32_t gen = 0;    // bumped by a completed zero or restore: a keep or view of an older one is refused
@@ -48,6 +49,7 @@ public:
         case Pend::Inflight: return "in flight";
         case Pend::Restoring: return "restoring";
         case Pend::Indet: return "indeterminate";
+        case Pend::Released: return "released";
         }
         return "?";
     }
@@ -189,6 +191,13 @@ public:
         o.pend = Pend::None;
         o.k = 0;
         ++o.gen;
+        kill_ticket(slot);
+    }
+    /// The slot's state memory goes back with its cells (its conversation left): no state until a zero or a restore.
+    void released(int slot) {
+        Owner& o = own_[(size_t) slot];
+        o.pend = Pend::Released;
+        o.k = 0;
         kill_ticket(slot);
     }
     /// The zero failed: the state is neither the old sequence's nor a new one's, and the window that named it is dead.

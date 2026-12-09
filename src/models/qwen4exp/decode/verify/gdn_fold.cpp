@@ -570,7 +570,7 @@ bool Verifier::fold_settle(const int* slots, int n, const char* why, bool writes
     for (int b : list) {
         if (b < 0 || b >= ns) { err = "gdn fold: settle of slot " + std::to_string(b) + " out of range"; return false; }
         const FoldBook::Pend p = f.book.owner(b).pend;
-        if (p == FoldBook::Pend::Indet || p == FoldBook::Pend::Restoring) {
+        if (p == FoldBook::Pend::Indet || p == FoldBook::Pend::Restoring || p == FoldBook::Pend::Released) {
             err = std::string("gdn fold: slot ") + std::to_string(b) + "'s GDN state is " + FoldBook::name(p) + " (" + why + ")";
             return false;
         }
@@ -643,6 +643,19 @@ bool Verifier::fold_zero_check(int slot, std::string& err) {
     if (f.check_err.empty() && (f.mismatch.empty() || f.fault != 0))   // (not check mode's own stop)
         f.check_err = "slot " + std::to_string(slot) + "'s outgoing state: " + err;
     return false;
+}
+
+bool Verifier::fold_release(int slot, std::string& err) {
+    if (fold_ == nullptr) return true;
+    GdnFold& f = *fold_;
+    if (slot < 0 || slot >= f.book.n_slots()) { err = "gdn fold: release of a slot out of range"; return false; }
+    bool ok = fold_confirm_commit(err);
+    ok = ok && fold_zero_check(slot, err);   // check mode: the outgoing state compared while it is still there
+    f.book.released(slot);                   // released whatever the check found: the memory goes back regardless
+    f.last_k[(size_t) slot] = 0;
+    for (int i = 0; i < GdnFold::kShadow; ++i)
+        if (f.sample[i] == slot) f.sh_valid[i] = false;
+    return ok;
 }
 
 // the check's verdict on the totals as last read: empty when it passed

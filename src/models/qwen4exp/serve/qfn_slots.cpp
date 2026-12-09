@@ -151,6 +151,14 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    // a conversation that leaves its slot leaves its state too (a lazily backed slot's memory goes back with its cells):
+    // the fold lets go of the slot first, and nothing replays its pending rows into memory that is gone
+    if (positions <= 0 && ver.fold_on()) {
+        if (!commit_settle(e) || !ver.wait_commit(e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
+        e.clear();
+        if (!ver.fold_release(b, e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
+        e.clear();
+    }
     if (kv_floor <= 0) return;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
