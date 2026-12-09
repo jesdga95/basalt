@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -101,9 +102,18 @@ int resident_plan(Context& context) {
     // refills after the prompt, and the refill is the PCIe link's.  When experts stream from RAM, every chunk streams
     // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
     // own (gpu-mode peer, layer split).
+    // STQ PAIR1 packs dequantize routed experts to FP16 per chunk, so splitting a ~16K-24K prompt into two chunks
+    // doubles expert dequant and GEMM launch work; allow up to 32768 tokens per chunk (bounded by lendable cache slots).
+    const auto& ex_lay = basalt::kernels::cpu::expert_layout();
+    bool stq_dequant = false;
+    if (ex_lay.native) {
+        for (const auto& lf : ex_lay.fmt)
+            if (basalt::kernels::cpu::stq_pair_supported(lf.gu_type)) { stq_dequant = true; break; }
+    }
     const bool experts_in_vram = cache_fill_bytes >= expert_total_bytes;
-    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
-                                  : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
+    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram
+                                      ? (stq_dequant ? 32768 : 16384)
+                                      : ex_lay.max_blob > (3u << 19) ? 65536 : (stq_dequant ? 32768 : 16384);
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
