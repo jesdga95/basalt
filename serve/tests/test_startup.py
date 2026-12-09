@@ -186,7 +186,7 @@ class RegistryRules(unittest.TestCase):
     def test_model_entry_names_the_effort_tiers_the_dialect_takes(self):
         svc = service("A")
         self.assertEqual(svc.model_entry()["reasoning"]["supported_efforts"],
-                         ["none", "low", "medium", "high", "xhigh", "max"])   # dialect_for(None) is the Qwen one
+                         ["max", "xhigh", "high", "medium", "low", "none"])   # dialect_for(None) is the Qwen one
 
     def test_model_entry_omits_an_unknown_context(self):
         svc = service("A")

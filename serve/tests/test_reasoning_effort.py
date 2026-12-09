@@ -107,17 +107,18 @@ class Caps(unittest.TestCase):
 
 class EffortTiers(unittest.TestCase):
     """The effort tiers each dialect's template takes, as /v1/models lists them in reasoning.supported_efforts:
-    `none` everywhere (the thinking switch), then the frontend tiers the template maps a level to. `minimal` is
-    listed only where the template has that level; elsewhere it is thinking off, which `none` already is."""
+    the frontend tiers the template maps a level to, highest first as OpenRouter's /models lists them, then `none`
+    (the thinking switch) last. `minimal` is listed only where the template has that level; elsewhere it is
+    thinking off, which `none` already is."""
 
-    TIERS = ("none", "low", "medium", "high", "xhigh", "max")
+    TIERS = ("max", "xhigh", "high", "medium", "low")
 
     def test_every_dialect_lists_the_tiers_its_template_takes(self):
         for dialect in (Qwen(), Qwen4(), DeepSeek41(), Ernie55(), Glm5Next(), Hy4Flash()):
-            self.assertEqual(dialect.supported_efforts(), list(self.TIERS), dialect.name)
+            self.assertEqual(dialect.supported_efforts(), [*self.TIERS, "none"], dialect.name)
 
     def test_inkling2_has_a_minimal_level_of_its_own(self):
-        self.assertEqual(Inkling2().supported_efforts(), ["none", "minimal", *self.TIERS[1:]])
+        self.assertEqual(Inkling2().supported_efforts(), [*self.TIERS, "minimal", "none"])
 
     def test_gemma4_takes_no_levels_only_the_switch(self):
         self.assertFalse(Gemma4.caps["supports_reasoning_effort"])
