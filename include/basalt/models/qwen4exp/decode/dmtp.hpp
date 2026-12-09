@@ -19,6 +19,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cuda_runtime.h>
@@ -68,11 +69,16 @@ public:
     static uint64_t plan_bytes(const DmtpConfig& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                uint64_t head_bytes, int64_t ctx_cells, DmtpWeights wf);
     /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets; the
-    /// full-attention layers' rings hold `ctx_cells` positions.
-    bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, int64_t ctx_cells,
-              DmtpWeights wf, std::string& err);
+    /// full-attention layers' rings hold `ctx_cells` positions; `vocab`: the draft vocabulary (int32 ids), empty for none.
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
+              int64_t ctx_cells, DmtpWeights wf, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// The device bytes `bind` allocates for `head` after `load`: the int8 head's top-k scratch (and map), the Q8_0
+    /// 2-bit screen, or the logits and their log-prob scratch.
+    uint64_t bind_bytes(const NativeHead& head, int64_t n_vocab) const;
+    /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
+    void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return loaded_; }
     const DmtpConfig& config() const { return c_; }
     int drafts() const { return c_.block - 2; }   // T1 comes from the MTP, not this drafter
@@ -207,6 +213,8 @@ private:
     void* topk_scr_ = nullptr;   // head_i8 top-k scratch
     const int8_t* i8_codes_ = nullptr;
     const float* i8_scales_ = nullptr;
+    FileRange vocab_;
+    Dflash2VocabMap vocab_map_;
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;

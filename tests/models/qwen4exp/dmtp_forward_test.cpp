@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
     int64_t ctx_cells = std::max<int64_t>(c.t_ctx + 64, cfg0.window + 64);   // the rings hold the window whatever the case's context
     for (size_t i = 0; i + 1 < pos.size(); ++i)   // diagnostic: mirror a run's ring size (the full layer's window is its capacity)
         if (std::strcmp(pos[i], "--ctx-cells") == 0) ctx_cells = std::atoll(pos[i + 1]);
-    if (!d.load(mf.range("dmtp"), meta, g, 1, ctx_cells, dmtp_weights_of(weights), err)) return fail("load: " + err);
+    if (!d.load(mf.range("dmtp"), mf.range("mtp/draft_vocab"), meta, g, 1, ctx_cells, dmtp_weights_of(weights), err)) return fail("load: " + err);
     const DmtpConfig& cfg = d.config();
     const int64_t N = g.n_embd, rows = cfg.scored_last - cfg.scored_first + 1;
     if ((int64_t) c.taps.size() != (int64_t) c.t_ctx * (int64_t) cfg.targets.size() * N)
