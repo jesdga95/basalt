@@ -343,6 +343,14 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
 // windows: the copies come from the RAM copy and land before it returns.
 bool Engine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     if (off.empty() || !peer.valid() || peer.exclusive() || peer.asleep() || !xpeers.empty()) return true;
+    // host_res is CUDA0's residency here, with no pending overlay: kv_fit_side drained CUDA0's adaptive swaps
+    // (kv_drain -> apply_pending) before it took the cache's tail, and a swap's victim leaves host_res when the
+    // swap is issued, its arrival joins it when the copy lands. adapt_peers overlays the pending arrivals on
+    // host_res because it runs while swaps are in flight; nothing is in flight here.
+    if (!pending.empty()) {
+        e = "elastic KV: the peer would take CUDA0's experts with CUDA0's adaptive swaps still in flight";
+        return false;
+    }
     const auto t0 = Clock::now();
     auto used = [&](int32_t i) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i]; };
     auto rank = [&](int32_t i) { return prof_rank.empty() ? 0 : prof_rank[(size_t) i]; };
