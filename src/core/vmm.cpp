@@ -118,57 +118,75 @@ uint64_t host_granularity() {
     return host_prop(prop, g) ? g : 0;
 }
 
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
-    mapped = 0;
+bool map_host(uint8_t* va, uint64_t bytes) {
     const Fns& v = fns();
     CUmemAllocationProp prop{};
     size_t g = 0;
-    if (!bytes || !host_prop(prop, g) || kHostPieceBytes % g != 0) return nullptr;
+    if (!bytes || !host_prop(prop, g) || kHostPieceBytes % g != 0 || bytes % g != 0) return false;
     const int dev = current_device();
-    if (bytes > SIZE_MAX - (g - 1)) return nullptr;
-    size_t n = (bytes + g - 1) / g * g;
-    CUdeviceptr p = 0;
-    const auto refused = [&](const char* op, CUresult error, uint64_t off) {
-        basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
-                          op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
-    };
-    CUresult error = v.reserve(&p, n, 0, 0, 0);
-    if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    const char* op = "create";
+    CUresult error = CUDA_SUCCESS;
     uint64_t off = 0;
-    for (; off < n;) {
-        const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
+    while (off < bytes) {
+        const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, bytes - off);
         CUmemGenericAllocationHandle h;
-        const char* op = "create";
+        op = "create";
         error = v.create(&h, piece, &prop, 0);
-        if (error == CUDA_SUCCESS) {
-            op = "map";
-            error = v.map(p + off, piece, 0, h, 0);
-            v.release(h);   // a successful mapping owns the physical allocation
-            if (error == CUDA_SUCCESS) {
-                CUmemAccessDesc a[] = {{prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
-                    {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
-                op = "access";
-                error = v.set_access(p + off, piece, a, 2);
-                if (error == CUDA_SUCCESS) { off += piece; continue; }
-                v.unmap(p + off, piece);
-            }
+        if (error != CUDA_SUCCESS) break;
+        op = "map";
+        error = v.map(p + off, piece, 0, h, 0);
+        v.release(h);   // a successful mapping owns the physical allocation
+        if (error != CUDA_SUCCESS) break;
+        CUmemAccessDesc a[] = {{prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
+            {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+        op = "access";
+        error = v.set_access(p + off, piece, a, 2);
+        if (error != CUDA_SUCCESS) {
+            v.unmap(p + off, piece);
+            break;
         }
-        refused(op, error, off);
-        for (uint64_t at = 0; at < off; at += kHostPieceBytes)
-            v.unmap(p + at, std::min<uint64_t>(kHostPieceBytes, off - at));
-        v.address_free(p, n);
+        off += piece;
+    }
+    if (off == bytes) return true;
+    basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
+                      op, off / 1073741824.0, bytes / 1073741824.0, dev, error_name(error), (int) error);
+    unmap_host(va, off);
+    return false;
+}
+
+bool unmap_host(uint8_t* va, uint64_t bytes) {
+    const Fns& v = fns();
+    if (!v.ok) return bytes == 0;
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    bool ok = true;
+    for (uint64_t off = 0; off < bytes; off += kHostPieceBytes)
+        ok = v.unmap(p + off, std::min<uint64_t>(kHostPieceBytes, bytes - off)) == CUDA_SUCCESS && ok;
+    return ok;
+}
+
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
+    mapped = 0;
+    const uint64_t g = host_granularity();
+    if (!bytes || !g || bytes > SIZE_MAX - (g - 1)) return nullptr;
+    const uint64_t n = (bytes + g - 1) / g * g;
+    uint8_t* const p = reserve(n);
+    if (!p) {
+        basalt::log::warn("basalt memory", "host VMM reserve of %.2f GiB failed", n / 1073741824.0);
+        return nullptr;
+    }
+    if (!map_host(p, n)) {
+        release_range(p, n);
         return nullptr;
     }
     mapped = n;
-    return reinterpret_cast<uint8_t*>(p);
+    return p;
 }
 
 void free_host(uint8_t* ptr, uint64_t mapped) {
     if (!ptr) return;
-    auto p = reinterpret_cast<CUdeviceptr>(ptr);
-    for (uint64_t off = 0; off < mapped; off += kHostPieceBytes)
-        fns().unmap(p + off, std::min<uint64_t>(kHostPieceBytes, mapped - off));
-    fns().address_free(p, mapped);
+    unmap_host(ptr, mapped);
+    release_range(ptr, mapped);
 }
 
 uint8_t* reserve(uint64_t bytes) {

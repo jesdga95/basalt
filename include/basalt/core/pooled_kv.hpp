@@ -30,8 +30,9 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
 class PooledKv {
 public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
-    /// its fixed address (null with `err` when the range cannot be reserved).
-    void* add(uint64_t per_cell, int64_t cells, std::string& err);
+    /// its fixed address (null with `err` when the range cannot be reserved). With `host_from` below its bytes, the bytes
+    /// from there on are pinned host memory (ElasticArray::open), which the pool does not count.
+    void* add(uint64_t per_cell, int64_t cells, std::string& err, uint64_t host_from = UINT64_MAX);
     /// Caches of `per_cell[i]` bytes a position over `cells` positions in one range, a position's cells side by side (each
     /// at a 16-byte offset): cache i's cell p at at[i] + p * stride. The range maps whole allocation granules as the
     /// conversation grows, so a sequence's cells cost one granule of every stride x granule positions, not a granule of

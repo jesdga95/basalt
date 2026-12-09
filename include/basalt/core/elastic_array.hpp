@@ -16,11 +16,19 @@ public:
     ElasticArray& operator=(const ElasticArray&) = delete;
 
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
-    /// memory management the whole array is allocated at once.
-    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4);
+    /// memory management the whole array is allocated at once. With `host_from` below `bytes`, the bytes from there on
+    /// (rounded up to host_granule()) are pinned host memory the device reads and writes at the same addresses: the
+    /// first ensure past the device part maps them all, zeroed, and a trim to the device part gives them back. Only the
+    /// bytes before them grow on the device. A copy between host memory and the array takes the two parts one at a time:
+    /// the driver faults on one that spans both (a copy from or to device memory, a memset and a kernel may span them).
+    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, uint64_t host_from = UINT64_MAX);
+    /// The granule an array with a host part rounds its size and `host_from` up to on the current device; 0 without
+    /// host virtual memory management.
+    static uint64_t host_granule();
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
-    /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
+    /// False with `err` when the device has no memory for them with `keep_free` left, or the host none for the host part;
+    /// what was backed stays.
     bool ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream = nullptr);
     /// The device bytes ensure(bytes) would back beyond what is backed now (its rounding included); 0 when it backs nothing.
     uint64_t growth(uint64_t bytes) const;
@@ -34,14 +42,19 @@ public:
     uint8_t* data() const { return base_; }
     uint64_t backed() const { return backed_; }
     uint64_t capacity() const { return reserved_; }
+    /// The bytes at the end of the range that are host memory.
+    uint64_t host_bytes() const { return reserved_ - device_end_; }
 
 private:
+    bool back_host(uint64_t bytes, std::string& err, void* stream);
     struct Extent {
         uint64_t off, bytes;
         unsigned long long handle;
     };
     uint8_t* base_ = nullptr;
     uint64_t reserved_ = 0, backed_ = 0, gran_ = 0, step_ = 0;
+    uint64_t device_end_ = 0;   // the device part is [0, device_end_), host memory the rest
+    bool host_mapped_ = false;
     int device_ = -1;
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;
