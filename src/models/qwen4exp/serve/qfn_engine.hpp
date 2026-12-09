@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "reading_claims.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
@@ -680,8 +681,7 @@ private:
     std::vector<basalt::model::ModelSession::CardExperts> cards_experts();
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
-    std::mutex reading_mu{};           ///< guards reading_ across the read worker and the serving round
-    std::set<int> reading_{};          ///< the slots whose prompt read is open
+    ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     Clock::time_point last_window_end_{};

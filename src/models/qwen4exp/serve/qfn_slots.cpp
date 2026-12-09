@@ -520,6 +520,10 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
+    // claim the slot before anything the read can touch: the serving round reclaims the kept regions only while no read
+    // is open, and a failure on the way down rolls the claim back (the Guard leaves it to read_finish on success)
+    const bool claimed = reading_claims.claim(b);
+    ReadingClaims::Guard claim_guard{reading_claims, b, claimed};
     if (!finish_loan_return(true, e)) return 1;   // the new read may reuse the same slots
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
@@ -623,21 +627,18 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (mtp_on) {
         mtp.set_ple_session(&view);
         if (batch_spec && !mtp.use_store(b, e)) return 1;
-        bool mtp_first = false;
-        { std::lock_guard<std::mutex> g(reading_mu); mtp_first = reading_.count(b) == 0; }
+        const bool mtp_first = claimed;   // the slot's first admission is this read's part
         if (mtp_first) {   // the request's first part: the drafter's row subset learns the prompt
             mtp.set_prompt_len(last + 1);
             mtp.begin_request(ids, last + 1);
         }
     }
     if (df_on) {
-        bool df_first = false;
-        { std::lock_guard<std::mutex> g(reading_mu); df_first = reading_.count(b) == 0; }
+        const bool df_first = claimed;
         if (df_first) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
     }
     if (!df_rings(b, e)) return 1;
     df_read_sess = b;
-    { std::lock_guard<std::mutex> g(reading_mu); reading_.insert(b); }
     sp.should_stop = [&] { return r.stop && r.stop(); };
     sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
     struct Others {
@@ -674,6 +675,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     sp.should_stop = nullptr;
     read_no_split_ = false;
     committed = ok;
+    claim_guard.set_keep(ok);   // a completed read's claim stays for read_finish; a failed read rolls it back
     return ok ? 0 : 1;
 }
 
@@ -725,7 +727,7 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
 }
 
 bool QfnEngine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
-    { std::lock_guard<std::mutex> g(reading_mu); reading_.erase(b); }
+    reading_claims.finish(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
     if (!drive.d.usage.empty() && stages.empty() && !sp.route_hist_take(hist, hist_tokens)) hist.clear();
     return read_release(hist, true, e);
