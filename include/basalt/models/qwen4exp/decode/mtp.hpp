@@ -667,6 +667,7 @@ private:
     /// differs
     uint64_t check_fault_[2] = {};
     int check_mode_ = 0;   ///< the last slot_check's mode
+    uint64_t check_short_ = 0;   ///< checked rounds where a slot's reference host took fewer drafts than its device made
     /// checked rounds, slot drafts; differing: drafts, probabilities, K/V cells, drafter state, published outputs; rounds
     /// with a chain; planted faults, the ones caught
     uint64_t check_count_[10] = {};

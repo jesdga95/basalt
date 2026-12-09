@@ -1018,6 +1018,9 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
             });
     }
     check_count_[7] += chain;
+    bool short_host = false;
+    for (int i = 0; i < n; ++i) short_host = short_host || *rs[i].n_drafts < made_r[(size_t) i];
+    check_short_ += short_host;
     for (size_t k = 0; k < pgs.size(); ++k)
         d_cells += std::memcmp(pc.data() + k * pb, ec.data() + k * pb, pb) != 0 ||
                    std::memcmp(pr.data() + k * pb, er.data() + k * pb, pb) != 0;
@@ -1064,7 +1067,7 @@ void MtpDrafter::slot_check_line() const {
                       "the step graphs %llu (of a slot before the last %llu), a depth in several passes %llu): drafts "
                       "differ %llu, probabilities %llu, K/V cells %llu, drafter state %llu, published outputs %llu; "
                       "planted faults %llu, caught %llu, rounds the fault was not planted %llu, step-input checks in "
-                      "error %llu",
+                      "error %llu; rounds where a slot's host took fewer drafts than its device made %llu",
                       (unsigned long long) check_count_[0], (unsigned long long) check_count_[1],
                       (unsigned long long) check_tier_[0], (unsigned long long) check_tier_[1],
                       (unsigned long long) check_rows_[0], (unsigned long long) check_rows_[1],
@@ -1076,7 +1079,7 @@ void MtpDrafter::slot_check_line() const {
                       (unsigned long long) check_count_[4], (unsigned long long) check_count_[5],
                       (unsigned long long) check_count_[6], (unsigned long long) check_count_[8],
                       (unsigned long long) check_count_[9], (unsigned long long) check_fault_[0],
-                      (unsigned long long) check_fault_[1]);
+                      (unsigned long long) check_fault_[1], (unsigned long long) check_short_);
 }
 
 }  // namespace basalt::core
