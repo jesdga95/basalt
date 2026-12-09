@@ -106,18 +106,20 @@ class Http(unittest.TestCase):
         e = self.call("/metrics")[1]["engine"]
         self.assertEqual((e["host_weight_bytes"], e["host_embedding_bytes"], e["expert_total"], e["spill"]), (0, 2576980378, 0, None))
         js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("num(eng.host_weight_bytes)", js)          # the page tells a dense model by the field only it reports
         self.assertIn("function drawWeights", js)
         self.assertEqual(self.call("/metrics")[1]["engine"]["host_vision_bytes"], 900000000)
         self.assertEqual(self.call("/metrics")[1]["engine"]["gpu_weight_bytes"], 19756849562)
         self.assertIn("eng.gpu_weight_bytes", js)                # the VRAM segment of the Weights bar
-        self.assertIn('"On the GPU"', js)
+        self.assertIn('"On the GPU"', en)
         self.assertNotIn("Vision encoder in RAM", js)
 
     def test_the_experts_card_reads_the_engine_when_there_is_no_ledger(self):
         js = (TEMPLATE.parent / "web/app.js").read_text(encoding="utf-8")
+        en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("eng.expert_slots >= eng.expert_total", js)
-        self.assertIn("All in VRAM", js)
+        self.assertIn("All in VRAM", en)
 
     def test_prefill_tok_s_mean_drops_to_zero_when_live_req_starts_decoding(self):
         self.engine.prefill_tok_s_mean = 8544.7

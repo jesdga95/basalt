@@ -374,6 +374,29 @@ std::map<std::string, std::vector<uint8_t>> dir_files(const std::string& dir) {
 }
 }  // namespace
 
+// The two writers told apart by the figures: a write of a source puts the conversation on disk with no image of it in
+// RAM and is a streamed write; a queued write of an image the caller captured is not, whatever it wrote.
+void the_writers_are_told_apart(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids, more;
+    const SavedConversation streamed = shaped(kShapes[0], ids);
+    const SavedConversation captured = shaped(kShapes[1], more);
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.write(source(streamed), err));
+    CHECK(st.stats().written == 1 && st.stats().streamed == 1);
+    CHECK(st.stats().streamed_bytes > 0 && st.stats().streamed_bytes == st.stats().written_bytes);
+    CHECK(st.put(SavedConversation(captured), 1ull << 30));
+    st.flush();
+    CHECK(st.stats().written == 2 && st.stats().streamed == 1);   // an image the caller held is not a streamed write
+    CHECK(st.stats().written_bytes > st.stats().streamed_bytes);
+    CHECK(st.stats().whole_bytes >= st.stats().written_bytes);
+    const uint64_t files = st.stats().files;
+    CHECK(st.write(source(streamed), err));   // the same conversation again: written, not newly stored
+    st.flush();
+    CHECK(st.stats().written == 3 && st.stats().streamed == 2 && st.stats().files == files);
+}
+
 // A conversation written from its source: the files of the queued write of its image, read back the same, whole and
 // with the K/V left in them; no read of the source larger than a write buffer.
 void written_from_source(const std::string& dir, uint64_t id) {
@@ -1585,6 +1608,7 @@ int main() {
     }
     kv_left_in_files(dir + "-kv", id);
     written_from_source(dir + "-source", id);
+    the_writers_are_told_apart(dir + "-tellers", id);
     failed_write_keeps_stored(dir + "-failed", id);
     index_before_name(dir + "-index", id);
     stale_match(dir + "-stale", id);

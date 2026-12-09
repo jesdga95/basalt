@@ -1,13 +1,16 @@
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
 // the routed experts to RAM.
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -89,11 +92,13 @@ Hy4Model::~Hy4Model() {
             shared_tier_[(size_t) c].h_rows = nullptr;
         }
     }
-    for (auto& [name, t] : dev_)
-        if (t.ptr) {
+    for (auto& [name, t] : dev_) {
+        void* p = t.q8_planes_base ? (t.q8_planes_row0 == 0 ? t.q8_planes_base : nullptr) : t.ptr;
+        if (p) {
             const core::OnDevice dev(t.device >= 0 ? t.device : device_);
-            cudaFree(t.ptr);
+            cudaFree(p);
         }
+    }
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -371,7 +376,7 @@ std::string Hy4Model::gpu_report(int card) const {
 }
 
 program::VramReserve Hy4Model::vram_reserve() const {
-    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, ctxp::default_vram_reserve_mib(cards()), 0);
+    return program::resolve_vram_reserve(flags_.vram_reserve_given, flags_.vram_reserve_mib, models::default_vram_reserve_mib(models::kHy4flashReserve, cards()), 0);
 }
 
 model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -602,6 +607,107 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
 model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     const core::OnDevice on(device_);
     std::string err;
+    {   // Repack eligible 2D Q8_0 dense projections in-place to wgemm::q8_planes (0 extra persistent VRAM) for
+        // native_q8_planes_mmvq in decode and prefill::q8 INT8 tensor-core GEMM in prompt chunks.
+        auto ends_with = [](const std::string& s, std::string_view suf) {
+            return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+        };
+        auto eligible = [&](const std::string& name, const DevTensor& d) -> bool {
+            if (d.q8_planes || d.type != kTypeQ8_0 || !d.ptr || d.shape.size() != 2) return false;
+            if (name == "output.weight" || ends_with(name, "attn_k_b.weight") || ends_with(name, "attn_v_b.weight"))
+                return false;
+            const uint64_t n_in = d.shape[0], n_out = d.shape[1];
+            return n_in >= 256 && (n_in % 256) == 0 && n_out >= 2 && (n_out % 2) == 0 &&
+                   d.bytes == n_out * (n_in / 32) * 34;
+        };
+        for (int c = 0; c < cards(); ++c) {
+            const int dev_id = card_device(c);
+            uint64_t max_b = 0;
+            for (const auto& [name, d] : dev_)
+                if (d.device == dev_id && eligible(name, d)) max_b = std::max(max_b, d.bytes);
+            if (max_b == 0) continue;
+            OnDevice here(dev_id);
+            void* tmp = nullptr;
+            if (cudaMalloc(&tmp, (size_t) max_b) != cudaSuccess) {
+                cudaGetLastError();
+                return {model::Status::Error, "hy4flash: out of device memory converting Q8_0 projections to planes"};
+            }
+            auto pack_pair = [&](const std::string& na, const std::string& nb) -> model::Result {
+                auto ia = dev_.find(na), ib = dev_.find(nb);
+                if (ia == dev_.end() || ib == dev_.end()) return {};
+                DevTensor& a = ia->second;
+                DevTensor& b = ib->second;
+                if (a.device != dev_id || b.device != dev_id || !eligible(na, a) || !eligible(nb, b) ||
+                    a.shape[0] != b.shape[0])
+                    return {};
+                const int64_t n_in = (int64_t) a.shape[0], n_a = (int64_t) a.shape[1], n_b = (int64_t) b.shape[1];
+                const int64_t total = n_a + n_b;
+                const size_t codes_a = (size_t) n_a * (size_t) n_in, codes_b = (size_t) n_b * (size_t) n_in;
+                const size_t sc_a = (size_t) n_a * (size_t) (n_in / 32) * 2, sc_b = (size_t) n_b * (size_t) (n_in / 32) * 2;
+                void* packed = nullptr;
+                if (cudaMalloc(&packed, (size_t) (a.bytes + b.bytes)) != cudaSuccess) {
+                    cudaGetLastError();
+                    return {};   // fall back to standalone in-place conversion on tight VRAM
+                }
+                auto* dst = static_cast<uint8_t*>(packed);
+                auto* src = static_cast<const uint8_t*>(tmp);
+                kernels::wgemm::q8_planes(a.ptr, n_a, n_in, tmp, nullptr);
+                bool ok = basalt::core::device_copy(dst, src, codes_a, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                          basalt::core::device_copy(dst + codes_a + codes_b, src + codes_a, sc_a, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                if (ok) {
+                    kernels::wgemm::q8_planes(b.ptr, n_b, n_in, tmp, nullptr);
+                    ok = basalt::core::device_copy(dst + codes_a, src, codes_b, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                         basalt::core::device_copy(dst + codes_a + codes_b + sc_a, src + codes_b, sc_b, cudaMemcpyDeviceToDevice) == cudaSuccess;
+                }
+                if (!ok) {
+                    cudaFree(packed);
+                    return {model::Status::Error, "hy4flash: device copy failed packing " + na + " + " + nb};
+                }
+                cudaDeviceSynchronize();
+                cudaFree(a.ptr);
+                cudaFree(b.ptr);
+                a.ptr = dst;
+                a.q8_planes = true;
+                a.q8_planes_base = packed;
+                a.q8_planes_scales = reinterpret_cast<const uint16_t*>(dst + codes_a + codes_b);
+                a.q8_planes_row0 = 0;
+                a.q8_planes_total = (int) total;
+                b.ptr = dst + codes_a;
+                b.q8_planes = true;
+                b.q8_planes_base = packed;
+                b.q8_planes_scales = reinterpret_cast<const uint16_t*>(dst + codes_a + codes_b + sc_a);
+                b.q8_planes_row0 = (int) n_a;
+                b.q8_planes_total = (int) total;
+                return {};
+            };
+            for (int l = 0; l < pack_.geo.n_layers; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                if (auto r = pack_pair(p + "attn_q_a.weight", p + "attn_kv_a_mqa.weight"); !r.ok()) {
+                    cudaFree(tmp);
+                    return r;
+                }
+                const auto [ga, ub] = l < pack_.geo.n_dense
+                    ? std::pair<std::string, std::string>{p + "ffn_gate.weight", p + "ffn_up.weight"}
+                    : std::pair<std::string, std::string>{p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight"};
+                if (auto r = pack_pair(ga, ub); !r.ok()) {
+                    cudaFree(tmp);
+                    return r;
+                }
+            }
+            for (auto& [name, d] : dev_) {
+                if (d.device != dev_id || !eligible(name, d)) continue;
+                const int64_t n_in = (int64_t) d.shape[0], n_out = (int64_t) d.shape[1];
+                kernels::wgemm::q8_planes(d.ptr, n_out, n_in, tmp, nullptr);
+                if (basalt::core::device_copy(d.ptr, tmp, (size_t) d.bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    cudaFree(tmp);
+                    return {model::Status::Error, "hy4flash: device copy failed converting " + name + " to planes"};
+                }
+                d.q8_planes = true;
+            }
+            cudaDeviceSynchronize();
+            cudaFree(tmp);
+        }
+    }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         OnDevice here(card_device((int) c));

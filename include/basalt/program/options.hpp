@@ -72,9 +72,9 @@ struct CommonOptions {
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
-    /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session and the KV state, minus
-    /// this reserve for the graphs, the hit scratch and the head.
-    int vram_reserve_mib = 700;
+    /// --vram-reserve-mib: the VRAM the main card leaves free, read once --vram-reserve-mib is given; unset, each model
+    /// takes its own default (models/vram_reserve.hpp).
+    int vram_reserve_mib = 0;
     bool vram_reserve_given = false;   // --vram-reserve-mib on the command line (no smaller automatic reserve)
     /// --grammar on|off: a request's "grammar" key is enforced on the sampled tokens (the vocabulary is read from the
     /// pack at start).  Off: the key is ignored and the decode loop pays one pointer test per window.
@@ -125,6 +125,9 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
+    /// Read by the models with an MTP; the serve INFO line reports it for every model.
+    int mtp_max_t = 0;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.

@@ -191,19 +191,19 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/prefill.cpp
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
-  src/models/qwen4exp/serve/qfn_commands.cpp
+  src/models/qwen4exp/serve/commands.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/loans.cpp
   src/models/qwen4exp/serve/loan_moves.cpp
   src/models/qwen4exp/serve/memory.cpp
   src/models/qwen4exp/serve/prompt.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
-  src/models/qwen4exp/serve/qfn_session.cpp
-  src/models/qwen4exp/serve/qfn_slots.cpp
-  src/models/qwen4exp/serve/qfn_read.cpp
-  src/models/qwen4exp/serve/qfn_serve.cpp
-  src/models/qwen4exp/serve/qfn_solo.cpp
-  src/models/qwen4exp/serve/qfn_vision.cpp
+  src/models/qwen4exp/serve/session.cpp
+  src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/prompt_read.cpp
+  src/models/qwen4exp/serve/serve.cpp
+  src/models/qwen4exp/serve/solo.cpp
+  src/models/qwen4exp/serve/vision.cpp
   src/models/qwen4exp/serve/tier_profile.cpp
   src/models/qwen4exp/serve/tiers.cpp
   src/models/qwen4exp/serve/verify.cpp
@@ -212,7 +212,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/control_vectors.cpp
   src/models/qwen4exp/cli/report.cpp
-  src/models/qwen4exp/load/qfn_run.cpp)
+  src/models/qwen4exp/load/engine_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
@@ -254,6 +254,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_slot_read_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_slot_read_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_slot_read_test COMMAND qwen4exp_slot_read_test)
+  # the reading_ claim protocol: a read's claim gates the serving round's reclaim of the kept buffers (host only)
+  add_executable(qwen4exp_reading_claims_test tests/models/qwen4exp/serve/reading_claims_test.cpp)
+  target_include_directories(qwen4exp_reading_claims_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_reading_claims_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_reading_claims_test COMMAND qwen4exp_reading_claims_test)
   # the elastic KV line's text: the one-card line, then a part per later card (host only)
   add_executable(qwen4exp_kv_line_test tests/models/qwen4exp/serve/kv_line_test.cpp)
   target_include_directories(qwen4exp_kv_line_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -274,6 +279,7 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_meta_test PRIVATE artifact warnings)
   basalt_cpu_test(NAME qwen4exp_meta_test COMMAND qwen4exp_meta_test)
+
   # which card holds each int8 projection (meta.dense_i8) and where in its block (host only)
   add_executable(qwen4exp_dense_i8_test tests/models/qwen4exp/dense_i8_test.cpp)
   target_include_directories(qwen4exp_dense_i8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -308,6 +314,12 @@ if(BUILD_TESTING)
     src/models/qwen4exp/decode/native_head.cpp)
   target_include_directories(qwen4exp_dmtp_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_dmtp_forward_test PRIVATE model_qwen4exp_kernels window_gemm core model CUDA::cudart ${_gpu_runtime_target})
+# per-phase sampling (thinking temperature until the closing token), host only
+  add_executable(qwen4exp_phase_sampler_test tests/models/qwen4exp/phase_sampler_test.cpp)
+  target_include_directories(qwen4exp_phase_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_phase_sampler_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_phase_sampler_test COMMAND qwen4exp_phase_sampler_test)
+
 endif()
 endif()
 
@@ -315,12 +327,12 @@ if(BASALT_MODEL_HY4FLASH)
 add_library(hy4flash_kernels STATIC src/models/hy4flash/kernels/mla.cu src/models/hy4flash/kernels/ops.cu
   src/models/hy4flash/kernels/indexer.cu)
 target_include_directories(hy4flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(hy4flash_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(hy4flash_kernels PUBLIC prefill_q8 ${_gpu_runtime_target})
 add_library(model_hy4flash STATIC src/models/hy4flash/adapter.cpp src/models/hy4flash/pretok_hy4.cpp src/models/hy4flash/pack.cpp
   src/models/hy4flash/model.cpp src/models/hy4flash/session.cpp
   src/models/hy4flash/vision.cpp src/models/hy4flash/vision_encoder.cpp)
 target_include_directories(model_hy4flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers mmq prefill_fp4 peer_share kernels core vision_cuda ${_gpu_runtime_target})
+target_link_libraries(model_hy4flash PUBLIC model tokenizer hy4flash_kernels expert_tier tiers window_gemm mmq prefill_fp4 prefill_q8 peer_share kernels core vision_cuda ${_gpu_runtime_target})
 # the DFly2 drafter (src/models/hy4flash/dfly*)
 add_library(hy4flash_dfly_kernels STATIC src/models/hy4flash/dfly_kernels.cu)
 target_include_directories(hy4flash_dfly_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -343,7 +355,7 @@ endif()
 if(BUILD_TESTING)
   add_executable(hy4flash_kernels_parity src/models/hy4flash/kernels/kernels_parity.cpp)
   target_include_directories(hy4flash_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels mmq prefill_fp4 kernels ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels window_gemm mmq prefill_fp4 prefill_q8 kernels ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)
   add_executable(hy4flash_context_policy_test src/models/hy4flash/context_policy_test.cpp)
   target_include_directories(hy4flash_context_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -864,7 +876,7 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -1212,6 +1224,9 @@ if(BUILD_TESTING AND NOT WIN32)
   add_executable(flag_rules_test src/program/cli/flag_rules_test.cpp)
   target_include_directories(flag_rules_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME flag_rules_test COMMAND flag_rules_test)
+  add_executable(vram_reserve_test tests/models/vram_reserve_test.cpp)
+  target_include_directories(vram_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME vram_reserve_test COMMAND vram_reserve_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/configuration/index.md)
   basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
   set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}\r?\n$")
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
@@ -2195,7 +2210,7 @@ set_tests_properties(trace_ring_test PROPERTIES TIMEOUT 120)
 # the last-look hook of core/progress.hpp: once per process, a null hook does nothing, racing exits (CPU only)
 add_executable(last_look_test tests/core/last_look_test.cpp)
 target_include_directories(last_look_test PRIVATE include)
-target_link_libraries(last_look_test PRIVATE warnings Threads::Threads)
+target_link_libraries(last_look_test PRIVATE platform warnings Threads::Threads)
 basalt_cpu_test(NAME last_look_test COMMAND last_look_test)
 set_tests_properties(last_look_test PROPERTIES TIMEOUT 60)
 # the shared window timers: owner vs side totals, Owner nesting, a Timer's span, the ms conversion (CPU only)
@@ -2217,6 +2232,12 @@ target_include_directories(trace_reply_test PRIVATE src/program/serve include)
 target_link_libraries(trace_reply_test PRIVATE warnings)
 basalt_cpu_test(NAME trace_reply_test COMMAND trace_reply_test)
 set_tests_properties(trace_reply_test PROPERTIES TIMEOUT 60)
+# how far a request's KV may take the expert cache down: admission.hpp (CPU only)
+add_executable(admission_floor_test tests/program/admission_floor_test.cpp)
+target_include_directories(admission_floor_test PRIVATE src/models/qwen4exp/serve)
+target_link_libraries(admission_floor_test PRIVATE warnings)
+basalt_cpu_test(NAME admission_floor_test COMMAND admission_floor_test)
+set_tests_properties(admission_floor_test PROPERTIES TIMEOUT 60)
 # the order of a SLEEP's and a WAKE's steps: sleep_order.hpp over recording steps (CPU only)
 add_executable(sleep_order_test tests/program/sleep_order_test.cpp)
 target_include_directories(sleep_order_test PRIVATE src/program/serve include)

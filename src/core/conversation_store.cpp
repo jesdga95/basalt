@@ -1396,6 +1396,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     }
     std::lock_guard<std::mutex> lk(mu_);
     ++stats_.restored;
+    if (kv_read && *kv_read) ++stats_.kv_in_files;   // its K/V came to no image: a ConversationKvRead hands it over
     stats_.read_bytes += read;
     return true;
 }
@@ -1722,6 +1723,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         const uint64_t entry_id = e.id;
         end.published = true;
         ++stats_.written;
+        ++stats_.streamed;   // the caller-thread path: no image of it was ever in RAM
+        stats_.streamed_bytes += wrote;
         stats_.whole_bytes += whole;
         try {   // indexed: an allocation that fails from here leaves the rest to a later write's eviction
             supersede_locked(superseded, e, true);
@@ -1792,14 +1795,7 @@ void ConversationStore::gc_locked(int64_t min_age) {
 }
 
 void ConversationStore::evict_locked() {
-    auto total = [&]() {
-        uint64_t t = 0;
-        for (const auto& e : entries_)
-            if (!e->job) t += e->bytes;
-        // (a file nothing refers to that a read still holds open goes when the read closes it, not by an eviction)
-        for (const auto& [n, p] : parts_) if (p.refs > 0 || !reading_.count(n)) t += p.bytes;
-        return t;
-    };
+    auto total = [&]() { return counted_bytes_locked(); };
     uint64_t have = total();
     if (have > budget_) {   // what nobody uses goes first
         gc_locked(0);
@@ -2116,7 +2112,21 @@ ConversationStore::Stats ConversationStore::stats() const {
     for (const auto& e : entries_)
         if (e->mine) { ++s.files; s.bytes += e->bytes; }
     for (const auto& [n, p] : parts_) s.bytes += p.bytes;
+    s.counted = counted_bytes_locked();
+    s.budget = budget_;
+    s.refused_budget = refused_budget_.load();
+    s.refused_volume = refused_volume_.load();
+    s.refused_queue = refused_queue_.load();
     return s;
+}
+
+uint64_t ConversationStore::counted_bytes_locked() const {
+    uint64_t t = 0;
+    for (const auto& e : entries_)
+        if (!e->job) t += e->bytes;
+    // (a file nothing refers to that a read still holds open goes when the read closes it, not by an eviction)
+    for (const auto& [n, p] : parts_) if (p.refs > 0 || !reading_.count(n)) t += p.bytes;
+    return t;
 }
 
 uint64_t ConversationStore::queued_bytes() const {
@@ -2125,11 +2135,17 @@ uint64_t ConversationStore::queued_bytes() const {
 }
 
 bool ConversationStore::takes(uint64_t bytes, uint64_t queue_cap) const {
-    return open_ && conversation_queue_takes(queued_bytes(), bytes, queue_cap);
+    if (!open_) return false;
+    if (!conversation_queue_takes(queued_bytes(), bytes, queue_cap)) {
+        ++refused_queue_;
+        return false;
+    }
+    return true;
 }
 
 bool ConversationStore::within_budget(uint64_t bytes) const {
     if (bytes <= budget_) return true;
+    ++refused_budget_;
     if (!over_said_.exchange(true))
         basalt::log::warn("basalt serve", "conversation cache: a conversation of %llu MiB is not written to disk: the "
                           "budget is %llu MiB (--conversation-cache-disk-mib)", (unsigned long long) (bytes >> 20),
@@ -2151,6 +2167,7 @@ bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
     const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
                       bytes <= free_bytes - kSpaceFloor - queued;
+    if (!room) ++refused_volume_;
     if (!room && !full_said_.exchange(true))
         basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "
                           "to disk until it has room (%.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,

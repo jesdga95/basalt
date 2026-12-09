@@ -433,6 +433,9 @@ SAMPLING_KEYS = {
     "dynatemp_exponent": (float, lambda v: _num(v) and v >= 0, "a number >= 0"),
     "smoothing_factor": (float, lambda v: _num(v) and v >= 0, "a number >= 0 (0 = off)"),
     "smoothing_curve": (float, _num, "a number"),
+    # per-phase sampling: the thinking block's temperature, `temperature` from the closing tag on
+    "thinking_temperature": (float, lambda v: _num(v) and v >= 0,
+                            "a number >= 0 (the thinking block's temperature; temperature applies after </think>)"),
 }
 # the samplers --more-samplers on lets a request set (off: a request that switches one on is refused); the value
 # that switches each one on
@@ -531,7 +534,7 @@ def sampling_option(key: str):
 
 
 SAMPLING_NAMES = {"temperature": "temp", "presence_penalty": "pres", "frequency_penalty": "freq",
-                  "repetition_penalty": "rep"}      # the console's short names
+                  "repetition_penalty": "rep", "thinking_temperature": "think_temp"}   # the console's short names
 SAMPLING_OFF = {"min_p": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1, "top_k": -1}
 
 
@@ -734,7 +737,8 @@ def build_parser() -> argparse.ArgumentParser:
             ("dynatemp-max", "dynamic temperature ceiling >= 0"),
             ("dynatemp-exponent", "dynamic temperature entropy exponent >= 0"),
             ("smoothing-factor", "koboldcpp smoothing strength >= 0 (0 = off)"),
-            ("smoothing-curve", "koboldcpp smoothing curve (a number)")):
+            ("smoothing-curve", "koboldcpp smoothing curve (a number)"),
+            ("thinking-temperature", "the thinking block's temperature; temperature applies after </think>")):
         ap.add_argument(f"--{key}", type=sampling_option(key.replace("-", "_")), metavar="N", default=None,
                         help=f"default {key.replace('-', '_')} for requests that leave it out, over the model file's: {text}")
     ap.add_argument("--min-free-vram-mib", type=int, default=None,
@@ -769,6 +773,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="file for persistent token counts (default: <config>.totals.json next to the config, and with several "
                          "models <config>.totals.<model>.json, the name lowercased with spaces dropped; "
                          "'none' disables)")
+    ap.add_argument("--health-loading", choices=("200", "503"), default="200",
+                    help="GET /health while a model loads (the start-up load, a swap, a wake): 200 (the default) answers 200 with "
+                         "\"loaded\": false and the load's percent, as the web page reads; 503 answers 503 with the same fields "
+                         "plus \"progress\" (0..1), \"message\" and a Retry-After, for a proxy in front that takes any 200 as ready")
     ap.add_argument("--totals-reset", action="store_true",
                     help="reset the persistent counters: move the current file to .prev.json and start fresh")
     ap.add_argument("--cost-in", type=cost_rate, default=0, metavar="USD",

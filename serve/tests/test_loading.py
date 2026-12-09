@@ -284,11 +284,81 @@ class Loading(unittest.TestCase):
 
     def test_ui_shows_the_loading_text(self):
         js = (ROOT / "serve/web/app.js").read_text(encoding="utf-8")
-        self.assertIn("\"Loading\"", js)
-        self.assertIn("Waking up", js)
+        en = (ROOT / "serve/web/i18n-en.js").read_text(encoding="utf-8")   # the English source strings live in the dictionary
+        self.assertIn("\"Loading\"", en)
+        self.assertIn("Waking up", en)
         self.assertIsNone(re.search(r"—", js))      # no em dashes in UI text
         self.assertIn('data-s="loading"', (ROOT / "serve/web/app.css").read_text(encoding="utf-8").replace(
             "[data-s=\"loading\"]", 'data-s="loading"'))
+
+
+class HealthWhileLoading(unittest.TestCase):
+    """--health-loading 503: /health answers 503 with the load in the shape a front proxy reads, then 200; the page
+    still gets its JSON meanwhile; without the flag the answer stays 200 (the tests above read it with urlopen)."""
+    HEADER = "Retry-After"
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = GatedEngine(tok)
+        self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
+        self.svc.health_loading_503 = True                   # what --health-loading 503 sets on the shared settings
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.engine.go.set()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def health(self):
+        try:
+            with urllib.request.urlopen(self.base + "/health", timeout=5) as r:
+                return r.status, dict(r.headers), json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), json.loads(e.read().decode())
+
+    def test_start_up_load_answers_503_with_the_progress_then_200(self):
+        self.svc.start_load()
+        self.assertTrue(self.engine.entered.wait(5))
+        code, headers, body = self.health()
+        self.assertEqual(code, 503)
+        self.assertEqual(body["status"], "loading")
+        self.assertEqual(body["message"], "loading the model's weights")
+        self.assertAlmostEqual(body["progress"], 0.42)
+        self.assertEqual(body["percent"], 42)
+        self.assertTrue(body["loading"])
+        self.assertFalse(body["loaded"])
+        self.assertEqual(body["service"], "basalt")
+        self.assertTrue(headers.get(self.HEADER))
+        self.assertIn("api_key", body)                        # the page's first fetch reads this field; the body keeps it
+        self.engine.go.set()
+        deadline = time.time() + 5
+        while not self.svc.loaded() and time.time() < deadline:
+            time.sleep(0.02)
+        code, _, body = self.health()
+        self.assertEqual(code, 200)
+        self.assertEqual(body["status"], "ok")
+        self.assertTrue(body["loaded"])
+        self.assertNotIn("progress", body)
+
+    def test_an_idle_unloaded_model_is_not_a_load(self):
+        self.svc.health_loading_503 = True
+        code, _, body = self.health()                       # never loaded, no load under way: as before the flag
+        self.assertEqual(code, 200)
+        self.assertFalse(body["loaded"])
+        self.assertFalse(body["loading"])
+        self.assertNotIn("progress", body)
+
+    def test_the_message_names_what_loads_now(self):
+        self.svc.start_load()
+        self.assertTrue(self.engine.entered.wait(5))
+        self.engine.load_status = {"kind": "ngram", "percent": 7, "gib": 1.4}     # the engine's line for the table
+        code, _, body = self.health()
+        self.assertEqual(code, 503)
+        self.assertEqual(body["message"], "loading the n-gram table")
+        self.assertAlmostEqual(body["progress"], 0.07)
+        self.engine.load_status = {"percent": 42, "gib": 12.3}                   # and its line for the weights
+        self.assertEqual(self.health()[2]["message"], "loading the model's weights")
 
 
 if __name__ == "__main__":
