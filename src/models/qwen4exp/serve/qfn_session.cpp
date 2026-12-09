@@ -23,6 +23,12 @@ void sort_small(int* v, int n, Less less) {
         v[j] = x;
     }
 }
+// A batch slot's draft threshold (host and device) is its own times this (--exp batch_cum_scale): a batch window verifies
+// every slot's rows in one round, so a row one slot adds delays them all; a lone slot's rounds keep their threshold
+float batch_cum_scale() {
+    static const float v = (float) basalt::core::exp_flag("batch_cum_scale", 1.4);
+    return v;
+}
 }  // namespace
 
 void QfnSession::reset() {
@@ -313,6 +319,13 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
+    const float bscale = batch_cum_scale();
+    struct HostTh {   // the host threshold a lone slot set, scaled for this round's slots and restored after
+        basalt::core::MtpDrafter& m;
+        float th;
+        ~HostTh() { m.set_host_th(th); }
+    } host_back{rt.mtp, rt.mtp.host_th()};
+    if (host_back.th >= 0.0f) rt.mtp.set_host_th(bscale * host_back.th);
     // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
     // its own store (MtpDrafter::draft_slots); slot by slot otherwise.  --exp mtp_slot_pass: 0 slot by slot; 2 the
     // passes checked against slot by slot, 3 with rounds on tier 1, 4-6 with a planted fault the check must count (a
@@ -331,7 +344,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
             basalt::core::MtpDrafter::SlotDraft& d = sd[(size_t) ci];
             d.id = s.b_; d.R_rows = Rw + (size_t) s.r0_ * HCN; d.T = s.rows_; d.tokens = picks; d.p = s.pos0_;
-            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = s.cum_.th();
+            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = bscale * s.cum_.th();
             d.ple = rt.bslot_ss[0][(size_t) s.b_].get();
             d.drafts = s.dr_; d.probs = s.dp_; d.n_drafts = &s.n_dr_;
         }
@@ -352,7 +365,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;
         if (ci < nfull) {
-            rt.mtp.set_cum_th(s.cum_.th());
+            rt.mtp.set_cum_th(bscale * s.cum_.th());
             rt.mtp.set_draft_cap(want != nullptr ? want[ord[ci]] : 0);   // the drafts the next round can take
             int nd = 0;
             const bool ok = rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd);
@@ -395,7 +408,8 @@ int QfnSession::own_window(const float* chance, int n) const {
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
     // DMTP has already paid for both T1 and the parallel block. Keep more of
     // that block when the extra verification rows cost less than another round.
-    const float threshold = e_.dm_on ? 0.65f * cum.th() : cum.th();
+    const float th = solo_now() ? cum.th() : batch_cum_scale() * cum.th();
+    const float threshold = e_.dm_on ? 0.65f * th : th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
