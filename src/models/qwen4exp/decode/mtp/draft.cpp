@@ -22,6 +22,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
 bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                             float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     const OnDevice on_device(device_);
     if (T < 1 || T > std::min(max_t_, basalt::kernels::kVerifySegMaxT) || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
@@ -205,6 +206,7 @@ cudaEvent_t MtpDrafter::done_event() {
 }
 
 int MtpDrafter::draft_more(int have, int32_t* drafts, float* probs) {
+    if (dead_) return have;
     int n = have;
     for (; n < chain_steps_ && n < kMtpChainMax; ++n) {
         if (((volatile int32_t*) h_out_)[n] < 0) break;

@@ -17,6 +17,7 @@ const float* MtpDrafter::keep_rows(const float* R_rows, int rows, std::string& e
 
 bool MtpDrafter::draft_seq(int id, const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts,
                            std::string& err, float* probs, int* n_drafts) {
+    if (dead_) { err = kDeadMsg; return false; }
     // in place when the working K/V holds another sequence and the store holds this one's cells below its kept rows (or
     // the window) and has backed every cell the round writes; through the working K/V otherwise
     const int64_t lo = std::min(kept_end(id) >= 0 ? pend_cell0_[(size_t) id] : p, p);

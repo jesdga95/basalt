@@ -266,8 +266,9 @@ public:
     /// The drafts of slots s[0..n), with the drafts, probabilities, K/V, drafter state and published outputs that
     /// draft_seq gives slot by slot in that order (not its timing, stream scheduling or private scratch): every slot's
     /// first draft from one pass whose weight reads serve up to eight rows.  When a slot's chain would go on past its
-    /// first draft, the round is put back and drafted slot by slot.  On a failure after the slots' host steps the
-    /// slots' stores hold nothing (their next rounds draft through the working K/V) and the pass is off.
+    /// first draft, the round is put back and drafted slot by slot.  A failure after the slots' host steps (in the pass,
+    /// the put-back, the slots drafted after it or the check) stops the drafter: every later draft, prefill, store
+    /// copy or store save fails.
     /// `check` 1: the pass and then draft_seq slot by slot from the same start, compared and counted, the run going on
     /// from draft_seq's; 2: every other checked round on the head's tier 1 (both paths, so the run goes on from the
     /// forced tier); 3, 4: the pass with a planted fault (a slot's K/V appends left out; a slot's context limit 0)
@@ -575,7 +576,6 @@ private:
     };
     void* pass_arena_ = nullptr;
     bool pass_tried_ = false;      ///< pass_alloc ran (on the first round that could use the pass)
-    bool pass_off_ = false;        ///< a pass failed: the slots draft one by one from then on
     PassBufs pb_;
     int32_t* neg_ids_ = nullptr;   ///< kDraftCtxRows ids -1: the context rows filled after a slot's turn, unseen by it
     int32_t* h_pout_ = nullptr;    ///< pinned: a pass's drafts, then their probabilities
@@ -595,8 +595,10 @@ private:
     void round_take(RoundState& r) const;
     /// false: a device step of the put-back failed (the host state is put back regardless)
     bool round_put(const RoundState& r);
-    /// after a failed pass: the host state as `before`, the slots' stores emptied, the pass off
-    void slots_lost(const SlotDraft* s, int n, const RoundState& before);
+    /// a slot pass failed after its host steps: an error line, the drafter stopped; returns false
+    bool die(const std::string& err);
+    bool dead_ = false;   ///< a slot pass failed: no MTP store is read or written again
+    static constexpr const char* kDeadMsg = "mtp: the drafter stopped after a failed slot pass";
     static bool round_same(const RoundState& a, const RoundState& b);
     /// draft_slots' host steps and passes: each slot's context limit and tier to lim[i], tier[i], its draft and
     /// probability to outs[i], probs[i].  1: done; 0: a slot's chain goes on past its first draft (the round is draft_seq's

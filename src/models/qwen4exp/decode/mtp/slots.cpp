@@ -67,7 +67,7 @@ bool MtpDrafter::pass_alloc(std::string& err) {
 
 bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
     if (n < 2) return false;
-    if (pass_off_) { ++pass_count_[2]; return false; }
+    if (dead_) return false;
     const basalt::kernels::QsaShapes sh = shapes_of(*g_);
     // the round graph's paths this pass repeats: the per-row hyper-connection reads, the fused K/V and query posts,
     // the one-launch attention, and the W8A8 head over the subset's rows read through the map
@@ -288,19 +288,10 @@ bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, c
     return true;
 }
 
-void MtpDrafter::slots_lost(const SlotDraft* s, int n, const RoundState& before) {
-    // what the pass wrote into the slots' stores is not known: the host state as before, the stores holding no cell
-    (void) cudaStreamSynchronize(cs_);
-    cudaGetLastError();
-    (void) round_put(before);
-    for (int i = 0; i < n; ++i) {
-        store_lo_[(size_t) s[i].id] = st_.max_cells;
-        store_hi_[(size_t) s[i].id] = 0;
-    }
-    for (int j = 0; j < kMtpChainMax; ++j) ((volatile int32_t*) h_out_)[j] = -1;
-    chain_steps_ = 0;
-    pass_off_ = true;
-    basalt::log::warn("basalt mtp", "a slot pass failed: %d slots' stores dropped; slots draft one by one", n);
+bool MtpDrafter::die(const std::string& err) {
+    if (!dead_) basalt::log::error("basalt mtp", "%s; the drafter stops", err.c_str());
+    dead_ = true;
+    return false;
 }
 
 bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int check) {
@@ -312,7 +303,8 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
         }
         cs_busy_ = false;
     }
-    if (check > 0) return slot_check(s, n, err, check);
+    if (dead_) { err = kDeadMsg; return false; }
+    if (check > 0) return slot_check(s, n, err, check) || die(err);
     RoundState before;
     round_take(before);
     std::vector<int32_t> outs((size_t) n);
@@ -331,11 +323,11 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
         // a chain: the round slot by slot from the state before it; draft_seq writes the pass's cells again before
         // anything reads them
         ++pass_count_[4];
-        if (round_put(before)) return slots_one_by_one(s, n, nullptr, nullptr, err);
-        err = "mtp: putting a slot pass back failed";
+        if (!round_put(before)) err = "mtp: putting a slot pass back failed";
+        else if (slots_one_by_one(s, n, nullptr, nullptr, err)) return true;
     }
-    slots_lost(s, n, before);
-    return false;
+    // what the pass, the put-back or the slots after a failed one hold is not known: no MTP store is read again
+    return die(err.empty() ? std::string("mtp: the slot pass failed") : err);
 }
 
 bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int64_t* lim, const int* tier, int32_t* out, float* prob,
@@ -664,9 +656,9 @@ bool MtpDrafter::slot_check(const SlotDraft* s, int n, std::string& err, int mod
     RoundState start;
     round_take(start);
     std::vector<uint8_t> p0, pc, pr;
-    if (!pages(p0, false)) { err = "mtp: reading the slots' K/V failed"; slots_lost(s, n, start); return false; }
+    if (!pages(p0, false)) { err = "mtp: reading the slots' K/V failed"; return false; }
     for (const Span& sp : spans) each_cell(sp, sp.hi, [&](size_t o, size_t b) { std::memset(p0.data() + o, 0x5a, b); });
-    if (!pages(p0, true)) { err = "mtp: writing the slots' K/V failed"; slots_lost(s, n, start); return false; }
+    if (!pages(p0, true)) { err = "mtp: writing the slots' K/V failed"; return false; }
     // the shadow, into copies of the session's arrays
     const int D = max_t_;
     std::vector<SlotDraft> c(s, s + n);
@@ -683,7 +675,6 @@ bool MtpDrafter::slot_check(const SlotDraft* s, int n, std::string& err, int mod
     const bool ok_c = run == 0 || (run == 1 && slots_publish(c.data(), n, outs.data(), probs.data(), err, true) && pub(pub_c));
     if (!ok_c || !pages(pc, false)) {
         if (err.empty()) err = "mtp: the slot pass failed";
-        slots_lost(s, n, start);
         return false;
     }
     if (run == 0) {   // the chain test's draft, as the pass gives it
@@ -692,8 +683,8 @@ bool MtpDrafter::slot_check(const SlotDraft* s, int n, std::string& err, int mod
     RoundState after_c;
     round_take(after_c);
     // back to the start, then the reference
-    if (!round_put(start) || !pages(p0, true)) { err = "mtp: putting the slots' K/V back failed"; slots_lost(s, n, start); return false; }
-    if (!slots_one_by_one(s, n, lim_r.data(), tier_r.data(), err)) { slots_lost(s, n, start); return false; }
+    if (!round_put(start) || !pages(p0, true)) { err = "mtp: putting the slots' K/V back failed"; return false; }
+    if (!slots_one_by_one(s, n, lim_r.data(), tier_r.data(), err)) return false;
     if (cs_busy_) {
         if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
         cs_busy_ = false;

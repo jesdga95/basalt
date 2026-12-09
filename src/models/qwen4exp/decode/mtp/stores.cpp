@@ -145,7 +145,7 @@ bool MtpDrafter::use_store(int id, std::string& err) {
 }
 
 bool MtpDrafter::can_copy_store(int from, int64_t cells) const {
-    if (from < 0 || (size_t) from >= store_lo_.size()) return false;
+    if (dead_ || from < 0 || (size_t) from >= store_lo_.size()) return false;
     const size_t f = (size_t) from;
     const int64_t ps = shapes_of(*g_).page_size;
     const int64_t pages = (cells + ps - 1) / ps;
@@ -157,6 +157,7 @@ bool MtpDrafter::can_copy_store(int from, int64_t cells) const {
 }
 
 bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err, bool held) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (n_stores_ == 0 || from == to) return true;
     if (from < 0 || from > n_stores_ || to < 0 || to > n_stores_) { err = "mtp: no such K/V store"; return false; }
     if (!flush(from, err)) return false;
@@ -186,6 +187,7 @@ bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err, b
 }
 
 bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     if (n_stores_ == 0) return conversation_kv_save(out, st_, *g_, cells, false, err);
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }
     const int prev = cur_;

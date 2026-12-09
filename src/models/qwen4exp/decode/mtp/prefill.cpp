@@ -39,6 +39,7 @@ bool MtpDrafter::prefill_store(int id, const float* R_rows, const int32_t* next_
 }
 
 bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     const OnDevice on_device(device_);
     note_cells(cell0, cell0 + n);
     const Clock::time_point t0 = Clock::now();
