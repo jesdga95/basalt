@@ -166,6 +166,7 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     constexpr int D = kMtpChainMax;
     std::memset(run_shape_, 0, sizeof run_shape_);
     fault_planted_ = false;
+    probe_used_.clear();
     // draft_seq's and draft_rows's host steps, slot by slot: the store in place and its deferred rows, the cells, the
     // head's context rows the slot's picks add (the slot sees those filled so far) and the tier
     for (int i = 0; i < n; ++i) {
@@ -195,6 +196,8 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     const int per = std::max(1, std::min(pass_slots_, kPassSlots));
     std::vector<int> orig((size_t) n);
     for (int i = 0; i < n; ++i) orig[(size_t) i] = i;
+    const int64_t HCN = (int64_t) g_->hc * g_->n_embd;
+    bool probe = false;
     // passes over the slots in turn, within the buffers; their picks to depth j of outs and probs
     auto passes = [&](const SlotDraft* ps, const int* po, int m, const int64_t* pl, const int* pt, int j, int f) {
         int count = 0;
@@ -210,6 +213,14 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
             if (cudaStreamSynchronize(cs_) != cudaSuccess) {
                 err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
                 return -1;
+            }
+            if (probe && i0 == 0) {   // the check's fault 5: the hidden projection slot 0's step consumed (its row 0)
+                probe = false;
+                probe_used_.resize((size_t) HCN);
+                if (cudaMemcpy(probe_used_.data(), pb_.h2, (size_t) HCN * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "mtp: reading the consumed step input failed";
+                    return -1;
+                }
             }
             for (int i = i0; i < i1; ++i) {
                 outs[(size_t) po[i] * D + j] = out[i - i0];
@@ -230,7 +241,6 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     std::vector<int> live;
     for (int i = 0; i < n; ++i)
         if (cap_of(i) > 1 && keep_draft(probs + (size_t) i * D, 0, s[i].cum_th)) live.push_back(i);
-    const int64_t HCN = (int64_t) g_->hc * g_->n_embd;
     std::vector<SlotDraft> cs;
     std::vector<int64_t> cl;
     std::vector<int> ct;
@@ -258,27 +268,32 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
         }
         if (fault == 5 && j == 1 && live[0] == 0) {
             // the check's planted fault: slot 0's step input another slot's residual, planted when the step's hidden
-            // projection of it differs from that of slot 0's own
-            const int64_t HN = (int64_t) g_->hc * g_->n_embd;
-            std::vector<float> a((size_t) HN), b((size_t) HN);
+            // projection of it differs from that of slot 0's own; the projection the step consumes is read after it
+            std::vector<float> sub((size_t) HCN);
+            probe_own_.resize((size_t) HCN);
             auto hidden = [&](const float* R, std::vector<float>& h) {
                 record_hidden(R, 1, xq2_, cs_);
-                return cudaMemcpyAsync(h.data(), h2_, (size_t) HN * 4, cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
+                return cudaMemcpyAsync(h.data(), h2_, (size_t) HCN * 4, cudaMemcpyDeviceToHost, cs_) == cudaSuccess &&
                        cudaStreamSynchronize(cs_) == cudaSuccess;
             };
-            if (!hidden(pb_.carry, a) || !hidden(pb_.carry + (size_t) live[1] * HCN, b)) {
+            if (!hidden(pb_.carry, probe_own_) || !hidden(pb_.carry + (size_t) live[1] * HCN, sub)) {
                 err = "mtp: reading the step inputs failed";
                 return false;
             }
-            fault_planted_ = std::memcmp(a.data(), b.data(), (size_t) HN * 4) != 0;
+            fault_planted_ = std::memcmp(probe_own_.data(), sub.data(), (size_t) HCN * 4) != 0;
             cs[0].R_rows = pb_.carry + (size_t) live[1] * HCN;
+            probe = true;
         }
         const int np = passes(cs.data(), live.data(), m, cl.data(), ct.data(), j, 0);
         if (np < 0) return false;
         ++run_shape_[0];
         if (np > 1) ++run_shape_[2];
         ++chain_count_[m <= 2 ? 0 : m <= 4 ? 1 : m <= 8 ? 2 : 3];
-        if (fault == 6 && j == 1) { err = "mtp: the check's planted failure after a chain depth"; fault_planted_ = true; return false; }
+        if (fault == 6 && j == 1) {   // m >= 2 slots each hold two drafts: the planted failure
+            err = "mtp: the check's planted failure after a chain depth";
+            fault_planted_ = true;
+            return false;
+        }
         std::vector<int> next;
         for (int i : live) {
             nd[i] = j + 1;
@@ -450,8 +465,10 @@ bool MtpDrafter::draft_slots(const SlotDraft* s, int n, std::string& err, int ch
     try {
         if (check > 0) {
             if (slot_check(s, n, err, check)) return true;
+            const bool planted = planted_failure_;
             die(err.empty() ? std::string("mtp: the slot pass check failed") : err);
-            if (check == 6) refusal_line(s[0]);
+            if (check == 6 && planted) refusal_line(s[0]);
+            else if (check == 6) basalt::log::error("basalt mtp", "slot pass check: the failure was not the planted one");
             return false;
         }
         const size_t D = kMtpChainMax;
@@ -770,16 +787,26 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     const uint64_t round_no = checked++;
     if (mode == 2 && (round_no & 1) != 0) tier2_recent_ = std::max(tier2_recent_, n);
     int fault = mode >= 3 ? mode : 0;
+    planted_failure_ = false;
+    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    // a round in which the fault cannot be planted is counted and said once
+    auto unplanted = [&](const char* why) {
+        ++check_fault_[0];
+        static bool said = false;
+        if (!said) basalt::log::warn("basalt mtp", "slot pass check: fault %d not planted (%s)", fault, why);
+        said = true;
+    };
     std::vector<SlotDraft> sv(s0, s0 + n);
     if (fault >= 5) {
         for (SlotDraft& d : sv) { d.cum_th = 0.0f; d.cap = 0; }
-        if (!chains_ok(sv.data(), n)) {   // the passes would not take those chains: the round unfaulted
+        const char* why = max_steps < 2 ? "no chain step" : !chains_ok(sv.data(), n) ? "the passes do not take the chains" : nullptr;
+        if (why != nullptr) {   // the round unfaulted
+            unplanted(why);
             sv.assign(s0, s0 + n);
             fault = 0;
         }
     }
     const SlotDraft* s = sv.data();
-    const int max_steps = std::min(max_t_ - 1, max_drafts_);
     const basalt::kernels::QsaShapes sh = shapes_of(*g_);
     const int64_t ps = sh.page_size, heads = sh.n_head_kv;
     struct Pg { int id; int64_t page; };   // a store's page by its cell index / ps
@@ -878,11 +905,15 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     pass_slots_ = kPassSlots;
     if (!ok_c || !pages(pc, false)) {   // the untouched start back before the drafter stops
         if (err.empty()) err = "mtp: the slot pass failed";
+        planted_failure_ = !ok_c && fault == 6 && fault_planted_;
         if (round_put(start)) (void) pages(p0, true);
         return false;
     }
+    if (fault == 6) unplanted("no chain depth in a pass");
     const int shape[4] = {run_shape_[0], run_shape_[1], run_shape_[2], run_shape_[3]};
-    const bool planted5 = fault_planted_;
+    // fault 5: planted when the substituted projection differs from slot 0's own and the step consumed one
+    const bool planted5 = fault == 5 && fault_planted_ && !probe_used_.empty();
+    if (fault == 5 && !planted5) unplanted("the substituted step input projects as slot 0's own");
     RoundState after_c;
     round_take(after_c);
     // back to the untouched start, then the reference (into the session's arrays, its counts kept)
@@ -891,7 +922,19 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     std::vector<int> rn((size_t) n);
     for (int i = 0; i < n; ++i)
         if (rs[i].n_drafts == nullptr) rs[i].n_drafts = &rn[i];
-    if (!slots_one_by_one(rs.data(), n, lim_r.data(), tier_r.data(), err)) return false;
+    // fault 5: the reference's own step input for slot 0, read between its first draft and its first step (on the step
+    // graphs, where the host sees that point)
+    const bool cond_was = cond_off_;
+    if (planted5) {
+        probe_ref_.assign(probe_used_.size(), 0.0f);
+        probe_ok_ = false;
+        probe_id_ = s[0].id;
+        cond_off_ = true;
+    }
+    const bool ok_r = slots_one_by_one(rs.data(), n, lim_r.data(), tier_r.data(), err);
+    cond_off_ = cond_was;
+    probe_id_ = -1;
+    if (!ok_r) return false;
     if (cs_busy_) {
         if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
         cs_busy_ = false;
@@ -941,9 +984,17 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     const bool differs = d_drafts + d_probs + d_cells > 0 || !state || d_pub;
     // a planted fault: the appends always (their cells keep the pattern); the limit when the slot saw a context row;
     // the chain input when slot 0 and another slot with a different residual reached the first chain step
-    const bool planted = fault == 3 || (fault == 4 && lim_r[0] > 0) || (fault == 5 && planted5);
+    // fault 5 is judged on the step input itself: the projection the batched step consumed against the reference
+    // step's, with slot 0's own projection against the reference's as the control
+    bool caught5 = false;
+    if (planted5) {
+        const size_t b = probe_used_.size() * 4;
+        caught5 = !probe_ok_ || std::memcmp(probe_used_.data(), probe_ref_.data(), b) != 0;
+        check_fault_[1] += !probe_ok_ || std::memcmp(probe_own_.data(), probe_ref_.data(), b) != 0;
+    }
+    const bool planted = fault == 3 || (fault == 4 && lim_r[0] > 0) || planted5;
     check_count_[8] += planted;
-    check_count_[9] += planted && differs;
+    check_count_[9] += planted && (fault == 5 ? caught5 : differs);
     static bool told = false;   // the first round that differs, then every 256 rounds
     if (check_count_[0] % 256 == 0 || (differs && !told && fault == 0)) {
         told = told || differs;
@@ -957,7 +1008,8 @@ void MtpDrafter::slot_check_line() const {
                       "1-4 rows %llu, 5-16 %llu, 17-31 %llu, 32+ %llu; with a chain %llu, chain passes %llu, a chain on "
                       "the step graphs %llu (of a slot before the last %llu), a depth in several passes %llu): drafts "
                       "differ %llu, probabilities %llu, K/V cells %llu, drafter state %llu, published outputs %llu; "
-                      "planted faults %llu, caught %llu",
+                      "planted faults %llu, caught %llu, rounds the fault was not planted %llu, step-input controls that "
+                      "differ %llu",
                       (unsigned long long) check_count_[0], (unsigned long long) check_count_[1],
                       (unsigned long long) check_tier_[0], (unsigned long long) check_tier_[1],
                       (unsigned long long) check_rows_[0], (unsigned long long) check_rows_[1],
@@ -968,7 +1020,8 @@ void MtpDrafter::slot_check_line() const {
                       (unsigned long long) check_count_[2], (unsigned long long) check_count_[3],
                       (unsigned long long) check_count_[4], (unsigned long long) check_count_[5],
                       (unsigned long long) check_count_[6], (unsigned long long) check_count_[8],
-                      (unsigned long long) check_count_[9]);
+                      (unsigned long long) check_count_[9], (unsigned long long) check_fault_[0],
+                      (unsigned long long) check_fault_[1]);
 }
 
 }  // namespace basalt::core

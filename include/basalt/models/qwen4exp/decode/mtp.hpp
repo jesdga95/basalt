@@ -269,13 +269,15 @@ public:
     /// first draft from one pass whose weight reads serve up to eight rows, then each further chain step in one pass
     /// over the slots still drafting, a lone slot on its own step graphs.  A
     /// failure after the slots' host steps (in a pass, a step, the publication or the check, an exception included)
-    /// stops the drafter: every later call that reads or writes its state fails.
+    /// stops the drafter and fails the call, which ends the engine run (the session's draft error); the drafter's entry
+    /// points refuse later calls, its raw output and state accessors do not.
     /// `check` 1: the passes and then draft_seq slot by slot from the same start, compared and counted, the run going
     /// on from draft_seq's; 2: every other checked round on the head's tier 1 (both paths, so the run goes on from the
     /// forced tier); 3-5: a planted fault (a slot's K/V appends left out; a slot's context limit 0; a slot's first chain
-    /// step fed another slot's residual) that the check must count; 6: a planted failure after the first chain depth,
-    /// then a check that later calls are refused.  5 and 6 set every slot's threshold to 0 and cap to the chain's limit
-    /// on both paths, so every slot reaches the first chain step.
+    /// step fed another slot's residual, judged on the step's hidden input against the reference step's) that the check
+    /// must count; 6: a planted failure after the first chain depth run in a pass, then a check that later calls are
+    /// refused.  5 and 6 set every slot's threshold to 0 and cap to the chain's limit on both paths, so every slot
+    /// reaches the first chain step; a round where the fault cannot be planted is counted and said.
     bool draft_slots(const SlotDraft* s, int n, std::string& err, int check = 0);
     /// The K/V cells [cell0, cell0 + n) of sequence `id` from window rows, no draft (`prefill` on that sequence).
     bool catch_up(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
@@ -646,6 +648,13 @@ private:
     /// graphs of a slot before the last
     int run_shape_[4] = {};
     bool fault_planted_ = false;     ///< the last slots_run planted its fault
+    bool planted_failure_ = false;   ///< the last slot_check failed by its planted failure (fault 6), not otherwise
+    /// the check's fault 5: slot 0's own step-input projection, the one its batched step consumed, the reference
+    /// step's (read by draft_rows for store probe_id_ when probe_id_ >= 0; probe_ok_ once read)
+    std::vector<float> probe_own_, probe_used_, probe_ref_;
+    int probe_id_ = -1;
+    bool probe_ok_ = false;
+    uint64_t check_fault_[2] = {};   ///< checked rounds whose fault was not planted; step-input controls that differ
     /// checked rounds, slot drafts; differing: drafts, probabilities, K/V cells, drafter state, published outputs; rounds
     /// with a chain; planted faults, the ones caught
     uint64_t check_count_[10] = {};

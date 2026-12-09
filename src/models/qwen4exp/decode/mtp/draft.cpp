@@ -123,6 +123,12 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
                 basalt::platform::load_fence();   // the token was seen: its probability is read after it
             };
             wait_step(0);
+            if (probe_id_ >= 0 && probe_id_ == cur_ && !cond && max_steps > 1) {
+                // the slot pass check's reference: the hidden input the first step reads, left by the round's fork
+                probe_id_ = -1;
+                probe_ok_ = cudaStreamSynchronize(cs_) == cudaSuccess &&
+                            cudaMemcpy(probe_ref_.data(), h2_, probe_ref_.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            }
             // every draft arrived: the graph's kernels are done, only its skipped steps' conditional nodes remain
             bool arrived = cond && ((volatile int32_t*) h_out_)[0] >= 0;
             drafts[0] = ((volatile int32_t*) h_out_)[0];
