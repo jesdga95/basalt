@@ -1,8 +1,9 @@
-"""Tests of the community sync: the snapshot it builds, the R2 REST client against a fake server, and the workflow's
-structure.
+"""Tests of the community sync: the snapshot it builds, the request signing, the R2 client against a fake server, and the
+workflow's structure.
 
     python3 tools/test_community_sync.py
 """
+import datetime
 import io
 import json
 import os
@@ -18,9 +19,10 @@ import check_benchmarks as cb  # noqa: E402
 import community_sync as cs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-TOKEN = "r2-SECRET-456"
+KEY_ID = "r2-key-id"
+SECRET = "r2-SECRET-456"
 PRESET = "basalt-bench --community"
-ENV = {"CLOUDFLARE_R2_TOKEN": TOKEN, "CLOUDFLARE_ACCOUNT_ID": "a"}
+ENV = {"R2_ACCESS_KEY_ID": KEY_ID, "R2_SECRET_ACCESS_KEY": SECRET, "CLOUDFLARE_ACCOUNT_ID": "a"}
 
 
 def real_runs():
@@ -82,7 +84,24 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(r2.objects, {(cs.SNAPSHOT_BUCKET, cs.SNAPSHOT_KEY): cs.snapshot(PRESET, rows)})
 
 
+class Signing(unittest.TestCase):
+    def test_the_aws_put_object_example(self):
+        # the worked example of a signed PUT in Amazon's S3 Signature Version 4 documentation
+        h = cs.sigv4_headers("PUT", "examplebucket.s3.amazonaws.com", "/test%24file.text",
+                             {"Date": "Fri, 24 May 2013 00:00:00 GMT", "x-amz-storage-class": "REDUCED_REDUNDANCY"},
+                             b"Welcome to Amazon S3.", "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                             datetime.datetime(2013, 5, 24, tzinfo=datetime.timezone.utc), region="us-east-1")
+        self.assertEqual(h["Authorization"],
+                         "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, "
+                         "SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class, "
+                         "Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+        self.assertEqual(h["x-amz-content-sha256"], "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072")
+        self.assertNotIn("host", h)
+
+
 class Client(unittest.TestCase):
+    NOW = datetime.datetime(2026, 12, 9, 12, 0, tzinfo=datetime.timezone.utc)
+
     def client(self, answers):
         calls = []
 
@@ -91,40 +110,41 @@ class Client(unittest.TestCase):
             a = answers.pop(0)
             if isinstance(a, Exception):
                 raise a
-            return io.BytesIO(json.dumps(a).encode())
-        return cs.R2("acct", TOKEN, opener=opener, sleep=lambda s: None), calls
+            return io.BytesIO(b"")
+        return cs.R2("acct", KEY_ID, SECRET, opener=opener, sleep=lambda s: None, clock=lambda: self.NOW), calls
 
     @staticmethod
-    def http(code, body):
-        return urllib.error.HTTPError("https://api.cloudflare.com/x", code, "x", {}, io.BytesIO(json.dumps(body).encode()))
+    def http(code, xml=b""):
+        return urllib.error.HTTPError("https://acct.r2.cloudflarestorage.com/x", code, "x", {}, io.BytesIO(xml))
 
     def test_request_shape(self):
-        r2, calls = self.client([{"success": True, "result": {}}])
+        r2, calls = self.client([None])
         r2.put("b", "runs.json", b"{}")
-        self.assertEqual(calls[0].full_url, "https://api.cloudflare.com/client/v4/accounts/acct/r2/buckets/b/objects/runs.json")
+        self.assertEqual(calls[0].full_url, "https://acct.r2.cloudflarestorage.com/b/runs.json")
         self.assertEqual(calls[0].get_method(), "PUT")
-        self.assertEqual(calls[0].get_header("Authorization"), "Bearer " + TOKEN)
-        self.assertEqual(calls[0].get_header("Content-type"), "application/json; charset=utf-8")
         self.assertEqual(calls[0].data, b"{}")
+        self.assertEqual(calls[0].get_header("Content-type"), "application/json; charset=utf-8")
+        auth = calls[0].get_header("Authorization")
+        self.assertTrue(auth.startswith(f"AWS4-HMAC-SHA256 Credential={KEY_ID}/20261209/auto/s3/aws4_request, "
+                                        "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature="), auth)
+        self.assertNotIn(SECRET, auth)
 
     def test_retries_rate_limits_and_server_errors(self):
-        r2, calls = self.client([self.http(429, {}), self.http(503, {}), urllib.error.URLError("reset"), {"success": True}])
+        r2, calls = self.client([self.http(429), self.http(503), urllib.error.URLError("reset"), None])
         r2.put("b", "k", b"{}")
         self.assertEqual(len(calls), 4)
 
-    def test_failures_are_loud_and_never_hold_the_token(self):
-        for answers in ([self.http(400, {"errors": [{"message": "bad"}]})],
-                        [self.http(403, {"errors": [{"code": 10000, "message": "Authentication error"}]})],
-                        [{"success": False, "errors": [{"message": "nope"}]}],
-                        [self.http(500, {})] * 5, [urllib.error.URLError("down")] * 5):
+    def test_failures_are_loud_and_never_hold_the_secret(self):
+        denied = b"<?xml version='1.0'?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+        for answers in ([self.http(403, denied)], [self.http(400)], [self.http(500)] * 5, [urllib.error.URLError("down")] * 5):
             r2, _ = self.client(list(answers))
             with self.assertRaises(RuntimeError) as cm:
                 r2.put("b", "k", b"{}")
-            self.assertNotIn(TOKEN, str(cm.exception))
-        r2, _ = self.client([self.http(403, {"errors": [{"message": "no R2 permission"}]})])
+            self.assertNotIn(SECRET, str(cm.exception))
+        r2, _ = self.client([self.http(403, denied)])
         with self.assertRaises(RuntimeError) as cm:
             r2.put("b", "k", b"{}")
-        self.assertIn("R2 answered HTTP 403: no R2 permission", str(cm.exception))
+        self.assertEqual(str(cm.exception), "R2 answered HTTP 403: AccessDenied: Access Denied")
 
 
 class Main(unittest.TestCase):
@@ -138,21 +158,21 @@ class Main(unittest.TestCase):
             self.assertEqual(cs.main(["x"]), 2)
         out = " ".join(str(c.args[0]) for c in pr.call_args_list)
         self.assertIn("CLOUDFLARE_ACCOUNT_ID", out)
-        self.assertNotIn(TOKEN, out)
+        self.assertNotIn(SECRET, out)
 
     def test_invalid_run_files_stop_before_any_call(self):
         with mock.patch.dict(os.environ, ENV, clear=True), mock.patch("builtins.print"), \
                 mock.patch.object(cs, "R2", side_effect=AssertionError("called")):
             self.assertEqual(cs.main(["x", str(ROOT / "docs" / "nonexistent")]), 1)
 
-    def test_the_token_never_reaches_the_output(self):
-        err = urllib.error.HTTPError("https://x", 401, "x", {"Authorization": "Bearer " + TOKEN}, io.BytesIO(b'{"errors":[{"message":"denied"}]}'))
+    def test_the_secret_never_reaches_the_output(self):
+        err = urllib.error.HTTPError("https://x", 403, "x", {"Authorization": SECRET}, io.BytesIO(b"<Error><Code>AccessDenied</Code></Error>"))
         with mock.patch.dict(os.environ, ENV, clear=True), mock.patch("builtins.print") as pr, \
                 mock.patch("urllib.request.urlopen", side_effect=err):
             self.assertEqual(cs.main(["x", str(ROOT / "docs" / "community")]), 1)
         out = " ".join(str(c.args[0]) for c in pr.call_args_list)
-        self.assertIn("denied", out)
-        self.assertNotIn(TOKEN, out)
+        self.assertIn("AccessDenied", out)
+        self.assertNotIn(SECRET, out)
 
 
 class Workflow(unittest.TestCase):
@@ -163,10 +183,11 @@ class Workflow(unittest.TestCase):
         self.assertIn("workflow_dispatch:", self.text)
         self.assertIn("github.ref == 'refs/heads/main'", self.text)
 
-    def test_the_two_settings_by_their_names(self):
-        self.assertIn("CLOUDFLARE_R2_TOKEN: ${{ secrets.CLOUDFLARE_R2_TOKEN }}", self.text)
+    def test_the_three_settings_by_their_names(self):
+        self.assertIn("R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}", self.text)
+        self.assertIn("R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}", self.text)
         self.assertIn("CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}", self.text)
-        self.assertEqual(self.text.count("secrets."), 1)
+        self.assertEqual(self.text.count("secrets."), 2)
         self.assertNotIn("D1", self.text)
         self.assertNotIn("||", self.text)   # no fallback for a missing value
         self.assertNotIn("set -x", self.text)
