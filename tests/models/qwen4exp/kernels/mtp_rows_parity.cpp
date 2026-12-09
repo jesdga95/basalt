@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -271,6 +272,8 @@ int main() {
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(1234);
+    // the kernels built per shape (the experts' widths) run Qwen4-35B-A3B's
+    basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
     // the draft layer's Q8_0 projections at Qwen4-35B-A3B's widths: q (16 heads x 2 x 256), k/v (2 x 256), o, fc_*
     mmvq_rows(2048, 8192, s, rng);
     mmvq_rows(2048, 512, s, rng);
