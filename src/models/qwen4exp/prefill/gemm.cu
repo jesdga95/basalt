@@ -56,10 +56,10 @@ void note(cublasStatus_t s, const char* what) {
 // ---------------------------------------------------------------- thin products
 // Y[T, N] = X[T, K] . W[N, K]^T for N <= kThinMaxN (a GDN gate pair, a router, a one-row gate): one kernel of our own
 // instead of cuBLAS, whose first launch of each shape's kernel costs milliseconds of host heuristics and a lazy module
-// load inside the first prompt.  A block takes 64 tokens x 32 rows of W over the whole K in steps of 64 (cp.async, three
-// stages), each warp 16 tokens x 32 rows on m16n8k16 (FP32 accumulate); W rows past N and tokens past T read zeros.
+// load inside the first prompt.  A block takes 64 tokens x 64 rows of W over the whole K in steps of 64 (cp.async, three
+// stages), each warp 32 tokens x 32 rows on m16n8k16 (FP32 accumulate); W rows past N and tokens past T read zeros.
 // The sum order depends on nothing but K, so every card gives the same bits.
-constexpr int TH_BM = 64, TH_BN = 32, TH_BK = 64, TH_ST = 3;
+constexpr int TH_BM = 64, TH_BN = 64, TH_BK = 64, TH_ST = 3;
 constexpr int TH_SMEM = TH_ST * (TH_BM + TH_BN) * TH_BK * 2;
 __device__ __forceinline__ int th_at(int row, int ch) { return row * TH_BK + ((ch ^ (row & 7)) << 3); }
 __device__ __forceinline__ void th_cp16(void* smem, const void* gmem, bool valid) {
@@ -116,14 +116,15 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
             th_cp16(As + st * TH_BM * TH_BK + th_at(row, ch), X + (ok ? (t0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 4; ++i) {
             const int id = tid + i * 128, row = id >> 3, ch = id & 7;
             const bool ok = n0 + row < N;
             th_cp16(Bs + st * TH_BN * TH_BK + th_at(row, ch), W + (ok ? (int64_t) (n0 + row) * K : 0) + kt * TH_BK + ch * 8, ok);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    float acc[4][4] = {};
+    const int wm = warp >> 1, wn = warp & 1;   // the warp's 32 tokens and 32 rows of the block
+    float acc[2][4][4] = {};
 #pragma unroll
     for (int s = 0; s < TH_ST - 1; ++s) {
         if (s < KT) load(s, s);
@@ -139,30 +140,36 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
         const uint16_t* b_s = Bs + (kt % TH_ST) * TH_BN * TH_BK;
 #pragma unroll
         for (int kk = 0; kk < TH_BK / 16; ++kk) {
-            uint32_t a[4], b[2][4];
-            th_ldsm4(a, a_s + th_at(warp * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+            uint32_t a[2][4], b[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) th_ldsm4(a[mt], a_s + th_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
 #pragma unroll
             for (int nb = 0; nb < 2; ++nb)
-                th_ldsm4(b[nb], b_s + th_at(nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+                th_ldsm4(b[nb], b_s + th_at(wn * 32 + nb * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) th_mma<F16>(acc[nt], a, b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+                    th_mma<F16>(acc[mt][nt], a[mt], b[nt >> 1][(nt & 1) * 2], b[nt >> 1][(nt & 1) * 2 + 1]);
         }
     }
     const int g = lane >> 2, q = lane & 3;
 #pragma unroll
-    for (int rh = 0; rh < 2; ++rh) {
-        const int64_t t = t0 + warp * 16 + rh * 8 + g;
-        if (t >= T) continue;
+    for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt)
+        for (int rh = 0; rh < 2; ++rh) {
+            const int64_t t = t0 + wm * 32 + mt * 16 + rh * 8 + g;
+            if (t >= T) continue;
 #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int n = n0 + nt * 8 + 2 * q + e;
-                if (n >= N) continue;
-                float* y = Y + t * ldy + n;
-                *y = beta != 0.0f ? *y + acc[nt][rh * 2 + e] : acc[nt][rh * 2 + e];
-            }
-    }
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int n = n0 + wn * 32 + nt * 8 + 2 * q + e;
+                    if (n >= N) continue;
+                    float* y = Y + t * ldy + n;
+                    *y = beta != 0.0f ? *y + acc[mt][nt][rh * 2 + e] : acc[mt][nt][rh * 2 + e];
+                }
+        }
 }
 constexpr int64_t kThinMaxN = 256;
 // the thin kernel's operands: K a whole number of steps, 16-byte aligned rows

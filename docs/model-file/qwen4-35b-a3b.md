@@ -50,6 +50,28 @@ byte. DIR needs only `config.json` and the shards that hold `mtp.*` tensors; the
 For a new conversion, `meta.mtp.source_sha256` hashes the source tensor bytes and names, in the same format as a fetched
 MTP manifest. Older checkpoint builds recorded a digest of the tensor layout.
 
+## The 8-bit pack
+
+For cards with the VRAM for it (a 96 GB card holds every expert), one command builds the 8-bit pack straight from the BF16
+checkpoint and the DFlash 2 drafter (CPU only; the routed experts take most of the time):
+
+```sh
+python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --experts-mxfp8 0-39 --dense-q8-0 --ple-q q8_0 --head-i8 \
+    --drafter Qwen4-35B-A3B-Dflash2 --out Qwen4-35B-A3B-MX8D.basalt
+```
+
+| Part | Form |
+| --- | --- |
+| Routed experts | MXFP8 (type 46), every layer, rounded once from BF16 (as `--splice --experts-mxfp8` above) |
+| Attention, GDN and shared-expert projections | Q8_0 blocks in `gguf` (`--dense-q8-0`), the prompt path on the int8 tensor cores, per-32 activation rounding |
+| Hyper-connections | `hc8`: int8 codes with an fp16 scale per 32 values, from the BF16 matrices |
+| Output head | `head_i8` (`--head-i8`), beside the Q8_0 `output.weight` |
+| n-gram table | Q8_0 (`--ple-q q8_0`) |
+| Drafters | the MTP layer from the checkpoint's `mtp.*` tensors, DFlash 2 as `dflash2` (`--drafter`) |
+
+A checkpoint revision that changes only the MTP weights is built from a directory that links the base shards and holds the new
+ones. The pack runs on one GPU like every MXFP8 pack; its experts are 33.2 GB, and what the card cannot hold streams over PCIe.
+
 ## Sections
 
 - `experts`, `experts.layout`: 256 routed experts per layer, NVFP4 blobs ending in an FP32 tail `{s_gate, s_up, s_down, 0}`. The
