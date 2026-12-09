@@ -13,20 +13,21 @@
 <link rel="stylesheet" href="web/app.css">
 <script src="web/i18n-en.js"></script>
 <script src="web/i18n-es.js"></script>
+<script src="web/i18n-ru.js"></script>
 <script src="web/i18n.js"></script>
 <script defer src="web/monitor.js"></script>
 </head>
 <body>
 
 <header class="top">
-  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark" data-i18n="static.monitor.basalt">Basalt</span></div>
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></div>
   <div class="crumb">
     <span class="crumb-sep" aria-hidden="true">/</span>
     <span class="model" data-i18n="static.monitor.requests">Requests</span>
   </div>
   <span class="grow"></span>
   <span class="where" id="host"></span>
-  <select class="lang" id="lang" aria-label="Language" data-i18n-aria-label="static.language"><option value="en">English</option><option value="es">Español</option></select>
+  <select class="lang" id="lang" aria-label="Language" data-i18n-aria-label="static.language"><option value="en">English</option><option value="es">Español</option><option value="ru">Русский</option></select>
   <button type="button" class="unload quiet" id="clear" data-i18n="static.monitor.clearAll">Clear all</button>
   <a class="unload link" href="/" data-i18n="static.monitor.backToBasalt">Back to Basalt</a>
 </header>

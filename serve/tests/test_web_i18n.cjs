@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es"]);
+assert.deepEqual(codes, ["en", "es", "ru"]);
 
 const locales = {};
 for (const code of codes) {
@@ -30,21 +30,23 @@ for (const [key, value] of Object.entries(en.strings)) {
   assert.ok(!value.includes("—"), `en.${key} uses an em dash`);
 }
 
-// Spanish has exactly the English keys, no empty values, and the same {placeholders} per key.
+// Spanish and Russian have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-const es = locales.es;
-for (const part of ["strings", "states"]) {
-  assert.deepEqual(Object.keys(es[part]).sort(), Object.keys(en[part]).sort(), `es.${part} keys differ from en`);
+for (const code of ["es", "ru"]) {
+  const dict = locales[code];
+  for (const part of ["strings", "states"]) {
+    assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
+  }
+  for (const [key, value] of Object.entries(dict.strings)) {
+    assert.equal(typeof value, "string", `${code}.${key} is not a string`);
+    assert.ok(value.length > 0, `${code}.${key} is empty`);
+    assert.ok(!value.includes("<"), `${code}.${key} contains markup: ${value}`);
+    assert.equal(value, value.trim(), `${code}.${key} has leading/trailing space: ${JSON.stringify(value)}`);
+    if (code === "es") assert.ok(!value.includes("—"), `${code}.${key} uses an em dash`);   // Russian typography uses the dash
+    assert.deepEqual(placeholders(value), placeholders(en.strings[key]), `${code}.${key} placeholders differ from en`);
+  }
+  for (const [key, value] of Object.entries(dict.states)) assert.ok(value.length > 0, `${code}.states.${key} is empty`);
 }
-for (const [key, value] of Object.entries(es.strings)) {
-  assert.equal(typeof value, "string", `es.${key} is not a string`);
-  assert.ok(value.length > 0, `es.${key} is empty`);
-  assert.ok(!value.includes("<"), `es.${key} contains markup: ${value}`);
-  assert.equal(value, value.trim(), `es.${key} has leading/trailing space: ${JSON.stringify(value)}`);
-  assert.ok(!value.includes("—"), `es.${key} uses an em dash`);
-  assert.deepEqual(placeholders(value), placeholders(en.strings[key]), `es.${key} placeholders differ from en`);
-}
-for (const [key, value] of Object.entries(es.states)) assert.ok(value.length > 0, `es.states.${key} is empty`);
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
@@ -121,16 +123,19 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html", "monitor.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n") > at("i18n-es"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-ru") > at("i18n-es") && at("i18n") > at("i18n-ru"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<select class="lang" id="lang"'), `${f}: language select missing`);
 }
 
 // selection order: stored choice, else browser language with a dictionary, else English
 for (const [opts, lang, tag] of [
   [{ stored: "es", language: "en-US" }, "es", "es-ES"],
+  [{ stored: "ru", language: "en-US" }, "ru", "ru-RU"],
   [{ stored: "en", language: "es-ES" }, "en", "en-US"],
   [{ language: "es-MX" }, "es", "es-ES"],
   [{ language: "es" }, "es", "es-ES"],
+  [{ language: "ru-RU" }, "ru", "ru-RU"],
+  [{ language: "ru" }, "ru", "ru-RU"],
   [{ language: "en-GB" }, "en", "en-US"],
   [{ language: "de-DE" }, "en", "en-US"],
   [{ stored: "xx", language: "es-MX" }, "es", "es-ES"],
@@ -146,6 +151,11 @@ assert.equal(spanish.BTI18N.t("totals.tip", { generating: "G", reading: "R", reu
   "Desde S: P tokens de prompt (U reusados), R leyendo, G generando");
 assert.equal(spanish.BTI18N.stateLabel("queued"), "En cola");
 assert.equal(spanish.titleEl.attrs.title, "Precios y totales");
+const russian = loadLoader({ language: "ru-RU" });
+assert.equal(russian.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "С S: P промпт-токенов (U из кеша), R чтение, G генерация");
+assert.equal(russian.BTI18N.stateLabel("queued"), "Очередь");
+assert.equal(russian.titleEl.attrs.title, "Цены и итоги");
 
 console.log("Web i18n dictionaries and loader: passed");
 

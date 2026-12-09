@@ -284,7 +284,7 @@ bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     // MXFP8 at 2048 x 512: CUDA0 runs its groups on the tensor-core tiles (kernels/moe_ffn.hpp), the CPU on its rows; no
     // peer kernel reads it
     if (!has_peer && f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512) return true;
-    // float-row layers: qfn_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
+    // float-row layers: engine_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
     return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
 

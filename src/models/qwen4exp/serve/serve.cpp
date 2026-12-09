@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/qfn_serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
+// src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -7,7 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
-#include "qfn_session.hpp"
+#include "session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -15,9 +15,9 @@ namespace {
 
 // The engine's face as a loaded model: what the shared server asks of a model besides its sessions.  The start itself ran
 // before (the engine's own placement of every byte), so plan and attach have nothing left to do.
-class QfnModel final : public basalt::model::LoadedModel {
+class ServedModel final : public basalt::model::LoadedModel {
 public:
-    QfnModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
+    ServedModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
         desc_.arch = "qwen4exp";
         desc_.n_vocab = n_vocab;
         desc_.n_embd = n_embd;
@@ -38,7 +38,7 @@ private:
 
 }  // namespace
 
-int QfnEngine::init_slots() {
+int Engine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     // stage_evicted is sized in init_verify; kv_side() hands out pointers into it, so keep it here
@@ -71,13 +71,13 @@ int QfnEngine::init_slots() {
     drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
     drive.d.fixed_costs = o.reproducible;
     // (the idle link; the windows measure what the copies reach beside the pool)
-    drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (QfnEngine::measure_link)
+    drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (Engine::measure_link)
     return 0;
 }
 
 // A card that keeps experts out of VRAM plans them on the host, so its windows hold at most a slot's draft rows: the
 // row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
-void QfnEngine::warm_host_planned_graphs() {
+void Engine::warm_host_planned_graphs() {
     if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
     const auto t0 = Clock::now();
     std::string err;
@@ -98,7 +98,7 @@ void QfnEngine::warm_host_planned_graphs() {
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
 }
 
-void QfnEngine::warm_batch_graphs() {
+void Engine::warm_batch_graphs() {
     warm_host_planned_graphs();
     if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
     const auto t0 = Clock::now();
@@ -135,7 +135,7 @@ void QfnEngine::warm_batch_graphs() {
                       batch_graphs_warm ? "" : " (not every count: the rest capture on first use)");
 }
 
-void QfnEngine::warm_prompt_path(QfnSession& s) {
+void Engine::warm_prompt_path(Session& s) {
     if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0) return;
     const auto t0 = Clock::now();
     const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
@@ -180,7 +180,7 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
 // The elastic KV's ceiling with everything loaded, warmed and reserved: the start states it once, as the log line and as
 // the word the INFO facts carry at READY (its cells, and the VRAM the sessions' state can still take on the card).  On a
 // layer split there is one word per card: the same cells, and the bytes that card's sessions take to hold them.
-void QfnEngine::state_kv_ceiling() {
+void Engine::state_kv_ceiling() {
     const basalt::program::KvCeiling c = kv_ceiling_fit();
     if (c.cells < 0) return;
     const int n = std::max(o.batch, 1);
@@ -197,7 +197,7 @@ void QfnEngine::state_kv_ceiling() {
 }
 
 // A layer split: each stage's card gets its own plan, sampled on that card as CUDA0's is below.
-void QfnEngine::init_repro_stage_budgets() {
+void Engine::init_repro_stage_budgets() {
     if (!o.reproducible || kv_floor <= 0 || stages.empty() || !stage_repro_kv_budget_.empty()) return;
     stage_repro_prompt_bytes_ = std::make_unique<std::atomic<uint64_t>[]>(stages.size());
     stage_repro_kv_budget_.assign(stages.size(), std::nullopt);
@@ -219,7 +219,7 @@ void QfnEngine::init_repro_stage_budgets() {
     }
 }
 
-void QfnEngine::init_repro_kv_budget() {
+void Engine::init_repro_kv_budget() {
     init_repro_stage_budgets();
     if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
     const basalt::core::OnDevice on_main(0);
@@ -236,7 +236,7 @@ void QfnEngine::init_repro_kv_budget() {
                       (long long) ((*repro_kv_budget_ - tracked) >> 20));
 }
 
-basalt::model::Result QfnSession::prepare() {
+basalt::model::Result Session::prepare() {
     // Take the shared snapshot once, after the server has reserved its checkpoint buffers; the ceiling is stated then too,
     // with nothing left to allocate.
     if (b_ == 0) {
@@ -246,12 +246,12 @@ basalt::model::Result QfnSession::prepare() {
     return {};
 }
 
-int QfnEngine::serve() {
+int Engine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
     basalt::model::Started started;
-    started.model = std::make_unique<QfnModel>(n_vocab, g.n_embd, g.n_layers);
-    for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<QfnSession>(*this, b));
+    started.model = std::make_unique<ServedModel>(n_vocab, g.n_embd, g.n_layers);
+    for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<Session>(*this, b));
     const basalt::model::ModelAdapter* adapter = basalt::model::find_adapter("qwen4exp");
     if (adapter == nullptr) {
         basalt::log::error("basalt serve", "the qwen4exp adapter is not registered");
@@ -264,7 +264,7 @@ int QfnEngine::serve() {
     warm_solo_graphs();
     warm_batch_graphs();
     warm_dflash2_commit();
-    warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    warm_prompt_path(static_cast<Session&>(*started.sessions[0]));
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
         init_repro_kv_budget();
         const int rc = batch_check(started);
@@ -278,7 +278,7 @@ int QfnEngine::serve() {
 }
 
 // --diag-batch-check: the shared batch check over the slots' sessions (model/batch_check.hpp) in place of serving (after the same warm-up)
-int QfnEngine::batch_check(basalt::model::Started& started) {
+int Engine::batch_check(basalt::model::Started& started) {
     if (started.sessions.size() < 2) {
         basalt::log::error("basalt batch", "the batch check needs --max-running 2 or more slots");
         return 1;
