@@ -295,6 +295,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
@@ -306,6 +307,10 @@ void qsa_set_kv_int8(bool enabled);
 /// The elastic KV: states initialized while `floor_cells` > 0 (and not streamed, not a ring) put their K/V pools in a
 /// KvArena with the first `floor_cells` cells backed, instead of in the session arena; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
+/// While set, a whole (not streamed, not elastic) state's K/V pool arrays are the caller's: qsa_state_bytes leaves them out
+/// and qsa_state_init leaves their pointers null for the caller to set.
+void qsa_set_kv_external(bool external);
+bool qsa_kv_external();
 /// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
 /// that holds no conversation costs no VRAM).
 void qsa_set_kv_lazy(bool lazy);
