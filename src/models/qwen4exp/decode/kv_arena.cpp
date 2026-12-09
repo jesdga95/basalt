@@ -36,7 +36,7 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
             a.base = cudaMalloc(&p, (size_t) a.reserved) == cudaSuccess ? (uint8_t*) p : nullptr;
             if (a.base == nullptr) (void) cudaGetLastError();
         } else {
-            a.base = vmm::reserve(a.reserved);
+            a.base = vmm::reserve(a.reserved, gran_);   // on a granule, so a segment of it can be another arena's
         }
         if (a.base == nullptr) {
             err = flat_ ? std::string(kKvNoVram) + " (no virtual memory management: a KV pool is allocated whole, " +
@@ -51,15 +51,16 @@ bool KvArena::open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64
 }
 
 bool KvArena::open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
-                      int64_t page_cells, bool flat, std::string& err) {
+                      int64_t page_cells, std::string& err) {
     close();
-    if (pages <= 0 || page_cells <= 0 || page_bytes.empty() || bases.size() != page_bytes.size()) {
+    if (pages <= 0 || page_cells <= 0 || page_bytes.empty() || bases.size() != page_bytes.size() ||
+        std::find(page_bytes.begin(), page_bytes.end(), 0ull) != page_bytes.end()) {
         err = "KvArena: empty layout";
         return false;
     }
-    flat_ = flat;
-    gran_ = flat ? 2ull << 20 : vmm::granularity();
-    if (gran_ == 0) { err = "KvArena: no address granularity"; return false; }
+    flat_ = false;
+    gran_ = vmm::supported() ? vmm::granularity() : 0;
+    if (gran_ == 0) { err = "KvArena: a borrowed range needs virtual memory management"; return false; }
     pages_ = pages;
     page_cells_ = page_cells;
     for (size_t i = 0; i < page_bytes.size(); ++i) {

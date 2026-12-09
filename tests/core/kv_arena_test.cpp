@@ -3,10 +3,12 @@
 // virtual memory management (exits 77 without one: the arena then allocates whole and gives nothing back).
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -131,15 +133,16 @@ int main() {
     // segments of one owner's ranges (the drafter's stores in place): each borrower backs its own pages at its offset,
     // independently of the others, and gives them back without releasing the owner's range
     {
-        constexpr int64_t kSeg = 1024;   // pages a segment: whole granules of both arrays
         const std::vector<uint64_t> seg_pb = {kPage * 4 * 128, kPage * 4 * 128};
+        const uint64_t gran = basalt::core::vmm::granularity(), per = gran / std::gcd(seg_pb[0], gran);
+        const int64_t kSeg = (int64_t) ((1024 + per - 1) / per * per);   // pages a segment: whole granules of both arrays
         basalt::core::KvArena owner;
         if (!owner.open(seg_pb, 3 * kSeg, kPage, err)) return fail("open owner", err);
         basalt::core::KvArena seg[2];
         for (int k = 0; k < 2; ++k) {
             const uint64_t at = (uint64_t) (k + 1) * kSeg;
             if (!seg[k].open_at({owner.array(0) + at * seg_pb[0], owner.array(1) + at * seg_pb[1]}, seg_pb, kSeg, kPage,
-                                false, err))
+                                err))
                 return fail("open a segment", err);
         }
         if (seg[0].array(1) != owner.array(1) + kSeg * seg_pb[1]) return fail("segment address");
@@ -154,10 +157,15 @@ int main() {
         if (!all(seg[1].array(0), 700 * seg_pb[0], 0x22)) return fail("the other segment kept");
         if (!seg[0].map(kPage, err) || !all(seg[0].array(0), seg_pb[0], 0)) return fail("a segment remapped zero", err);
         basalt::core::KvArena odd;
-        if (odd.open_at({owner.array(0) + seg_pb[0], owner.array(1) + seg_pb[1]}, seg_pb, kSeg, kPage, false, err))
+        if (odd.open_at({owner.array(0) + seg_pb[0], owner.array(1) + seg_pb[1]}, seg_pb, kSeg, kPage, err))
             return fail("a segment off a granule refused");
+        if (odd.open_at({owner.array(0) + kSeg * seg_pb[0], owner.array(1) + kSeg * seg_pb[1]}, {seg_pb[0], 0}, kSeg, kPage, err))
+            return fail("a zero page pitch refused");
         seg[0].close();
         seg[1].close();
+        // the owner's range outlives its borrowers, and it backs the whole span itself once they are gone
+        if (!owner.map(3 * kSeg * kPage, err) || !all(owner.array(0) + 2 * kSeg * seg_pb[0], kSeg * seg_pb[0], 0))
+            return fail("the owner maps the span again", err);
         owner.close();
     }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
