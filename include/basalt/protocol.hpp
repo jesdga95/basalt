@@ -55,13 +55,15 @@ inline std::string context_kv_room_line(long long prompt, const std::string& why
            " tokens) exceeds the context the KV pool has room for (" + why + ")\n";
 }
 
-/// `CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X]`: the conversation cache's RAM tier and the
-/// parkings RAM admission refused since startup, after a park, a refusal or (with `restored` >= 0, the tokens a request
+/// `CONV parked=N bytes=N evictions=N refused=N slot_parked=N slot_bytes=N[ restored=N restored_ms=X]`: the conversation cache's RAM tier and the
+/// parkings RAM admission refused since startup. The slot figures are subsets of parked and bytes. After a park, a
+/// refusal or (with `restored` >= 0, the tokens a request
 /// got back and the ms it took) a restore.
 inline std::string conversation_line(size_t parked, size_t bytes, size_t evictions, uint64_t refused,
-                                     long long restored = -1, double restored_ms = 0) {
+                                     size_t slot_parked, size_t slot_bytes, long long restored = -1, double restored_ms = 0) {
     std::string l = "CONV parked=" + std::to_string(parked) + " bytes=" + std::to_string(bytes) +
-                    " evictions=" + std::to_string(evictions) + " refused=" + std::to_string(refused);
+                    " evictions=" + std::to_string(evictions) + " refused=" + std::to_string(refused) +
+                    " slot_parked=" + std::to_string(slot_parked) + " slot_bytes=" + std::to_string(slot_bytes);
     if (restored >= 0) {
         char ms[32];
         std::snprintf(ms, sizeof ms, "%.1f", restored_ms);

@@ -58,14 +58,14 @@ for raw in sys.stdin:
 
 
 class Lifetime(unittest.TestCase):
-    def start(self, log):
+    def start(self, log, park_line=PARK):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         script = Path(d.name) / "fake_engine.py"
         script.write_text(FAKE, encoding="utf-8")
         real = subprocess.Popen
         with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(
-                subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:], PARK], **kw)):
+                subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:], park_line], **kw)):
             engine = ProcessEngine("basalt", [], log=str(Path(d.name) / "engine.log") if log else None)
         self.addCleanup(engine.close)
         return engine
@@ -131,6 +131,20 @@ class Lifetime(unittest.TestCase):
         self.wait(engine, {"parked": 6, "bytes": 13314398618, "evictions": 3})
         self.assertTrue(engine.lines.empty())
         self.assertNotIn("CONV", Path(engine.log.name).read_text(encoding="utf-8"))
+
+    def test_metrics_reports_the_idle_slot_subset_separately(self):
+        engine = self.start(log=True, park_line=PARK + " slot_parked=2 slot_bytes=8000000000")
+        self.park(engine)
+        expected = {"parked": 6, "bytes": 13314398618, "evictions": 3,
+                    "slot_parked": 2, "slot_bytes": 8000000000}
+        self.wait(engine, expected)
+        tokenizer = ByteTokenizer()
+        svc = Service(engine, tokenizer, ChatTemplate.from_file(TEMPLATE))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/metrics", timeout=5) as reply:
+            self.assertEqual(json.load(reply)["conversation"], expected)
 
     def test_metrics_carries_them_and_a_mock_engine_has_none(self):
         engine = MockEngine(ByteTokenizer(), "Hi.")
