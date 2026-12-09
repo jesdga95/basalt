@@ -156,8 +156,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     return true;
 }
 
-bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
-                             PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
+                                 PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     using namespace basalt::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -264,12 +264,19 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (!ar_plan_intact(err)) return false;
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
-    for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
-    progress_at("decode");
-    progress_beat();
+    if (le_ >= g.n_layers) {
+        for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
+        progress_at("decode");
+        progress_beat();
+    }
     return true;
+}
+
+bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
+                             PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+    if (!run_slot_segs_one(rows, lens, S, tokens, pos, pool, user, out, err)) return false;
+    return le_ >= g_->n_layers || next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
 }
 
 bool Verifier::commit_slots(const int* n_keep, std::string& err) {

@@ -443,7 +443,17 @@ private:
     int win_segs{};
     bool commit_open{};
     std::vector<uint8_t> kv_wait{};
+    /// One batch window's arguments, handed from slot_windows_s0 to slot_windows_s1.
+    struct WinArgs {
+        int slots[basalt::kernels::kVerifyMaxT] = {}, lens[basalt::kernels::kVerifyMaxT] = {};
+        int64_t pos[basalt::kernels::kVerifyMaxT] = {};
+        int32_t tok[basalt::kernels::kVerifyMaxT] = {};
+        int R = 0, n = 0;
+        Clock::time_point w0{};
+    };
     bool slot_windows(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
+    bool slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, WinArgs& w, std::string& e);
+    bool slot_windows_s1(WinArgs& w, std::string& e);
     bool commit_settle(std::string& e);
     /// After a batch window: the rate the staged copies reached beside the pool (the GPU's own stamps and the host planner's copy counts),
     /// a running mean that sets the bus share of both planners.

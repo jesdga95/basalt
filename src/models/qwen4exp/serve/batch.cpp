@@ -144,14 +144,21 @@ bool Engine::round_begin(int running, std::string& e) {
 }
 
 // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
-// commit lands first; each row's pick goes to win_out.
+// commit lands first; each row's pick goes to win_out.  The window is two halves: s0 runs settle, the rings, the slot
+// tables and the card-0 stage; s1 runs the stages after it (the chain's tail) and the counters.
 bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
+    WinArgs w;
+    return slot_windows_s0(ss, reqs, n, w, e) && slot_windows_s1(w, e);
+}
+
+bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, WinArgs& w, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     solo_leave(e);
     if (!commit_settle(e)) return false;
-    int slots[MR] = {}, lens[MR] = {};
-    int64_t pos[MR] = {};
-    int32_t tok[MR] = {};
+    int* const slots = w.slots;
+    int* const lens = w.lens;
+    int64_t* const pos = w.pos;
+    int32_t* const tok = w.tok;
     int R = 0, pen_h = 0;
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
     for (int i = 0; i < n; ++i)
@@ -225,16 +232,35 @@ bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest
     drive.d.experts = 0;
     drive.d.failed = false;
     if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
-    const Clock::time_point w0 = Clock::now();
-    if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
+    w.n = n;
+    w.R = R;
+    w.w0 = Clock::now();
+    if (!ver.run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e)) {
+        if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+        return false;
+    }
+    return true;
+}
+
+// The chain's tail: each stage after the card-0 one runs its window, one after the other, into the same picks.
+bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
+    bool ok = true;
+    for (basalt::core::Verifier* v = &ver; ok && v->continues();) {
+        basalt::core::Verifier* nx = v->next_stage();
+        ok = nx->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, win_pool_fn, v->next_user(), win_out, e);
+        v = nx;
+    }
+    if (!ok || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
+    const int R = w.R;
+    const int n = w.n;
     win_rows = R;
     win_segs = n;
     measure_link();
-    bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w.w0).count();
     ++bt_windows;
     bt_rows += R;
     last_window_end_ = Clock::now();
