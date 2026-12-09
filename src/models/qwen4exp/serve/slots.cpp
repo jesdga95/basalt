@@ -129,10 +129,11 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         if (basalt::core::session_kv_cells(u) <= agreed) continue;
         std::string re;
+        const uint64_t was = basalt::core::session_kv_mapped_bytes(u);
         // a failed give-back only leaves that side more cells than it needs: said, not refused
         if (!kv_release_side(kv_side(k), u, agreed, re, false))
             basalt::log::warn("basalt serve", "slot %d, KV side %d keeps its extra cells: %s", b, k, re.c_str());
-        regrow_due_ = true;
+        if (basalt::core::session_kv_mapped_bytes(u) != was) regrow_due_ = true;
     }
     for (int k = 0; k < n_sides; ++k)
         if (fresh[(size_t) k]) basalt::core::slot_state_remap(stage_state((size_t) k, b));
