@@ -148,3 +148,13 @@ assert.equal(spanish.BTI18N.stateLabel("queued"), "En cola");
 assert.equal(spanish.titleEl.attrs.title, "Precios y totales");
 
 console.log("Web i18n dictionaries and loader: passed");
+
+// Visible static text in the pages carries a data-i18n key (its own element), apart from the id and path text the scripts fill in.
+for (const f of ["index.html", "monitor.html"]) {
+  const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/<(script|style|head)[\s\S]*?<\/\1>/g, "");
+  for (const m of src.matchAll(/<(\w+)([^>]*)>([^<]*[A-Za-z][^<]*)</g)) {
+    const text = m[3].trim();
+    if (!text || m[2].includes("data-i18n=") || /^(Basalt|j|k|c|[1-4])$/.test(text) || ["option", "b", "em"].includes(m[1])) continue;
+    assert.fail(`${f}: static text without data-i18n: <${m[1]}> ${text}`);
+  }
+}
