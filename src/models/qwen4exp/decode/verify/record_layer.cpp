@@ -494,7 +494,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
-    if (dm || v_.tile_layer(l)) {}
+    if (dm || v_.tile_type(l) != 0) {}
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

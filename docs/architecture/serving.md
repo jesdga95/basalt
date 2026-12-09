@@ -28,6 +28,14 @@ The protocol text and error paths are shared contracts with the Python server an
 change preserves those contracts and is checked against a frozen engine with fixed expert placement, including batch
 slots, cancellation and conversation restoration.
 
+A prompt with multiple media blocks also checkpoints immediately before the final block, alongside the existing
+checkpoint after it. Changing that block can resume from the earlier boundary; changing only the following question
+can resume from the later one. Image keys include both content and token position. The checkpoint uses the model's
+ordinary running-state save/restore, while positional KV cells below it remain unchanged.
+A batch slot may retain this one extra media boundary through turn rotation. It shares the existing checkpoint pool
+and count limit; neither reservation grows. Pool pressure can evict it, and restoration then uses a shorter valid prefix.
+Text-only slot retention is unchanged. An image block is never split by either boundary.
+
 `ModelSession::prefill_yieldable()` opts an adapter into cooperative prompt reads. `PrefillRequest::yield`
 asks for a return before another chunk is queued. The adapter fills its committed token count only after all queued
 work, running state and draft context have landed and shared prompt workspaces have been returned. A cancellation's
@@ -36,6 +44,9 @@ work, running state and draft context have landed and shared prompt workspaces h
 The session driver parks a solo read in its own slot with the prompt cache enabled. A projected image block runs
 to completion before a yield, including a checkpoint that ends at its boundary. The parked prefix carries the image
 keys for committed rows, and the chunk partition is reused only when all image keys and token IDs match.
+Batch slots retain the checkpoint at the final media block's end alongside the root and recent turn ends, so a
+changed text suffix can reuse the projected rows. This anchor shares the ordinary checkpoint pool and may be evicted
+under pressure. Text-only requests retain their existing checkpoint policy.
 `INFO prefill_yield_media=1` allows the Python scheduler to request a yield for a prompt with embeddings.
 A resumed image admission can yield again if the first turn went to the image encoder.
 Before the parked read continues, newly admitted slots with zero or one output token get a turn of up to sixteen tokens, so framing tokens
@@ -44,3 +55,29 @@ prompt; a changed suffix can reuse its valid prefix but does not inherit the par
 sixty-four batch rounds, applies leading active-slot stops, and gives pending control commands their place. It is
 best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in; other adapters keep their
 existing prompt scheduling.
+
+## Restored conversation buffers
+
+Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
+Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
+The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.
+Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
+Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
+image becomes reusable with the restored token extent as its initial unchanged prefix.
+
+### Image embedding handles
+
+The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with
+`--vision dynamic`. `INFO media_cache=1` advertises `ENCM`, which writes the same
+verified SVE output as `ENC` and adds an opaque `media=<handle>` to each reply.
+`GENI` also accepts an `SVM1` file: its first line is `SVM1`, followed by one
+handle per image in prompt order. The engine retains up to 256 MiB in an LRU.
+Active requests share ownership of the rows independently of that budget.
+
+A missing handle returns `ERR media cache miss` before prompt evaluation. The
+server retries once from the immutable bytes verified when the encoder published
+them, then drops the affected handles so later requests use those bytes directly.
+Attaching another engine also drops handles. The verified Python bytes share the
+existing image cache budget and eviction lifetime. Engines without the capability,
+sidecar vision and videos retain the SVE protocol. Mixed image/video requests use
+SVE for every record. The existing KV checkpoint policy applies.

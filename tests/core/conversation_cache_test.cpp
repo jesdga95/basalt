@@ -1,4 +1,5 @@
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_prefault.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,9 +22,189 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
     s.cvec = cvec;
     return s;
 }
+size_t g_locked = 0, g_unlocked = 0;
+size_t fake_lock(const void*, size_t bytes) { g_locked += bytes; return bytes; }
+void fake_unlock(const void*, size_t bytes) { g_unlocked += bytes; g_locked -= std::min(g_locked, bytes); }
+size_t half_lock(const void*, size_t bytes) { const size_t got = bytes / 2; g_locked += got; return got; }
+const HostRangeLock kFakeLock = {fake_lock, fake_unlock};
+const HostRangeLock kHalfLock = {half_lock, fake_unlock};
+/// An image whose K/V is `kv_bytes` per buffer, in two buffers: the bytes a restore copies back.
+SavedConversation kv_image(std::initializer_list<int32_t> ids, size_t kv_bytes) {
+    SavedConversation s = image(ids);
+    ConversationKv layer;
+    layer.k.resize(kv_bytes, 3);
+    layer.v.resize(kv_bytes, 5);
+    s.kv.push_back(std::move(layer));
+    return s;
+}
 }
 
 int run_conversation_cache_test() {
+    {
+        constexpr size_t tail = 8192;
+        ConversationCache cache(4 * tail, 4);
+        auto reservation = cache.prefault_counter();
+        {
+            ConversationPrefault ahead(std::vector<size_t>{tail, tail}, reservation);
+            check(cache.prefault_room() == 2 * tail && cache.prefault_bytes() == 2 * tail,
+                  "an immutable plan reserves its ready and in-flight capacity before allocation");
+            check(ahead.fill_one([](size_t) { return true; }), "reserved plan publishes one small buffer");
+            check(ahead.close(&cache.segment_pool()) == tail && cache.prefault_bytes() == 2 * tail,
+                  "close transfers ready ownership to the pool without losing the outstanding reservation");
+            cache.segment_pool().clear(false);
+            check(cache.prefault_bytes() == tail,
+                  "clearing the pool preserves a cancelled producer's outstanding reservation");
+            {
+                ConversationPrefault replacement(std::vector<size_t>{3 * tail}, reservation);
+                check(cache.prefault_bytes() == 4 * tail && cache.prefault_room() == 0,
+                      "a larger replacement can reserve the remaining budget before the old producer exits");
+                check(replacement.fill_one([](size_t) { return true; }),
+                      "the replacement starts while a cancelled producer still owns its reservation");
+            }
+            check(cache.prefault_bytes() == tail,
+                  "a replacement releases only its own reservation");
+        }
+        check(cache.prefault_bytes() == 0 && cache.prefault_room() == 4 * tail,
+              "destroying the cancelled producer releases its independent reservation token");
+    }
+    {
+        constexpr size_t tail = 256 * 1024, slack = 65536;
+        ConversationPrefault ahead(std::vector<size_t>{tail + slack, 8192});
+        size_t charged = 0;
+        const auto admit = [&](size_t n) { charged += n; return true; };
+        check(ahead.fill_one(admit) && ahead.fill_one(admit) && !ahead.fill_one(admit),
+              "variable prefault fills the immutable plan once");
+        check(charged == tail + slack + 8192 && ahead.filled_bytes() == charged,
+              "variable prefault admits and reports actual capacities");
+        ConversationSegmentPool pool;
+        check(ahead.close(&pool) == charged && pool.bytes() == charged,
+              "prefault transfers small completed buffers under the byte limit");
+        check(pool.reusable_bytes({tail + 4096, 4096}) == tail + 8192,
+              "warm credit follows actual size matching after a page extension");
+        ConversationBuffer extended;
+        extended.resize_for_overwrite(tail + 4096, &pool);
+        check(pool.bytes() == 8192 && extended.bytes() >= tail + slack,
+              "a slightly larger capture borrows a warmed tail with charged slack");
+        ConversationBuffer small;
+        small.resize_for_overwrite(4096, &pool);
+        check(pool.bytes() == 0, "a smaller snapshot field borrows a bounded larger capacity");
+        check(ahead.close(&pool) == 0, "closed variable plans cannot republish their buffers");
+
+        ConversationPrefault pressured(std::vector<size_t>{tail});
+        check(!pressured.fill_one([](size_t) { return false; }) && pressured.close(&pool) == 0,
+              "a refused variable allocation leaves no reusable or resident bytes");
+        ConversationCache cache(2 * tail, 4);
+        check(cache.prefault_room() == 2 * tail, "warm reserve starts within the RAM tier budget");
+        SavedConversation saved = image({1, 2});
+        const size_t bytes = saved.bytes();
+        check(cache.put(std::move(saved)) && cache.prefault_room() == 2 * tail - bytes,
+              "parked images reduce the room offered to an immutable warm plan");
+    }
+    {
+        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        ConversationSegmentPool pool;
+        ConversationBuffer recycled;
+        recycled.resize_for_overwrite(segment);
+        pool.recycle(recycled, segment);
+
+        ConversationPrefault ahead(1);
+        ahead.grow_to(3);
+        size_t headroom = segment;
+        const auto admit = [&](size_t need) {
+            if (need > headroom) return false;
+            headroom -= need;
+            return true;
+        };
+        check(ahead.fill_one(admit) && !ahead.fill_one(admit), "prefault stops at RAM headroom");
+        headroom = 2 * segment;
+        check(ahead.fill_one(admit) && ahead.full() && !ahead.fill_one(admit),
+              "prefault counts recycled segments and stops at the target");
+        check(ahead.close(&pool) == 2 * segment && pool.bytes() == 3 * segment,
+              "closing transfers only finished segments to the park");
+        check(!ahead.fill_one(admit) && ahead.close(&pool) == 0, "a closed job cannot refill");
+
+        ConversationPrefault pressured(0);
+        pressured.grow_to(1);
+        check(pressured.fill_one(admit) && pressured.close() == segment, "shedding drops published segments");
+        check(pressured.close(&pool) == 0 && !pressured.fill_one(admit), "shed segments cannot reach a later park");
+
+        ConversationPrefault cancelled(0);
+        cancelled.grow_to(1);
+        check(!cancelled.fill_one([&](size_t) { cancelled.close(); return true; }) && cancelled.close(&pool) == 0,
+              "cancellation after admission prevents publication");
+    }
+    {
+        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        ConversationSegmentPool pool;
+        ConversationBuffer old;
+        old.resize_for_overwrite(2 * segment + 17);
+        const uint8_t* address = nullptr;
+        old.visit(0, 1, [&](uint8_t* p, size_t, size_t) { *p = 11; address = p; return true; });
+        pool.recycle(old, segment + 17);
+        check(old.empty() && pool.bytes() == segment, "pool returns only one full segment within the byte limit");
+
+        ConversationBuffer tail;
+        tail.resize_for_overwrite(17, &pool);
+        check(pool.bytes() == segment, "a fresh tail does not borrow a full segment");
+        ConversationBuffer fresh;
+        const size_t admitted = fresh.allocation_peak(segment + 17);
+        fresh.resize_for_overwrite(segment + 17, &pool);
+        fresh.visit(0, 1, [&](uint8_t* p, size_t, size_t) {
+            check(p == address, "take transfers the same allocation");
+            *p = 29;
+            return true;
+        });
+        check(pool.bytes() == 0 && fresh.bytes() <= admitted, "take drains the pool without inflating the capture");
+        uint8_t first = 0;
+        check(fresh.read(&first, 0, 1) && first == 29, "fresh writes replace old image bytes");
+
+        pool.recycle(fresh, 2 * segment);
+        check(pool.bytes() == segment, "return keeps the full chunk but not the tail");
+        old.resize_for_overwrite(2 * segment);
+        pool.recycle(old, 3 * segment);
+        pool.trim(1);
+        check(pool.bytes() == segment, "trim leaves only the segments the next capture can use");
+        pool.clear();
+        check(pool.bytes() == 0, "shedding empties the pool");
+    }
+    {
+        constexpr size_t segment = ConversationBuffer::segment_bytes;
+        auto recyclable = [&](int32_t id) {
+            auto parked = image({id});
+            parked.recycle_segments = true;
+            parked.kv.emplace_back().k.resize_for_overwrite(segment);
+            return parked;
+        };
+        ConversationCache cache(0, 1);
+        cache.put_slot(recyclable(1), 1);
+        cache.put_slot(recyclable(2), 1, segment);
+        check(cache.segment_pool().bytes() == segment && cache.size() == 1,
+              "ordinary replacement recycles the discarded image without occupying a cache slot");
+        auto incoming = cache.take(0);
+        check(incoming.kv[0].k.size() == segment, "take leaves incoming bytes intact until restore ends");
+        cache.recycle_slot(std::move(incoming), segment);
+        check(cache.segment_pool().bytes() == segment && incoming.kv[0].k.empty(),
+              "consuming a restore replaces, rather than grows, the pool");
+        cache.put_slot(recyclable(3), 1);
+        const size_t evictions = cache.evictions();
+        check(cache.drop_untiered_park(2 * segment) && cache.size() == 0 && cache.evictions() == evictions + 1 &&
+              cache.segment_pool().bytes() == 2 * segment, "the old park supplements the existing pool for its replacement");
+        ConversationBuffer replacement;
+        replacement.resize_for_overwrite(2 * segment, &cache.segment_pool());
+        check(cache.segment_pool().bytes() == 0, "the next capture uses both warm segments");
+        cache.segment_pool().recycle(replacement, segment);
+        cache.put_slot(recyclable(3), 1);
+        cache.evict_until_fits([&] { return cache.size() == 0; });
+        check(cache.segment_pool().bytes() == 0, "pressure eviction does not restock the pool");
+        auto superseded = recyclable(4);
+        superseded.checkpoints.push_back(superseded.live);
+        cache.put_slot(std::move(superseded), 1);
+        cache.put_slot(recyclable(4), 1, segment);
+        check(cache.segment_pool().bytes() == segment && cache.superseded() == 1,
+              "supersession also recycles the discarded image");
+        cache.clear();
+        check(cache.segment_pool().bytes() == 0, "cache clear releases pooled segments");
+    }
     {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;
@@ -48,6 +229,23 @@ int run_conversation_cache_test() {
         check(bytes == copy, "equality ignores differing segmentation after rewind and regrowth");
         check(!bytes.read(tail.data(), bytes.size()-1, 2), "range check rejects a truncated payload");
         check(bytes.allocation_peak(SIZE_MAX) == SIZE_MAX, "allocation estimate rejects overflow");
+    }
+    {   // A loaded media-sized exact tail grows without duplicating its capacity.
+        ConversationBuffer bytes;
+        const size_t first = 8 * 1024 * 1024 + 17;
+        bytes.resize(first, 7);
+        const uint8_t* original = nullptr;
+        bytes.visit(0, 1, [&](const uint8_t* p, size_t, size_t) { original = p; return true; });
+        for (const size_t n : {first + 4096, first + 8192, first + 300000}) {
+            const size_t peak = bytes.allocation_peak(n, true);
+            bytes.resize_for_overwrite(n, nullptr, true);
+            check(bytes.bytes() <= peak, "compact retained growth fits its allocation estimate");
+            check(bytes.bytes() <= n + 256 * 1024 + 1024,
+                  "compact retained growth bounds spare capacity for a media-sized tail");
+            bytes.visit(0, 1, [&](const uint8_t* p, size_t, size_t) {
+                check(p == original && *p == 7, "compact growth preserves the retained prefix in place"); return true;
+            });
+        }
     }
     {
         ConversationBuffer bytes;
@@ -114,7 +312,13 @@ int run_conversation_cache_test() {
         cache.retain(one_layer(), 16, {}, &s0);
         check(cache.take_reuse(&s1).kv.empty(), "buffers restored into one session are not handed to another's capture");
         cache.retain(one_layer(), 16, {}, &s0);
+        check(cache.peek_reuse(&s1) == nullptr, "another session cannot estimate with retained buffers");
+        const auto* peek = cache.peek_reuse(&s0);
+        check(peek != nullptr && peek->unchanged_tokens == 16 && peek->kv.size() == 1,
+              "the owner can inspect retained buffers without consuming them");
+        check(cache.peek_reuse(&s0) == peek, "repeated budget estimates preserve retained buffers");
         check(cache.take_reuse(&s0).unchanged_tokens == 16, "the owning session still gets its buffers");
+        check(cache.peek_reuse(&s0) == nullptr, "a consumed reuse image is no longer available for estimates");
         cache.retain(one_layer(), 16, {}, &s1);
         cache.limit_reuse(0);
         check(cache.take_reuse(&s1).kv.empty(), "a session overwritten from a slot keeps no retained buffers");
@@ -165,6 +369,34 @@ int run_conversation_cache_test() {
         check(cache.best(a, {}, true).tokens == 0, "missing image invalidates prefix");
         check(cache.best(a, {{1,123},{2,45}}, true).tokens == 0, "additional image in cached prefix invalidates");
         check(cache.best(a, {{1,123},{3,45}}, true).tokens == 3, "image after cached prefix does not invalidate");
+    }
+    {
+        // Two equally sized image spans have identical pad ids, but distinct position/content keys.
+        auto s = image({1, 2, 2, 3, 2, 2, 4, 5});
+        s.live.imgs = {{1, 123}, {4, 456}};
+        ConversationCheckpoint before, after;
+        before.ids = {1, 2, 2, 3};
+        before.imgs = {{1, 123}};
+        before.state_a.resize(64, 11);
+        after.ids = {1, 2, 2, 3, 2, 2};
+        after.imgs = s.live.imgs;
+        after.state_a.resize(64, 22);
+        s.checkpoints = {before, after};
+        ConversationCache cache(4096, 4);
+        check(cache.put(std::move(s)), "park a multi-image conversation with both media boundaries");
+        const std::vector<int32_t> prompt = {1, 2, 2, 3, 2, 2, 8, 9};
+        check(cache.best(prompt, {{1, 123}, {4, 789}}, true).tokens == 4,
+              "changing only the final image restores before it without accepting its old pad tokens");
+        check(cache.best(prompt, {{1, 123}, {4, 456}}, true).tokens == 6,
+              "editing the question with unchanged images still restores after the final image");
+        check(cache.best(prompt, {{1, 456}, {4, 123}}, true).tokens == 0,
+              "swapping equally sized images never reuses their previous positions");
+        check(cache.best(prompt, {{1, 789}, {4, 456}}, true).tokens == 0,
+              "changing an earlier image invalidates the media prefix");
+        const auto m = cache.best(prompt, {{1, 123}, {4, 789}}, true);
+        auto restored = cache.take(m.index);
+        check(restored.checkpoints[0].state_a[0] == 11 && restored.checkpoints[1].state_a[0] == 22,
+              "each media boundary retains its own running state for rollback");
     }
     {
         const size_t one = image({1,2,3}).bytes();
@@ -469,6 +701,28 @@ int run_conversation_cache_test() {
                   cache.best(std::vector<int32_t>{4, 5, 6, 99}, {}, true).tokens == 3,
               "put_slot(keep=1) evicts oldest when slot_bytes exceeds budget");
     }
+    {   // the longest parked conversation a caller accepts leaves, an idle slot's or a budgeted one alike
+        ConversationCache cache(1 << 20, 4);
+        cache.set_spill(true);
+        cache.put_slot(image({9, 8, 7}), 4);
+        check(cache.put(image({1, 2, 3})) && cache.put(image({5, 6})), "park two beside an idle slot's conversation");
+        cache.put_slot(image({4, 4, 4, 4}), 4);
+        const auto any = [](const SavedConversation&) { return true; };
+        const auto longer = [](const SavedConversation& c) { return c.live.ids.size() >= 3; };
+        check(!cache.take_oldest([](const SavedConversation&) { return false; }) && cache.size() == 4,
+              "nothing leaves when no conversation is accepted");
+        auto first = cache.take_oldest(any);
+        check(first && first->from_slot && first->live.ids == std::vector<int32_t>({9, 8, 7}) && cache.slot_size() == 1,
+              "the longest parked one leaves first, with its bookkeeping");
+        auto second = cache.take_oldest(longer);
+        check(second && !second->from_slot && second->live.ids == std::vector<int32_t>({1, 2, 3}), "then the next");
+        auto third = cache.take_oldest(longer);
+        check(third && third->live.ids == std::vector<int32_t>({4, 4, 4, 4}) && cache.slot_size() == 0 &&
+                  cache.slot_bytes() == 0, "one that is not accepted is passed over");
+        check(!cache.take_oldest(longer) && cache.size() == 1 && cache.bytes() == image({5, 6}).bytes() &&
+                  cache.best(std::vector<int64_t>{5, 6, 7}, {}, true).tokens == 2, "and stays parked");
+        check(cache.evictions() == 0 && cache.take_spilled().empty(), "taking is no eviction and spills nothing");
+    }
     {
         // layer-split parking: checkpoints moved apart into stage parts and put back, no running state copied
         auto running = [](std::initializer_list<int32_t> ids, uint8_t salt, size_t parts) {
@@ -630,6 +884,26 @@ int run_conversation_cache_test() {
         (void) CheckpointBytes::allocator_type::release_pooled();
         check(unpins == 0, "reserved locked blocks stay locked through a release");
         check(CheckpointBytes::allocator_type::locked_bytes() == before + 2 * big, "and stay counted");
+    }
+    {
+        // unaligned reserved block smaller than the page-rounded take must be handed out whole instead of underflowing
+        const size_t res_bytes = (size_t(7) << 20) + 2000;
+        const size_t req_bytes = (size_t(7) << 20) + 1000;
+        (void) CheckpointBytes::allocator_type::release_pooled();
+        check(CheckpointBytes::allocator_type::reserve(res_bytes, 1), "one unaligned block reserved");
+        const uint8_t* p1 = nullptr;
+        {
+            CheckpointBytes first;
+            first.resize(req_bytes);
+            p1 = first.data();
+            first[0] = 1;
+            first[req_bytes - 1] = 2;
+            check(CheckpointBytes::allocator_type::release_pooled() == 0,
+                  "no bogus unreserved split piece remains while whole block is held");
+        }
+        CheckpointBytes whole;
+        whole.resize(res_bytes);
+        check(whole.data() == p1, "the whole unaligned reserved block returns intact for reuse");
     }
     {
         // The bulk (memcmp) key compare against the element-wise reference: every divergence index, a full match, and
@@ -842,6 +1116,54 @@ int run_conversation_cache_test() {
         check(cache.best(std::vector<int32_t>{17, 18, 19, 20}, {}, true).tokens == 0, "slot value: the sparse slot left");
         std::vector<int32_t> dense{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99};
         check(cache.best(dense, {}, true).tokens == 16, "slot value: the dense old slot survived");
+    }
+    {   // a parked image's K/V is held against the OS paging it out, to the cap the serving layer set
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;   // the image's two K/V buffers
+        ConversationCache cache(1 << 20, 4);
+        check(cache.put(kv_image({1, 2}, kv)) && cache.locked_bytes() == 0,
+              "without a range lock nothing is page-locked");
+        cache.set_lock(&kFakeLock, both);
+        check(cache.put(kv_image({3, 4}, kv)), "park an image with K/V");
+        check(cache.locked_bytes() == both && g_locked == both, "a parked image's K/V is page-locked");
+        check(cache.put(kv_image({5, 6}, kv)), "park a second image");
+        check(cache.locked_bytes() == both && g_locked == both,
+              "the cap leaves a second image pageable instead of refusing to park it, and stops the asking");
+        SavedConversation pageable = cache.take(2);      // the image parked after the cap was reached
+        check(cache.locked_bytes() == both && g_unlocked == 0 && pageable.kv[0].k.size() == kv,
+              "an image that was never locked is restored whole and without an unlock");
+        SavedConversation unlocked = cache.take(0);      // the one parked before there was a lock at all
+        check(cache.locked_bytes() == both && g_unlocked == 0 && unlocked.kv[0].v.size() == kv,
+              "a pre-lock image leaves without an unlock too");
+        SavedConversation locked = cache.take(0);        // what is left is the locked one
+        check(cache.locked_bytes() == 0 && g_unlocked == both && locked.kv[0].k.size() == kv,
+              "restoring the locked image hands its lock back and keeps its bytes");
+        cache.set_lock(&kHalfLock, 1 << 20);
+        check(cache.put(kv_image({7, 8}, kv)), "park with a lock that gives half");
+        check(cache.locked_bytes() == both / 2, "a lock the OS gives only half of counts as that half");
+        g_unlocked = 0;
+        cache.clear();
+        check(cache.locked_bytes() == 0 && g_unlocked == both / 2,
+              "clearing the tier hands back every lock it held");
+    }
+    {   // the ceiling is read for every park: what the machine spares at one instant is not what it spares later
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        size_t cap = both;                                  // what the machine will spare for the tier
+        ConversationCache cache(1 << 20, 4);
+        cache.set_lock(&kFakeLock, [&cap] { return cap; });
+        check(cache.put(kv_image({1, 2}, kv)) && cache.locked_bytes() == both,
+              "the first park locks to the ceiling as read then");
+        cap = 0;                                            // the machine stops sparing anything
+        check(cache.put(kv_image({3, 4}, kv)) && cache.locked_bytes() == both,
+              "a park while nothing is to spare is parked pageable, not refused");
+        cap = 2 * both;                                     // ... and gives it back
+        check(cache.put(kv_image({5, 6}, kv)) && cache.locked_bytes() == 2 * both,
+              "a raised ceiling locks the next park too, not the stale reading the first park saw");
+        g_unlocked = 0;
+        cache.clear();
+        check(cache.locked_bytes() == 0 && g_unlocked == 2 * both,
+              "clearing the tier hands back what both locked images hold");
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;

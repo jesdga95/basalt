@@ -71,6 +71,17 @@ bool Verifier::WindowRecorder::head() {
                 }
             }
         }
+        // the block drafter's tap of the last layer: the mix entering the final norm (the head's read)
+        bool taps_last = false;
+        for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
+            if (v_.df_layers_[k] + 1 == g.n_layers) {
+                taps_last = true;
+                cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.head_mixed_,
+                                  (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) T,
+                                  cudaMemcpyDeviceToDevice, cs);
+            }
+        if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
+            cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
+#include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -97,12 +98,12 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
             }
         }
     }
-    swaps.swap(kept);
+    swaps.assign(kept.begin(), kept.end());
     return true;
 }
 
 // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
-void QfnEngine::res_upload() {
+void Engine::res_upload() {
     if (d_res != nullptr)
         res_put(d_res);
     for (auto& st : stages) {
@@ -113,7 +114,7 @@ void QfnEngine::res_upload() {
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
 // holds or takes in this round; with one tier r0 is its whole view
-bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
+bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     const int swaps_each = o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps;
     if (xpeers.empty()) return peer.adapt(drive.d.usage.data(), r0.data(), swaps_each, perr);
     const size_t nt = 1 + xpeers.size();
@@ -134,7 +135,7 @@ bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     return true;
 }
 
-void QfnEngine::apply_pending(bool wait, bool exchanges) {
+void Engine::apply_pending(bool wait, bool exchanges) {
     if (peer.valid()) {
         if (!wait) peer.apply_pending(wait);
         else if (peer_landing) { peer.apply_pending(true); peer_landing = false; }
@@ -153,6 +154,7 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
     } else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
     for (auto& st : stages)
         if (st->adapt_live) {
+            const basalt::core::OnDevice on(st->dev);
             if (wait) {
                 if (!sync_event(st->adapt_ev, "adaptive stage sync")) return;
             } else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
@@ -176,122 +178,39 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
     promoted.clear();
 }
 
-void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
-    swaps.clear();
-    if (across) {
-        // one ranking over every layer: a layer that routes more experts than its slots hold takes the slots of
-        // the least-routed experts of any layer, so the slots follow the request's layers; with every layer's
-        // residents to choose from, a missing expert is a candidate at a lower count.  An expert the peer tier
-        // holds ranks lower by the promotion margin, as in the per-layer rounds, and the resident it replaces
-        // takes its peer slot.
-        struct Ent { float u; int32_t rank, layer, e; };
-        std::vector<Ent> cand, vict;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const float* u = drive.d.usage.data() + l * g.n_expert;
-            const int32_t* r = host_res.data() + l * g.n_expert;
-            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                const size_t i = (size_t) (l * g.n_expert + e);
-                if (loan_return_.reserves(i)) continue;
-                const int32_t rk = prof_rank[i];
-                if (r[e] >= 0) vict.push_back({u[e], rk, (int32_t) l, e});
-                else if (u[e] >= 1.5f)
-                    cand.push_back({peer.valid() && peer.has(l, e) ? u[e] - promote_margin : u[e], rk, (int32_t) l, e});
-            }
-        }
-        if (cand.empty() || vict.empty()) return;
-        auto key = [](const Ent& x) { return std::make_tuple(x.rank, x.layer, x.e); };
-        std::sort(cand.begin(), cand.end(), [&](const Ent& a, const Ent& b) {
-            return a.u != b.u ? a.u > b.u : key(a) < key(b);
-        });
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [&](const Ent& a, const Ent& b) {
-            return a.u != b.u ? a.u < b.u : key(a) > key(b);
-        });
-        for (size_t i = 0; i < nc; ++i) {
-            if (cand[i].u < vict[i].u + 1.5f) break;
-            swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
-        }
-        std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-        return;
-    }
-    std::vector<std::pair<float, int32_t>> cand, vict;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        cand.clear();
-        vict.clear();
-        const float* u = drive.d.usage.data() + l * g.n_expert;
-        const int32_t* r = host_res.data() + l * g.n_expert;
-        float margin = promote_margin;
-        if (promote_load > 0.0f && peer.valid()) {
-            float all = 0.0f, on = 0.0f;
-            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                all += u[e];
-                if (r[e] < 0 && peer.has(l, e)) on += u[e];
-            }
-            if (all > 0.0f && on * 10.0f > promote_load * all) margin = 0.0f;
-        }
-        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-            if (loan_return_.reserves((size_t) (l * g.n_expert + e))) continue;
-            if (r[e] < 0) {
-                const bool on_peer = peer.valid() && peer.has(l, e);
-                if (u[e] >= 2.0f)
-                    cand.emplace_back(on_peer ? u[e] - margin : u[e], e);
-            }
-            else vict.emplace_back(u[e], e);
-        }
-        if (cand.empty() || vict.empty()) continue;
-        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                          [](auto& a, auto& b) { return a.first < b.first; });
-        for (size_t i = 0; i < nc; ++i) {
-            if (cand[i].first < vict[i].first + 1.5f) break;
-            swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second, (int32_t) l});
-        }
-    }
-    std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+SwapRankInput Engine::rank_input() {
+    const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
+    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
 }
 
-// Up to `room` more swaps over every layer: CPU-tier experts routed about once lately (a count from once_bar up to the
-// main ranking's floor), each against a resident expert at least once_bar below it that no swap of the round takes
-void QfnEngine::rank_once(std::vector<Swap>& swaps, size_t room) {
-    struct Ent { float u; int32_t rank, layer, e; };
-    std::vector<Ent> cand, vict;
-    std::vector<uint8_t> taken(host_res.size(), 0);
-    for (const Swap& s : swaps) taken[(size_t) s.lout * g.n_expert + s.out] = 1;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        const float* u = drive.d.usage.data() + l * g.n_expert;
-        const int32_t* r = host_res.data() + l * g.n_expert;
-        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-            const size_t i = (size_t) (l * g.n_expert + e);
-            if (loan_return_.reserves(i)) continue;
-            if (r[e] >= 0) {
-                if (!taken[i] && u[e] < 1.5f - once_bar) vict.push_back({u[e], prof_rank[i], (int32_t) l, e});
-            } else if (u[e] >= once_bar && u[e] < 1.5f && !(peer.valid() && peer.has(l, e))) {
-                cand.push_back({u[e], prof_rank[i], (int32_t) l, e});
-            }
-        }
-    }
-    const size_t nc = std::min(room, std::min(cand.size(), vict.size()));
-    if (nc == 0) return;
-    auto key = [](const Ent& x) { return std::make_tuple(x.rank, x.layer, x.e); };
-    std::sort(cand.begin(), cand.end(), [&](const Ent& a, const Ent& b) {
-        return a.u != b.u ? a.u > b.u : key(a) < key(b);
-    });
-    std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [&](const Ent& a, const Ent& b) {
-        return a.u != b.u ? a.u < b.u : key(a) > key(b);
-    });
-    for (size_t i = 0; i < nc; ++i) {
-        if (cand[i].u < vict[i].u + once_bar) break;
-        swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
-    }
+bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
+                           std::vector<Swap>& swaps) {
+    if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
+    return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
 
-bool QfnEngine::adapt() {
+// When the next round_begin starts a round, its ranking is made here, while the host waits on the lone slot's
+// drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
+void Engine::rank_ahead() {
+    ahead_ready_ = false;
+    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
+    const SwapRankInput input = rank_input();
+    const size_t base = (size_t) o.adapt_swaps;
+    ahead_across_ = xq_across;
+    ahead_base_ = base;
+    ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
+    ahead_satn_ = base * (size_t) kSatRatio;
+    ahead_in_.take(input);
+    ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
+    ahead_ready_ = true;
+}
+
+bool Engine::adapt() {
     const bool timing = basalt::core::diagnostics().decode_timing;
     if (!pending.empty()) return true;   // the previous swaps are still in flight
-    std::vector<Swap> swaps;
-    rank_swaps(swaps, false);
-    if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+    const size_t cap = (size_t) o.adapt_swaps;
+    rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
+    auto& swaps = ranked_swaps_;
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
     const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
         const int stn = multi_gpu ? stage_of(layer) : 0;
@@ -372,7 +291,7 @@ bool QfnEngine::adapt() {
     return true;
 }
 
-void QfnEngine::xq_settle() {
+void Engine::xq_settle() {
     if (!xq_unsettled) return;
     (void) sync_event(adapt_ev, "adaptive settle sync");
     for (const auto& [l, e] : xq_spare_released) src.spare_release(l, e);
@@ -383,27 +302,31 @@ void QfnEngine::xq_settle() {
     xq_unsettled = false;
 }
 
-// `ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes)
-bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
+bool Engine::xq_round() {
     xq_settle();
     const bool timing = basalt::core::diagnostics().decode_timing;
-    std::vector<Swap> swaps;
-    if (ranked != nullptr) swaps.swap(*ranked);
-    else rank_swaps(swaps, xq_across);
-    const size_t n_ranked = swaps.size();
-    // the base share goes first, then the peer takes its own from the rest, then a saturated pipeline's extra
-    // swaps take what the peer left: a large round never takes the peer's candidates
+    // The base share goes first, then the peer, then the extra swaps of a saturated round.
     const size_t base = (size_t) o.adapt_swaps;
     const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
-    xq_saturated = n_ranked >= base * (size_t) kSatRatio;
-    if (swaps.size() > cap) swaps.resize(cap);
-    // a round with base share to spare spends it on experts routed about once lately
-    if (xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
+    const size_t saturation = base * (size_t) kSatRatio;
+    const SwapRankInput input = rank_input();
+    if (ahead_ready_ && ahead_across_ == xq_across && ahead_base_ == base && ahead_cap_ == cap &&
+        ahead_satn_ == saturation && ahead_in_.matches(input)) {
+        ranked_swaps_.swap(ahead_swaps_);
+        xq_saturated = ahead_sat_;
+        ++ba_ahead;
+    } else {
+        xq_saturated = rank_swaps(input, xq_across, base, cap, saturation, ranked_swaps_);
+    }
+    ahead_ready_ = false;
+    const auto& swaps = ranked_swaps_;
     xq.clear();
     size_t n_noplace = 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    std::set<size_t> taken;   // the round's victims
-    for (const Swap& s : swaps) taken.insert((size_t) s.lout * g.n_expert + s.out);
+    if (peer_excl) {
+        xq_taken_.assign(host_res.size(), 0);
+        for (const Swap& s : swaps) xq_taken_[(size_t) s.lout * g.n_expert + s.out] = 1;
+    }
     auto plan = [&](Swap s) -> bool {
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
         const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
@@ -414,11 +337,11 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
             int32_t best = -1;
             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                 const size_t k = (size_t) s.layer * g.n_expert + e;
-                if (host_res[k] < 0 || src.has_resident(s.layer, e) || taken.count(k)) continue;
+                if (host_res[k] < 0 || src.has_resident(s.layer, e) || xq_taken_[k]) continue;
                 if (best < 0 || u[e] < u[best]) best = e;
             }
-            if (best < 0 || u[s.in] - promote_margin < u[best] + 1.5f) return true;
-            taken.insert((size_t) s.layer * g.n_expert + best);
+            if (best < 0 || u[s.in] - kPromoteMargin < u[best] + 1.5f) return true;
+            xq_taken_[(size_t) s.layer * g.n_expert + best] = 1;
             s.out = best;
         }
         const int32_t slot = host_res[(size_t) s.lout * g.n_expert + s.out];
@@ -494,7 +417,7 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
 }
 
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
-bool QfnEngine::xq_advance(bool wait) {
+bool Engine::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
     if (xq_stage == 2) ver.flush_post_launch();
@@ -651,17 +574,17 @@ bool QfnEngine::xq_advance(bool wait) {
     return true;
 }
 
-bool QfnEngine::xq_drain() {
+bool Engine::xq_drain() {
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
     xq_settle();
     return true;
 }
 
-int QfnEngine::init_tiers() {
+int Engine::init_tiers() {
     all_experts_resident = !host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
-    if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
+    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {

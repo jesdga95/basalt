@@ -5,6 +5,7 @@
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/ram_table.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/file.hpp"
@@ -156,6 +157,61 @@ void shares_by_target() {
     cards_only.add(it);
     check(cards_only.counted_by_target(0) == std::vector<std::pair<std::string, uint64_t>>{{"cuda0", 10}},
           "shares: no ram share when the plan writes no host memory");
+
+    // an item that names its part counts there, not in its destination's share; parts and ram are listed as queued,
+    // after the cards, and a named item does not join its unnamed neighbour
+    static const char* const kPart = "n-gram table";
+    LoadPlan named;
+    const int nf = named.file("unused.bin");
+    const auto host_item = [&](uint64_t off, uint64_t bytes, uint8_t* at, const char* part) {
+        LoadItem h;
+        h.file = nf;
+        h.off = off;
+        h.bytes = bytes;
+        h.host = at;
+        h.part = part;
+        named.add(h);
+    };
+    host_item(0, 4096, host.data(), kPart);
+    host_item(4096, 4096, host.data() + 4096, kPart);       // joins the item before it
+    host_item(8192, 1000, host.data() + 8192, nullptr);     // adjacent in file and memory, another part: its own item
+    LoadItem card;
+    card.file = nf;
+    card.off = 20000;
+    card.bytes = 300;
+    card.dev = fake_dev[0];
+    named.add(card);
+    check(named.items().size() == 3 && named.items()[0].bytes == 8192, "parts: only items of one part join");
+    const std::vector<std::pair<std::string, uint64_t>> parts = {{"cuda0", 300}, {"n-gram table", 8192}, {"ram", 1000}};
+    check(named.counted_by_target(0) == parts, "parts: a named part is a share of its own, after the cards, as queued");
+}
+
+// A table kept whole in RAM: its memory is taken at open and reads as zeros, its bytes come with the plan's run.
+void ram_table(const TestFile& f) {
+    const uint64_t off = 4096 * 3, bytes = ((uint64_t) 5 << 20) + 1234;
+    RamTable table;
+    LoadPlan plan;
+    std::string err;
+    check(table.open(f.path, off, bytes, RamTable::kNgramPart, plan, err), "ram table: open");
+    check(table.data() != nullptr && table.bytes() == bytes, "ram table: the memory is taken at open");
+    bool zeros = table.data() != nullptr;
+    for (uint64_t i = 0; zeros && i < bytes; i += 997) zeros = table.data()[i] == 0;
+    check(zeros, "ram table: reads as zeros before the pass");
+    check(plan.counted() == bytes && plan.counted_by_target(0) ==
+              std::vector<std::pair<std::string, uint64_t>>{{RamTable::kNgramPart, bytes}},
+          "ram table: its bytes are a part of the plan under its own name");
+    Loader loader;
+    check(loader.run(plan, err), "ram table: the plan's run");
+    check(table.data() != nullptr && std::memcmp(table.data(), f.bytes.data() + off, (size_t) bytes) == 0,
+          "ram table: the file's bytes after the pass");
+    check(table.held() || table.device() == nullptr, "ram table: no device address without the driver's hold");
+    table.close();
+    check(table.data() == nullptr && table.bytes() == 0 && !table.held(), "ram table: closed");
+    LoadPlan none;
+    check(table.open(f.path, off, 0, RamTable::kNgramPart, none, err) && table.data() == nullptr && none.empty(),
+          "ram table: no bytes, no memory and nothing queued");
+    check(!table.open(f.path, f.bytes.size() - 10, 11, RamTable::kNgramPart, none, err) && !err.empty(),
+          "ram table: a range past the end of the file is refused");
 }
 
 void conversions(const TestFile& f) {
@@ -797,7 +853,7 @@ void cards_first(const TestFile& f) {
         unsigned long long a = 0, b = 0;
         char into[32] = {};
         if (l.rfind("basalt load: share ", 0) == 0) shares.push_back(l.substr(19));
-        else if (l == "basalt load: stages cuda0 ram") seq.push_back("stages");
+        else if (l == "basalt load: stages cuda0, ram") seq.push_back("stages");
         else if (std::sscanf(l.c_str(), "basalt load: into %31s", into) == 1) seq.push_back(into);
         else if (std::sscanf(l.c_str(), "basalt load: weights %llu %llu", &a, &b) == 2) seq.push_back(std::to_string(a));
     }
@@ -823,6 +879,7 @@ int main() {
     host_ranges(f, 8);
     coalescing(f);
     shares_by_target();
+    ram_table(f);
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);

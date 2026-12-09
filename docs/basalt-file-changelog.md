@@ -43,6 +43,12 @@ download or any re-quantizing.
   unknown `type_id`.
 - **Added `dspark/gguf`, optional, no version change:** a DeepSeek pack's DSpark drafter. The engine ignores sections it
   does not name, so an engine from before it runs such a pack plain, and a pack without it runs plain on any engine.
+- **Added `dmtp`, optional, no version change:** a qwen4exp pack's DMTP drafter (a DFlash2 draft over hyper-connections
+  with the MTP T1 residual), stored whole with its tensor table in `meta.dmtp`
+  ([tools/convert/dmtp_attach.py](../tools/convert/dmtp_attach.py)). It sits beside the `dflash2` section and needs the
+  pack's `mtp/*` sections and a `gguf_kv.general.name` naming a model a published draft exists for (Qwen4-35B-A3B); the
+  engine ignores sections it does not name, so an engine from before it runs such a pack
+  plain, and a pack without it runs plain on any engine.
 - **Trimmed `meta`:** no `sampling` (the server reads the GGUF metadata's `general.sampling.*` keys), no `profile` or
   `hc8` records and no converter revision, provenance that changed whenever a section was replaced.
 

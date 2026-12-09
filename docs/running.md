@@ -4,8 +4,8 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 
 ## Start-up
 
-The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load, and `Loading n-gram table` with that table's own percent and bar while a start locks it in RAM (`--ple-io ram`); choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/metrics` (`live.load`) and `/v1/status` (`load`)
-show the load: `kind` is what loads now (`weights`, or `ngram` for that table), and `percent` and `gib` are its figures; for the weights, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). `/health` carries the `percent`. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
+The page is up at once and the model loads behind it. The header reads `Loading` with the percent over one progress bar for the whole start, which runs from 0 to 100 once; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
+show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM, an n-gram table kept in RAM with `ple-io ram`). With [`--health-loading 503`](configuration/index.md), `/health` answers 503 with `progress`, `message` and `Retry-After` while a load runs, for a proxy in front that takes any 200 as ready. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
 ## Concurrent requests
 
@@ -42,6 +42,12 @@ prefix moves the conversation it displaces to RAM, one at a time, if free RAM st
 `--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
+With neither conversation tier enabled, Qwen4 can feed full host K/V allocations from the old park into its replacement
+and prepare missing allocations during decode or idle time. The spare storage is bounded by the live image's
+need and the park's free-RAM floor. Idle without a live image drops the spare storage; the RAM guard can also
+release it without losing a conversation. The engine signals the worker to stop before prompt reads and parks,
+without waiting. Park admission accounts for the worker's in-flight segment.
+
 With the RAM conversation cache enabled, continuing the latest turn does not
 park the same conversation again. On displacement the RAM cache can reuse an image that covers the outgoing tokens,
 images and checkpoints. It becomes the newest park; restoring it uses the older capture's running state, which need
@@ -72,6 +78,21 @@ borrows the cache's last slots, and a reply decoding beside it can then differ b
 
 Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.
 While a prompt is read, a slot prints `pp=<read>/<total>` with the rate. While requests generate, a `live` line appears every 2 s.
+The `kv` line gives the session state (KV cache and recurrent state) each card backs. A model whose slots hold their whole
+context from the start prints its size and tokens. A model whose KV grows with the conversations prints `elastic`:
+
+```
+[server] kv       0.1/10.6GiB cuda0 elastic slots=16 ceiling=936960
+```
+
+- `0.1/10.6GiB`: what is backed now, over the ceiling: the most the card backs for all slots together before a request is
+  refused. The engine states it once everything is loaded, from what the card can really give: the free VRAM above the
+  reserve and what it takes from the expert cache down to its floor. It is never the slots' whole contexts added up.
+- `ceiling`: the tokens all slots hold together at that ceiling, the value `/v1/status` gives as
+  `context.elastic_kv_ceiling` and keeps current as other allocations take or free VRAM. A slot's first conversation also
+  backs the slot's own state, so conversations spread over many slots hold somewhat fewer tokens than one long one.
+- DeepSeek's line states the caches of one whole conversation.
+
 Each request ends with one `done` line:
 
 ```
@@ -158,6 +179,20 @@ The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) whil
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints
 no line when it parks (DeepSeek) shows them after its first restore, without evictions.
 
+## Parked conversations hold their RAM
+
+The tier `--conversation-cache-mib` parks conversations in is ordinary host memory, and left alone the OS compresses it to swap the
+moment the machine needs room: the resident expert copy is page-locked through the driver and the checkpoint pool is page-locked for
+its device copies, so parked K/V was the one large host region here that reclaim was free to take. On a 59 GiB box serving one
+220k-token chat beside a 24 GiB resident expert copy, 8.63 of the engine's own 10.64 GiB in swap were parked K/V, and each conversation
+switch came back as 0.45-0.81 GiB/s of major faults for a few seconds (peak 212k pages/s), with memory pressure `full` at up to 33 %
+and the audio daemons faulting beside it. Parked K/V is now page-locked for as long as it stays parked, up to the tier's own size less
+whatever the RAM budget will not spare, and the lock goes back the moment that conversation is restored, evicted or cleared, so the
+locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, or RAM already committed elsewhere) simply stays
+pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
+total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
+more; what stops hurting is the switch.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
@@ -165,6 +200,26 @@ RAM, a session, or at exit. Only the system prompt's and the last three turns' s
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 A model that goes to sleep writes its conversations first.
+
+A conversation is whole in RAM on its way to the disk, from its copy off the card until its files are written, and again when it is
+read back. `--conversation-cache-disk-queue-mib` (default 4096, about 350K tokens of Qwen4-35B-A3B with int8 KV) is the most RAM the conversations on their way to the disk hold at
+one time; one larger than that is not stored. Raise it for a longer context (a million tokens of Qwen4-35B-A3B with int8 KV are about
+12 GiB), or lower it to keep that RAM free. It is a ceiling, not a reservation: a conversation is copied only while that much RAM is
+free above `conversation-cache-min-free-mib`, and the RAM is given back once the files are written. A conversation larger than the
+whole budget is not stored either. The log says so when the queue or the budget (it names the setting), the RAM or the volume keeps a
+conversation off the disk.
+
+Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
+time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
+for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Such a write
+holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
+pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
+read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's
+window or between requests, and for the room made before a write. A conversation whose image RAM admits is captured, and the disk
+tier's writer thread writes it. When even the write buffer or the running states are not free above the RAM guard's floor, room is made
+first: the K/V kept for the next park is dropped, the queued images are written, and conversations parked in RAM leave it, the longest
+parked first, until there is room. Of those, one at most is written to disk for the step; the others leave only when the disk tier holds
+them already. A step that still finds no room is refused.
 
 ## Sleep: `--idle-sleep`
 
@@ -262,8 +317,9 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
-`dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after.
-Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
+`dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
+layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
+then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
 prompt. Gemma 4
 reads images with `dynamic` only, from the room it keeps free beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
