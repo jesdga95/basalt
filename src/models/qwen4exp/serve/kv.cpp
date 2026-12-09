@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "admission.hpp"
 #include "qfn_engine.hpp"
 
 #include <optional>
@@ -79,10 +80,24 @@ int64_t QfnEngine::read_kv_vram_room(int side, int64_t reserve) const {
 // the 128 slots a loan leaves), so the next prompt can always be read
 int64_t QfnEngine::cache_floor_slots() {
     if (pf_parts.empty() || pf_parts[0].first < 0) return 0;
-    const int64_t k = part_slots(pf_parts[0], 256);
+    return lend_floor_slots(pf_parts[0], 256, xcache);
+}
+
+// the slots `cache` keeps for a prompt part `p` lending for a chunk of `chunk` tokens: the slots the chunk's buffers
+// need and the 128 a loan leaves (with --prefill auto, also few enough for the lend's own share)
+int64_t QfnEngine::lend_floor_slots(const PfPart& p, int64_t chunk, const basalt::core::ExpertCache& cache) {
+    const int64_t k = part_slots(p, chunk);
     int64_t f = k + 128;
     if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
-    return std::min<int64_t>(f, xcache.full_slots());
+    return std::min<int64_t>(f, cache.full_slots());
+}
+
+// What a read admitted beside other slots' cells needs of the cache to keep the layer split: the slots of the smallest
+// chunk the split reads across (a read the cache leaves only the 256-token floor reads on CUDA0 alone, in floor chunks,
+// while the other slots starve behind it).  0 without a split.
+int64_t QfnEngine::split_floor_slots() {
+    if (!split_ready || pf_parts.empty() || pf_parts[0].first < 0) return 0;
+    return lend_floor_slots(pf_parts[0], serve_loans::kSplitMinChunk, xcache);
 }
 
 // The same floor for side sd's own cache: its prompt part is the one whose cache is sd.cache (pf_parts[k] is side k
@@ -94,10 +109,7 @@ int64_t QfnEngine::cache_floor_slots_side(const KvSide& sd) {
     if (!part) return cache_floor_slots();
     if (part->first < 0) return 0;
     const basalt::core::OnDevice on(part->dev);
-    const int64_t k = part_slots(*part, 256);
-    int64_t f = k + 128;
-    if (o.prefill_auto) f = std::max<int64_t>(f, (k * 100 + auto_lend_pct - 1) / auto_lend_pct);
-    return std::min<int64_t>(f, sd.cache->full_slots());
+    return lend_floor_slots(*part, 256, *sd.cache);
 }
 
 // The elastic KV's sides.  Side 0 is CUDA0's cache over the layers before the first stage (no device switch: the callers
@@ -480,6 +492,14 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
 
     bool drained = false;
     bool driver_oom = false;
+    // A read admitted beside slots that hold cells keeps the layer split: it needs a long prompt's cells at once (a window's
+    // grow needs a few more than its slot holds), and the cache goes down only as far as the smallest chunk the split reads
+    // across needs, not to the floor of a 256-token chunk, which reads on CUDA0 alone in chunks of that size while the other
+    // slots starve behind it.  Short of that it waits for room as for any refused fit (the slots beside it end and give their
+    // cells back); with no slot beside it, or no split, the cache goes down to its floor so any prompt can be read.
+    const int64_t split_floor = sd.idx == 0 && o.batch > 1 ? split_floor_slots() : 0;
+    const int64_t read_new = (min_cells > 0 ? min_cells : cells) - had;
+    const int peers = sd.idx == 0 && o.batch > 1 ? peers_with_cells(sd, s) : 0;
     for (int shrink_pass = 0;; ++shrink_pass) {
         add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         if (add <= 0) break;
@@ -519,7 +539,7 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
         auto keep_for = [&](int64_t a) {
             return std::max<int64_t>(0, (xc.mapped_bytes() - (a - room)) / gran * gran);
         };
-        const int64_t floor = cache_floor_slots_side(sd);
+        const int64_t floor = admission_floor_slots(cache_floor_slots_side(sd), split_floor, read_new, kPeerTakeCells, peers);
         auto leaves_floor = [&](int64_t c) {
             const int64_t a = (int64_t) basalt::core::session_kv_grow_bytes(s, c);
             return a <= room && !driver_oom ? true : xc.slots_after_shrink(keep_for(a)) >= floor;
@@ -541,7 +561,8 @@ bool QfnEngine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int
                 e = "elastic KV: " + std::to_string(want) + " cells of KV (+" +
                     std::to_string((int64_t) basalt::core::session_kv_grow_bytes(s, want) >> 20) +
                     " MiB) would take the expert cache below the " + std::to_string(floor) +
-                    " slots the next prompt chunk needs (" + std::to_string(xc.slots()) + " now, " +
+                    (floor > cache_floor_slots_side(sd) ? " slots a read needs beside the other slots to keep the layer split ("
+                                                        : " slots the next prompt chunk needs (") + std::to_string(xc.slots()) + " now, " +
                     std::to_string(room >> 20) + " MiB free above the reserve)";
                 return false;
             }
@@ -608,14 +629,18 @@ bool QfnEngine::side_all_resident(const KvSide& sd) {
     return v.zero_doorbell() && sd.cache->segmented() && sd.cache->slots() >= (sd.le - sd.lb) * g.n_expert;
 }
 
-int QfnEngine::resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self) {
-    if (o.batch <= 1 || !side_all_resident(sd)) return 0;
+int QfnEngine::peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self) {
     int others = 0;
     for (int b = 0; b < o.batch; ++b) {
         const basalt::core::SessionState& u = stage_state((size_t) sd.idx, b);
         if (&u != &self && basalt::core::session_kv_cells(u) > 0) ++others;
     }
     return others;
+}
+
+int QfnEngine::resident_peers_side(const KvSide& sd, const basalt::core::SessionState& self) {
+    if (o.batch <= 1 || !side_all_resident(sd)) return 0;
+    return peers_with_cells(sd, self);
 }
 
 int QfnEngine::resident_peers(const basalt::core::SessionState& self) { return resident_peers_side(kv_side(0), self); }
