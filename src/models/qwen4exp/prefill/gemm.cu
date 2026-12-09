@@ -23,7 +23,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <future>
 #include <map>
 #include <set>
 #include <memory>
@@ -406,45 +405,42 @@ void Gemm::warm_ple_products(int64_t rows) {
         return true;
     };
     ple_warm_gate().try_schedule(dev, rows, E, HD, query_free, [dev, rows, E, HD](const detail::PleWarmPlan& plan) {
-        return std::async(std::launch::async, [dev, rows, E, HD, plan] {
-            if (cudaSetDevice(dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return;
-            }
-            size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
-                !detail::ple_warm_fits(free_b, plan.need_bytes)) {
-                (void) cudaGetLastError();
-                return;
-            }
-            cublasHandle_t h = nullptr;
-            cudaStream_t st = nullptr;
-            uint8_t* tmp = nullptr;
-            if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS &&
-                cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
-                cudaMalloc((void**) &tmp, plan.alloc_bytes) == cudaSuccess) {
-                void *W = tmp, *X = tmp + plan.wb, *ws = tmp + plan.wb + plan.xb + plan.yb;
-                float* Y = (float*) (tmp + plan.wb + plan.xb);
-                const float alpha = 1.0f, beta = 0.0f;
-                cudaMemsetAsync(tmp, 0, plan.wb + plan.xb, st);
-                cublasSetStream(h, st);
-                cublasSetWorkspace(h, ws, plan.wsb);
-                for (const int64_t n : {HD, E})
-                    cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) rows, (int) E, &alpha, W, CUDA_R_16BF,
-                                 (int) E, X, CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n,
-                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-                cudaStreamSynchronize(st);
-            }
-            if (h != nullptr) cublasDestroy(h);
-            if (st != nullptr) cudaStreamDestroy(st);
-            if (tmp != nullptr) cudaFree(tmp);
+        if (cudaSetDevice(dev) != cudaSuccess) {
             (void) cudaGetLastError();
-        });
+            return;
+        }
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+            !detail::ple_warm_fits(free_b, plan.need_bytes)) {
+            (void) cudaGetLastError();
+            return;
+        }
+        cublasHandle_t h = nullptr;
+        cudaStream_t st = nullptr;
+        uint8_t* tmp = nullptr;
+        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS &&
+            cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMalloc((void**) &tmp, plan.alloc_bytes) == cudaSuccess) {
+            void *W = tmp, *X = tmp + plan.wb, *ws = tmp + plan.wb + plan.xb + plan.yb;
+            float* Y = (float*) (tmp + plan.wb + plan.xb);
+            const float alpha = 1.0f, beta = 0.0f;
+            cudaMemsetAsync(tmp, 0, plan.wb + plan.xb, st);
+            cublasSetStream(h, st);
+            cublasSetWorkspace(h, ws, plan.wsb);
+            for (const int64_t n : {HD, E})
+                cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) rows, (int) E, &alpha, W, CUDA_R_16BF,
+                             (int) E, X, CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            cudaStreamSynchronize(st);
+        }
+        if (h != nullptr) cublasDestroy(h);
+        if (st != nullptr) cudaStreamDestroy(st);
+        if (tmp != nullptr) cudaFree(tmp);
+        (void) cudaGetLastError();
     });
 }
 
 Gemm::~Gemm() {
-    ple_warm_gate().drain();
     const core::OnDevice od(device_);
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
     if (lt_) cublasLtDestroy((cublasLtHandle_t) lt_);

@@ -32,7 +32,8 @@ bool Prefill::Run::execute() {
     // after this one is read on a thread while the GPU runs this one, into the other of two buffers.  The rows
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
     // cuBLAS's PLE products load a kernel on their first launch at a new row count: the sub-batch sizes this prompt reaches
-    // that the start did not warm (a chunk's short last sub-batch) are warmed on a thread beside the first chunk
+    // that the start did not warm (a chunk's short last sub-batch) are warmed here, on this thread: a warm-up running
+    // beside the prompt path's own launches can stall the driver's submission path
     if (ple_batch) {
         const int64_t hd = basalt::kernels::ple_hc_dim();
         const int64_t sb_max = (int64_t) (m.region_bytes / ((uint64_t) (3 * hd + N + 4) * 4 + (uint64_t) N * 2 + 4096));
