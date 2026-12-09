@@ -50,6 +50,7 @@ public:
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
+    bool split_pipeline_overlap_check() const override;
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
