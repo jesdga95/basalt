@@ -269,10 +269,12 @@ public:
     /// first draft from one pass whose weight reads serve up to eight rows, then each further chain step in one pass
     /// over the slots still drafting, a lone slot on its own step graphs.  Each chain runs as far as draft_rows' device
     /// runs it (by the slot's threshold on its chain graph, by the host's on the step graphs) and the slot takes the
-    /// drafts draft_rows' host takes (by `set_host_th`'s threshold, up to the device's last).  A failure after the
-    /// slots' host steps (in a pass, a step, the publication or the check, an exception included) stops the drafter and
-    /// fails the call, which ends the engine run (the session's draft error); the drafter's entry points refuse later
-    /// calls, its raw output and state accessors do not.
+    /// drafts draft_rows' host takes (by `set_host_th`'s threshold, up to the device's last).  The outputs are equal
+    /// once draft_seq's stream has completed: right after this call `draft_more` can find more of the last slot's chain
+    /// than right after draft_seq, whose device may still be running it.  A failure after the slots' host steps (in a
+    /// pass, a step, the publication or the check, an exception included) stops the drafter and fails the call, which
+    /// ends the engine run (the session's draft error); the drafter's entry points refuse later calls, its raw output
+    /// and state accessors do not.
     /// `check` 1: the passes and then draft_seq slot by slot from the same start, compared and counted, the run going
     /// on from draft_seq's; 2: every other checked round on the head's tier 1 (both paths, so the run goes on from the
     /// forced tier); 3-5: a planted fault (a slot's K/V appends left out; a slot's context limit 0; a slot's first chain
@@ -632,8 +634,10 @@ private:
     /// (the slot's cum_th)
     bool keep_draft(const float* pr, int j, float cum_th, bool host) const;
     /// draft_seq per slot, with each slot's threshold, cap and PLE session set as the session's loop sets them; with
-    /// `made`, each slot's device chain is waited for and the drafts it made counted to made[i]
-    bool slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, int* made, std::string& err);
+    /// `made`, each slot's device chain is waited for and the drafts it made counted to made[i]; with `host_mode`, slot
+    /// i drafts on the per-step graphs when host_mode[i] (cond_off_ set) and on the chain graph otherwise
+    bool slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, int* made, const uint8_t* host_mode,
+                          std::string& err);
     /// The last slot's outputs where a reader of the drafter finds them, its device's nd[n - 1] drafts (the device
     /// copies first, nothing else unless they land), then each slot's nh[i] drafts and PLE rows (none when `shadow`).
     bool slots_publish(const SlotDraft* s, int n, const int32_t* outs, const float* probs, const int* nd, const int* nh,
@@ -668,6 +672,8 @@ private:
     uint64_t check_fault_[2] = {};
     int check_mode_ = 0;   ///< the last slot_check's mode
     uint64_t check_short_ = 0;   ///< checked rounds where a slot's reference host took fewer drafts than its device made
+    uint64_t check_nochain_ = 0;   ///< reference chains whose device made no draft (a check error)
+    std::vector<uint8_t> run_host_;   ///< the last slots_run: per slot, its chain on the per-step graphs (the host's rule)
     /// checked rounds, slot drafts; differing: drafts, probabilities, K/V cells, drafter state, published outputs; rounds
     /// with a chain; planted faults, the ones caught
     uint64_t check_count_[10] = {};

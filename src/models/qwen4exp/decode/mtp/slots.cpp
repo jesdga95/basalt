@@ -167,7 +167,14 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     probe_used_.clear();
     // draft_seq's and draft_rows's host steps, slot by slot: the store in place and its deferred rows, the cells, the
     // head's context rows the slot's picks add (the slot sees those filled so far), the tier and the chain graph
-    std::vector<uint8_t> by_host((size_t) n);
+    std::vector<uint8_t>& by_host = run_host_;
+    by_host.assign((size_t) n, 0);
+    // the check's forced capture failure (--exp mtp_cond_fail_slot=k): the chain graph fails at slot k of the first
+    // checked round whose host threshold is not slot 0's, slot 0 having taken it
+    static const int fail_at = (int) exp_flag("mtp_cond_fail_slot", 0);
+    static bool failed = false;
+    const bool fail_here = shadow && !failed && fail_at > 0 && fail_at < n && !cond_off_ && host_th_ >= 0.0f &&
+                           std::memcmp(&host_th_, &s[0].cum_th, sizeof(float)) != 0;
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
         ++view_count_[0];
@@ -187,6 +194,11 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
         tier[i] = tier_;
         // draft_rows' chain graph for the slot: its device stops the chain by the slot's threshold while the host takes
         // the drafts its own threshold keeps; without it the host runs each step and the chain stops by the host's
+        if (fail_here && i == fail_at) {
+            failed = true;
+            cond_off_ = true;   // as capture_cond's failure leaves it
+            basalt::log::warn("basalt mtp", "slot pass check: the chain graph fails at slot %d (forced)", i);
+        }
         by_host[(size_t) i] = cond_off_ || max_steps < 2 || !capture_cond(d.T, max_steps);
     }
     if (fault == 4) lim[0] = 0;   // the check's planted fault: slot 0 sees no context row
@@ -385,7 +397,8 @@ bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int t
     return true;
 }
 
-bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, int* made, std::string& err) {
+bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, int* made, const uint8_t* host_mode,
+                                   std::string& err) {
     // draft_seq per slot with the setters the session's loop gives it; they are left as that loop leaves them.  A
     // failure leaves the slots before it drafted.
     for (int i = 0; i < n; ++i) {
@@ -394,6 +407,7 @@ bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* 
         draft_cap_ = d.cap;
         ple_ss_ = d.ple;
         int nd = 0;
+        if (host_mode) cond_off_ = host_mode[i] != 0;
         const bool ok = draft_seq(d.id, d.R_rows, d.T, d.tokens, d.p, d.a, d.drafts, err, d.probs, d.n_drafts ? d.n_drafts : &nd);
         draft_cap_ = 0;
         if (!ok) return false;
@@ -405,7 +419,7 @@ bool MtpDrafter::slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* 
             const int max_steps = std::min(max_t_ - 1, max_drafts_);
             int k = 0;
             while (k < max_steps && ((volatile int32_t*) h_out_)[k] >= 0) ++k;
-            made[i] = std::max(k, 1);
+            made[i] = k;
         }
         if (lim) lim[i] = n_xused_;
         if (tier) tier[i] = tier_;
@@ -968,17 +982,19 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     std::vector<int> rn((size_t) n);
     for (int i = 0; i < n; ++i)
         if (rs[i].n_drafts == nullptr) rs[i].n_drafts = &rn[i];
-    // fault 5: the reference's own step input for slot 0, read between its first draft and its first step (on the step
-    // graphs, where the host sees that point)
-    const bool cond_was = cond_off_;
+    // each slot on the graphs its shadow turn took (a capture failure is sticky: a later slot's must not reach an earlier
+    // one); fault 5: the reference's own step input for slot 0, read between its first draft and its first step (on the
+    // step graphs, where the host sees that point)
+    const bool cond_end = cond_off_;
+    std::vector<uint8_t> mode_r(run_host_);
     if (planted5) {
         probe_ref_.assign(probe_used_.size(), 0.0f);
         probe_ok_ = false;
         probe_id_ = s[0].id;
-        cond_off_ = true;
+        mode_r.assign((size_t) n, 1);
     }
-    const bool ok_r = slots_one_by_one(rs.data(), n, lim_r.data(), tier_r.data(), made_r.data(), err);
-    if (planted5) cond_off_ = cond_was;   // a capture failure's own cond_off_ stays
+    const bool ok_r = slots_one_by_one(rs.data(), n, lim_r.data(), tier_r.data(), made_r.data(), mode_r.data(), err);
+    cond_off_ = cond_end;   // as the shadow left it: the reference's graphs were all captured by then
     probe_id_ = -1;
     if (!ok_r) return false;
     if (cs_busy_) {
@@ -1004,6 +1020,12 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     for (int i = 0; i < n; ++i) {
         ++check_tier_[tier_r[i] != 0];
         const int nr = *rs[i].n_drafts, mr = made_r[(size_t) i];
+        if (mr < 1) {   // the reference's device made no draft: nothing to compare its chain with
+            ++check_nochain_;
+            static bool said = false;
+            if (!said) basalt::log::error("basalt mtp", "slot pass check: a reference chain made no draft");
+            said = true;
+        }
         chain = chain || mr > 1 || nd[(size_t) i] > 1;
         const size_t w = (size_t) (max_t_ - 1);
         d_drafts += cn[i] != nr || nd[(size_t) i] != mr || std::memcmp(c[i].drafts, s[i].drafts, w * 4) != 0;
@@ -1067,7 +1089,8 @@ void MtpDrafter::slot_check_line() const {
                       "the step graphs %llu (of a slot before the last %llu), a depth in several passes %llu): drafts "
                       "differ %llu, probabilities %llu, K/V cells %llu, drafter state %llu, published outputs %llu; "
                       "planted faults %llu, caught %llu, rounds the fault was not planted %llu, step-input checks in "
-                      "error %llu; rounds where a slot's host took fewer drafts than its device made %llu",
+                      "error %llu; rounds where a slot's host took fewer drafts than its device made %llu; reference chains "
+                      "without a draft %llu",
                       (unsigned long long) check_count_[0], (unsigned long long) check_count_[1],
                       (unsigned long long) check_tier_[0], (unsigned long long) check_tier_[1],
                       (unsigned long long) check_rows_[0], (unsigned long long) check_rows_[1],
@@ -1079,7 +1102,8 @@ void MtpDrafter::slot_check_line() const {
                       (unsigned long long) check_count_[4], (unsigned long long) check_count_[5],
                       (unsigned long long) check_count_[6], (unsigned long long) check_count_[8],
                       (unsigned long long) check_count_[9], (unsigned long long) check_fault_[0],
-                      (unsigned long long) check_fault_[1], (unsigned long long) check_short_);
+                      (unsigned long long) check_fault_[1], (unsigned long long) check_short_,
+                      (unsigned long long) check_nochain_);
 }
 
 }  // namespace basalt::core
