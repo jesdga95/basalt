@@ -35,6 +35,9 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
         sv.imgs = std::move(imgs);
         sv.range = 0;
         sv.off = (int32_t) shift;
+        sv.dirty_from = 0;
+        sv.uploaded_to = 0;
+        sv.needs_sync = false;
         ver.set_slot_rope_offset(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
@@ -50,42 +53,110 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
             return false;
         }
         range = r;
-    }
-    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
-    int32_t* t = mrope_host.data() + (size_t) range * (size_t) cells * 3;
-    int64_t delta = 0, c = 0;
-    const auto text_to = [&](int64_t end) {
-        for (; c < end && c < cells; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
-    };
-    for (const VisImg& im : imgs) {
-        text_to(im.start);
-        const int64_t p = im.start + delta;
-        const bool grid = im.grid();
-        for (int64_t j = 0; j < im.n && c < cells; ++j, ++c) {
-            t[c * 3] = (int32_t) (grid ? p : p + j);
-            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
-            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
+        sv.dirty_from = 0;
+        sv.uploaded_to = 0;
+        sv.needs_sync = true;   // newly acquired range: sync once before overwriting any prior owner's device rows
+    } else {
+        size_t same = 0;
+        while (same < sv.imgs.size() && same < imgs.size() &&
+               sv.imgs[same].start == imgs[same].start && sv.imgs[same].n == imgs[same].n &&
+               sv.imgs[same].nx == imgs[same].nx && sv.imgs[same].ny == imgs[same].ny)
+            ++same;
+        int64_t diff_pos = cells;
+        if (same < sv.imgs.size()) diff_pos = std::min<int64_t>(diff_pos, sv.imgs[same].start);
+        if (same < imgs.size()) diff_pos = std::min<int64_t>(diff_pos, imgs[same].start);
+        if (diff_pos < sv.uploaded_to) {
+            sv.needs_sync = true;   // overwriting cells previously uploaded to device
+            sv.uploaded_to = diff_pos;
         }
-        if (grid) delta += std::max(im.nx, im.ny) - im.n;
+        sv.dirty_from = std::min(sv.dirty_from, diff_pos);
     }
-    text_to(cells);
-    const size_t off = (size_t) range * (size_t) cells * 3, bytes = (size_t) cells * 3 * sizeof(int32_t);
-    if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    bool ok = true;
-    {
-        const basalt::core::OnDevice on0(0);
-        ok = basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    for (auto& st : stages) {
-        const basalt::core::OnDevice on(st->dev);
-        ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    if (!ok) { e = "the image position upload failed"; return false; }
     sv.imgs = std::move(imgs);
     sv.range = range;
     sv.off = (int32_t) (range * cells);
     ver.set_slot_rope_offset(b, sv.off);
     if (mtp_on) mtp.set_rope_offset(b, sv.off);
+    return true;
+}
+
+bool QfnEngine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e) {
+    if (mrope_host.empty()) return true;
+    SlotVision& sv = vis_slot[(size_t) b];
+    if (sv.range == 0) return true;
+    const int64_t cells = mrope_cells();
+    const int64_t target = std::clamp<int64_t>(need_end, 0, cells);
+    const int64_t from = std::clamp<int64_t>(std::min(sv.dirty_from, sv.uploaded_to), 0, cells);
+    if (from >= target) return true;
+
+    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
+    int32_t* t = mrope_host.data() + (size_t) sv.range * (size_t) cells * 3;
+    int64_t delta = 0;
+    size_t idx = 0;
+    while (idx < sv.imgs.size() && (int64_t) sv.imgs[idx].start + sv.imgs[idx].n <= from) {
+        const VisImg& im = sv.imgs[idx++];
+        if (im.grid()) delta += std::max(im.nx, im.ny) - im.n;
+    }
+    int64_t c = from;
+    const auto text_to = [&](int64_t end) {
+        const int64_t stop = std::min(end, target);
+        for (; c < stop; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
+    };
+    for (; idx < sv.imgs.size() && c < target; ++idx) {
+        const VisImg& im = sv.imgs[idx];
+        text_to(im.start);
+        if (c >= target) break;
+        const int64_t p = im.start + delta;
+        const bool grid = im.grid();
+        const int64_t j0 = std::max<int64_t>(0, c - im.start);
+        const int64_t j_end = std::min<int64_t>(im.n, target - im.start);
+        for (int64_t j = j0; j < j_end; ++j, ++c) {
+            t[c * 3] = (int32_t) (grid ? p : p + j);
+            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
+            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
+        }
+        if (c >= (int64_t) im.start + im.n && grid) delta += std::max(im.nx, im.ny) - im.n;
+    }
+    text_to(target);
+
+    if (sv.needs_sync) {
+        {
+            const basalt::core::OnDevice on0(0);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        for (auto& st : stages) {
+            const basalt::core::OnDevice on(st->dev);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        sv.needs_sync = false;
+    }
+
+    const size_t off = ((size_t) sv.range * (size_t) cells + (size_t) from) * 3;
+    const size_t bytes = (size_t) (target - from) * 3 * sizeof(int32_t);
+    bool ok = true;
+    {
+        const basalt::core::OnDevice on0(0);
+        ok = (sync_upload
+                  ? basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  : cudaMemcpyAsync(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, main_stream)) ==
+             cudaSuccess;
+    }
+    for (auto& st : stages) {
+        const basalt::core::OnDevice on(st->dev);
+        ok = ok &&
+             (sync_upload
+                  ? basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  : cudaMemcpyAsync(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, st->stream)) ==
+                 cudaSuccess;
+    }
+    if (!ok) { e = "the image position upload failed"; return false; }
+    sv.dirty_from = target;
+    sv.uploaded_to = target;
     return true;
 }
 

@@ -644,6 +644,12 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
                         read_windows_ok(r.pos, r.pos + r.n_tokens);
+    if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
+        !vis_ensure(b, r.pos + r.n_tokens, window, e)) {
+        sp.should_stop = nullptr;
+        read_no_split_ = false;
+        return 1;
+    }
     const auto read_window = [&] {
         // The last batched part is done: hand its loan back before these forced verifier windows. The
         // CPU-backed path can use the cache a batch at a time as the returned slots become resident.
