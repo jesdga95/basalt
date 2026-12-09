@@ -181,6 +181,15 @@ void weighted_sum_f32(const float* exp_out, const float* weights, int n_tokens, 
 void weighted_sum_mapped_f32(const float* pair_rows, const int32_t* pair_map, const float* weights, int n_tokens,
                              int top_k, int dim, float* out, void* stream);
 
+// ---- STQ / EXL3 prompt helpers --------------------------------------------------------------------------------
+
+/// dst[r][c] = fp16(x[tok[r] * n + c]), r < rows: gathers latent rows and narrows to FP16 for cuBLAS GEMMs.
+void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
+
+/// h[t][j] = fp16(SiTU-GLU(gu[t][2j], gu[t][2j+1], beta, linear_beta)): interleaved gate/up FP32 -> FP16 for down GEMM.
+void situ_glu_interleaved_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float beta, float linear_beta,
+                              void* stream);
+
 /// Splits group `grp` out of `[T, n_groups, gin]` into contiguous `[T, gin]`.
 void hca_group_split_f32(const float* src, int n_tokens, int n_groups, int grp, int gin, float* dst, void* stream);
 

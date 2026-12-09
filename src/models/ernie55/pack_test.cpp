@@ -302,6 +302,42 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 5. v8 per-expert STQ PAIR1 layout parsing (valid mixed rates + error cases)
+    {
+        Geometry g;
+        g.n_layers = 2;
+        g.n_dense = 1;
+        g.n_expert = 4;
+        // PAIR1 types: kStqPairTypeBase (192) + (n - 24)/2 -> 192 (n=24), 196 (n=32), 200 (n=40)
+        const std::string v8_ok =
+            "# experts v8\n"
+            "1 196 200 0 4096 196\n"
+            "e 1 0 196 200 196 4096\n"
+            "e 1 1 192 196 192 3072\n"
+            "e 1 2 196 200 196 4096\n"
+            "e 1 3 192 196 192 3072\n";
+        std::vector<ExpertLayer> out;
+        std::string err;
+        expect(parse_experts_layout(v8_ok, g, 14336, out, err), "valid v8 STQ PAIR1 layout parses");
+        expect(out[1].present && out[1].has_per_expert(), "v8 per-expert populated");
+        expect(out[1].gu_type_of(1) == 192 && out[1].d_type_of(1) == 196, "v8 expert 1 types");
+        expect(out[1].blob_offset(0) == 0 && out[1].blob_offset(1) == 4096 && out[1].blob_offset(2) == 7168 &&
+                   out[1].blob_offset(3) == 11264,
+               "v8 running offsets exact");
+        expect(out[1].total_bytes(4) == 14336, "v8 total bytes exact");
+        // Overflow section_bytes rejected
+        expect(!parse_experts_layout(v8_ok, g, 14335, out, err), "v8 section overflow rejected");
+        // Mixed MXFP4 + STQ rejected
+        const std::string v8_mix =
+            "# experts v8\n"
+            "1 196 200 0 4096 196\n"
+            "e 1 0 39 39 39 4096\n"
+            "e 1 1 192 196 192 3072\n"
+            "e 1 2 196 200 196 4096\n"
+            "e 1 3 192 196 192 3072\n";
+        expect(!parse_experts_layout(v8_mix, g, 20000, out, err), "v8 mixed MXFP4+STQ rejected");
+    }
+
     // Optional real-pack check when invoked with a pack path
     if (argc > 1 && argv[1] && argv[1][0] != '\0') {
         Pack pk;
