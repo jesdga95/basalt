@@ -1,8 +1,9 @@
 // tests/models/qwen4exp/kernels/mtp_rows_parity.cpp - the MTP draft layer's kernels that a batch draft runs over several
 // slots' rows at once give each row the bits it gets alone: native_mmvq (Q8_0, 1..8 columns, and the streamed one-column
-// read), the q8_1 quantization, the W8A8 head's subset rows, the grouped resident experts, the head's greedy pick with
-// its probability, and the input branches' sum over the hc streams.
+// read), the q8_1 quantization, both embedding gathers, the W8A8 head's subset rows, the grouped resident experts, the
+// head's greedy pick with its probability (and its fallback), and the input branches' sum over the hc streams.
 // Synthetic weights at Qwen4-35B-A3B's MTP widths.  Exits 77 without a CUDA device.
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -201,6 +203,120 @@ void broadcast_rows(int n_embd, int hc, int T, cudaStream_t s, std::mt19937& rng
     cudaFree(dh); cudaFree(de); cudaFree(R);
 }
 
+// token ids for a gather test: repeats, gaps, both sides of `split`, and the table's last row
+std::vector<int32_t> gather_ids(int n, int n_rows, int split, std::mt19937& rng) {
+    std::vector<int32_t> ids;
+    std::uniform_int_distribution<int> lo(0, split - 1), hi(split, n_rows - 1);
+    for (int i = 0; (int) ids.size() < n; ++i) {
+        const int32_t t = (i % 2) ? hi(rng) : lo(rng);
+        ids.push_back(t);
+        if (i % 5 == 0 && (int) ids.size() < n) ids.push_back(t);   // a repeat
+    }
+    ids[(size_t) n / 2] = n_rows - 1;
+    return ids;
+}
+
+// the GGUF embedding's rows (Q8_0, a device table and its hot first rows) for T ids at once against each id alone
+void embed_rows(int n_embd, int n_rows, int n_hot, int T, cudaStream_t s, std::mt19937& rng) {
+    const size_t row = k::iq_row_bytes(kQ8_0, n_embd);
+    uint8_t* table = dev<uint8_t>(row * (size_t) n_rows);
+    put(table, weight_bytes(row * (size_t) n_rows, rng));
+    uint8_t* hot = dev<uint8_t>(row * (size_t) n_hot);
+    ck(cudaMemcpy(hot, table, row * (size_t) n_hot, cudaMemcpyDeviceToDevice), "hot");
+    const std::vector<int32_t> ids = gather_ids(T, n_rows, n_hot, rng);
+    int32_t* dids = dev<int32_t>(ids.size());
+    put(dids, ids);
+    float* y = dev<float>((size_t) T * n_embd);
+    k::iq_embed_rows(kQ8_0, table, row, dids, T, n_embd, y, s, hot, n_hot);
+    const std::vector<float> all = get(y, (size_t) T * n_embd);
+    bool ok = true;
+    for (int t = 0; t < T && ok; ++t) {
+        k::iq_embed_rows(kQ8_0, table, row, dids + t, 1, n_embd, y, s, hot, n_hot);
+        ok = get(y, (size_t) n_embd) == std::vector<float>(all.begin() + (size_t) t * n_embd, all.begin() + (size_t) (t + 1) * n_embd);
+    }
+    char name[112];
+    std::snprintf(name, sizeof name, "iq_embed_rows Q8_0 %d ids of %d rows (%d hot): each row == the id alone", T, n_rows, n_hot);
+    verdict(name, ok);
+    cudaFree(table); cudaFree(hot); cudaFree(dids); cudaFree(y);
+}
+
+// the S2/S4/S8 embedding's rows for T ids at once against each id alone (with and without group offsets)
+void code_embed_rows(int n_embd, int n_rows, int code_bits, int group, bool offsets, int T, cudaStream_t s, std::mt19937& rng) {
+    const uint64_t row_codes = (uint64_t) n_embd / (8 / code_bits), row_groups = (uint64_t) n_embd / group;
+    uint8_t* codes = dev<uint8_t>(row_codes * (size_t) n_rows);
+    put(codes, weight_bytes(row_codes * (size_t) n_rows, rng));
+    float* sc = dev<float>(row_groups * (size_t) n_rows);
+    put(sc, normal(row_groups * (size_t) n_rows, rng, 0.05f));
+    float* of = offsets ? dev<float>(row_groups * (size_t) n_rows) : nullptr;
+    if (of) put(of, normal(row_groups * (size_t) n_rows, rng, 0.05f));
+    const std::vector<int32_t> ids = gather_ids(T, n_rows, n_rows / 2, rng);
+    int32_t* dids = dev<int32_t>(ids.size());
+    put(dids, ids);
+    float* y = dev<float>((size_t) T * n_embd);
+    const int bias = 1 << (code_bits - 1);
+    k::embedding_gather_dev(codes, sc, of, dids, T, n_embd, code_bits, bias, group, row_codes, row_groups, y, s);
+    const std::vector<float> all = get(y, (size_t) T * n_embd);
+    bool ok = true;
+    for (int t = 0; t < T && ok; ++t) {
+        k::embedding_gather_dev(codes, sc, of, dids + t, 1, n_embd, code_bits, bias, group, row_codes, row_groups, y, s);
+        ok = get(y, (size_t) n_embd) == std::vector<float>(all.begin() + (size_t) t * n_embd, all.begin() + (size_t) (t + 1) * n_embd);
+    }
+    char name[112];
+    std::snprintf(name, sizeof name, "embedding_gather_dev S%d group %d%s, %d ids: each row == the id alone", code_bits, group,
+                  offsets ? " offsets" : "", T);
+    verdict(name, ok);
+    cudaFree(codes); cudaFree(sc); if (of) cudaFree(of); cudaFree(dids); cudaFree(y);
+}
+
+// the pick's fallback (greedy sample_tokens, the pick's probability, the subset map) over T rows against each row alone,
+// on logits with tied maxima and masked (-inf) rows
+void fallback_pick_rows(int nv, int T, cudaStream_t s, std::mt19937& rng) {
+    std::vector<float> lg = normal((size_t) T * nv, rng, 3.0f);
+    const float ninf = -std::numeric_limits<float>::infinity();
+    std::uniform_int_distribution<int> col(0, nv - 1);
+    for (int t = 0; t < T; ++t) {
+        float* r = lg.data() + (size_t) t * nv;
+        for (int i = 0; i < nv / 16; ++i) r[col(rng)] = ninf;   // masked holes
+        const float top = *std::max_element(r, r + nv) + 1.0f;
+        r[col(rng)] = top;   // a tie at the maximum
+        r[col(rng)] = top;
+        if (t == 0) r[0] = r[nv - 1] = top + 1.0f;   // a tie at the ends
+    }
+    float* dl = dev<float>(lg.size());
+    put(dl, lg);
+    std::vector<int32_t> map((size_t) nv);
+    std::iota(map.begin(), map.end(), 0);
+    std::shuffle(map.begin(), map.end(), rng);
+    int32_t* dmap = dev<int32_t>(map.size());
+    put(dmap, map);
+    int* out = dev<int>((size_t) T);
+    float* pr = dev<float>((size_t) T);
+    k::SamplerParams sp;
+    sp.greedy = true;
+    sp.temperature = 0.0f;
+    auto pick = [&](const float* l, int rows) {
+        k::sample_tokens(l, rows, nv, nullptr, 0, sp, out, s);
+        k::row_top_prob(l, rows, nv, out, pr, s);
+        k::map_ids(out, dmap, rows, s);
+    };
+    pick(dl, T);
+    const std::vector<int> ids = get(out, (size_t) T);
+    const std::vector<float> ps = get(pr, (size_t) T);
+    bool ok = true;
+    int bad = 0;
+    for (int t = 0; t < T && ok; ++t) {
+        pick(dl + (size_t) t * nv, 1);
+        const int id1 = get(out, 1)[0];
+        const float p1 = get(pr, 1)[0];
+        if (id1 != ids[(size_t) t] || std::memcmp(&p1, &ps[(size_t) t], 4) != 0) { ok = false; bad = t; }
+    }
+    char name[112], d[48];
+    std::snprintf(name, sizeof name, "greedy sample_tokens + row_top_prob + map_ids %d rows of %d (ties, holes): each row == the row alone", T, nv);
+    std::snprintf(d, sizeof d, "row %d differs", bad);
+    verdict(name, ok, ok ? "" : d);
+    cudaFree(dl); cudaFree(dmap); cudaFree(out); cudaFree(pr);
+}
+
 // the weighted RMS norm over T rows against each row alone
 void norm_rows(int n_cols, int T, cudaStream_t s, std::mt19937& rng) {
     const std::vector<float> x = normal((size_t) T * n_cols, rng), w = normal((size_t) n_cols, rng);
@@ -341,6 +457,13 @@ int main() {
     quant_rows(2048, s, rng);
     quant_rows(4096, s, rng);
     broadcast_rows(2048, 4, 64, s, rng);
+    // the slot pass's embedding rows: the GGUF table the pack ships (Q8_0, hot first rows) and the S-code table
+    embed_rows(2048, 12288, 8192, 64, s, rng);
+    code_embed_rows(2048, 4096, 4, 32, false, 64, s, rng);
+    code_embed_rows(2048, 4096, 2, 64, true, 64, s, rng);
+    // the head pick's fallback at both tier widths
+    fallback_pick_rows(40794, 8, s, rng);
+    fallback_pick_rows(106568, 8, s, rng);
     ck(cudaStreamSynchronize(s), "sync");
     std::printf("%s: %d failed\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
