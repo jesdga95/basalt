@@ -1814,6 +1814,9 @@ void FileExpertSource::evict_ssd_cache_headroom_locked() {
 }
 
 void FileExpertSource::note_file_expert(int64_t layer, int64_t expert) {
+    // The gate is read before the lock so an off cache costs one relaxed load and no mutex on the hot path; it is
+    // checked again under the lock, where the flag can also turn off.
+    if (!ssd_cache_on_.load(std::memory_order_relaxed)) return;
     if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t b = blob_bytes_at(layer, expert);
