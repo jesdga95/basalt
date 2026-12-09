@@ -3,7 +3,7 @@ description: CUDA 13 toolkit, the MSVC environment on Windows and the ccache cac
 
 inputs:
   cuda-version:
-    description: The CUDA toolkit version to install on Windows (Linux installs the 13.0 packages).
+    description: The CUDA toolkit version to install on Windows (Linux installs the 13.0 packages). Windows on Arm needs 13.4.1 or newer.
     required: true
   cache-key:
     description: The job's ccache cache key (the runner's architecture is appended).
@@ -54,14 +54,14 @@ runs:
 
     - name: Cache CUDA toolkit (Windows)
       id: cuda-win-cache
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && runner.arch != 'ARM64'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA
         key: cuda-win-${{ inputs.cuda-version }}-v1
 
     - name: CUDA toolkit (Windows)
-      if: runner.os == 'Windows' && steps.cuda-win-cache.outputs.cache-hit != 'true'
+      if: runner.os == 'Windows' && runner.arch != 'ARM64' && steps.cuda-win-cache.outputs.cache-hit != 'true'
       uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
       with:
         cuda: ${{ inputs.cuda-version }}
@@ -70,7 +70,7 @@ runs:
         use-github-cache: true
 
     - name: Configure cached CUDA environment (Windows)
-      if: runner.os == 'Windows' && steps.cuda-win-cache.outputs.cache-hit == 'true'
+      if: runner.os == 'Windows' && runner.arch != 'ARM64' && steps.cuda-win-cache.outputs.cache-hit == 'true'
       shell: bash
       run: |
         ver="${{ inputs.cuda-version }}"
@@ -80,11 +80,62 @@ runs:
         echo "CUDA_PATH_V${maj_min/./_}=${cuda_dir}" >> "$GITHUB_ENV"
         echo "${cuda_dir}\\bin" >> "$GITHUB_PATH"
 
+    - name: Cache CUDA toolkit (Windows, Arm64)
+      id: cuda-arm64-cache
+      if: runner.os == 'Windows' && runner.arch == 'ARM64'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: C:\CUDA
+        key: cuda-win-arm64-${{ inputs.cuda-version }}-v1
+
+    - name: CUDA toolkit (Windows, Arm64)
+      if: runner.os == 'Windows' && runner.arch == 'ARM64' && steps.cuda-arm64-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        # CUDA's windows-arm64 packages start at 13.4.1 and Jimver/cuda-toolkit has no Arm64 path, so this installs
+        # the same packages off NVIDIA's redistributable channel: the archives the installer lays down, merged into
+        # one tree. libnvvm carries cicc, without which nvcc cannot compile a device pass; libcublas carries the
+        # import library and the DLLs of cuBLAS. The redistributable JSON is read because the packages keep their own
+        # versions inside a CUDA release.
+        $ErrorActionPreference = "Stop"
+        $ProgressPreference = "SilentlyContinue"
+        $version = "${{ inputs.cuda-version }}"
+        $base = "https://developer.download.nvidia.com/compute/cuda/redist"
+        $pkgs = Invoke-RestMethod "$base/redistrib_$version.json"
+        $cuda = "C:\CUDA\$version"
+        New-Item -ItemType Directory -Force "$cuda" | Out-Null
+        foreach ($pkg in "cuda_crt", "cuda_cudart", "cuda_nvcc", "cuda_nvrtc", "libnvvm", "cccl", "libcublas") {
+          $p = $pkgs.$pkg.'windows-arm64'
+          if (-not $p) { throw "CUDA $version has no windows-arm64 $pkg" }
+          $zip = Join-Path $env:RUNNER_TEMP (Split-Path $p.relative_path -Leaf)
+          Invoke-WebRequest "$base/$($p.relative_path)" -OutFile $zip
+          # every archive holds one top-level directory; its contents merge into the toolkit root
+          $x = Join-Path $env:RUNNER_TEMP "extract-$pkg"
+          New-Item -ItemType Directory -Force "$x" | Out-Null
+          tar -xf $zip -C $x
+          if ($LASTEXITCODE -ne 0) { throw "extracting $($p.relative_path) failed" }
+          Get-ChildItem "$x\*\*" | Copy-Item -Destination $cuda -Recurse -Force
+          Remove-Item -Recurse -Force $x, $zip
+        }
+        "CUDA_PATH=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+        # bin\arm64 holds the runtime DLLs, which an engine or test executable needs on its path
+        "$cuda\bin", "$cuda\bin\arm64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
+
+    - name: Configure cached CUDA environment (Windows, Arm64)
+      if: runner.os == 'Windows' && runner.arch == 'ARM64' && steps.cuda-arm64-cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        cuda_dir="C:\\CUDA\\${{ inputs.cuda-version }}"
+        echo "CUDA_PATH=${cuda_dir}" >> "$GITHUB_ENV"
+        echo "${cuda_dir}\\bin" >> "$GITHUB_PATH"
+        echo "${cuda_dir}\\bin\\arm64" >> "$GITHUB_PATH"
+
     - name: MSVC environment
       if: runner.os == 'Windows'
       uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       with:
-        arch: x64
+        # an Arm64 runner builds for its own architecture; the x64 runner crosses with its x64 tools
+        arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
     - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
       with:
@@ -94,7 +145,7 @@ runs:
         key: ${{ inputs.cache-key }}-${{ runner.arch }}
         max-size: 2G
         # objects no build has used for three days leave the cache before it is saved: a cache holds what the current
-        # builds compile, and the twelve caches a push saves stay far below the repository's cache quota
+        # builds compile, and the caches a push saves stay far below the repository's cache quota
         evict-old-files: 3d
         # only main, the nightly run and releases save: a pull request restores main's cache and saves none, so pull
         # requests can't fill the repository's cache quota and evict the caches every build restores from

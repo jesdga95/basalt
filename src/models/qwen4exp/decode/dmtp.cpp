@@ -364,9 +364,10 @@ void DmtpDrafter::case_write(int64_t pos) {
     case_n_ = 0;
 }
 
-bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, int64_t ctx_cells,
-                       DmtpWeights wf, std::string& err) {
+bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g,
+                       int sessions, int64_t ctx_cells, DmtpWeights wf, std::string& err) {
     if (!DmtpConfig::from_meta(meta, g, section.bytes, c_, err)) return false;
+    vocab_ = vocab;
     const Json* tens = meta.get("dmtp")->get("tensors");
     if (tens == nullptr || !tens->is_object()) { err = "dmtp: meta.dmtp has no tensor table"; return false; }
     if (sessions < 1 || ctx_cells < c_.window + 64) { err = "dmtp: no session rings, or a context ceiling under the window"; return false; }
@@ -635,11 +636,21 @@ bool DmtpDrafter::load(const FileRange& section, const Json& meta, const ModelGe
         if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
     }
     if (!ok) { err = "dmtp: out of device memory for its workspace"; return false; }
+    kernels::gqa_warmup();   // opt HD=256 NTL=2 into extended dynamic SMEM before draft graph capture
     if (cudaGetLastError() != cudaSuccess) { err = "dmtp: load failed on the device"; return false; }
     if (wf == DmtpWeights::Nvfp4)
         basalt::log::info("basalt dmtp", "dmtp: projections rounded at load to NVFP4 (fc, convolutions, mixers and conditioner Q8)");
     loaded_ = true;
     return true;
+}
+
+uint64_t DmtpDrafter::bind_bytes(const NativeHead& head, int64_t n_vocab) const {
+    const int B = c_.block;
+    if (head.i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop)
+        return Dflash2VocabMap::plan_bytes(vocab_, n_vocab, c_.top_k, B);
+    if (head.type() == kGgmlQ8_0 && (!head.planes() || n_embd_ == 2048) && kernels::q80_screen_supported((int) n_embd_))
+        return kernels::q80_screen_bytes((int) n_embd_, n_vocab) + kernels::q80_screen_topk_scratch_bytes(n_vocab, B);
+    return (uint64_t) B * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4;
 }
 
 bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
@@ -654,7 +665,9 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
     bool ok = true;
     const int B = c_.block;
     if (head->i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
-        topk_scr_ = dev(kernels::head_topk::scratch_bytes(n_vocab, B), ok);
+        if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dmtp", err)) return false;
+        const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
+        topk_scr_ = dev(kernels::head_topk::scratch_bytes(scored, B), ok);
         if (!ok) { err = "dmtp: out of device memory for the head's top-k scratch"; return false; }
         i8_codes_ = static_cast<const int8_t*>(head->i8());
         i8_scales_ = reinterpret_cast<const float*>(i8_codes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
@@ -674,6 +687,10 @@ bool DmtpDrafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
     if (!ok) { err = "dmtp: out of device memory for the head's rows"; return false; }
     return true;
+}
+
+void DmtpDrafter::note_prompt(const int32_t* ids, int64_t n) {
+    vocab_map_.note_prompt(ids, n);
 }
 
 void DmtpDrafter::gemm(const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
@@ -842,6 +859,8 @@ bool DmtpDrafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, s
     h_meta_[0] = anchor;
     h_meta_[1] = -1;   // T1 comes from the MTP on the device: the graph's copy lands it in the block
     for (int j = 2; j < B; ++j) h_meta_[j] = c_.mask_id + j - 1;   // consecutive mask ids
+    // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
+    if (vocab_map_.on() && !vocab_map_.send(&anchor, 1, s, "dmtp", err)) return false;
     const bool dumped = draft_launch(sess, emb_, h_mtp_src_, pos, s, true, err);
     if (dumped && !case_dumped_ && !case_path_.empty() && rounds >= 50 && case_n_ == pos && !case_pos_.empty() &&
         case_pos_.back() == pos - 1) {   // the context's every position is on the host: this round is the case
@@ -970,8 +989,9 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         const float* rows = debug_hidden();
         wg::pack(rows, N, N, Dn, act_, s);
         if (topk_scr_ != nullptr) {
-            kernels::head_topk::run(static_cast<const uint16_t*>(act_), Dn, Dn, Dn, i8_codes_, i8_scales_, nullptr,
-                                    n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+            kernels::head_topk::run(static_cast<const uint16_t*>(act_), Dn, Dn, Dn, i8_codes_, i8_scales_,
+                                    vocab_map_.map(), vocab_map_.on() ? vocab_map_.rows() : n_vocab_, lp_,
+                                    kernels::kLogprobStride, topk_scr_, s);
         } else {
             kernels::native_quantize_q8_1(rows, hq_, (int) N, Dn, s);
             if (screen_ != nullptr) {
@@ -1073,6 +1093,7 @@ bool DmtpDrafter::draft_launch(int sess, const float* emb, const float* h_mtp, i
 }
 
 bool DmtpDrafter::draft_core(int sess, const float* emb, const float* h_mtp, int64_t pos, cudaStream_t s, std::string& err) {
+    if (head_ != nullptr && vocab_map_.on() && !vocab_map_.send(nullptr, 0, s, "dmtp", err)) return false;
     return draft_launch(sess, emb, h_mtp, pos, s, false, err);
 }
 

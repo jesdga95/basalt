@@ -267,8 +267,8 @@ public:
                 !c->alloc((void**) &c->oa, attn_out_scratch_floats(R) * 4) ||
                 !c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(kMaxT, kTopK) + 64) * 4) ||
                 !c->alloc(&c->cws, compress_workspace_bytes()) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
-                !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) kMaxT * kMaxCandBlocks * 4) ||
-                !c->alloc((void**) &c->cand_n, (size_t) kMaxT * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
+                !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
+                !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
                 !c->alloc((void**) &c->sh_g, (size_t) nf * R * 4) || !c->alloc((void**) &c->sh_u, (size_t) nf * R * 4) ||
                 !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
                 !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
@@ -751,11 +751,11 @@ public:
             ia.w_q = (const uint16_t*) iqb->ptr;
             ia.w_proj = (const uint16_t*) ipj->ptr;
             ia.rope_freq = freq_[1];
-            ia.cand_ids = cand_;
-            ia.cand_n = cand_n_;
         }
         const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
             ia.comp_ik = seg[i]->comp_ik_[ks];
+            ia.cand_ids = cand_ + (size_t) row0[i] * kMaxCandBlocks;
+            ia.cand_n = cand_n_ + row0[i];
             ia.out_ids = ids_ + (size_t) row0[i] * kTopK;
             ia.out_n = idn_ + row0[i];
             indexer_weights(ia, x + (size_t) row0[i] * kAttnEmbd, nr[i], iws_, br_[1]);

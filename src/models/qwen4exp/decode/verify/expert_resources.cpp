@@ -29,14 +29,16 @@
 
 namespace basalt::core {
 
-bool Verifier::tile_layer(int64_t l) const {
-    if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
+int Verifier::tile_type(int64_t l) const {
+    if (g_ == nullptr || g_->dense() || l < 0) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
+    if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
     const auto& f = lay.fmt[(size_t) l];
+    if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
-           L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return ar_on() ? 40 : 0;
+    if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
+    return 0;
 }
 using namespace verify_detail;
 

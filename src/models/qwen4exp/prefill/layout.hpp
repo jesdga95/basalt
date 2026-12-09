@@ -56,6 +56,9 @@ struct MmqPlan {
     bool any = false, fallback = true;
     std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
+    // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
+    bool mx8_any = false;
+    std::vector<char> mx8;                     // per layer
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
@@ -81,6 +84,18 @@ struct Fp4FusedPtrs {
     int32_t *tile_off, *blk_off, *blk_gate;
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
+
+// The MXFP8 path's buffers (moe_bufs): the tokens' activation planes in Xq, the products' FP32 H [T * K][FF] in H, its
+// activation planes then the blob table and block plan in Hq, the GPU grouping tables in GU.
+struct Mx8Ptrs {
+    void* xa;
+    float* hf;
+    void* ha;
+    unsigned long long* blobs;
+    int32_t* blk_off;
+    void* grp;
+};
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);

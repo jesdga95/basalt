@@ -74,6 +74,11 @@ int QfnSession::batch_rows() const {
     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
 }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+// fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
+// decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
+int QfnSession::prompt_fold_window() const {
+    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
+}
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
 cudaStream_t QfnSession::batch_stream() const { return e_.ver.stream(); }
@@ -133,11 +138,13 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         nk[i] = s.kept_ = kept[i];
         const int a = kept[i] - 1, Tw = s.rows_;
         if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
-        if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
+        if (Tw > 1 && !s.reading_win_) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
         rt.bt_slotwin += 1;
         rt.bt_tokens += kept[i];
-        rt.bt_dr_off += Tw - 1;
-        rt.bt_dr_acc += a;
+        if (!s.reading_win_) {
+            rt.bt_dr_off += Tw - 1;
+            rt.bt_dr_acc += a;
+        }
         if (rt.logit_hash)
             for (int e = 0; e < kept[i]; ++e)
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
@@ -557,6 +564,24 @@ Result QfnSession::copy_cells_from(basalt::model::ModelSession& from, int64_t po
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
     std::string err;
     if (!e_.slot_copy_cells(f->b_, b_, positions, err)) return {Status::Error, err};
+    return {};
+}
+
+// a layer split's later stages hold cells these do not reach
+bool QfnSession::streams_cells() const { return e_.n_stages <= 1; }
+
+Result QfnSession::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
+    std::string err;
+    if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
+    if (!e_.slot_cells_source(b_, kv, positions, err)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
+                                      basalt::core::ConversationKvRead& kv, int64_t positions) {
+    std::string err;
+    if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
+    if (!e_.slot_restore_cells_read(b_, shapes, kv, positions, err)) return {Status::Error, err};
     return {};
 }
 

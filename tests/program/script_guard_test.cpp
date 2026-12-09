@@ -40,13 +40,18 @@ void test_classify() {
           "fullwidth parens + Katakana detected");
     check((classify_utf8_scripts("처리") & kScriptHangul) != 0, "Hangul detected");
     check((classify_utf8_scripts("あいうカタカナ") & kScriptKana) != 0, "Kana detected");
+    check((classify_utf8_scripts("שלום") & kScriptHebrew) != 0, "Hebrew detected");
+    check((classify_utf8_scripts("नमस्ते") & kScriptDevanagari) != 0, "Devanagari detected");
+    check((classify_utf8_scripts("Ελληνικά") & kScriptGreek) != 0, "Greek detected");
 
     // Incomplete UTF-8 3-byte lead bytes split across BPE tokens
     const std::string split_cjk = "\xE4\xB8";     // first 2 bytes of 中 (E4 B8 AD)
     const std::string split_hangul = "\xEC\xB2";  // first 2 bytes of 처 (EC B2 98)
+    const std::string split_yi = "\xEA\x80";      // first 2 bytes of ꀀ (U+A000 Yi): must NOT be flagged as Hangul
     const std::string split_emdash = "\xE2\x80";  // first 2 bytes of — (E2 80 94): must NOT be flagged
     check((classify_utf8_scripts(split_cjk) & kScriptCJK) != 0, "split UTF-8 CJK lead bytes detected");
     check((classify_utf8_scripts(split_hangul) & kScriptHangul) != 0, "split UTF-8 Hangul lead bytes detected");
+    check(classify_utf8_scripts(split_yi) == 0, "split UTF-8 Yi lead bytes NOT flagged as Hangul");
     check(classify_utf8_scripts(split_emdash) == 0, "split UTF-8 em-dash lead bytes NOT flagged");
 }
 
@@ -137,34 +142,78 @@ void test_vocab_and_guard() {
           "max_emit=1 ignores index 1");
     check(calls == 0, "no resample past max_emit");
 
-    // Non-consecutive leaks (Latin token before 2nd leak) must NOT unlock!
+    // Realistic masked resampler: returns a non-banned token (tok = 0, Latin).
+    // Isolated single-token leak: suppressed and does NOT unlock.
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, de_prompt, 2);
     int32_t out_l1[] = {2};
-    emit_a = 0; a = 0;
+    emit_a = 0; a = 0; calls = 0;
     g.check_window(&sv, out_l1, 0, emit_a, a, 1, eos, no_bias,
-                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 2; return true; });
-    check(g.streak[0] == 1 && (g.banned_mask & kScriptCJK) != 0, "1st leak sets CJK streak=1");
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    check(calls == 1 && out_l1[0] == 0 && g.last_hit_pos[0] == 0 && (g.banned_mask & kScriptCJK) != 0,
+          "1st leak is resampled to Latin, records original hit pos, does NOT unlock");
 
-    int32_t out_l2[] = {0, 2};  // Latin token 0 precedes leak 2 -> must reset streak before counting!
-    emit_a = 1; a = 1;
-    g.check_window(&sv, out_l2, 0, emit_a, a, 2, eos, no_bias,
-                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 2; return true; });
-    check(g.streak[0] == 1 && (g.banned_mask & kScriptCJK) != 0,
-          "non-consecutive leak separated by Latin token resets streak and does NOT unlock");
+    // A second leak far later (> kUnlockWindowTokens) must NOT unlock.
+    int32_t out_far[20] = {};
+    out_far[18] = 2;
+    emit_a = 18; a = 18;
+    g.check_window(&sv, out_far, 0, emit_a, a, 19, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    check(calls == 2 && (g.banned_mask & kScriptCJK) != 0, "distant leak resets window and stays guarded");
 
-    // Multi-script token (CJK|Kana) followed by CJK token unlocks CJK cleanly
+    // A 2nd original-token hit within kUnlockWindowTokens (even with Latin/space tokens between) unlocks and keeps tok!
+    int32_t out_trans[] = {0, 0, 2};
+    emit_a = 2; a = 2;
+    g.check_window(&sv, out_trans, 0, emit_a, a, 3, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    check(calls == 2 && out_trans[2] == 2 && (g.banned_mask & kScriptCJK) == 0,
+          "2nd original CJK hit within window unlocks CJK without resampling");
+
+    // Multi-script token (CJK|Kana) within window unlocks remaining script (Kana) cleanly
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, de_prompt, 2);
     int32_t out_m1[] = {6};  // CJK | Kana
-    emit_a = 0; a = 0;
-    g.streak.fill(0);
+    emit_a = 0; a = 0; calls = 0;
     g.check_window(&sv, out_m1, 0, emit_a, a, 1, eos, no_bias,
-                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 6; return true; });
-    check(g.streak[0] == 1 && g.streak[2] == 1, "multi-script token increments both CJK and Kana streaks");
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    check(calls == 1 && g.last_hit_pos[0] == 0 && g.last_hit_pos[2] == 0,
+          "multi-script token records both CJK and Kana hits");
 
     int32_t out_m2[] = {2};  // CJK only
     emit_a = 0; a = 0;
     g.check_window(&sv, out_m2, 0, emit_a, a, 1, eos, no_bias,
-                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 2; return true; });
-    check((g.banned_mask & kScriptCJK) == 0 && (g.banned_mask & kScriptKana) != 0,
-          "2nd consecutive CJK token unlocks CJK while keeping Kana guarded");
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    check(calls == 1 && (g.banned_mask & kScriptCJK) == 0 && (g.banned_mask & kScriptKana) != 0,
+          "2nd CJK hit unlocks CJK while keeping Kana guarded");
+
+    // Hard ban (ban-cjk) NEVER unlocks even on repeated hits
+    g.begin(CommonOptions::ScriptFilter::ban_cjk, &sv, zh_prompt, 2);
+    int32_t out_h1[] = {2};
+    int32_t out_h2[] = {2};
+    emit_a = 0; a = 0;
+    g.check_window(&sv, out_h1, 0, emit_a, a, 1, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 0; return true; });
+    emit_a = 0; a = 0;
+    g.check_window(&sv, out_h2, 0, emit_a, a, 1, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { tok = 0; return true; });
+    check(g.on && (g.banned_mask & kScriptCJK) != 0, "ban-cjk stays locked on repeated hits");
+
+    // Multi-token window: token 0 unlocks Cyrillic, token 1 (CJK leak) must still be caught and resampled!
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, de_prompt, 2);
+    int32_t out_ru1[] = {5};
+    emit_a = 0; a = 0; calls = 0;
+    g.check_window(&sv, out_ru1, 0, emit_a, a, 1, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    int32_t out_mix[] = {5, 2};  // 5 unlocks Cyrillic, 2 is still-banned CJK in same window
+    emit_a = 1; a = 1;
+    g.check_window(&sv, out_mix, 0, emit_a, a, 2, eos, no_bias,
+                   [&](int, const std::vector<float>&, int32_t& tok) { ++calls; tok = 0; return true; });
+    check(calls == 2 && out_mix[0] == 5 && out_mix[1] == 0 && emit_a == 1 && (g.banned_mask & kScriptCyrillic) == 0 &&
+              (g.banned_mask & kScriptCJK) != 0,
+          "unlocking one script in a multi-token window continues scanning remaining tokens");
+
+    // extra_allowed (e.g. system turn) unlocks that script; Greek math is not in kAllGuardedScripts
+    g.begin(CommonOptions::ScriptFilter::auto_mode, &sv, de_prompt, 2, kScriptCyrillic);
+    check((g.banned_mask & kScriptCyrillic) == 0 && (g.banned_mask & kScriptGreek) == 0,
+          "extra_allowed allows system-turn script and Greek is excluded from default auto-ban");
 }
 
 }  // namespace
