@@ -18,6 +18,9 @@ struct Options : CommonOptions {
     /// The VRAM the start's batch-window graphs may take (QfnEngine::warm_batch_graphs), decided with window_rows from what
     /// is left once every expert and the slots' context are placed; 0: none captured at the start.
     int64_t window_graph_bytes = 0;
+    /// The VRAM the start's plan left free beside the reserve for what the first requests allocate (cache_size); 0 when
+    /// the expert cache's size was given.
+    int64_t first_request_bytes = 0;
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
@@ -94,7 +97,9 @@ struct Options : CommonOptions {
     /// Names the model's draft layer when it has one (the file); empty means no drafter.
     std::string mtp;
     std::string dflash2;          ///< the pack whose `dflash2` section is the drafter (set instead of `mtp`)
-    std::string drafter;          ///< --drafter: mtp or dflash2 (empty: the block drafter when the pack has one and runs on one card)
+    std::string dmtp;             ///< the pack whose `dmtp` section drafts T2..T7 behind the MTP's T1 (set beside `mtp`)
+    std::string drafter;          ///< --drafter: mtp, dflash2 or dmtp (empty: the dmtp drafter on one card when the pack has it, else the block drafter, else the MTP)
+    std::string dmtp_weights = "nvfp4";   ///< --dmtp-weights (A/B): bf16 or nvfp4, the DMTP drafter's projections
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The finite draft window with the prompt split's 64-cell slack; zero when there is no finite window.
     int64_t prompt_split_finite_draft_rows() const {

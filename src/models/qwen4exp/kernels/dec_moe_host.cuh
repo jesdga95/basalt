@@ -35,7 +35,8 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
         default: break;
     }
     const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
-    return (tg || t1) && td && (t1 || gu2_usable(L)) && L.n_ff == 640 && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
+    const bool width = L.n_ff == 640 || (L.n_ff == 512 && L.n_embd == 2048 && L.gu_type == 40 && L.d_type == 40 && L.up_type == L.gu_type);
+    return (tg || t1) && td && (t1 || gu2_usable(L)) && width && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
            native_expert_phase() == 0;
 }
 
@@ -280,6 +281,9 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 
 bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     if (dec_moe_formats_ok(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, has_peer)) return true;
+    // MXFP8 at 2048 x 512: CUDA0 runs its groups on the tensor-core tiles (kernels/moe_ffn.hpp), the CPU on its rows; no
+    // peer kernel reads it
+    if (!has_peer && f.gu_type == 46 && f.up_type == 46 && f.d_type == 46 && f.n_embd == 2048 && f.n_ff == 512) return true;
     // float-row layers: qfn_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them
     return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
@@ -408,6 +412,10 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
     }
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA path is built on sm_90+ only
     if (kind == 1) {
+        if (cap != kDmCap && cap > kDmTmaCap) {
+            basalt::log::error("basalt", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);
+            std::exit(1);
+        }
         if (L.gu_row * kTmaGuRows > (size_t) kTmaStage || L.d_row * kTmaDownRows > (size_t) kTmaStage ||
             (L.gu_row * kTmaGuRows) % 16 != 0 || (L.d_row * kTmaDownRows) % 16 != 0 || L.down_off % 16 != 0 ||
             L.n_embd % kTmaDownRows != 0) {

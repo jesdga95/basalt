@@ -59,6 +59,7 @@ Flow Request::parse() {
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
         for (;;) {
@@ -73,6 +74,13 @@ Flow Request::parse() {
             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
+            else if (key == "script_filter") {
+                const std::string val = tok.substr(eq + 1);
+                if (val == "off") req_script_filter = basalt::program::CommonOptions::ScriptFilter::off;
+                else if (val == "auto") req_script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
+                else if (val == "ban-cjk") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
+                else { std::printf("ERR script_filter: expected off, auto, or ban-cjk\n"); return Flow::next; }
+            }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
@@ -234,6 +242,31 @@ Flow Request::parse() {
     } else if (!req_grammar_text.empty()) {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
+    size_t sg_start = ids.size() > 512 ? ids.size() - 512 : 0;
+    uint16_t sys_scripts = 0;
+    if (runtime_.o.turn_token >= 0) {
+        for (size_t i = ids.size(); i-- > 0;) {
+            if (ids[i] != runtime_.o.turn_token) continue;
+            const int64_t next = (i + 1 < ids.size()) ? ids[i + 1] : -1;
+            if ((runtime_.o.reply_role_token >= 0 && next == runtime_.o.reply_role_token) ||
+                (runtime_.o.system_role_token >= 0 && next == runtime_.o.system_role_token))
+                continue;
+            sg_start = i;
+            break;
+        }
+        if (runtime_.o.system_role_token >= 0 && runtime_.script_vocab) {
+            for (size_t i = 0; i + 1 < ids.size(); ++i) {
+                if (ids[i] != runtime_.o.turn_token || ids[i + 1] != runtime_.o.system_role_token) continue;
+                size_t sys_end = ids.size();
+                for (size_t j = i + 2; j < ids.size(); ++j) {
+                    if (ids[j] == runtime_.o.turn_token) { sys_end = j; break; }
+                }
+                sys_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
+            }
+        }
+    }
+    script_guard.begin(req_script_filter, runtime_.script_vocab.get(), ids.data() + sg_start, ids.size() - sg_start,
+                       sys_scripts);
 
     grammar_resamples = 0;
     grammar_dead = false;

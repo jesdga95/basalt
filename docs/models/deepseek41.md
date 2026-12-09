@@ -22,6 +22,22 @@ MXFP8; [how](../model-file/deepseek.md#deepseek-nvfp4-pack)). It is meant for
 machines whose RAM holds most of its experts (about 320 GB or more); with less, most experts are read from the SSD and decode
 is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W + 180 W).
 
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw while keeping a Q8_0 trunk, Q6_K output head, Q5_K Engram table (read from disk), Q8_0 DSpark drafter and vision projector. Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) ([precision](../precision/deepseek41.md#where-each-stage-rounds)):
+
+| Pack | Routed experts avg bpw | Disk | Loaded (RAM + VRAM) | System RAM |
+|---|---:|---:|---:|---|
+| `DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt` | 1.75 | 254.1 GiB | 121.0 GiB | 128 to 192 GB |
+| `DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt` | 2.14 | 278.7 GiB | 145.6 GiB | 192 GB |
+
+Run on one GPU or two GPUs in `split` mode (`--gpu-mode peer` is currently refused before loading; peer support to follow):
+
+```sh
+bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt
+bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 --gpu-mode split
+```
+
 ## Memory
 
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
@@ -82,6 +98,7 @@ modes it runs.
   `peer` stays faster because the slower card paces its layers.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
+- **STQ (`v8`) packs:** supported on a single GPU and two-GPU `split`; `--gpu-mode peer` is currently refused before loading (peer support to follow).
 
 ## Long prompts
 
@@ -116,7 +133,7 @@ chances (calibrated by how often drafts of that chance were accepted) and the ro
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off. Each
 drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-40x384-dspark.prof`. The start line:
+`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)

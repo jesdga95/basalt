@@ -10,6 +10,7 @@ One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B
 and RadixArk's DFlash 2 drafter:
 
 - Download: [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) (`hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models`).
+- For cards with room for it (a 96 GB card holds every expert): `Qwen4-35B-A3B-MXFP8.basalt` in the same repository, MXFP8 experts and Q8_0 dense projections, closer to BF16 (KLD 0.0390 against 0.0711) and slower ([precision](../precision/qwen4-35b-a3b.md#8-bit-packs-on-one-ruler)).
 - Build it: [model file](../model-file/qwen4-35b-a3b.md).
 
 Routed experts are NVFP4, rounded against statistics of the inputs each expert sees (weighted scales with error feedback); the
@@ -37,6 +38,9 @@ layer (top-8) plus one shared expert. Partial rotary (a quarter of each head) wi
 The pack names its chat protocol (`tokenizer.chat_protocol = qwen4`), and the server renders conversations with Qwen's own
 encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than the compatibility Jinja template: tool
 schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system turn.
+If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
+that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
+With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.
 The prompt is tokenized segment by segment, as the model's tokenizer reads the encoder's output: message text is data
 (a control tag in it stays text) and no token spans two segments. Replies are read by token id, as the model's own
 parser reads them: only the control tokens `</think>`, `<tool_call>` and `</tool_call>` end the thinking or open and
@@ -47,7 +51,7 @@ both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `g
 ## Images and video
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
-VRAM between images. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
+VRAM between images. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.
@@ -95,6 +99,15 @@ with drafting on or off. The converter gives the drafter a draft vocabulary (`da
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
 head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
+
+`--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). With KV streaming enabled
+(`--kv-resident` above 0), a window shorter than the configured context can keep the draft KV in a GPU ring backed by
+pinned host RAM. If Basalt cannot pin the host copy, it keeps the draft KV in VRAM.
+
+The working draft KV can grow elastically when the session supports elastic KV and there are no per-slot draft stores.
+With per-slot stores the working KV is backed at startup, even when the stores and the target KV start smaller. When
+the full int8 draft KV is backed, budget about 1.2 kB per configured cell (about 1.16 GiB at 1,048,576 cells). The
+startup line beginning with `load: kv draft` reports the draft bytes backed at load.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes

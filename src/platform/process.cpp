@@ -308,15 +308,32 @@ bool pipe_wait_readable(int fd, int timeout_ms) {
 #if defined(_WIN32)
     const HANDLE h = (HANDLE) _get_osfhandle(fd);
     if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_PIPE) return true;
+    // An anonymous pipe cannot be waited on, so it is polled. A plain Sleep rounds up to the system timer's tick (15.6 ms
+    // by default), which each command of a request would wait out. Within 2 s of the last bytes (the rest of a request's
+    // commands) a high-resolution waitable timer polls every millisecond without raising the system's timer rate; an
+    // idle pipe is polled at the plain tick as before.
+    constexpr auto kBurst = std::chrono::seconds(2);
+    thread_local const HANDLE tick =
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    thread_local std::chrono::steady_clock::time_point last_ready{};
     const bool infinite = timeout_ms < 0;
     const auto deadline = infinite ? std::chrono::steady_clock::time_point{}
                                    : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
         DWORD avail = 0;
-        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail > 0) return true;   // data, or the writer is gone
+        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail > 0) {   // data, or the writer is gone
+            last_ready = std::chrono::steady_clock::now();
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!infinite && now >= deadline) return false;
+        if (tick != nullptr && now - last_ready < kBurst) {
+            LARGE_INTEGER due;
+            due.QuadPart = -10000;   // 1 ms, relative, in 100 ns units
+            if (SetWaitableTimer(tick, &due, 0, nullptr, nullptr, FALSE) && WaitForSingleObject(tick, INFINITE) == WAIT_OBJECT_0)
+                continue;
+        }
         if (!infinite) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return false;
             const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             Sleep((DWORD) (left_ms < 10 ? (left_ms > 0 ? left_ms : 1) : 10));
         } else {

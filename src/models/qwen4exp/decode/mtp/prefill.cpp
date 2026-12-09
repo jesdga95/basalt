@@ -76,7 +76,7 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
         int64_t blk0 = -1;   // the first row of the block in `relay_` (rows on another GPU come over in blocks)
-        const int64_t batch = std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT);
+        const int64_t batch = prefill_group();
         for (int64_t c = 0; c < n; c += batch) {
             const int T = (int) std::min<int64_t>(batch, n - c);
             if (cell0 + c + T <= first_needed) continue;
@@ -85,9 +85,9 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
                 if (blk0 < 0 || c + T > blk0 + kRelayRows) {
                     blk0 = c;
                     const int64_t nb = std::min<int64_t>(kRelayRows, n - c);
-                    if (cudaMemcpyAsync(relay_, R_rows + (size_t) c * HCN, (size_t) nb * HCN * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                        err = "mtp prefill: relaying the rows failed";
+                    if (const cudaError_t re = cudaMemcpyAsync(relay_, R_rows + (size_t) c * HCN, (size_t) nb * HCN * sizeof(float),
+                                                               cudaMemcpyDefault, cs_); re != cudaSuccess) {   // (or pinned host rows)
+                        err = std::string("mtp prefill: relaying the rows failed: ") + cudaGetErrorString(re);
                         return false;
                     }
                 }

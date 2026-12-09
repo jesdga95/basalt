@@ -33,7 +33,10 @@ class GgufFile;
 }
 namespace basalt::core {
 struct ConversationKv;
+struct ConversationKvReuse;
 class ConversationSegmentPool;
+struct ConversationKvSource;
+class ConversationKvRead;
 struct Json;
 class LoadPlan;
 class ModelFile;
@@ -143,6 +146,19 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+struct ImageGrid {
+    int nx = 0, ny = 0;
+};
+
+/// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
+struct PrefillImageSpan {
+    int64_t pos = 0;                      ///< absolute token position where this image's rows start
+    const float* rows = nullptr;          ///< n_rows * n_embd host FP32 embedding rows
+    int n_rows = 0;
+    ImageGrid grid{};
+};
+
 struct PrefillRequest {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
@@ -163,11 +179,8 @@ struct PrefillRequest {
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
-};
-
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
-struct ImageGrid {
-    int nx = 0, ny = 0;
+    const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
+    int n_images = 0;                    ///< count of image blocks in `images`
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -187,8 +200,15 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
+    /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
+    virtual int64_t prefill_between_min_rows() const { return 0; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
+    /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
+    virtual bool prefill_mixed_images() const { return false; }
+    /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
+    virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// The rows a decode_batch call holds in all; 0: this model's sessions do not batch their windows.
     virtual int batch_rows() const { return 0; }
     /// The rows a round of `slots` running windows fills at most: a model whose rows cost more than drafts return when many
@@ -274,8 +294,10 @@ public:
     virtual void set_control_vector(bool on) { (void) on; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
-    /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
-    virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
+    /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
+    /// (`(n_vocab + 31) / 32` words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the
+    /// session's active logit bias for this draw; pass `nullptr` to keep it).
+    virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
@@ -351,13 +373,24 @@ public:
     /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
+    virtual size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse*) const {
+        return cells_bytes(positions);
+    }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// An untiered park can fund its fresh capture with this many interchangeable full segments.
     virtual size_t park_cells_bytes(int64_t positions, size_t& full_segments) const {
         full_segments = 0;
         return cells_bytes(positions);
     }
+    virtual std::vector<size_t> park_prefault_sizes(int64_t) const { return {}; }
     virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
+        return save_cells(kv, positions);
+    }
+    virtual bool reuses_restored_cells() const { return false; }
+    /// Reuse only buffers physically restored into this session, bounded by the first subsequent rewrite.
+    virtual Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse&, size_t* reused_bytes) {
+        if (reused_bytes) *reused_bytes = 0;
         return save_cells(kv, positions);
     }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
@@ -367,6 +400,17 @@ public:
     /// Check source eligibility without changing either session or issuing device work.
     virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
     virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
+    /// Whether the session gives its cells where they are (cells_source) and takes them from a disk read that left them
+    /// in its files (restore_cells_read): a conversation RAM does not admit whole then goes to and from the disk tier a
+    /// buffer at a time.
+    virtual bool streams_cells() const { return false; }
+    /// What save_cells would copy, as readers of the session's own buffers (no copy now); the session stays as this
+    /// leaves it while `kv` is read, on the thread of this call.  A layer whose readers reach a buffer other sessions
+    /// write as they decode says so (ConversationKvSource::shared): the others' windows wait for such a read.
+    virtual Result cells_source(std::vector<core::ConversationKvSource>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// restore_cells from a disk read that left the cells in its files (`shapes`: the layers as restore_cells takes them,
+    /// with empty buffers), each piece copied into the session as it arrives.
+    virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) { (void) shapes; (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole

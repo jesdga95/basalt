@@ -30,6 +30,7 @@ import numpy as np
 import checkpoint as C
 import exl3 as X
 import model_sections as S
+import tiktoken_tokenizer as TT
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 from model_file import COPY_CHUNK, Stream  # noqa: E402
@@ -252,8 +253,10 @@ def check_config(ck: Exl3Checkpoint, kv: dict) -> None:
 def check_vocabulary(d, kv: dict) -> None:
     """The checkpoint's tokenizer (vocab.json, merges.txt, the added tokens of tokenizer_config.json) must be the one in
     `kv`, the GGUF metadata of the base pack whose tokenizer, drafter and vision sections the pack takes: the same
-    token at every id of either (an id the checkpoint leaves unassigned is `[PADn]` in the base), the same merges when
-    either has any, the same eos and padding ids, and the same bos id unless the base has none and no BOS is added."""
+    token at every id of either (an id the checkpoint leaves unassigned is `[PADn]` or `<|reserved_token_n|>` in the
+    base), the same merges when either has any (or, with tiktoken.model in `d`, the base's are every split of its entries,
+    as tiktoken_tokenizer.merges lists them for a pack built from it), the same eos and padding ids, and the same bos id
+    unless the base has none and no BOS is added."""
     d = pathlib.Path(d)
     tokens, merges = kv.get("tokenizer.ggml.tokens"), kv.get("tokenizer.ggml.merges")
     try:
@@ -271,12 +274,13 @@ def check_vocabulary(d, kv: dict) -> None:
     if not tokens or any(i >= len(tokens) or tokens[i] != t for t, i in ids.items()):
         raise S.ConvertError("the base pack's vocabulary differs from the checkpoint's; it is not a pack of this model")
     have = set(ids.values())
-    lost = [i for i, t in enumerate(tokens) if i not in have and t != f"[PAD{i}]"]
+    lost = [i for i, t in enumerate(tokens) if i not in have and t not in (f"[PAD{i}]", TT.reserved_name(i))]
     if lost:
         raise S.ConvertError(f"the base pack assigns token {tokens[lost[0]]!r} to id {lost[0]} ({len(lost)} ids in all), "
                              "which the checkpoint's tokenizer does not have; it is not a pack of this model")
     mine = [m for m in lines if m and not m.startswith("#version")]
-    if (merges or []) != mine:
+    tk = d / "tiktoken.model"
+    if (merges or []) != mine and not (tk.is_file() and merges == TT.merges(TT.read_ranks(tk))):
         raise S.ConvertError(f"the base pack has {len(merges or [])} merges, the checkpoint {len(mine)}, or they differ; "
                              "it is not a pack of this model")
     text = config.get("text_config", config)

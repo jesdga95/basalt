@@ -1152,7 +1152,7 @@ class SamplingChecked(unittest.TestCase):
                ("top_p", 1.5), ("top_k", -2), ("top_k", 2.5), ("top_k", True), ("min_p", 1.5),
                ("repetition_penalty", 0), ("presence_penalty", float("inf")), ("penalty_last_n", 4097),
                ("penalty_last_n", -1), ("seed", 1.5), ("seed", 2 ** 64), ("relaxed_drafting", 1.5),
-               ("relaxed_drafting", True)]
+               ("relaxed_drafting", True), ("script_filter", "bogus")]
         for key, value in bad:
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, f"^{key}: expected"):
                 checked_sampling({key: value})
@@ -3304,6 +3304,37 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_thinking_max_codeblocks_wraps_after_nth_block(self):
+        self.svc.thinking_loop_tokens = 0
+        self.svc.thinking_max_codeblocks = 3
+        self.svc.answer_room = 0
+        blk = "```python\nx = 1\n```\n"
+        self.engine.THOUGHT = "Drafting:\n" + blk * 5
+        self.engine.ANSWER = "Final answer."
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(msg["reasoning_content"].count("```"), 6)
+        self.assertEqual(msg["content"], "Final answer.")
+
+    def test_thinking_max_codeblocks_off_by_default_and_ignores_answer(self):
+        self.svc.thinking_loop_tokens = 0
+        self.svc.answer_room = 0
+        blk = "```python\nx = 1\n```\n"
+        self.engine.THOUGHT = "Drafting:\n" + blk * 5
+        self.engine.ANSWER = "Answer:\n" + blk * 5
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.svc.thinking_max_codeblocks = 2
+        self.engine.THOUGHT = "Short plan:\n" + blk
+        self.engine.ANSWER = "Answer:\n" + blk * 5
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(b["choices"][0]["message"]["content"], self.engine.ANSWER)
 
     def test_a_looped_thinking_that_fills_the_cap_is_length(self):
         """No room left after the end of the thinking: finish_reason stays "length"."""

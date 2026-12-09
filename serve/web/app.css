@@ -116,6 +116,13 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .ch { position: relative; height: 52px; margin-top: 18px; }
 .ch.big { height: auto; min-height: 120px; margin-top: 26px; }
 .ch svg { position: absolute; left: 0; top: 0; width: calc(100% - 34px); height: 100%; overflow: visible; }
+.ch.big { touch-action: pan-y; }
+.ch .hv { position: absolute; top: 0; bottom: 0; width: 0; pointer-events: none; }
+.ch .hv i { position: absolute; left: 0; top: 0; bottom: 0; border-left: 1px solid var(--fg-3); }
+.ch .hv b { position: absolute; left: -3px; width: 7px; height: 7px; margin-top: -3px; border-radius: 50%; background: var(--accent); }
+.ch .hv.off b { display: none; }
+.ch .hv span { position: absolute; top: -20px; left: 8px; white-space: nowrap; font: 11px/1 var(--font-mono); color: var(--fg); }
+.ch .hv.flip span { left: auto; right: 8px; }
 .ch .tk { position: absolute; right: 0; top: 0; font: 11px/1 var(--font-mono); color: var(--fg-3); }
 .bar4 { grid-column: 1 / -1; height: 4px; border-radius: 2px; background: var(--basalt-800); overflow: hidden; }
 .bar4 i { display: block; height: 100%; border-radius: 2px; background: var(--fg-2); transition: width .6s ease; }

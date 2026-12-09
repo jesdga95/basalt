@@ -2,6 +2,7 @@
 #include "basalt/program/grammar/guard.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <unordered_map>
@@ -51,8 +52,9 @@ bool in_tool_form(const ToolForm& tf, const std::string& key) {
 void set_reply_form(const ReplyForm& form) { g_reply_form = form; }
 const ReplyForm& reply_form() { return g_reply_form; }
 
-bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
-                     const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err) {
+bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
+                       const std::vector<int32_t>& end_ids, std::vector<std::string>& bytes,
+                       PackVocab& out, std::string& err) {
     std::vector<int8_t> types(n_vocab, -1);
     {
         Scan sc{types_json};
@@ -71,7 +73,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     for (int32_t e : end_ids) {
         if (e >= 0 && (size_t) e < n_vocab) is_end_id[(size_t) e] = 1;
     }
-    std::vector<std::string> bytes(n_vocab);
+    bytes.assign(n_vocab, std::string());
     out.think_open = out.think_close = out.block_header = out.answer_open = -1;
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
@@ -113,6 +115,15 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         } while (sc.eat(','));
     }
     if (!sc.eat('}')) { err = "vocab.json: unterminated"; return false; }
+    return true;
+}
+
+bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, size_t n_vocab,
+                     const std::vector<int32_t>& end_ids, PackVocab& out, std::string& err) {
+    std::vector<std::string> bytes;
+    if (!decode_pack_bytes(vocab_json, types_json, n_vocab, end_ids, bytes, out, err)) return false;
+    const ReplyForm& form = reply_form();
+    const bool blocks = !form.header.empty();
     std::vector<int32_t> ends = end_ids;
     if (blocks && (out.block_header < 0 || out.think_close < 0))   // not this vocabulary's form: no thinking known
         out.think_open = out.think_close = out.block_header = out.answer_open = -1;
@@ -422,66 +433,65 @@ int Guard::scan(const int32_t* out, int rows, int first, bool count_window) {
     return miss;
 }
 
-bool Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias) {
+bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const uint32_t*& bits, size_t& n_words) {
     const size_t n = pv_.vocab->size();
+    n_words = GrammarState::bitmask_words(n);
+    auto fill_all = [&] {
+        mask_bits_.assign(n_words, ~0u);
+        if ((n & 31u) != 0u) mask_bits_.back() &= (1u << (unsigned) (n & 31u)) - 1u;
+    };
+    auto copy_st_bits = [&] {
+        const uint32_t* p = state_.st.fill_bitmask_view(*pv_.vocab, mask_bits_, use_cache);
+        if (p != mask_bits_.data()) mask_bits_.assign(p, p + n_words);
+    };
+    auto allow = [&](int32_t t) {
+        if (t >= 0 && (size_t) t < n) mask_bits_[(size_t) t >> 5] |= 1u << (unsigned) ((uint32_t) t & 31u);
+    };
+    auto forbid = [&](int32_t t) {
+        if (t >= 0 && (size_t) t < n) mask_bits_[(size_t) t >> 5] &= ~(1u << (unsigned) ((uint32_t) t & 31u));
+    };
+
     if (!ban_think_ && !state_.blocks) {
-        const uint8_t* m = state_.st.fill_mask_view(*pv_.vocab, mask_, use_cache);
-        bias.resize(n);
-        bool any = false;
-        if (user_bias.size() == n) {
-            for (size_t i = 0; i < n; ++i) {
-                const float v = m[i] ? user_bias[i] : -INFINITY;
-                bias[i] = v;
-                if (v > -INFINITY) any = true;
-            }
-        } else {
-            for (size_t i = 0; i < n; ++i) {
-                if (m[i]) {
-                    bias[i] = 0.0f;
-                    any = true;
-                } else {
-                    bias[i] = -INFINITY;
-                }
-            }
-        }
-        return any;
-    }
-    const auto allow = [&](int32_t t) { if (t >= 0 && (size_t) t < n) mask_[(size_t) t] = 1; };
-    if (ban_think_) {
-        if (has_grammar_) state_.st.fill_mask(*pv_.vocab, mask_, use_cache);
-        else mask_.assign(n, (uint8_t) 1);
+        bits = state_.st.fill_bitmask_view(*pv_.vocab, mask_bits_, use_cache);
+    } else if (ban_think_) {
+        if (has_grammar_) copy_st_bits();
+        else fill_all();
         if (state_.after_header && (text_only_ || !call_names_.empty()) && !(has_grammar_ && state_.st.active())) {
-            mask_.assign(n, (uint8_t) 0);
+            mask_bits_.assign(n_words, 0u);
             if (!must_call_) allow(pv_.answer_open);
             if (!text_only_) {
                 build_first_mask();
-                for (size_t i = 0; i < n; ++i) if (first_mask_[i]) mask_[i] = 1;
+                for (size_t i = 0; i < n; ++i)
+                    if (first_mask_[i]) mask_bits_[i >> 5] |= 1u << (unsigned) (i & 31u);
             }
         }
-        if (pv_.think_open >= 0 && (size_t) pv_.think_open < n) mask_[(size_t) pv_.think_open] = 0;
+        forbid(pv_.think_open);
+        bits = mask_bits_.data();
     } else if (state_.blocks && state_.thinking) {
-        mask_.assign(n, (uint8_t) 1);
+        fill_all();
         for (int32_t e : pv_.vocab->end_ids())
-            if (is_end(e) && e >= 0 && (size_t) e < n) mask_[(size_t) e] = 0;
+            if (is_end(e)) forbid(e);
+        bits = mask_bits_.data();
     } else if (state_.blocks && state_.phase == Phase::between) {
-        mask_.assign(n, (uint8_t) 0);
+        mask_bits_.assign(n_words, 0u);
         allow(pv_.block_header);
+        bits = mask_bits_.data();
     } else if (state_.blocks && state_.phase == Phase::done) {
-        mask_.assign(n, (uint8_t) 0);
+        mask_bits_.assign(n_words, 0u);
         for (int32_t e : pv_.vocab->end_ids())
             if (is_end(e)) allow(e);
+        bits = mask_bits_.data();
     } else {
-        state_.st.fill_mask(*pv_.vocab, mask_, use_cache);
+        copy_st_bits();
         if (state_.blocks && state_.phase == Phase::opened && state_.header_starts_call) {
             GrammarState cs = state_.st.clone();
             if (cs.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header)) {
-                std::vector<uint8_t> call_mask;
-                cs.fill_mask(*pv_.vocab, call_mask, use_cache);
-                for (size_t i = 0; i < n; ++i) mask_[i] |= call_mask[i];
+                std::vector<uint32_t> call_scratch;
+                const uint32_t* call_bits = cs.fill_bitmask_view(*pv_.vocab, call_scratch, use_cache);
+                for (size_t w = 0; w < n_words; ++w) mask_bits_[w] |= call_bits[w];
             }
         }
         if (state_.blocks) {
-            const auto forbid = [&](int32_t t) { if (t >= 0 && (size_t) t < n) mask_[(size_t) t] = 0; };
             forbid(pv_.block_header);
             if (state_.st.allows_end()) allow(pv_.think_close);
             else forbid(pv_.think_close);
@@ -490,16 +500,25 @@ bool Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::
                 if (allow_think_) allow(pv_.think_open);
             }
         }
+        bits = mask_bits_.data();
     }
-    bias.resize(n);
-    const bool u = user_bias.size() == n;
-    bool any = false;
-    for (size_t i = 0; i < n; ++i) {
-        const float v = mask_[i] ? (u ? user_bias[i] : 0.0f) : -INFINITY;
-        bias[i] = v;
-        if (v > -INFINITY) any = true;
+
+    if (user_bias.size() == n) {
+        for (size_t w = 0; w < n_words; ++w) {
+            uint32_t m = bits[w];
+            while (m) {
+                const unsigned b = (unsigned) std::countr_zero(m);
+                m &= m - 1u;
+                const size_t id = (w << 5) | b;
+                if (id < n && user_bias[id] > -INFINITY) return true;
+            }
+        }
+        return false;
     }
-    return any;
+    for (size_t w = 0; w < n_words; ++w) {
+        if (bits[w] != 0u) return true;
+    }
+    return false;
 }
 
 std::string Guard::describe() const {
@@ -520,24 +539,33 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
         on_ = false;
         return done(Redraw::dead);
     };
-    std::vector<float>& bias = bias_;
-    if (!mask_bias(user_bias, true, bias)) return dead();
+    const uint32_t* bits = nullptr;
+    size_t n_words = 0;
+    if (!mask_bits(user_bias, true, bits, n_words)) return dead();
     int32_t t = 0;
-    if (!draw(bias, t)) return done(Redraw::failed);
+    if (!draw(bits, n_words, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
     basalt::log::warn("basalt grammar", "a masked draw was refused by the grammar (token %d, %s); drawing again", (int) t,
                       describe().c_str());
-    if (!mask_bias(user_bias, false, bias)) return dead();
-    if (!draw(bias, t)) return done(Redraw::failed);
+    if (!mask_bits(user_bias, false, bits, n_words)) return dead();
+    if (!draw(bits, n_words, t)) return done(Redraw::failed);
     if (feed(t)) { token = t; return done(Redraw::drawn); }
     // still refused: the likeliest token the grammar accepts, tried best first (a few, in case the mask and accept differ)
+    const size_t n = pv_.vocab->size();
     std::vector<float> lg;
-    if (!logits(lg) || lg.size() != bias.size()) return done(Redraw::failed);
+    if (!logits(lg) || lg.size() != n) return done(Redraw::failed);
+    const bool has_user = user_bias.size() == n;
     std::vector<uint32_t> cand;
-    for (size_t i = 0; i < bias.size(); ++i) {
-        if (!(bias[i] > -INFINITY)) continue;
-        lg[i] += bias[i];
-        if (lg[i] > -INFINITY) cand.push_back((uint32_t) i);   // finite or +inf (not -inf, not nan)
+    for (size_t w = 0; w < n_words; ++w) {
+        uint32_t m = bits[w];
+        while (m) {
+            const unsigned b = (unsigned) std::countr_zero(m);
+            m &= m - 1u;
+            const size_t id = (w << 5) | b;
+            if (id >= n) break;
+            if (has_user) lg[id] += user_bias[id];
+            if (lg[id] > -INFINITY) cand.push_back((uint32_t) id);   // finite or +inf (not -inf, not nan)
+        }
     }
     if (cand.empty()) {
         basalt::log::error("basalt grammar", "every allowed token has a non-finite logit (%s); the reply ends",

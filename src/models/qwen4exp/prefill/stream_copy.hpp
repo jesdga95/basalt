@@ -21,8 +21,9 @@ public:
             layer_ = entry.l;
             counts_ = nullptr;
         }
-        // A reused slot already depends on its previous consumer. Wait there before probing routing.
-        if (!counts_ && slot_live) wait_for_slot();
+        // A reused slot already depends on its previous consumer. Probe its event without blocking the
+        // issuer thread: a still-running consumer falls back to the copy path instead of stalling the host.
+        if (!counts_ && slot_live && !wait_for_slot()) return false;
         if (!counts_ && layer_ <= recorded_layer()) counts_ = ready_counts(layer_);
         return counts_ && counts_[entry.e] == 0;
     }

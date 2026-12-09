@@ -158,6 +158,116 @@ struct MmqStage {
     cudaEvent_t done = nullptr;
 };
 
+// Persistent parallel file reader for spilled prompt experts (overlaps QD=8 reads with PCIe H2D + GPU MMQ).
+struct PromptFileReader {
+    struct Job { int e; int q; };
+    static constexpr int kWorkers = 8;
+
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    bool stop = false;
+    uint64_t gen = 0;
+    int active_workers = 0;
+
+    int fd = -1;
+    uint64_t base_off = 0;
+    size_t blob_bytes = 0;
+    size_t stride = 0;
+    uint8_t* dst_base = nullptr;
+    Job jobs[kStageExperts]{};
+    int n_jobs = 0;
+    std::atomic<int> next_job{0};
+    std::atomic<int> fail_e{-1};
+
+    void ensure_started() {
+        if (!workers.empty()) return;
+        workers.reserve(kWorkers);
+        for (int i = 0; i < kWorkers; ++i) {
+            workers.emplace_back([this]() {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    int local_n = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+                        if (stop) return;
+                        my_gen = gen;
+                        local_n = n_jobs;
+                    }
+                    for (;;) {
+                        const int idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= local_n) break;
+                        const Job j = jobs[idx];
+                        const uint64_t off = base_off + (uint64_t) j.e * (uint64_t) blob_bytes;
+                        if (!platform::pread_all(fd, dst_base + (size_t) j.q * stride, blob_bytes, off)) {
+                            fail_e.store(j.e, std::memory_order_relaxed);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--active_workers == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    void start(int fd_, uint64_t base_off_, size_t blob_bytes_, size_t stride_, uint8_t* dst_,
+               const Job* job_list, int count) {
+        if (count <= 0) return;
+        ensure_started();
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+            fd = fd_;
+            base_off = base_off_;
+            blob_bytes = blob_bytes_;
+            stride = stride_;
+            dst_base = dst_;
+            n_jobs = count;
+            for (int i = 0; i < count; ++i) jobs[i] = job_list[i];
+            next_job.store(0, std::memory_order_relaxed);
+            fail_e.store(-1, std::memory_order_relaxed);
+            active_workers = kWorkers;
+            ++gen;
+        }
+        cv_work.notify_all();
+    }
+
+    bool wait(std::string& err) {
+        int fe = -1;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+            if (n_jobs == 0) return true;
+            fe = fail_e.load(std::memory_order_relaxed);
+            n_jobs = 0;
+        }
+        if (fe >= 0) {
+            err = "ernie55: cannot read expert " + std::to_string(fe) + " from the pack";
+            return false;
+        }
+        return true;
+    }
+
+    void shutdown() {
+        if (workers.empty()) return;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& w : workers)
+            if (w.joinable()) w.join();
+        workers.clear();
+        stop = false;
+    }
+
+    ~PromptFileReader() { shutdown(); }
+};
+
 // Temporary prompt buffers lent from the VRAM expert tier for the duration of a prompt and returned in end_prompt().
 struct PromptBufs {
     bool ready = false;
@@ -536,7 +646,8 @@ public:
         // the head card's own (the others' stay null): output head, logits, sampling, history and the drafter's tap
         float *d_logits = nullptr, *d_lp_scratch = nullptr, *d_lp_out = nullptr;
         int32_t *d_picks = nullptr, *d_hist = nullptr;
-        float *d_bias = nullptr, *d_mask = nullptr;
+        float* d_bias = nullptr;
+        uint32_t* d_mask = nullptr;
         size_t d_hist_cap = 0;
         float* d_feat = nullptr;
     };
@@ -985,13 +1096,15 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         if (row < 0 || row >= last_window_n_) return {model::Status::Error, "ernie55: resample_row out of range"};
         const ToCard head{*this, m_.head_card()};   // the window's logits stand on the head card
         std::string err;
-        if (bias && !device_bias(d_mask_, bias, err)) return {model::Status::Error, err};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, err)) return {model::Status::Error, err};
+        if (bias && !device_bias(d_resample_bias_, bias, err)) return {model::Status::Error, err};
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = bias ? d_mask_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         const int32_t* hrow = history_len_ > 0 ? d_hist_ + (size_t) row * (size_t) history_len_ : nullptr;
         kernels::sample_tokens(d_logits_ + (size_t) row * g_.n_vocab, 1, g_.n_vocab, hrow, history_len_, sp, d_picks_,
@@ -2762,10 +2875,56 @@ private:
             b0 += (size_t) nb;
         }
 
-        // GPU 0 double-buffered staging on copy_stream_ overlapped with Blackwell Tensor-Core MMQ on stream_ (async, 0 host syncs)
-        for (const LaunchPlan& lp : plans) {
-            MmqStage& B = big_.stage[launch_idx++ & 1];
+        // GPU 0 double-buffered staging on copy_stream_ overlapped with Blackwell Tensor-Core MMQ on stream_
+        // (and 8-thread parallel file prefetch overlapped with PCIe H2D + GPU MMQ when spilled experts exist).
+        const uint64_t layer_file_off = m_.pack().experts_range.offset + el.offset;
+        bool bounce_busy[2] = {false, false};
+        struct BounceDrain {
+            PromptFileReader& reader;
+            PromptBufs& bufs;
+            bool (&busy)[2];
+            ~BounceDrain() {
+                std::string ign;
+                (void) reader.wait(ign);
+                for (int s = 0; s < 2; ++s) {
+                    if (busy[s] && bufs.stage[s].copied) (void) cudaEventSynchronize(bufs.stage[s].copied);
+                }
+            }
+        } bounce_drain{file_reader_, big_, bounce_busy};
+        auto collect_file_jobs = [&](const LaunchPlan& lp, PromptFileReader::Job out_jobs[kStageExperts]) -> int {
+            int nf = 0;
+            for (int q = 0; q < lp.nb; ++q) {
+                const int e = slices[lp.b0 + (size_t) q].e;
+                const core::ExpertTier::Source src = tier->locate(moe_l, e);
+                if (!src.dev && !src.pinned && !src.peer) out_jobs[nf++] = {e, q};
+            }
+            return nf;
+        };
+        auto start_file_prefetch = [&](int slot, const LaunchPlan& lp) -> bool {
+            PromptFileReader::Job fjobs[kStageExperts];
+            const int nf = collect_file_jobs(lp, fjobs);
+            if (nf == 0) return true;
+            if (!ensure_file_bounce(err)) return false;
+            if (bounce_busy[slot]) {
+                if (!ck(cudaEventSynchronize(big_.stage[slot].copied), "file bounce wait", err)) return false;
+                bounce_busy[slot] = false;
+            }
+            file_reader_.start(m_.fd(), layer_file_off, el.blob_bytes, stride_, file_bounce_[slot], fjobs, nf);
+            return true;
+        };
+
+        if (!plans.empty() && !start_file_prefetch(launch_idx & 1, plans[0])) return false;
+
+        for (size_t li = 0; li < plans.size(); ++li) {
+            const LaunchPlan& lp = plans[li];
+            const int cur = launch_idx++ & 1;
+            const int nxt = cur ^ 1;
+            MmqStage& B = big_.stage[cur];
+
+            if (!file_reader_.wait(err)) return false;
+
             cudaStreamWaitEvent(copy_stream_, B.done, 0);
+            bool used_bounce = false;
             for (int q = 0; q < lp.nb; ++q) {
                 const int e = slices[lp.b0 + (size_t) q].e;
                 uint8_t* dst = B.blobs + (size_t) q * stride_;
@@ -2779,11 +2938,15 @@ private:
                 } else if (src.peer) {
                     core::PeerExperts* pe = tier->peer_for(moe_l);
                     cudaMemcpyPeerAsync(dst, dev_, src.peer, pe->device(), el.blob_bytes, copy_stream_);
-                } else if (!stage_from_file(el, e, q, dst, err)) {   // only the file holds it (a spilled pack)
-                    return false;
+                } else {
+                    uint8_t* b = file_bounce_[cur] + (size_t) q * stride_;
+                    cudaMemcpyAsync(dst, b, el.blob_bytes, cudaMemcpyHostToDevice, copy_stream_);
+                    ++n_prompt_file_;
+                    used_bounce = true;
                 }
             }
             cudaEventRecord(B.copied, copy_stream_);
+            if (used_bounce) bounce_busy[cur] = true;
 
             cudaStreamWaitEvent(stream_, B.copied, 0);
             cudaMemcpyAsync(B.tok, big_.h_launch_tok + lp.tok_off, (size_t) lp.rows * sizeof(int32_t),
@@ -2828,6 +2991,14 @@ private:
             d.ld_dst = L;
             mmq_->run(d, stream_);
             cudaEventRecord(B.done, stream_);
+
+            if (li + 1 < plans.size() && !start_file_prefetch(nxt, plans[li + 1])) return false;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (bounce_busy[s]) {
+                bounce_busy[s] = false;
+                if (!ck(cudaEventSynchronize(big_.stage[s].copied), "file bounce drain", err)) return false;
+            }
         }
 
         const double tw0 = now_ms();
@@ -2848,21 +3019,14 @@ private:
         return true;
     }
 
-    // Reads expert e of layer `el` from the pack into bounce slot q and queues its copy into `dst` on the copy stream; the
-    // slot's previous copy has left it first.
-    bool stage_from_file(const ExpertLayer& el, int e, int q, uint8_t* dst, std::string& err) {
-        if (!file_bounce_ &&
-            !ck(cudaMallocHost((void**) &file_bounce_, (size_t) kStageExperts * stride_), "file bounce", err))
-            return false;
-        uint8_t* b = file_bounce_ + (size_t) q * stride_;
-        if (!ck(cudaStreamSynchronize(copy_stream_), "file bounce sync", err)) return false;
-        const uint64_t off = m_.pack().experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-        if (!platform::pread_all(m_.fd(), b, el.blob_bytes, off)) {
-            err = "ernie55: cannot read expert " + std::to_string(e) + " from the pack";
-            return false;
+    // Lazily allocates double-buffered portable pinned host staging for spilled prompt experts.
+    bool ensure_file_bounce(std::string& err) {
+        for (int i = 0; i < 2; ++i) {
+            if (!file_bounce_[i] &&
+                !ck(cudaHostAlloc((void**) &file_bounce_[i], (size_t) kStageExperts * stride_, cudaHostAllocPortable),
+                    "file bounce", err))
+                return false;
         }
-        cudaMemcpyAsync(dst, b, el.blob_bytes, cudaMemcpyHostToDevice, copy_stream_);
-        ++n_prompt_file_;
         return true;
     }
 
@@ -4251,7 +4415,7 @@ private:
             dfree(d_exp_out_);
             dfree(d_logits_); dfree(d_picks_); dfree(d_lp_scratch_); dfree(d_lp_out_); dfree(d_mmq_bounds_);
             dfree(d_mmq_iota_);
-            dfree(d_bias_); dfree(d_mask_); dfree(d_hist_); d_hist_cap_ = 0;
+            dfree(d_bias_); dfree(d_resample_bias_); dfree(d_mask_); dfree(d_hist_); d_hist_cap_ = 0;
             dfree(d_attn_part_); dfree(d_attn_qlat_); dfree(d_bf16_x_);
             dfree(d_xq_); dfree(d_xq_lat_); dfree(d_exp_scratch_); dfree(d_grp_ptr_); dfree(d_grp_start_);
             dfree(d_n_groups_);
@@ -4296,7 +4460,10 @@ private:
         if (cpu_rows_) { cudaFreeHost(cpu_rows_); cpu_rows_ = nullptr; }
         if (cpu_x_) { cudaFreeHost(cpu_x_); cpu_x_ = nullptr; }
         if (cpu_act_) { platform::free_aligned(cpu_act_); cpu_act_ = nullptr; }
-        if (file_bounce_) { cudaFreeHost(file_bounce_); file_bounce_ = nullptr; }
+        file_reader_.shutdown();
+        for (int i = 0; i < 2; ++i) {
+            if (file_bounce_[i]) { cudaFreeHost(file_bounce_[i]); file_bounce_[i] = nullptr; }
+        }
         if (h_stage_pos_) { cudaFreeHost(h_stage_pos_); h_stage_pos_ = nullptr; }
         if (h_stage_emb_) { cudaFreeHost(h_stage_emb_); h_stage_emb_ = nullptr; }
         if (cut_host_) { cudaFreeHost(cut_host_); cut_host_ = nullptr; }
@@ -4306,6 +4473,12 @@ private:
         const size_t bytes = (size_t) g_.n_vocab * sizeof(float);
         if (!dev && !ck(cudaMalloc(&dev, bytes), "logit bias", err)) return false;
         return ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_), "logit bias copy", err);
+    }
+
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (!dev && !ck(cudaMalloc(&dev, bytes), "grammar mask", err)) return false;
+        return ck(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_), "grammar mask copy", err);
     }
 
     bool ensure_hist(size_t elems, std::string& err) {
@@ -4414,7 +4587,9 @@ private:
     // the head card's own (null on the others): output head, logits, sampling, history and the drafter's tap
     float *d_logits_ = nullptr, *d_lp_scratch_ = nullptr, *d_lp_out_ = nullptr;
     int32_t* d_picks_ = nullptr;
-    float *d_bias_ = nullptr, *d_mask_ = nullptr;
+    float* d_bias_ = nullptr;
+    float* d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_cap_ = 0;
     float* d_feat_ = nullptr;
@@ -4450,7 +4625,8 @@ private:
     int64_t n_prompt_dev_ = 0, n_prompt_bus_ = 0, n_prompt_peer_ = 0, n_prompt_cpu_ = 0, n_prompt_file_ = 0,
             n_prompt_ring_ = 0;
     std::atomic<double> t_ring_ms_{0};        ///< host ms the ring-copy threads spent queueing copies
-    uint8_t* file_bounce_ = nullptr;   ///< pinned staging of the prompt experts only the file holds (kStageExperts)
+    uint8_t* file_bounce_[2] = {nullptr, nullptr};   ///< double-buffered pinned staging for spilled prompt experts
+    PromptFileReader file_reader_{};
     int64_t n_prompt_peer_rows_ = 0, n_prompt_cpu_rows_ = 0;
 
     ErnieDsparkDrafter* drafter_ = nullptr;

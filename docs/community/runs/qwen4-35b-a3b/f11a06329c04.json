@@ -1,0 +1,35 @@
+{
+  "submitter": "beastrobin",
+  "date": "2026-12-09",
+  "commit": "7f065b409b",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 300,
+      "pcie": "5.0 x16"
+    }
+  ],
+  "ram_gib": 253,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 78.3,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 17461.8,
+  "prefill_64k_tps": 18256.2,
+  "decode_tps": 644.2,
+  "decode_conv_tps": 325.8,
+  "decode_struct_tps": 881.0,
+  "decode_prose_tps": 288.3,
+  "accept_conv_pct": 64.6,
+  "accept_struct_pct": 93.6,
+  "accept_prose_pct": 58.8,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "watt pair on a dual-GPU box: CVD=0 hid the production card (zero contact), only test card GPU-a440d3b2 measured; wall read back 300.00 W; Windows; one cold run per fixture"
+}

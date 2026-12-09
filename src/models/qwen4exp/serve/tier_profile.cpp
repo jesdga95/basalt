@@ -156,9 +156,20 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
             else missing.push_back(w.second);
         }
         for (int32_t i : missing) {
-            size_t sl = 0;
-            while (sl < free_slot.size() && !(free_slot[sl] && fits(sl, i))) ++sl;
-            if (sl == free_slot.size()) continue;
+            size_t sl = 0;   // restart the scan for every expert
+            size_t first_free = free_slot.size();   // first free slot, whatever fits
+            while (sl < free_slot.size()) {
+                if (free_slot[sl]) {
+                    if (first_free == free_slot.size()) first_free = sl;
+                    if (fits(sl, i)) break;
+                }
+                ++sl;
+            }
+            if (sl == free_slot.size()) {
+                // nothing passed the size check: take the first free slot
+                if (first_free < free_slot.size()) sl = first_free;
+                else continue;
+            }
             out.emplace_back((int32_t) sl, i);
             free_slot[sl] = 0;
         }

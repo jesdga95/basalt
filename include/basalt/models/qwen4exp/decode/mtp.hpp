@@ -25,6 +25,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -40,6 +41,7 @@ class LoadPlan;
 
 class NativeHead;
 struct ConversationKv;
+struct ConversationKvSource;
 
 /// The longest draft chain (the drafter's `max_t`): a verify window holds at most kVerifyMaxT rows, a chain may run on
 /// past it so a window launched ahead has drafts.
@@ -57,6 +59,13 @@ struct MtpFiles {
         return f;
     }
 };
+
+/// The first row of a chunk (its rows start at cell p0, T of them) that a bounce must copy: the drafter reads from its
+/// window's first row on, so the rows before it are skipped, cut to whole prefill groups of G rows.
+constexpr int64_t split_bounce_first_row(int64_t first_needed, int64_t p0, int64_t T, int64_t G) {
+    const int64_t r0 = std::max<int64_t>(0, std::min<int64_t>(first_needed - p0, T));
+    return r0 - r0 % G;
+}
 
 class MtpDrafter {
 public:
@@ -85,6 +94,11 @@ public:
     void note_candidates(const int32_t* ids, int n);
     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
     void set_max_drafts(int k) { max_drafts_ = k; }
+    /// With one draft a round, its forward also copies the draft row's pre-head hidden (the row that proposed T1)
+    /// into the buffer `draft_hidden` reads; set before `prewarm`, so the copy is in the captured graphs.
+    void set_capture_hidden(bool on) { capture_h_ = on; }
+    /// The captured row, device [n_embd]; null while the capture is off.
+    const float* draft_hidden() const { return capture_h_ ? draft_h_ : nullptr; }
     /// Captures every conditional draft graph (each draft-head tier, each window width) now rather than at its first
     /// use. After `bind` and `set_max_drafts`.
     bool prewarm(std::string& err);
@@ -96,6 +110,15 @@ public:
     void set_host_th(float th) { host_th_ = th; }
     /// The cost-aware rule for the next chains in place of the cumulative threshold (nullptr: the threshold again).
     void set_rule(const DraftRule* r) { rule_ = r != nullptr ? *r : DraftRule{}; }
+    /// Fire-and-forget rounds (the DMTP round): draft() launches the round and returns before it runs; the caller
+    /// orders its work behind done_event().  The host reads nothing (the first draft's id and chance are read on
+    /// the device, see draft_tok_dev / draft_prob_dev).
+    void set_async(bool on) { async_ = on; }
+    /// The first draft's token id on the device (the round's step end leaves it here): fixed location, read by
+    /// whoever waits for done_event().
+    const int32_t* draft_tok_dev() const { return tok_; }
+    /// The first draft's chance on the device (the mapped staging the round's step end writes).
+    const float* draft_prob_dev() const { return m_prob_; }
     /// An event behind everything queued on the drafter's stream so far (a window on this card waits for it: the chain's
     /// kernels and a window's co-resident kernels must not share the card's SMs).
     cudaEvent_t done_event();
@@ -206,6 +229,12 @@ public:
     /// keeps; the others are the working state's bytes), leaving the working state on the sequence it holds.
     /// The device is idle.
     bool save_store(int id, int64_t cells, ConversationKv& out, std::string& err);
+    /// The same image as readers of the K/V where it is (no copy now), for a write a buffer at a time: the pages the
+    /// sequence's store keeps, read there with the working state moved off it first, and zeros below them (past the
+    /// drafter's window).  `out.shared` when a tail the store has not mapped is read from the working state instead,
+    /// which other sequences' windows change.  The drafter stays as this leaves it while `out` is read, apart from other
+    /// sequences' windows when it is not shared.
+    bool store_source(int id, int64_t cells, ConversationKvSource& out, std::string& err);
     /// Before a conversation snapshot reads `kv_state()` as the main sequence's draft K/V: with KV streaming beside
     /// stores, the main sequence in the working state and its pages from the ring over the host copy the snapshot
     /// reads.  A no-op otherwise.
@@ -247,9 +276,12 @@ public:
     const float* tensor_f32(const char* name) const { return f32(name); }
     const uint16_t* tensor_bf16(const char* name) const { return bf16(name); }
     const void* tensor_q8(const char* name) const { return q8(name); }
+    const uint16_t* tensor_hc(const char* name) const { return hc(name); }
     QsaState& kv_state_rw();
     void wrote(int64_t lo, int64_t hi) { note_cells(lo, hi); }
     int64_t first_needed() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
+    /// the rows one prefill group takes (prefill_cur splits a call into groups of this many rows)
+    int prefill_group() const { return (int) std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT); }
     int device() const { return device_; }
     bool idle(std::string& err) {
         const OnDevice on_device(device_);
@@ -401,6 +433,7 @@ private:
     float cum_th_ = -1.0f;   // < 0: the rule's own threshold
     float host_th_ = -1.0f;  // < 0: cum_th_
     DraftRule rule_{};       // on: the chain's rule (set_rule)
+    bool async_ = false;     ///< set_async: the round goes out without a host wait (the DMTP round)
     int chain_steps_ = 0;    ///< the steps the last draft() launched (its graph's)
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
     float* diag_ = nullptr;                         ///< spec_log: the draft head's logits per chain step (pinned)
@@ -453,6 +486,8 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;
+    float* draft_h_ = nullptr;   ///< set_capture_hidden: the draft row's pre-head hidden, one row
+    bool capture_h_ = false;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr, *out_ids_ = nullptr;
     uint8_t* hit_xq_ = nullptr;
     unsigned long long* grp_ptr_ = nullptr;
