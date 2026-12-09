@@ -100,8 +100,13 @@ void Engine::warm_host_planned_graphs() {
 
 void Engine::warm_batch_graphs() {
     warm_host_planned_graphs();
-    if (pipe_batch_on && !turns && ver_b.zero_doorbell() && ver_b.max_t() >= 2) {
-        // chain B: row counts 1..2*S (a job of two chats), each count captured on both cards
+    // chain B warms whenever chain A's batch graphs warm, on the same path and with the same row counts: host-planned (1..S+1)
+    // or zero-doorbell (1..2*S, a job of two chats). ver_b.zero_doorbell() is not the test: it is false when every expert is
+    // resident, and then chain B never warmed.
+    const bool a_zero = ver.zero_doorbell();
+    const bool a_warms = !solo() && !turns && ver.max_t() >= 2 && o.window_graph_bytes > 0 && (a_zero || batch_spec);
+    if (pipe_batch_on && a_warms && ver_b.max_t() >= 2) {
+        // chain B: each row count captured on both cards
         const int dev1 = stages[0]->dev;
         auto free_mib = [&](int dev) {
             const basalt::core::OnDevice on(dev);
@@ -111,7 +116,7 @@ void Engine::warm_batch_graphs() {
         };
         cudaDeviceSynchronize();
         const double a0 = free_mib(0), b0 = free_mib(dev1);
-        const int top = std::min(2 * S, ver_b.max_t());
+        const int top = std::min(a_zero ? 2 * S : S + 1, ver_b.max_t());
         int n = 0;
         std::string err_b;
         for (int R = 1; R <= top; ++R) {
