@@ -104,24 +104,42 @@ class RamShort(ValueError):
 
 class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
-    load_kind = "weights"                               # what the running load is: "weights" (a start) or "wake"
+    load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
     external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
     def model_entry(self) -> dict:
-        """This model's row in /v1/models."""
+        """This model's row in /v1/models: the OpenAI model object, plus what clients read from it — the context as
+        `context_length` beside `meta.n_ctx`, and the effort tiers the dialect takes as `reasoning`."""
         value = "loading" if self.loading else "loaded" if self.loaded() else "unloaded"
-        return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
-                "source": "preset",
-                "status": {"value": value},
-                "asleep": getattr(self.engine, "asleep", False) is True,
-                "meta": {"n_ctx": self.engine.max_context or getattr(self.engine, "known_ctx", 0)
-                         or getattr(self.engine, "configured_ctx", 0)},
-                "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
-                                 if self.vision is not None else ["text"],
-                                 "output_modalities": ["text"]}}
+        n_ctx = (self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                 or getattr(self.engine, "configured_ctx", 0))
+        row = {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
+               "source": "preset",
+               "status": {"value": value},
+               "asleep": getattr(self.engine, "asleep", False) is True,
+               "meta": {"n_ctx": n_ctx},
+               "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
+                                if self.vision is not None else ["text"],
+                                "output_modalities": ["text"]},
+               "reasoning": {"supported_efforts": self.dialect.supported_efforts()}}
+        if n_ctx:
+            row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
+        return row
+
+    def think_close_id(self) -> int:
+        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
+        ids = self.tok.encode("</think>", parse_special=True)
+        if not ids:
+            raise ValueError("thinking_temperature: </think> does not encode to any token")
+        return int(ids[-1])
+
+    def think_close_seq(self) -> list[int]:
+        """The closing tag spelled as ordinary tokens (`</think>` with parse_special off), for a
+        model that writes the tag with its own pieces rather than one added special token."""
+        return list(self.tok.encode("</think>", parse_special=False))
 
     @property
     def tok(self):
@@ -271,6 +289,7 @@ class Service:
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
@@ -438,8 +457,7 @@ class Service:
         self.stopping.set()
 
     def load_progress(self) -> dict | None:
-        """The running load, else None: {"kind": "weights" | "ngram" | "wake"}, and for a start, from the engine's log,
-        "percent" and "gib" of what it loads now: the weights, or the n-gram table it locks in RAM (`ngram`)."""
+        """The running load: {"kind": "weights" | "wake", and for weights "percent", "gib"} from the engine's log, else None."""
         if not self.loading:
             return None
         return {"kind": self.load_kind, **((getattr(self.engine, "load_status", None) or {}) if self.load_kind == "weights" else {})}
@@ -451,7 +469,7 @@ class Service:
             self.booting = True
             try:
                 self.load()
-            except (EngineDied, GpuBusy):
+            except (EngineDied, EngineStuck, GpuBusy):
                 pass                                    # kept in boot_error by ensure_loaded
             finally:
                 self.booting = False
@@ -473,7 +491,7 @@ class Service:
             self._ensure_loaded()
             if self.on_loaded is not None:
                 self.on_loaded()
-        except (EngineDied, GpuBusy) as e:
+        except (EngineDied, EngineStuck, GpuBusy) as e:
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
             raise
@@ -1031,7 +1049,8 @@ class Service:
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
-            reading = self.status.get("busy") and self.status.get("first_token") is None
+            many = [st for st, _ in self.live_reqs.values()] or [self.status]
+            reading = any(s.get("busy") and s.get("first_token") is None for s in many)
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     def slot_stats(self) -> dict:
@@ -1686,7 +1705,15 @@ class Service:
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py)."""
+        (serve/api/logprobs.py).
+        # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
+        # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it.
+        if sampling is not None and sampling.get("thinking_temperature") is not None:
+            sampling = dict(sampling)
+            sampling.setdefault("think_close", self.think_close_id())
+            seq = self.think_close_seq()
+            if 1 < len(seq) <= 4:
+                sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))"""
         if live is not None:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
@@ -1863,6 +1890,7 @@ class Service:
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
+                    think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
                         yield "event", ev
@@ -1886,13 +1914,32 @@ class Service:
                             cap = max(1, budget - thought)
                         if pin_session:
                             more = {**more, "pin_session": True}
-                        gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
+                        # Per-phase sampling: a request may run its thinking block at `thinking_temperature` and its
+                        # answer at `temperature`.  A pass that starts inside the block samples at the thinking
+                        # temperature and keeps the closing tag with it (an engine that reads the reply's picks
+                        # switches inside the window); the tag also ends the pass, so the next one starts in the
+                        # answer phase and takes the answer temperature even on a model that cannot switch.
+                        pass_sampling = sampling
+                        think_t = sampling.get("thinking_temperature") if sampling else None
+                        in_thinking = parser.state == "reasoning" or (
+                            self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
+                        numeric = isinstance(think_t, (int, float)) and not isinstance(think_t, bool)
+                        phase_thinking = numeric and float(think_t) >= 0 and thinking and in_thinking
+                        phase_stopped = False
+                        if phase_thinking:
+                            pass_sampling = {**(sampling or {}), "temperature": float(think_t)}
+                        elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
+                            pass_sampling = {k: v for k, v in sampling.items()
+                                             if k not in ("thinking_temperature", "think_close", "think_close_seq")}
+                        gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
+
                                                    session=session, **more) if emb \
-                            else self.engine.generate(prompt, cap, sampling, cancel, session=session, **more)
+                            else self.engine.generate(prompt, cap, pass_sampling, cancel, session=session, **more)
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
-                        looped = False                  # the wrap is for a repeated token, not the budget
+                        looped = False                  # the wrap is for a repeated token or code-block limit, not the budget
+                        loop_reason = ""                # human-readable reason for the loop/stagnation wrap log line
                         reopened = False                # the wrap is for a second thinking block: write a forced call
                         asked = False                   # the wrap is the client's answer now
                         drained = False                 # the pass ran to the engine's DONE
@@ -2001,9 +2048,28 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                if (self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens
+                                think_stagnated = ""
+                                if parser.state != "reasoning":
+                                    if think_fences or think_fence_carry:
+                                        think_fences, think_fence_carry = 0, ""
+                                elif self.thinking_max_codeblocks and piece:
+                                    scan = think_fence_carry + piece
+                                    pos_f = 0
+                                    while True:
+                                        idx_f = scan.find("```", pos_f)
+                                        if idx_f < 0:
+                                            break
+                                        think_fences += 1
+                                        pos_f = idx_f + 3
+                                    rem_f = scan[pos_f:]
+                                    think_fence_carry = rem_f[-2:] if rem_f.endswith("`") else ""
+                                    if (think_fences // 2) >= self.thinking_max_codeblocks and (think_fences % 2) == 0:
+                                        think_stagnated = f"completed {think_fences // 2} code blocks"
+                                if (((self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
+                                    loop_reason = think_stagnated or f"repeated one token {run_n} times"
+                                    think_fences, think_fence_carry = 0, ""
                                     break
                                 if reopen_force:
                                     if any(ev.kind in ("tool_start", "tool_call")
@@ -2020,6 +2086,10 @@ class Service:
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
+                                if phase_thinking and not phase_stopped and soft is not None \
+                                        and parser.state != "reasoning" and not parser.buf and not detok.pending():
+                                    soft.set()      # the tag closed the thinking: the next pass answers
+                                    phase_stopped = True
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # only at a clean point: no held tag or split character; a pass the budget caps
@@ -2157,7 +2227,7 @@ class Service:
                             if asked:
                                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
                             elif looped:
-                                print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                                print(f"[server] thinking {loop_reason or f'repeated one token {run_n} times'}, ending it", flush=True)
                             elif reopened:
                                 print(f"[server] thinking reopened after {thinking_n} tokens with no answer or call, closing it and forcing a call", flush=True)
                             else:

@@ -23,6 +23,32 @@ using namespace verify_detail;
 
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
+namespace {
+
+// init_slots' device arena for S sessions under windows of up to max_t rows: where each of its parts starts, and its bytes
+struct SlotsArena {
+    uint64_t tail_snap, segb, segf, qrows, ple_slots, ple_work, qslots, bytes;
+    SlotsArena(const ModelGeometry& g, int64_t S, int64_t max_t) {
+        using namespace basalt::kernels;
+        const int64_t CB = 2 + max_t, TS = (shapes_of(g).idx_block - 1) * g.idx_key_dim, nQ = std::max<int64_t>(g.n_qsa_layers(), 1);
+        const auto up = [](uint64_t v) { return (v + 255) & ~255ull; };
+        tail_snap = up((uint64_t) S * CB * 4);
+        segb = up(tail_snap + (uint64_t) S * nQ * TS * 4);
+        segf = up(segb + (uint64_t) max_t * sizeof(SegRow));
+        qrows = up(segf + (uint64_t) std::min<int64_t>(max_t, S) * sizeof(SegRow));
+        ple_slots = up(qrows + (uint64_t) (kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg));
+        ple_work = up(ple_slots + (uint64_t) S * sizeof(float*));
+        qslots = up(ple_work + (uint64_t) max_t * NG_HIST * ple_hc_dim() * sizeof(float));
+        bytes = qslots + (uint64_t) nQ * S * sizeof(QsaSegSlot);
+    }
+};
+
+}  // namespace
+
+uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, const SessionState& ss, int slots, int max_t) {
+    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, ss, max_t)).bytes : 0;
+}
+
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
@@ -61,7 +87,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + kVerifyMaxT, QsaSeg{});
-    // the QSA chain's segment kernels need unrotated INT8 K/V in every slot, resident or streamed (--kv-resident)
+    // the QSA chain's segment kernels need INT8 K/V (unrotated, resident or streamed) or resident NVFP4 (rotated, mode 6)
+    // in every slot; a batch's slots must all share one of these formats
     if (!(qsa_dec_fused_supported(s))) {
         err = "verify: batch windows need the native QSA kernels";
         return false;
@@ -71,10 +98,18 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         if (!is_qsa_layer(*g_, l)) continue;
         int64_t qi = 0;
         for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
+        int mode0 = -1;   // slot 0's K/V format code for this QSA layer
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
-            if (st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) {
-                err = "verify: batch windows need INT8, K8V5 or resident FP16 K/V";
+            const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode == 0 && !st.kv_hybrid && !st.kv_k8v5;
+            if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) && !packed4) {
+                err = "verify: batch windows need INT8, K8V5, resident FP16 or resident Q4_0/NVFP4 K/V";
+                return false;
+            }
+            const int mode = qsa_kv_mode_code(st);
+            if (mode0 < 0) mode0 = mode;
+            else if (mode != mode0) {
+                err = "verify: batch slots must share one K/V format";
                 return false;
             }
             // FP16 is supported by the batch chain only resident: the streamed resolve copies INT8 or K8V5 pools.
@@ -89,33 +124,26 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             batch_stream_ = batch_stream_ || ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1);
         }
     }
-    const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-    const uint64_t b = (a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4 + 255) & ~255ull;
-    const uint64_t b1 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
-    const uint64_t b2 = (b1 + (uint64_t) segf_cap_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
-    const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg) + 255) & ~255ull;
-    const uint64_t HSb = (uint64_t) NG_HIST * ple_hc_dim() * sizeof(float);
-    const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
-    const uint64_t b5 = (b4 + (uint64_t) max_t_ * HSb + 255) & ~255ull;
-    if (cudaMalloc(&d, b5 + (uint64_t) std::max<int64_t>(nQ, 1) * S * sizeof(QsaSegSlot)) != cudaSuccess) {
+    const SlotsArena at(*g_, S, max_t_);
+    if (cudaMalloc(&d, at.bytes) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
     arena_b_ = d;
     commitb_ = (int32_t*) d;
-    tail_snap_b_ = (float*) ((uint8_t*) d + a);
-    segb_ = (basalt::kernels::SegRow*) ((uint8_t*) d + b);
-    segf_ = (basalt::kernels::SegRow*) ((uint8_t*) d + b1);
-    d_qrows_ = (QsaSeg*) ((uint8_t*) d + b2);
+    tail_snap_b_ = (float*) ((uint8_t*) d + at.tail_snap);
+    segb_ = (basalt::kernels::SegRow*) ((uint8_t*) d + at.segb);
+    segf_ = (basalt::kernels::SegRow*) ((uint8_t*) d + at.segf);
+    d_qrows_ = (QsaSeg*) ((uint8_t*) d + at.qrows);
     d_qsegs_ = d_qrows_ + basalt::kernels::kQsaSegMaxRows;
-    d_ple_slots_ = (float**) ((uint8_t*) d + b3);
-    ple_work_ = (float*) ((uint8_t*) d + b4);
+    d_ple_slots_ = (float**) ((uint8_t*) d + at.ple_slots);
+    ple_work_ = (float*) ((uint8_t*) d + at.ple_work);
     {   // static per-slot pointers: the PLE histories and, per QSA layer, the slots' caches and indexer state
         std::vector<float*> ph((size_t) S);
         for (int64_t i = 0; i < S; ++i) ph[(size_t) i] = slots[(size_t) i]->ple_hist;
         basalt::core::device_copy(d_ple_slots_, ph.data(), (size_t) S * sizeof(float*), cudaMemcpyHostToDevice);
         d_qslots_.assign((size_t) nQ, nullptr);
-        QsaSegSlot* dev = (QsaSegSlot*) ((uint8_t*) d + b5);
+        QsaSegSlot* dev = (QsaSegSlot*) ((uint8_t*) d + at.qslots);
         for (int64_t l = lb_; l < le_; ++l) {
             if (!is_qsa_layer(*g_, l)) continue;
             int64_t qi = 0;
@@ -127,6 +155,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
                 e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.k_q80 = st.k_q80; e.v_q51 = st.v_q51;
                 e.page_table = st.page_table; e.host = st.host;
+                e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.kv_fp4 = st.kv_fp4;   // null unless the pools are 4-bit
                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
                 e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;
@@ -153,12 +182,13 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     SoloGraphs cur;
     std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
     std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
-    cur.commit = commit_exec_;
+    std::copy(std::begin(commit_exec_), std::end(commit_exec_), std::begin(cur.commit));
     std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
     std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
-    cur.stale_commit = stale_commit_;
+    std::copy(std::begin(stale_commit_), std::end(stale_commit_), std::begin(cur.stale_commit));
     cur.bound = ++bind_tick_;
-    if (cur.commit != nullptr || std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
+    if (std::any_of(std::begin(cur.commit), std::end(cur.commit), [](cudaGraphExec_t e) { return e != nullptr; }) ||
+        std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
         std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](cudaGraphExec_t e) { return e != nullptr; }))
         solo_sets_[ss_] = cur;   // (a session that captured nothing keeps no set)
     SoloGraphs nx;
@@ -174,12 +204,12 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     }
     std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
-    commit_exec_ = nx.commit;
+    std::copy(std::begin(nx.commit), std::end(nx.commit), std::begin(commit_exec_));
     for (int t = 0; t < 9; ++t) {
         stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
         stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
     }
-    stale_commit_ = (other || nx.stale_commit) && commit_exec_ != nullptr;
+    for (int f = 0; f < 2; ++f) stale_commit_[f] = (other || nx.stale_commit[f]) && commit_exec_[f] != nullptr;
     ss_ = s;
     return true;
 }
@@ -193,8 +223,7 @@ int Verifier::solo_set_count() const {
 bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     SessionState* home = ss_;
     if (!bind_session(s, err, fresh)) return false;
-    refresh_ar();
-    bool ok = capture_commit(err);
+    bool ok = refresh_ar(err) && capture_commit(err);
     for (int T = 1; ok && T <= solo_max_t(); ++T) ok = capture(T, err);
     std::string e2;
     if (!bind_session(home, e2) && ok) { err = e2; return false; }
@@ -202,7 +231,7 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
 }
 
 bool Verifier::warm_graphs(std::string& err) {
-    refresh_ar();
+    if (!refresh_ar(err)) return false;
     for (int T = 1; T <= solo_max_t(); ++T)
         if (!capture(T, err)) return false;
     // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made

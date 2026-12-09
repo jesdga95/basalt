@@ -1,16 +1,13 @@
 name: ci
 
-# Pull requests run the same jobs as main. Changes that only touch docs/ or Markdown files skip CI (community.yml checks the community rows). A pull
+# Pull requests run the same jobs as main, and ci-ok, the main ruleset's required check, sums them up. A pull
 # request that changes no native code (only the Python server, Python tools, requirements or Markdown) runs lint alone: the builds need a
 # C++/CUDA/CMake file, a test, a tool a CPU test runs, or the CI files themselves. Fork pull requests get a read-only token and no secrets (none are used).
-# No GPU is available: the engine is compiled for sm_120 and only the `cpu`-labelled tests run.
+# No GPU is available: the engine is compiled for the runner's own architecture (sm_120 on x64, sm_121 on Arm64) and only the
+# `cpu`-labelled tests run.
 on:
+  # every pull request runs, so ci-ok always reports: the changes job turns the builds off for paths that need none
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "tools/check_benchmarks.py"
-      - ".github/workflows/community.yml"
   push:
     branches: [main]
     paths-ignore:
@@ -128,7 +125,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2022]   # the Arm64 build is the DGX Spark's (12.1, NEON)
+        include:
+          - os: ubuntu-24.04
+          - os: ubuntu-24.04-arm     # the Arm64 build is the DGX Spark's (12.1, NEON)
+          - os: windows-2022
+          - os: windows-11-arm       # Windows on Arm: CUDA's windows-arm64 packages begin at 13.4.1
+            cuda_version: "13.5.0"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     defaults:
@@ -141,7 +143,7 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
+          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -250,3 +252,18 @@ jobs:
           mkdir -p build/tmp
           export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
           ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
+
+  # the one required check of the main ruleset: every job above passed or was skipped
+  ci-ok:
+    if: always()
+    needs: [changes, lint, build-test, build-single-model]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: every CI job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do
+            case "$r" in success|skipped) ;; *) echo "a CI job ended $r" >&2; exit 1 ;; esac
+          done

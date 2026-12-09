@@ -1,15 +1,14 @@
 // src/models/qwen4exp/serve/memory.cpp - memory operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
 // the prompt path's loan with `live` slots: its chunk as large as fits, and the first slot it covers
-int32_t QfnEngine::loan_plan(int64_t live, int64_t& chunk) {
-    PfPart& p = pf_parts[0];
+int32_t Engine::loan_plan(const PfPart& p, int64_t live, int64_t& chunk) {
     auto fits = [&](int64_t c) {
         const int64_t k = part_slots(p, c);
         return k > 0 && k + 128 <= live && !(o.prefill_auto && k * 100 > auto_lend_pct * live);
@@ -26,26 +25,39 @@ int32_t QfnEngine::loan_plan(int64_t live, int64_t& chunk) {
     return (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
 }
 
-void QfnEngine::relend() {   // the prompt path's loan: the end of the slots left, its chunk as large as fits
-    if (pf_parts.empty() || pf_parts[0].first < 0) return;
-    PfPart& p = pf_parts[0];
-    int64_t c = 0;
-    p.first = loan_plan(xcache.slots(), c);
-    o.prefill_chunk = c;
-    p.first_now = -1;   // laid out again at the next loan
+void Engine::relend() {   // the prompt path's loans: each part's end of the slots left; one chunk for all of them
+    bool any = false;
+    for (const PfPart& p : pf_parts) any = any || p.first >= 0;
+    if (!any) return;
+    // each loaned part's largest chunk on its own card and cache; the shared chunk is the least of them
+    int64_t shared = INT64_MAX;
+    for (const PfPart& p : pf_parts) {
+        if (p.first < 0) continue;
+        const basalt::core::OnDevice on(p.dev);   // a stage's card (CUDA0: no switch)
+        int64_t c = 0;
+        loan_plan(p, p.cache->slots(), c);
+        shared = std::min<int64_t>(shared, c);
+    }
+    for (PfPart& p : pf_parts) {
+        if (p.first < 0) continue;
+        const basalt::core::OnDevice on(p.dev);
+        p.first = (int32_t) std::max<int64_t>(0, p.cache->slots() - part_slots(p, shared));
+        p.first_now = -1;   // laid out again at the next loan
+    }
+    o.prefill_chunk = shared;
 }
 
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
 // copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
 // (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
-bool QfnEngine::home_given_up(int64_t live, std::string& e, int64_t reach_from) {
+bool Engine::home_given_up(int64_t live, std::string& e, int64_t reach_from) {
     if (!src.complement_ready()) return true;
     // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read, and so do the
     // slots the elastic KV may take during a lend (from `reach_from`)
     int64_t from = live;
     if (!pf_parts.empty() && pf_parts[0].first >= 0) {
         int64_t c = 0;
-        from = std::min<int64_t>(live, loan_plan(live, c));
+        from = std::min<int64_t>(live, loan_plan(pf_parts[0], live, c));
     }
     from = std::min(from, reach_from);
     std::vector<std::pair<int32_t, int32_t>> give;
@@ -85,7 +97,7 @@ bool QfnEngine::home_given_up(int64_t live, std::string& e, int64_t reach_from) 
 
 // the owner of the cache's backed size, before anything shrinks or grows it: the layout, the start's reserve and
 // slots, and whether VRAM may lend
-void QfnEngine::init_arbiter() {
+void Engine::init_arbiter() {
     std::vector<int64_t> slot_end((size_t) std::max<int64_t>(xcache.full_slots(), 0));
     for (size_t i = 0; i < slot_end.size(); ++i) slot_end[i] = xcache.bytes_of((int64_t) i + 1);
     arbiter.start(xcache.segment_ends(), std::move(slot_end), o.vram_reserve_mib, o.vram_elastic && xcache.segmented());
@@ -94,7 +106,7 @@ void QfnEngine::init_arbiter() {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way.  The arbiter keeps the reserve in force: a VRAM command sets it, SLEEP leaves it, WAKE grows back to it.
-bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib), which returns a lend; WAKE's: the one
     // in force before the SLEEP
     char* end = nullptr;
@@ -105,6 +117,12 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
     if (reserve < vram_floor_mib() && !for_sleep) {
         e = "VRAM: a reserve below " + std::to_string(vram_floor_mib()) + " MiB is too small for what is allocated "
             "after loading; the smallest safe value is " + std::to_string(vram_floor_mib());
+        return false;
+    }
+    // a layer split: each card's cache and its rows of the residency table are its own, and this command walks CUDA0's
+    // cache over the whole table
+    if (!stages.empty()) {
+        e = for_sleep ? "SLEEP and WAKE: not with a layer split (--gpu-mode split)" : "VRAM: not with a layer split (--gpu-mode split)";
         return false;
     }
     if ((!o.vram_elastic && !for_sleep) || !xcache.segmented()) {
@@ -256,7 +274,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
     return true;
 }
 
-int QfnEngine::init_memory() {
+int Engine::init_memory() {
     // the load's own buffers and the RAM held for buffers nothing made are gone: RAM still free keeps the next-hottest
     // experts the copy left out
     if (const uint64_t held = basalt::core::host_plan_release(); held > 0)

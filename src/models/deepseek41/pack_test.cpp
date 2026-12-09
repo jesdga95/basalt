@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -401,6 +402,41 @@ int main() {
                     "1 192 192 160 32 192\n";
         sp.experts_bytes = 288;
         expect_reject(sp, "v8 slot bytes mismatch", "widest expert");
+    }
+
+    // Native-width dense tensor type validation (#1898)
+    {
+        Spec sp;
+        sp.tensors =
+            R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},)"
+            R"("output_norm.weight":{"type_id":0,"shape":[256],"offset":32,"bytes":16},)"
+            R"("blk.0.hc_attn_fn.weight":{"type_id":0,"shape":[256,24],"offset":48,"bytes":16},)"
+            R"("blk.0.attn_compressor_kv.weight":{"type_id":30,"shape":[256,16],"offset":64,"bytes":16},)"
+            R"("blk.0.indexer.attn_k.weight":{"type_id":30,"shape":[256,16],"offset":80,"bytes":16},)"
+            R"("blk.0.ffn_gate_inp.weight":{"type_id":30,"shape":[256,4],"offset":96,"bytes":16},)"
+            R"("blk.1.ffn_gate_inp.weight":{"type_id":0,"shape":[256,4],"offset":112,"bytes":16},)"
+            R"("blk.0.attn_kv.weight":{"type_id":8,"shape":[256,16],"offset":128,"bytes":16}})";
+        Pack p;
+        std::string err;
+        check(try_open(sp, p, err), "valid F32/BF16 native tensors + F32/BF16 router + Q8_0 attn_kv accepted", err);
+    }
+    for (const auto& [tname, tid, want] : std::vector<std::tuple<const char*, int, const char*>>{
+             {"blk.0.hc_attn_fn.weight", 8, "expected F32 (type 0)"},
+             {"blk.1.hc_ffn_fn.weight", 30, "expected F32 (type 0)"},
+             {"blk.0.attn_norm.weight", 30, "expected F32 (type 0)"},
+             {"blk.0.exp_probs_b_vl.bias", 8, "expected F32 (type 0)"},
+             {"output_norm.weight", 8, "expected F32 (type 0)"},
+             {"blk.0.ffn_gate_inp.weight", 8, "expected F32 (type 0) or BF16 (type 30)"},
+             {"blk.0.attn_compressor_kv.weight", 8, "expected BF16 (type 30)"},
+             {"blk.0.attn_compressor_gate.weight", 0, "expected BF16 (type 30)"},
+             {"blk.0.indexer.attn_k.weight", 8, "expected BF16 (type 30)"},
+             {"blk.0.indexer.attn_q_b.weight", 0, "expected BF16 (type 30)"},
+             {"blk.0.indexer.proj.weight", 8, "expected BF16 (type 30)"},
+         }) {
+        Spec sp;
+        sp.tensors = std::string(R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},")") +
+                     tname + R"(":{"type_id":)" + std::to_string(tid) + R"(,"shape":[256,4],"offset":32,"bytes":32}})";
+        expect_reject(sp, tname, want);
     }
 
     if (g_fail == 0) std::printf("ds41_pack_test: ok\n");

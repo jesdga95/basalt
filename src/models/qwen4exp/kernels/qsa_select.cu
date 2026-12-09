@@ -713,15 +713,24 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
         if (all) return;
     }
     if (threadIdx.x < nq) {
-        const QsaSegSlot& sl = tab.slots[tab.rows[threadIdx.x].slot];
-        s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
-        s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
-        s_pooled[threadIdx.x] = sl.pooled;
-        s_ps[threadIdx.x] = sl.pooled_stride;
-        s_dead[threadIdx.x] = sl.dead;
+        const int slot = tab.rows[threadIdx.x].slot;
+        if (slot < 0) {
+            s_nkv[threadIdx.x] = 0;
+            s_nbid[threadIdx.x] = -1;
+            s_pooled[threadIdx.x] = nullptr;
+            s_ps[threadIdx.x] = 0;
+            s_dead[threadIdx.x] = nullptr;
+        } else {
+            const QsaSegSlot& sl = tab.slots[slot];
+            s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
+            s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
+            s_pooled[threadIdx.x] = sl.pooled;
+            s_ps[threadIdx.x] = sl.pooled_stride;
+            s_dead[threadIdx.x] = sl.dead;
+        }
     }
     __syncthreads();
-    int64_t top = 0;
+    int64_t top = -1;
     for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
     if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;
     for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
