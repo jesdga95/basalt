@@ -774,6 +774,18 @@ public:
         return out;
     }
 
+    double off_card_expert_share() const override {
+        const int64_t total = (int64_t) g_.n_layers * (int64_t) g_.n_expert;
+        if (total <= 0) return 0.0;
+        std::string e;
+        int64_t on_card = 0;
+        for (int c = 0; c < nc_; ++c) {
+            const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t != nullptr) on_card += t->gpu_slots();
+        }
+        return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
+    }
+
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         std::string e;
         bool any = false;
@@ -1119,9 +1131,10 @@ public:
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
     // (batch_captured false). A batch window holds DsModel::batch_rows() rows, a segment at most a session's own window (kMaxT).
     int batch_rows() const override { return m_.batch_rows(); }
-    // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: the engine shapes
-    // the rounds by what they measured (groups, and drafts only where they pay)
+    // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: with routed_experts()
+    // the engine fits a single-window cost model (DraftCost) and prices each draft row against it instead of splitting rounds
     bool measured_rounds() const override { return true; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
 
 protected:
