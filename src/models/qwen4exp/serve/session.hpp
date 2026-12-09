@@ -137,6 +137,7 @@ private:
     int64_t pos0_ = 0;
     bool own_ = false;
     bool reading_win_ = false;   ///< the last batch window was a forced prompt-fold read (not speculative drafts)
+    int chain_ = 0;   ///< the window chain (Engine::chain) its last batch window ran on: every hook after the window reads this one
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
