@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 #include <utility>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -312,7 +313,34 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
-    for (int ci = 0; ci < count; ++ci) {
+    // the drafting slots in one pass when each takes one draft in its own store (MtpDrafter::draft_slots); slot by slot
+    // otherwise.  --exp mtp_slot_pass: 0 slot by slot, 2 the pass checked against it, 3 that with rounds on tier 1
+    static const int pass_mode = (int) basalt::core::exp_flag("mtp_slot_pass", 1);
+    bool one_pass = pass_mode != 0 && nfull >= 2;
+    std::vector<basalt::core::MtpDrafter::SlotDraft> sd;
+    std::vector<int32_t> pk;
+    if (one_pass) {
+        sd.resize((size_t) nfull);
+        pk.assign((size_t) nfull * MR, 0);
+        for (int ci = 0; ci < nfull; ++ci) {
+            QfnSession& s = *ss[ord[ci]];
+            int32_t* picks = pk.data() + (size_t) ci * MR;
+            for (int r = 0; r < s.rows_; ++r) picks[r] = rt.win_out[s.r0_ + r];
+            if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
+            basalt::core::MtpDrafter::SlotDraft& d = sd[(size_t) ci];
+            d.id = s.b_; d.R_rows = Rw + (size_t) s.r0_ * HCN; d.T = s.rows_; d.tokens = picks; d.p = s.pos0_;
+            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = s.cum_.th();
+            d.ple = rt.bslot_ss[0][(size_t) s.b_].get();
+            d.drafts = s.dr_; d.probs = s.dp_; d.n_drafts = &s.n_dr_;
+        }
+        one_pass = rt.mtp.slots_ok(sd.data(), nfull);
+    }
+    if (one_pass) {
+        if (!rt.mtp.draft_slots(sd.data(), nfull, err, pass_mode >= 2 ? pass_mode - 1 : 0)) return {Status::Error, err};
+        rt.mtp.set_cum_th(sd.back().cum_th);
+        for (int ci = 0; ci < nfull; ++ci) ss[ord[ci]]->since_draft_ = 0;
+    }
+    for (int ci = one_pass ? nfull : 0; ci < count; ++ci) {
         QfnSession& s = *ss[ord[ci]];
         const float* rows = Rw + (size_t) s.r0_ * HCN;
         int32_t picks[MR] = {};
