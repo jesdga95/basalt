@@ -314,7 +314,8 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
     // the drafting slots in one pass when each takes one draft in its own store (MtpDrafter::draft_slots); slot by slot
-    // otherwise.  --exp mtp_slot_pass: 0 slot by slot, 2 the pass checked against it, 3 that with rounds on tier 1
+    // otherwise.  --exp mtp_slot_pass: 0 slot by slot; 2 the pass checked against slot by slot, 3 with rounds on tier 1,
+    // 4 and 5 with a planted fault the check must count (a slot's K/V appends; a slot's context limit)
     static const int pass_mode = (int) basalt::core::exp_flag("mtp_slot_pass", 1);
     bool one_pass = pass_mode != 0 && nfull >= 2;
     std::vector<basalt::core::MtpDrafter::SlotDraft> sd;
@@ -337,7 +338,8 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     }
     if (one_pass) {
         if (!rt.mtp.draft_slots(sd.data(), nfull, err, pass_mode >= 2 ? pass_mode - 1 : 0)) return {Status::Error, err};
-        rt.mtp.set_cum_th(sd.back().cum_th);
+        rt.mtp.set_cum_th(sd.back().cum_th);   // the setters as the loop below leaves them
+        rt.mtp.set_draft_cap(0);
         for (int ci = 0; ci < nfull; ++ci) ss[ord[ci]]->since_draft_ = 0;
     }
     for (int ci = one_pass ? nfull : 0; ci < count; ++ci) {
