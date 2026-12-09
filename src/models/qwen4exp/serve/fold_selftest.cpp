@@ -49,6 +49,27 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
         e.clear();
         return ver.commit_slots(nk, e, &k);
     };
+    // each sampled slot's check counts; settled(): both slots settled, and each slot's boundary was compared since
+    // `before` and found equal to its shadow's
+    using Counts = uint64_t[2][4];
+    const auto counts = [&](Counts& c) { return ver.fold_counts(ord[0], c[0], e) && ver.fold_counts(ord[1], c[1], e); };
+    const auto settled = [&](const Counts& before, std::string& note) {
+        Counts after;
+        if (!gdn_current(ord[0], "selftest", false, e) || !gdn_current(ord[1], "selftest", false, e) || !counts(after)) {
+            note = e;
+            return false;
+        }
+        bool ok = true;
+        note.clear();
+        for (int i = 0; i < 2; ++i) {
+            ok = ok && after[i][2] > before[i][2] && after[i][3] == before[i][3];
+            note += std::string(i ? ", " : "") + "slot " + std::to_string(ord[i]) + " " + std::to_string(after[i][2] - before[i][2]) +
+                    " boundary comparisons (" + std::to_string(after[i][3] - before[i][3]) + " words differ)";
+        }
+        return ok;
+    };
+    Counts c0;
+    std::string note;
     for (int i = 0; i < 2; ++i) {
         if (const basalt::model::Result r = slot_kv_back(ord[i], 64); !r.ok()) {
             basalt::log::error("basalt batch", "fold self-test: %s", r.message.c_str());
@@ -60,53 +81,105 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
         }
         rebind(i);
     }
+    // a refusal case passes only when its preconditions held (`pre`), it was refused, and for the reason it tests
+    const auto refusal = [&](const char* what, bool pre, bool refused, const std::string& got, const std::string& want) {
+        const bool why = got.find(want) != std::string::npos;
+        report(what, pre && refused && why,
+               !pre ? "its setup failed: " + got : !refused ? std::string("not refused") : why ? got : "refused for another reason: " + got);
+    };
     const int k32[2] = {3, 2};
     bool ok = window(3) && keep(win_ticket, ord, gens, k32);
     report("a window kept", ok, e);
     if (ok) { pos[0] += 3; pos[1] += 2; }
 
-    ok = window(3);
+    // both slots hold pending rows; a staging that fails leaves them pending, and a settle puts them in
+    ok = counts(c0);
+    ver.fold_fail_next_stage();
+    const bool restaged0 = window(3);
+    const std::string why0 = e;
+    ok = ok && settled(c0, note);
+    refusal("a failed restage keeps both slots' pending rows (settled, against each shadow)", ok, !restaged0, ok ? why0 : note,
+            "the staging failed (planted)");
+
+    // window A confirmed; its restage on the same slots fails: A is no longer keepable, all else about the keep is right
+    ok = window(3) && keep(win_ticket, ord, gens, k32);
+    if (ok) { pos[0] += 3; pos[1] += 2; }
+    ok = ok && window(3);
     const uint64_t t2 = win_ticket;
     ver.fold_fail_next_stage();
-    const bool restaged = window(3);
-    const bool late = keep(t2, ord, gens, k32);
-    report("a failed restage on the same slots refuses the older window's keep", ok && !restaged && !late, late ? "kept" : e);
-    uint64_t c0[4], c1[4];
-    ver.fold_counts(c0);
-    ok = gdn_current(ord[0], "selftest", false, e) && gdn_current(ord[1], "selftest", false, e);
-    ver.fold_counts(c1);
-    report("both states intact after it (settled, against the shadow)", ok && c1[2] > c0[2] && c1[3] == c0[3], e);
+    ok = ok && !window(3);
+    refusal("a failed restage on the same slots refuses the older window's keep", ok, !keep(t2, ord, gens, k32), e,
+            "the window to keep is not the last confirmed one");
+    ok = counts(c0) && settled(c0, note);
+    report("both states intact after it (settled, against each shadow)", ok, note);
 
+    // one live window, each keep wrong in one way only
     ok = window(3);
     const uint64_t t3 = win_ticket;
     const uint32_t stale[2] = {gens[0] + 1, gens[1]}, gens_rev[2] = {gens[1], gens[0]};
     const int k23[2] = {2, 3};
-    report("a keep from a stale view is refused", ok && !keep(t3, ord, stale, k32), e);
-    report("a keep with the slots reordered is refused", !keep(t3, rev, gens_rev, k23), e);
+    refusal("a keep from a stale view is refused", ok, !keep(t3, ord, stale, k32), e, "changed hands since its window");
+    refusal("a keep with the slots reordered is refused", ok, !keep(t3, rev, gens_rev, k23), e,
+            "the kept slots are not the window's, in its order");
     const bool kept = keep(t3, ord, gens, k32);
     report("the window's own keep", kept, e);
     if (kept) { pos[0] += 3; pos[1] += 2; }
-    report("a second keep of one window is refused", !keep(t3, ord, gens, k32), e);
+    refusal("a second keep of one window is refused", kept, !keep(t3, ord, gens, k32), e, "a second commit of one window");
 
+    // a zero kills the window that named its slot, even for a keep that names the slot's new generation
     ok = window(3);
     const uint64_t t4 = win_ticket;
-    bool z = zero_slot(ord[1], e);
-    report("a keep after one of its slots was zeroed is refused", ok && z && !keep(t4, ord, gens, k32), e);
+    std::string ze;
+    ok = ok && zero_slot(ord[1], ze);
+    const uint32_t now[2] = {gens[0], ver.fold_gen(ord[1])};
+    refusal("a zero kills the window that named its slot", ok && now[1] != gens[1], !keep(t4, ord, now, k32), ok ? e : ze,
+            "the window to keep is not the last confirmed one");
+    // a session that missed the zero, on a new window of the zeroed slot: its old generation is refused
+    pos[1] = 0;
+    ok = window(3);
+    refusal("a keep by a session that missed its slot's zero is refused", ok, !keep(win_ticket, ord, gens, k32), e,
+            "slot " + std::to_string(ord[1]) + " changed hands since its window");
     rebind(1);
 
-    // a restore whose copy failed (begun, never completed): a save is refused until a restore completes or a zero
-    const bool b1 = ver.fold_restore_begin(ord[0], e);
-    std::string se;
-    const bool save = gdn_current(ord[0], "save", false, se);
-    const bool b2 = ver.fold_restore_begin(ord[0], e);
-    const bool done = ver.fold_restored(ord[0], e);
-    report("a partial restore refuses a save until a restore completes", b1 && !save && b2 && done, save ? "saved" : e);
+    // a restore whose copy failed (begun, never completed): a save is refused until a restore completes
+    std::string be, se;
+    const bool b1 = ver.fold_restore_begin(ord[0], be);
+    refusal("a partial restore refuses a save", b1, !gdn_current(ord[0], "save", false, se), b1 ? se : be, "GDN state is restoring");
+    be.clear();
+    se.clear();
+    ok = ver.fold_restore_begin(ord[0], be) && ver.fold_restored(ord[0], be);
+    report("a retried restore completes, and a save follows", ok && gdn_current(ord[0], "save", false, se), ok ? se : be);
     pair[0]->bind_gen();
     gens[0] = pair[0]->gen_;
-    const bool b3 = ver.fold_restore_begin(ord[1], e);
-    z = zero_slot(ord[1], e);
+    // a partial restore, then a zero instead of a retry
+    be.clear();
+    se.clear();
+    const bool b3 = ver.fold_restore_begin(ord[1], be);
+    refusal("a partial restore of the other slot refuses a save", b3, !gdn_current(ord[1], "save", false, se), b3 ? se : be,
+            "GDN state is restoring");
+    ze.clear();
+    se.clear();
+    const bool z = zero_slot(ord[1], ze);
     rebind(1);
-    report("a zero clears a partial restore", b3 && z && gdn_current(ord[1], "save", false, e), e);
+    report("a zero clears a partial restore, and a save follows", z && gdn_current(ord[1], "save", false, se), z ? se : ze);
+
+    // the window's pool failed after the verifier confirmed it: its keep is refused, its slots held until a zero
+    ok = window(3);
+    const uint64_t t5 = win_ticket;
+    ver.fold_revoke_window();
+    refusal("a revoked window's keep is refused", ok, !keep(t5, ord, gens, k32), e, "the window to keep is not the last confirmed one");
+    std::string re;
+    refusal("a revoked window's slot is not exposed", ok, !gdn_current(ord[0], "selftest", false, re), re, "GDN state is indeterminate");
+    re.clear();
+    refusal("a revoked window's other slot is not exposed", ok, !gdn_current(ord[1], "selftest", false, re), re,
+            "GDN state is indeterminate");
+    ze.clear();
+    se.clear();
+    ok = zero_slot(ord[0], ze) && zero_slot(ord[1], ze);
+    rebind(0);
+    rebind(1);
+    report("zeros recover a revoked window's slots", ok && gdn_current(ord[0], "save", false, se) && gdn_current(ord[1], "save", false, se),
+           ok ? se : ze);
 
     ok = true;
     for (int w = 0; w < 6 && ok; ++w) {
@@ -115,12 +188,16 @@ int QfnEngine::fold_selftest(const std::vector<QfnSession*>& ss) {
         if (ok) { pos[0] += nk[0]; pos[1] += nk[1]; }
     }
     ok = ok && gdn_current(ord[0], "selftest", false, e) && gdn_current(ord[1], "selftest", false, e);
-    uint64_t c[4];
-    ver.fold_counts(c);
-    const std::string counts = std::to_string(c[0]) + " window comparisons (" + std::to_string(c[1]) + " words differ), " +
-                               std::to_string(c[2]) + " boundary comparisons (" + std::to_string(c[3]) + " words differ)";
-    report("check mode compared and found no difference", ok && c[0] > 0 && c[2] > 0 && c[1] == 0 && c[3] == 0,
-           ok ? counts : e + "; " + counts);
+    Counts c;
+    ok = ok && counts(c);
+    std::string per;
+    for (int i = 0; i < 2; ++i) {
+        ok = ok && c[i][0] > 0 && c[i][2] > 0 && c[i][1] == 0 && c[i][3] == 0;
+        per += std::string(i ? "; " : "") + "slot " + std::to_string(ord[i]) + ": " + std::to_string(c[i][0]) +
+               " window comparisons (" + std::to_string(c[i][1]) + " words differ), " + std::to_string(c[i][2]) +
+               " boundary comparisons (" + std::to_string(c[i][3]) + " words differ)";
+    }
+    report("check mode compared each slot and found no difference", ok && !ver.fold_check_failed(), e.empty() ? per : e + "; " + per);
     std::printf("fold self-test: %d failed\n", failed);
     return failed > 0 ? 1 : 0;
 }
