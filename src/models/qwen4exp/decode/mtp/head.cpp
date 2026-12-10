@@ -144,6 +144,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         basalt::log::info("basalt mtp", "draft head: the whole vocabulary through its 2-bit screen (%.1f MiB)",
                           (double) sb / 1048576.0);
     }
+    // a list given on its own (--draft-vocab) is scored as given or refused
+    if (draft_vocab_.held && ((q4 && q4_mode() == 2) || screened)) {
+        err = "mtp: --draft-vocab: this draft head scores the whole vocabulary";
+        return false;
+    }
     // the draft head's token subset, when the model file carries one
     if (dhead_ == nullptr && !rows_mapped_ && !(q4 && q4_mode() == 2) && !screened) {
         std::vector<uint8_t> raw;
@@ -161,6 +166,11 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 if (ids[i] < ids[i - 1]) { n_base = i; break; }
             // context rows follow the base rows
             if (draft_ctx_rows(head->type()) && n_raw > 0) n_xcap_ = kDraftCtxRows;
+            // every scored row has its column in the logits, which hold n_vocab_ a token
+            if (n_raw + n_xcap_ > n_vocab_) {
+                err = "mtp: the draft vocabulary and its context rows are wider than the vocabulary";
+                return false;
+            }
             xbase_ = n_base;
             std::vector<int32_t> map((size_t) (n_raw + n_xcap_));
             std::copy(ids, ids + n_base, map.begin());
