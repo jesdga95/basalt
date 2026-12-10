@@ -231,12 +231,15 @@ function buildMap(N) {
   const usedW = c * sx + sx / 2 - g, usedH = r * sy + h * .25, ox = (W - usedW) / 2, oy = (H - usedH) / 2;
   const pts = (cx, cy) => [0, 1, 2, 3, 4, 5].map(k => { const a = Math.PI / 3 * k - Math.PI / 2; return `${(cx + Math.cos(a) * h / 2).toFixed(1)},${(cy + Math.sin(a) * h / 2).toFixed(1)}`; }).join(" ");
   let p = "";
+  const xs = new Float32Array(N), ys = new Float32Array(N);
   for (let i = 0; i < N; i++) {
     const row = Math.floor(i / c), col = i % c;
-    p += `<polygon points="${pts(ox + w / 2 + col * sx + (row % 2 ? sx / 2 : 0), oy + h / 2 + row * sy)}"/>`;
+    xs[i] = ox + w / 2 + col * sx + (row % 2 ? sx / 2 : 0); ys[i] = oy + h / 2 + row * sy;
+    p += `<polygon points="${pts(xs[i], ys[i])}"/>`;
   }
   el.classList.remove("eased");     // a rebuilt map paints at once; only later changes ease
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${p}</svg>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${p}</svg><canvas class="act" aria-hidden="true"></canvas>`;
+  actGeom(el.lastElementChild, W, H, xs, ys, h / 2, sx);
   requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add("eased")));
   return true;
 }
@@ -262,10 +265,111 @@ function drawSplit(tiers, tip) {
   paintMap(cls, cls.map(() => ""));
   $("#exp-map").title = tip;
 }
-function drawExpertMap(map) {
+function drawExpertMap(map, live) {
   paintMap(map.tier.map((t, i) => `${TIERS[t] || "t2"}${map.routed[i] > 0 && t >= 2 ? " miss" : ""}`),
-    map.recent.map(v => (.3 + .7 * (1 - Math.exp(-(v || 0) / 8))).toFixed(2)));
-  $("#exp-map").title = `Each cell is one expert: ${fmt(map.tier.length)} of ${fmt(map.total)} sampled. Colour: where it lives. Brightness: lookups in the last seconds. Ember edge: looked up from RAM in the last second.`;
+    // live: the stone stays dim under the heat, its brightness the slower memory of the lookups
+    map.recent.map(v => (live ? .14 + .26 * (1 - Math.exp(-(v || 0) / 40)) : .3 + .7 * (1 - Math.exp(-(v || 0) / 8))).toFixed(2)));
+  actFeed(live ? map.routed : null);
+  $("#exp-map").title = `Each cell is one expert: ${fmt(map.tier.length)} of ${fmt(map.total)} sampled. Colour: where it lives. Brightness: lookups in the last seconds. `
+    + (live ? "Ember glow: routed right now; each cell sparks at its own measured lookup rate, the busiest send out a ripple." : "Ember edge: looked up from RAM in the last second.");
+}
+
+/* ---- the experts at work, when none has to be loaded: with every expert in VRAM (or in unified memory) nothing moves
+   between tiers, so the map shows the routing itself. A canvas over the cells: each sampled expert's lookups a second
+   (the server's map, once a second) set its heat, which rises fast and cools slowly in the ember scale of the decode
+   number; between frames each cell sparks at its own measured rate (scaled down so the whole map sparks ~90 times a
+   second at most), and the busiest cells send out a hex ripple. Only drawn while there is heat, paused in a hidden tab;
+   prefers-reduced-motion keeps the heat and drops the sparks and ripples, one still frame a second. ---- */
+const XA = { cv: null, W: 0, H: 0, xs: null, ys: null, R: 0, sx: 0, rate: null, scale: 1, heat: null, spark: null, rip: [], raf: 0, last: 0, spr: 0 };
+function actGeom(cv, W, H, xs, ys, R, sx) {
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  cv.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
+  const n = xs.length, keep = XA.heat && XA.heat.length === n;
+  Object.assign(XA, { cv, W, H, xs, ys, R, sx, rip: [] });
+  if (!keep) { XA.heat = new Float32Array(n); XA.spark = new Float32Array(n); XA.rate = null; }
+  actKick();
+}
+// rates: each cell's lookups a second, or null when the map shows the tiers (lookups served from RAM or a peer)
+function actFeed(rates) {
+  if (!XA.cv) return;
+  if (!rates || rates.length !== XA.heat.length) { XA.rate = null; XA.rip = []; actKick(); return; }
+  XA.rate = Float32Array.from(rates, v => v > 0 ? v : 0);
+  // the scale: the busy end of this second's rates, so the hottest cells reach the top whatever the token rate
+  const on = Array.from(XA.rate).filter(v => v > 0).sort((a, b) => a - b);
+  const top = on.length ? on[Math.min(on.length - 1, Math.floor(on.length * .95))] : 0;
+  XA.scale = Math.max(1, top);
+  XA.spr = on.reduce((a, b) => a + b, 0);
+  if (still()) { for (let i = 0; i < XA.heat.length; i++) XA.heat[i] = actTarget(i); XA.spark.fill(0); actFrame(0); return; }
+  actKick();
+}
+// a cell's heat for its rate: steep, so the busy few burn and the many warm only a little
+const actTarget = i => XA.rate ? Math.min(1, Math.pow(XA.rate[i] / XA.scale, 1.25)) : 0;
+function actKick() {
+  if (XA.raf || still()) { if (still() && XA.cv) actFrame(0); return; }
+  XA.last = performance.now();
+  XA.raf = requestAnimationFrame(actLoop);
+}
+function actLoop(now) {
+  XA.raf = 0;
+  if (!XA.cv || !XA.cv.isConnected) return;
+  const dt = Math.min(.1, (now - XA.last) / 1000);
+  if (document.hidden) { XA.last = now; XA.raf = requestAnimationFrame(actLoop); return; }
+  if (dt < .022) { XA.raf = requestAnimationFrame(actLoop); return; }   // ~45 frames a second is plenty
+  XA.last = now;
+  const busy = actFrame(dt);
+  if (busy) XA.raf = requestAnimationFrame(actLoop);
+}
+const ACT_TOP = [255, 241, 214];
+function actHex(g, x, y, R) {
+  g.beginPath();
+  for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k - Math.PI / 2, px = x + Math.cos(a) * R, py = y + Math.sin(a) * R; k ? g.lineTo(px, py) : g.moveTo(px, py); }
+  g.closePath();
+}
+// one frame, dt seconds after the last (0: a still frame); true while anything is left to draw
+function actFrame(dt) {
+  const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, rate = XA.rate;
+  g.clearRect(0, 0, XA.W, XA.H);
+  const up = 1 - Math.exp(-dt / .25), down = 1 - Math.exp(-dt / 1.4), fade = Math.exp(-dt / .28);
+  // sparks: Poisson at each cell's own rate, all of them scaled to ~90 a second at most
+  const k = rate && XA.spr > 0 ? Math.min(1, 70 / XA.spr) : 0;
+  let busy = false;
+  for (let i = 0; i < n; i++) {
+    const t = actTarget(i);
+    let h = XA.heat[i];
+    if (dt) h += (t - h) * (t > h ? up : down);
+    XA.heat[i] = h;
+    let s = XA.spark[i] * (dt ? fade : 1);
+    if (dt && k && rate[i] > 0 && Math.random() < rate[i] * k * dt) {
+      s = 1;
+      if (t > .6 && XA.rip.length < 24 && Math.random() < .25) XA.rip.push({ i, a: 0 });
+    }
+    XA.spark[i] = s;
+    const v = Math.max(h, s * .9);
+    if (v > .01) busy = true;
+    if (v < .04) continue;
+    // the cell: the ember scale by heat, a spark lifts it toward white
+    const col = heatAt(.3 + .66 * Math.min(1, h + s * .45));
+    g.globalCompositeOperation = "source-over";
+    g.globalAlpha = Math.min(1, v * 1.15);
+    g.fillStyle = col;
+    actHex(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
+    g.globalCompositeOperation = "lighter";
+    if (s > .3) { g.globalAlpha = (s - .3) * .8; g.fillStyle = `rgb(${ACT_TOP})`; actHex(g, XA.xs[i], XA.ys[i], R * .5); g.fill(); }
+    // the glow: a wider, faint hex around the hot ones
+    if (v > .5) { g.globalAlpha = (v - .5) * .3; g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * 2); g.fill(); }
+  }
+  g.globalCompositeOperation = "lighter";
+  // the ripples: an ember hex outline that widens and fades over ~0.9 s
+  g.lineWidth = 1.2;
+  XA.rip = XA.rip.filter(r => (r.a += dt / .9) < 1);
+  for (const r of XA.rip) {
+    g.globalAlpha = .55 * (1 - r.a) * (1 - r.a);
+    g.strokeStyle = heatAt(.7 + .3 * (1 - r.a));
+    actHex(g, XA.xs[r.i], XA.ys[r.i], R * (1.1 + r.a * 3.6)); g.stroke();
+  }
+  g.globalAlpha = 1; g.globalCompositeOperation = "source-over";
+  return busy || XA.rip.length > 0 || (rate != null && XA.spr > 0);
 }
 new ResizeObserver(() => { mapKey = ""; if (M) draw(); }).observe($("#exp-map"));
 const legend = tiers => tiers.map(t => `<div style="--c:${t[1]}"><span>${t[0]}</span><b>${t[2] == null ? "-" : `${(t[2] * 100).toFixed(1)}%`}</b></div>`).join("");
@@ -273,7 +377,7 @@ function drawExperts(eng, r, peers) {
   // a dense model has no experts: the column says where its weights live, and flags any that are off the GPU
   const dense = num(eng.host_weight_bytes);
   text($("#exp-h"), dense ? "Weights" : "Experts");
-  if (dense) return drawWeights(eng);
+  if (dense) { actFeed(null); return drawWeights(eng); }
   // the tier split of the last request's routed lookups; the peer tier shows only when the engine reports it, the SSD tier and
   // the warning only while experts are read from the SSD. Every expert in VRAM: no lookup ledger exists, and the split is all VRAM
   const resident = !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
@@ -288,11 +392,15 @@ function drawExperts(eng, r, peers) {
   $("#exp-leg").title = [spill ? "SSD in use" : resident ? "All in VRAM" : "Where the last request's expert lookups were served", held].filter(Boolean).join("\n");
   html($("#exp-leg"), legend(tiers));
   const map = M.experts_map;
+  // the routing drawn as heat when no lookup leaves VRAM: every expert held, or no sampled one off the card
+  const live = !!map && !spill && (resident || map.tier.every(t => t === 0));
   const gb = spill ? `${(spill.bytes / 1024 ** 3).toFixed(1)} GiB` : "";
   html($("#exp-key"), spill ? `<span class="warn"><b>${spill.experts} experts on SSD (${gb})</b> · free ${gb} RAM</span>`
+    : map && live ? `<span>${fmt(map.tier.length)} of ${fmt(map.total)} shown</span><span>Bright: recent · <i>Glow</i>: routed now</span>`
     : map ? `<span>${fmt(map.tier.length)} of ${fmt(map.total)} shown</span><span>Bright: recent · <i>Outline</i>: from RAM</span>`
     : `<span>${held ? `${fmt(eng.expert_slots)} of ${fmt(eng.expert_total)} in VRAM` : ""}</span><span>${resident ? "All in VRAM" : hit == null ? (r ? "no lookups reported" : "no request yet") : "last request's lookups"}</span>`);
-  if (map) return drawExpertMap(map);
+  if (map) return drawExpertMap(map, live);
+  actFeed(null);
   drawSplit(tiers, hit == null ? "" : `Each cell is 1/${SPLIT_CELLS} of the last request's expert lookups, coloured by where they were served.${held ? `\n${held}` : ""}`);
 }
 // the weights of a dense model, drawn like the experts: where they sit (VRAM, RAM, SSD), by bytes. The token embedding and the

@@ -55,6 +55,18 @@ bool QfnEngine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vec
                                                                                  : basalt::core::ExpertHome::File));
     }
     m.take(routed);
+    // the zero-doorbell windows plan on the device and never show the host their routing: their counts come from the
+    // plan kernels' tally, the lookups since the last map added to the host's own
+    if (basalt::core::route_tally_read(total, tally_now_)) {
+        if (tally_prev_.size() == tally_now_.size()) {
+            const std::vector<int32_t>& pairs = m.pairs();
+            for (size_t i = 0; i < pairs.size() && i < routed.size(); ++i) {
+                const size_t p = (size_t) pairs[i];
+                if (p < tally_now_.size()) routed[i] += tally_now_[p] - tally_prev_[p];   // wraps as the counts do
+            }
+        }
+        tally_prev_.swap(tally_now_);
+    }
     return true;
 }
 
