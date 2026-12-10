@@ -14,6 +14,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -76,9 +77,10 @@ void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*
 
 namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
-// are fixed arrays of this many entries: kMaxWindowRows tokens of the model's 10 routed experts must fit, and a larger k
-// is refused at run time rather than written past them.
-constexpr int64_t kMaxWindowRows = 64;   // a host-planned batch window holds at most kVerifyHostMaxT rows
+// are fixed arrays of this many entries: every row of the widest window the verifier holds (kVerifyMaxT) with the model's
+// 10 routed experts must fit, since a window planned for the zero-doorbell graph runs on this dispatch whenever an
+// expert leaves VRAM before it runs.  A larger k is refused at run time rather than written past them.
+constexpr int64_t kMaxWindowRows = basalt::kernels::kVerifyMaxT;
 constexpr int64_t kMaxWindowEntries = kMaxWindowRows * 10;
 // entries of one group the grouped GPU kernels take (s2_expert_grouped.cu's GMAX)
 constexpr int kGroupMaxEntries = 8;

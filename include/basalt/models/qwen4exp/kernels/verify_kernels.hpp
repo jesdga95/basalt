@@ -34,8 +34,9 @@ inline constexpr int kMaxBatchSlots = 64;
 /// Rows of a window the device-planned MoE tail (dec_moe) holds: its planners take one entry a thread of a block, kDmCap of
 /// them (kDmCap / 10 rows of the model's 10 routed experts); a batch window of more rows plans its experts on the host.
 inline constexpr int kVerifyDmMaxT = 12;
-/// The rows of a batch window whose experts the host plans (not every expert resident): the host dispatch's fixed
-/// tables (expert_dispatch.cpp's kMaxWindowRows).
+/// The rows a round packs into one window while its experts are planned on the host (not every expert resident). The host
+/// dispatch's tables hold kVerifyMaxT rows (expert_dispatch.cpp's kMaxWindowRows): a window packed for the zero-doorbell
+/// graph still runs there when an expert leaves VRAM before it runs.
 inline constexpr int kVerifyHostMaxT = 64;
 /// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
 /// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).

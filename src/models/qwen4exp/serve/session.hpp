@@ -25,6 +25,7 @@ public:
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
     int batch_rows() const override;
+    int batch_capacity() const override;
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;
     bool timed_windows() const override { return false; }
