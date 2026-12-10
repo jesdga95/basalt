@@ -1,10 +1,13 @@
 """The per-image debug line: the encoder reply's grid and time, the cache's answer, and what --debug prints."""
+import base64
 import contextlib
 import io
 import os
 import struct
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 from serve import checkimage, service
 from serve.engine.image_source import source_kind
@@ -99,6 +102,21 @@ class Report(unittest.TestCase):
         v.encode([b"c"])
         self.assertEqual(len(v.report()), 1)
 
+    def test_an_engine_refusal_loses_the_scratch_path(self):
+        class Bad:
+            def __init__(self, folder):
+                self.dir = folder
+
+            def encode_images(self, jobs, register=False):
+                raise ValueError(f"the image could not be read: cannot read the image {self.dir}/a.img")
+
+        v = self.vision()
+        v.attach(Bad(v.dir))
+        with self.assertRaises(ValueError) as caught:
+            v.encode([b"a"])
+        self.assertIn("cannot read the image", str(caught.exception))
+        self.assertNotIn(str(v.dir), str(caught.exception))     # a client is not told where our files are
+
     def test_a_hit_and_a_fresh_encode_carry_the_same_digest(self):
         v = self.vision()
         v.encode([b"a"])
@@ -119,10 +137,10 @@ class Svc:
 
 
 class Line(unittest.TestCase):
-    def lines(self, svc, media, datas, read_ms=None, refused=False):
+    def lines(self, svc, media, datas, read_ms=None, refused=False, video_read_ms=None):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            service.Service._debug_images(svc, media, datas, read_ms, refused)
+            service.Service._debug_images(svc, media, datas, read_ms, refused, video_read_ms)
         return out.getvalue().splitlines()
 
     def images(self, *sources):
@@ -137,16 +155,16 @@ class Line(unittest.TestCase):
         self.assertRegex(lines[0], r"image 1 src=data bytes=\d+ format=PNG size=800x600 canvas=768x576 "
                                    r"tokens=432 cache=new read_ms=12\.4 ms=118\.4 scaled=92% digest=6f2c1a9b")
         self.assertRegex(lines[1], r"image 2 src=url bytes=\d+ format=PNG size=801x600 canvas=800x608 "
-                                   r"tokens=475 cache=hit read_ms=3\.1 ms=0\.0 digest=6f2c1a9b")
+                                   r"tokens=475 cache=hit read_ms=3\.1 ms=0\.0 scaled=101% digest=6f2c1a9b")
         self.assertNotIn("example.com", "\n".join(lines))
 
-    def test_a_video_gets_its_own_line(self):
+    def test_a_video_gets_its_own_line_with_the_servers_read_time(self):
         svc = Svc([], [VideoInfo(12, 256, 3072, 0.48, 812.0, False, "8a1b2c3d")])
         media = [{"type": "video", "source": "/tmp/clip.mp4"}]
-        lines = self.lines(svc, media, [b"mp4 bytes"])
+        lines = self.lines(svc, media, [b"mp4 bytes"], video_read_ms=[2.0])
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], r"video 1 src=path bytes=\d+ groups=12 rows=256 tokens=3072 seconds=0\.48 "
-                                   r"cache=new ms=812\.0 digest=8a1b2c3d")
+                                   r"cache=new read_ms=2\.0 ms=812\.0 digest=8a1b2c3d")
         self.assertNotIn("clip.mp4", lines[0])
 
     def test_a_picture_kept_at_a_few_percent_warns(self):
@@ -163,16 +181,128 @@ class Line(unittest.TestCase):
         self.assertRegex(lines[0], r"canvas=seq tokens=264")
         self.assertRegex(lines[1], r"canvas=\? tokens=\? cache=\?")   # no second figure: the line does not guess one
 
-    def test_a_refused_request_marks_every_line_and_still_names_the_video(self):
+    def test_a_refused_request_marks_the_media_with_no_figure(self):
         svc = Svc([], [])
         media = self.images("data:image/png;base64,AAAA") + [{"type": "video", "source": "/tmp/clip.mp4"}]
         lines = self.lines(svc, media, [png(800, 600), b"mp4"], refused=True)
         self.assertEqual(len(lines), 2)
         self.assertTrue(all(line.endswith("status=refused") for line in lines), lines)
-        self.assertRegex(lines[0], r"canvas=\? tokens=\? cache=\?")
+        self.assertRegex(lines[0], r"canvas=\? tokens=\? cache=\?")   # nothing was encoded
+
+    def test_a_refused_request_does_not_mark_a_picture_that_was_served(self):
+        svc = Svc([ImageInfo(64, 8, 8, 0.0, True, "8096196e")])
+        media = self.images("data:image/png;base64,AAAA", "data:image/png;base64,BBBB")
+        lines = self.lines(svc, media, [png(256, 256), png(256, 256)], refused=True)
+        self.assertEqual(len(lines), 2)
+        self.assertNotIn("status=refused", lines[0])      # a hit: it worked, and cost nothing
+        self.assertIn("status=refused", lines[1])         # the picture with no figure is the one that failed
+
+    def test_a_picture_that_was_never_read_says_so(self):
+        media = [{"type": "image", "source": "file:///tmp/a.png"},
+                 {"type": "video", "source": "/tmp/clip.mp4"}]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            service.Service._debug_unread(Svc([], []), media, [])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"image 1 src=file bytes=\? format=\? size=\? canvas=\? tokens=\? cache=\? "
+                                   r"ms=0\.0 status=refused")
+        self.assertRegex(lines[1], r"video 1 src=path bytes=\? groups=\? .* status=refused")
+        self.assertNotIn("a.png", out.getvalue())
+
+    def test_a_picture_much_smaller_than_the_canvas_warns(self):
+        svc = Svc([ImageInfo(64, 8, 8, 9.0, False)])
+        lines = self.lines(svc, self.images("data:image/png;base64,AAAA"), [png(16, 16)])
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"canvas=256x256 tokens=64 .* scaled=25600%")
+        self.assertRegex(lines[1], r"warning: image 1 is 16x16 and the canvas is 256x256, 25600% of its pixels; "
+                                   r"the extra tokens add no detail")
+
+    def test_a_format_without_a_size_in_its_header(self):
+        webp = b"RIFF" + bytes(4) + b"WEBP" + bytes(12)      # a header with no size this reads
+        lines = self.lines(Svc([ImageInfo(64, 8, 8, 5.0, False)]), self.images("data:image/png;base64,AAAA"), [webp])
+        self.assertEqual(len(lines), 1)                      # no share to print without a size
+        self.assertRegex(lines[0], r"format=WEBP size=\? canvas=256x256 tokens=64 cache=new ms=5\.0")
+
+
+class ReadTiming(unittest.TestCase):
+    def test_the_read_time_is_noted_in_prompt_order(self):
+        v = EngineVision({})
+        self.addCleanup(v.close)
+        tiny = "data:image/png;base64," + base64.b64encode(png(8, 8)).decode()
+        v.read([tiny, tiny])
+        times = v.read_report()
+        self.assertEqual(len(times), 2)
+        self.assertTrue(all(t >= 0.0 for t in times))
+        self.assertEqual(v.read_report(), times)             # the report is a copy, not the live list
+
+
+class Counts(unittest.TestCase):
+    def stub(self, infos=()):
+        class Stub:
+            status_lock = threading.Lock()
+            prom = PromStats()
+            media_stats = {"images": 0, "image_hits": 0, "image_tokens": 0, "image_refusals": 0, "last_ms": None,
+                           "videos": 0, "video_tokens": 0}
+            vision = type("V", (), {"report": staticmethod(lambda: list(infos))})()
+        return Stub()
+
+    def test_a_served_request_counts_images_videos_and_tokens(self):
+        s = self.stub([ImageInfo(64, 8, 8, 20.0, False), ImageInfo(64, 8, 8, 0.0, True)])
+        service.Service._count_media(s, 2, 128, 1, 160)
+        self.assertEqual(s.media_stats, {"images": 2, "image_hits": 1, "image_tokens": 128, "image_refusals": 0,
+                                         "last_ms": 20.0, "videos": 1, "video_tokens": 160})
+        self.assertEqual((s.prom.images, s.prom.videos, s.prom.video_tokens), (2, 1, 160))
+
+    def test_a_refused_request_counts_what_it_asked_and_what_failed(self):
+        s = self.stub()
+        service.Service._note_refusal(s, 2, 1)                # one hit, then the second picture failed
+        self.assertEqual((s.media_stats["images"], s.media_stats["image_refusals"]), (2, 1))
+        self.assertEqual((s.prom.images, s.prom.image_refusals), (2, 1))
+
+    def test_a_read_failure_counts_every_picture_it_asked_for(self):
+        s = self.stub()
+        service.Service._note_refusal(s, 3)
+        self.assertEqual((s.media_stats["images"], s.media_stats["image_refusals"]), (3, 3))
 
 
 class Check(unittest.TestCase):
+    def test_it_prints_the_line_and_pins_the_sidecars_card(self):
+        seen = {}
+
+        class FakeVision:
+            def __init__(self, cfg, env=None, start=True):
+                seen["env"], seen["start"] = env, start
+
+            def read(self, sources, allowed=None):
+                return [png(256, 256)]
+
+            def read_report(self):
+                return [1.5]
+
+            def encode(self, data):
+                seen["encoded"] = list(data)
+
+            def report(self):
+                return [ImageInfo(64, 8, 8, 3.0, False, "abcd1234")]
+
+            def close(self):
+                seen["closed"] = True
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            f.write(png(256, 256))
+            name = f.name
+        self.addCleanup(os.unlink, name)
+        out = io.StringIO()
+        with mock.patch.object(checkimage, "model_config", return_value={"vision": {"mode": "1"}}), \
+                mock.patch.object(checkimage, "Vision", FakeVision), contextlib.redirect_stdout(out):
+            rc = checkimage.main([name, "--model", "x.basalt", "--vision", "1"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(seen["closed"])
+        self.assertEqual(seen["env"]["CUDA_VISIBLE_DEVICES"], "1")   # the sidecar runs on the card asked for
+        self.assertRegex(out.getvalue(), r"image 1 src=path bytes=\d+ format=PNG size=256x256 canvas=256x256 "
+                                          r"tokens=64 cache=new read_ms=1\.5 ms=3\.0 digest=abcd1234")
+
     def test_dynamic_is_refused_because_it_runs_inside_the_engine(self):
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
             f.write(png(4, 4))
@@ -195,13 +325,15 @@ class Check(unittest.TestCase):
 class Metrics(unittest.TestCase):
     def test_prometheus_counts_images(self):
         stats = PromStats()
-        stats.record_image(images=3, hits=1, tokens=800, seconds=0.25)
-        stats.record_image(images=0, hits=0, tokens=0, seconds=0.0, refusals=2)
+        stats.record_image(images=3, hits=1, tokens=800, seconds=0.25, videos=1, video_tokens=160)
+        stats.record_image(images=2, hits=0, tokens=0, seconds=0.0, refusals=2)
         text = render_prometheus([({}, stats.snapshot())])
-        self.assertIn('basalt_images_total{model_name="default"} 3', text)
+        self.assertIn('basalt_images_total{model_name="default"} 5', text)      # asked for, refused ones included
         self.assertIn('basalt_image_cache_hits_total{model_name="default"} 1', text)
         self.assertIn('basalt_image_tokens_total{model_name="default"} 800', text)
         self.assertIn('basalt_image_refusals_total{model_name="default"} 2', text)
+        self.assertIn('basalt_videos_total{model_name="default"} 1', text)
+        self.assertIn('basalt_video_tokens_total{model_name="default"} 160', text)
         self.assertIn('basalt_image_encode_seconds_count{model_name="default"} 1', text)
 
 

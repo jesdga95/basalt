@@ -1,20 +1,23 @@
 """Check one picture through the encoder alone, with no model loaded.
 
-    python3 -m serve.checkimage photo.jpg --model models/Gemma-4-26B-A4B-it-NVFP4-F8.basalt
+    python3 -m serve.checkimage photo.jpg --model models/Qwen4-35B-A3B-NVFP4.basalt
 
 It reads the picture as a request would (converted and turned upright the same way), encodes it with the vision sidecar,
 and prints the same line `--debug` prints. A slow or wrong encode can then be told apart from the model, and the check
-runs on a machine where the pack does not fit the card.
+runs on a machine where the pack does not fit the card. The pack must carry a sidecar encoder: a model whose pictures
+are encoded inside the engine (Gemma 4, Qwen3.8, Inkling 2, Hy4-flash, DeepSeek-V4) needs `--vision dynamic` on a real
+server, and this check refuses it.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 from serve.engine.image_source import ImageSources, source_kind
 from serve.engine.modelfile import ModelSpec, model_config
-from serve.engine.vision import Vision, image_line
+from serve.engine.vision import Vision, image_line, vision_env
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "bin" / "basalt"
@@ -45,7 +48,7 @@ def main(argv=None) -> int:
     except (ValueError, OSError) as e:
         print(f"checkimage: {e}", file=sys.stderr)
         return 2
-    vision = Vision(cfg["vision"], start=True)
+    vision = Vision(cfg["vision"], env=vision_env(dict(os.environ), args.vision), start=True)
     try:
         data = vision.read([str(image)], ImageSources(local=True))[0]
         timing = vision.read_report()

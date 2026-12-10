@@ -158,54 +158,71 @@ def video_info(line: str) -> VideoInfo | None:
 
 
 def kept_percent(data: bytes, info: ImageInfo | None) -> int | None:
-    """The share of the picture's own pixels the canvas keeps, in percent; None without a stored size or a grid.
-    This is the figure that says a picture was made small: a camera photo kept at 20% is a detail loss, not a cost."""
+    """The share of the picture's own pixels the canvas holds, in percent; None without a stored size or a grid. Above
+    100 the canvas is larger than the picture, and below 100 it is smaller: both are the encoder's doing."""
+    if data is None:
+        return None
     size = stored_size(data)
     if not size or size[0] <= 0 or size[1] <= 0 or info is None or not (info.nx and info.ny):
         return None
     return round((info.nx * 32) * (info.ny * 32) * 100 / (size[0] * size[1]))
 
 
-def image_line(n: int, kind: str, data: bytes, info: ImageInfo | None, read_ms: float | None = None,
+def strip_scratch(text: str, folder) -> str:
+    """An encoder's message without our scratch folder's path: a client is not told where our files are."""
+    prefix = str(folder)
+    return text.replace(prefix + os.sep, "").replace(prefix, "").strip()
+
+
+def image_line(n: int, kind: str, data: bytes | None, info: ImageInfo | None, read_ms: float | None = None,
                refused: bool = False) -> list:
     """One image's lines for --debug: what the encoder was given, what it cost, and a warning when the canvas keeps
-    less than half of the picture's pixels. The source's own path or URL stays out of them."""
-    size = stored_size(data)
+    less than half of the picture's pixels or more than twice as many. The source's own path or URL stays out of them.
+    `data` None: the source was never read, so its bytes and header are unknown."""
+    size = stored_size(data) if data is not None else None
     if info is None:                                    # no figure came back: say so, do not invent one
         canvas, tokens, cache = "?", "?", "?"
     else:
         canvas = f"{info.nx * 32}x{info.ny * 32}" if info.nx and info.ny else ("seq" if info.tokens else "?")
         tokens, cache = str(info.tokens), ("hit" if info.hit else "new")
-    fields = [f"[server] image {n}", f"src={kind}", f"bytes={len(data)}", f"format={image_format(data)}",
+    fields = [f"[server] image {n}", f"src={kind}", f"bytes={len(data) if data is not None else '?'}",
+              f"format={image_format(data) if data is not None else '?'}",
               f"size={f'{size[0]}x{size[1]}' if size else '?'}", f"canvas={canvas}", f"tokens={tokens}",
               f"cache={cache}"]
     if read_ms is not None:
         fields.append(f"read_ms={read_ms:.1f}")
     fields.append(f"ms={info.ms if info else 0.0:.1f}")
     kept = kept_percent(data, info)
-    if kept is not None and kept < 100:
+    if kept is not None and kept != 100:
         fields.append(f"scaled={kept}%")
     if info is not None and info.digest:
         fields.append(f"digest={info.digest}")
     if refused:
         fields.append("status=refused")
     lines = [" ".join(fields)]
-    if kept is not None and kept < 50 and info is not None:
+    if kept is not None and info is not None and kept < 50:
         lines.append(f"[server] warning: image {n} is {size[0]}x{size[1]} and the canvas keeps {kept}% of its pixels "
                      f"({info.nx * 32}x{info.ny * 32}); fine detail in it may be lost")
+    elif kept is not None and info is not None and kept > 200:
+        lines.append(f"[server] warning: image {n} is {size[0]}x{size[1]} and the canvas is "
+                     f"{info.nx * 32}x{info.ny * 32}, {kept}% of its pixels; the extra tokens add no detail")
     return lines
 
 
-def video_line(n: int, kind: str, data: bytes, info: VideoInfo | None, refused: bool = False) -> list:
-    """One video's line for --debug: its records, rows, tokens, last frame and the encoder's time."""
+def video_line(n: int, kind: str, data: bytes | None, info: VideoInfo | None, read_ms: float | None = None,
+               refused: bool = False) -> list:
+    """One video's line for --debug: its records, rows, tokens, last group's time, and the server's and encoder's time."""
     if info is None:
         groups = rows = tokens = seconds = cache = "?"
         ms = 0.0
     else:
         groups, rows, tokens, seconds = str(info.groups), str(info.rows), str(info.tokens), f"{info.seconds:.2f}"
         cache, ms = ("hit" if info.hit else "new"), info.ms
-    fields = [f"[server] video {n}", f"src={kind}", f"bytes={len(data)}", f"groups={groups}", f"rows={rows}",
-              f"tokens={tokens}", f"seconds={seconds}", f"cache={cache}", f"ms={ms:.1f}"]
+    fields = [f"[server] video {n}", f"src={kind}", f"bytes={len(data) if data is not None else '?'}",
+              f"groups={groups}", f"rows={rows}", f"tokens={tokens}", f"seconds={seconds}", f"cache={cache}"]
+    if read_ms is not None:
+        fields.append(f"read_ms={read_ms:.1f}")
+    fields.append(f"ms={ms:.1f}")
     if info is not None and info.digest:
         fields.append(f"digest={info.digest}")
     if refused:
@@ -737,7 +754,8 @@ class Vision:
                 _unlink_quietly(vid)
             if not line.startswith("OK"):
                 _unlink_quietly(part)
-                raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
+                raise ValueError("the video could not be read: " + (strip_scratch(line[4:], self.dir)
+                                                                     if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             os.replace(part, out)                                      # published whole
             rows = video_rows(line)
@@ -812,7 +830,8 @@ class Vision:
                 _unlink_quietly(img)
             if not line.startswith("OK"):
                 _unlink_quietly(part)
-                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                raise ValueError("the image could not be read: " + (strip_scratch(line[4:], self.dir)
+                                                                     if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             os.replace(part, out)                                      # published whole: a reader never sees half of it
             blob, n = self._remember(key, out, int(line.split()[1]))
@@ -1031,7 +1050,10 @@ class EngineVision(Vision):
                     img.write_bytes(datas[k])
                 if jobs:
                     register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
-                    lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                    try:
+                        lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                    except ValueError as e:             # the engine's refusal: its scratch path stays out of the client's
+                        raise ValueError(strip_scratch(str(e), self.dir)) from None
                     for k, (_, part), line in zip(todo, jobs, lines):
                         n = int(line.split()[1])              # an ERR line raises here, as it did before
                         out = self.dir / f"{k}.sve"

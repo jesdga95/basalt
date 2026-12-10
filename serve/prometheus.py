@@ -12,7 +12,7 @@ CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 TTFT_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 E2E_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 TPOT_BUCKETS = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0)
-IMAGE_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
+IMAGE_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 STATES = ("idle", "reading", "generating", "loading", "asleep", "unloaded")
 
 
@@ -55,6 +55,8 @@ class PromStats:
         self.image_tokens = 0
         self.image_refusals = 0
         self.image_encode = Histogram(IMAGE_BUCKETS)
+        self.videos = 0
+        self.video_tokens = 0
 
     def record(self, *, finish: str, ttft_s: float | None, duration_s: float | None,
                decode_ms: float | None, output_tokens: int,
@@ -72,13 +74,16 @@ class PromStats:
         if drafts_accepted:
             self.drafts_accepted += int(drafts_accepted)
 
-    def record_image(self, *, images: int, hits: int, tokens: int, seconds: float, refusals: int = 0) -> None:
+    def record_image(self, *, images: int, hits: int, tokens: int, seconds: float, refusals: int = 0,
+                     videos: int = 0, video_tokens: int = 0) -> None:
         """One request's image figures: the pictures it asked for, the cache's answers, the tokens, the encoder's
-        seconds over the pictures it encoded, and the pictures it refused."""
+        seconds over the pictures it encoded, and the pictures it refused; and the same for its videos."""
         self.images += max(0, int(images))
         self.image_hits += max(0, int(hits))
         self.image_tokens += max(0, int(tokens))
         self.image_refusals += max(0, int(refusals))
+        self.videos += max(0, int(videos))
+        self.video_tokens += max(0, int(video_tokens))
         if seconds > 0:
             self.image_encode.observe(seconds)
 
@@ -95,6 +100,8 @@ class PromStats:
             "image_tokens": self.image_tokens,
             "image_refusals": self.image_refusals,
             "image_encode": self.image_encode.snapshot(),
+            "videos": self.videos,
+            "video_tokens": self.video_tokens,
         }
 
 
@@ -239,8 +246,12 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                   ml, int(p.get("image_hits") or 0))
             b.add("basalt_image_tokens_total", "counter", "Image tokens that requests put in their prompts.",
                   ml, int(p.get("image_tokens") or 0))
-            b.add("basalt_image_refusals_total", "counter", "Images a request asked for and did not get.",
+            b.add("basalt_image_refusals_total", "counter", "Pictures that did not arrive: read or encoded refused.",
                   ml, int(p.get("image_refusals") or 0))
+            b.add("basalt_videos_total", "counter", "Videos that requests asked for, cache hits included.",
+                  ml, int(p.get("videos") or 0))
+            b.add("basalt_video_tokens_total", "counter", "Video tokens that requests put in their prompts.",
+                  ml, int(p.get("video_tokens") or 0))
             snap_img = p.get("image_encode")
             if snap_img is not None:
                 b.add_histogram("basalt_image_encode_seconds",
