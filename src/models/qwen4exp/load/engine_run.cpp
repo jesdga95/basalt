@@ -43,13 +43,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
         {
             basalt::core::ModelGeometry gm;
-            int64_t n_vocab = 0;   // the head's rows
+            int64_t n_vocab = 0;   // the vocabulary: the embedding's rows
             try {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
                     return fatal_start_error(o.model + ": " + refused);
-                const basalt::TensorInfo* head = pack_meta.find("output.weight");
-                if (head != nullptr && head->shape.size() == 2) n_vocab = (int64_t) head->shape[1];
+                const basalt::TensorInfo* embd = pack_meta.find("token_embd.weight");
+                if (embd != nullptr && embd->shape.size() == 2) n_vocab = (int64_t) embd->shape[1];
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
@@ -57,7 +57,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
             // where they would read the pack's mtp/draft_vocab section
             if (!o.draft_vocab.empty()) {
-                std::string verr = n_vocab > 0 ? "" : "the pack has no output.weight to size the vocabulary";
+                std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
                 if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
                     verr = verr.empty() ? "cannot be read" : verr;
                 if (!verr.empty()) return fatal_start_error("--draft-vocab " + o.draft_vocab + ": " + verr);
