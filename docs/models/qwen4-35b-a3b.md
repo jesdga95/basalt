@@ -130,7 +130,11 @@ much faster than the MTP on structured output (nearly every draft kept, over 7 t
 
 ## Speed
 
-Decode windows run the routed experts with 16-bit activations; prompt reads of 1,024 tokens or more run them as FP4 products.
+Decode windows run the routed experts with 16-bit activations when every expert is on the card; with experts spilled (an expert
+cache, the CPU pool) they read them with 8-bit activations (q8_1, one scale per 32 values), which measures the same on
+quality suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads of 1,024 tokens or more run them as
+FP4 products. With experts spilled, batched output is not bitwise the solo output: a row's expert can run on the card in a
+wide window and on the CPU alone ([continuous batching](../architecture/continuous.md)).
 
 RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
 Decode, tok/s:

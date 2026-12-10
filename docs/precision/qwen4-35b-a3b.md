@@ -96,7 +96,9 @@ over another mix of text.
 
 ### Activations
 
-Decode windows feed the routed experts 16-bit activations. Quantizing them to FP4 as well (W4A4, calibrated per-layer scales)
+Decode windows feed the routed experts 16-bit activations when every expert is on the card, and 8-bit activations (q8_1, one
+scale per 32 values) when experts spill: the two measure the same over the whole suite (KLD 0.0713 with 8-bit, 0.0708 with
+16-bit, top-1 about 93.65% for both). Quantizing them to FP4 as well (W4A4, calibrated per-layer scales)
 raised KLD over the whole suite from 0.0718 to 0.1074 and lowered top-1 from 93.62% to 92.08%, most of it on chat and
 multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the experts as FP4 products, which costs nothing
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
