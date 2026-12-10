@@ -214,6 +214,10 @@ first: the K/V kept for the next park is dropped, the queued images are written,
 parked first, until there is room. Of those, one at most is written to disk for the step; the others leave only when the disk tier holds
 them already. A step that still finds no room is refused.
 
+## Load guard
+
+[`--before-load`](configuration/load-guard.md) runs a command before a model loads or wakes and refuses the load with 503 if the command fails. [`--min-free-vram-mib`](configuration/index.md) is the built-in check for free VRAM on the main GPU.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its

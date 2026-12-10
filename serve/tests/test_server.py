@@ -3010,11 +3010,127 @@ class SharingTheGpu(unittest.TestCase):
 
     def test_before_load_runs_first(self):
         mark = Path(tempfile.mkdtemp()) / "ran"
-        self.svc.before_load = [sys.executable, "-c", f"open({str(mark)!r}, 'w').close()"]
+        self.svc.before_load = subprocess.list2cmdline([sys.executable, "-c", f"open({str(mark)!r}, 'w').close()"])
         self.svc.unload()
         self.assertFalse(mark.exists())
         self.assertEqual(self.chat()[0], 200)
         self.assertTrue(mark.exists())
+        self.assertEqual(self.chat()[0], 200)                       # already loaded: no second run
+        self.svc.unload()
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(self.engine.starts, 2)
+
+    def test_before_load_failure_refuses_the_load_with_503(self):
+        self.svc.before_load = subprocess.list2cmdline(
+            [sys.executable, "-c", "import sys; sys.stderr.write('GPU is busy\\n'); sys.exit(9)"])
+        self.svc.unload()
+        code, body = self.chat()
+        self.assertEqual(code, 503)
+        self.assertIn("before_load command failed", body["error"]["message"])
+        self.assertIn("GPU is busy", body["error"]["message"])
+        self.assertIn("exit status 9", body["error"]["message"])
+        self.assertFalse(self.engine.alive())
+        self.assertEqual(self.engine.starts, 0)
+        self.assertEqual(self.req("/v1/status")[1]["loaded"], False)
+        self.svc.before_load = "exit 0"
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(self.engine.starts, 1)
+
+    def test_before_load_timeout_refuses_the_load(self):
+        self.svc.before_load = subprocess.list2cmdline([sys.executable, "-c", "import time; time.sleep(5)"])
+        self.svc.unload()
+        with mock.patch.object(service_module, "BEFORE_LOAD_TIMEOUT", 0.05):
+            code, body = self.chat()
+        self.assertEqual(code, 503)
+        self.assertIn("timed out", body["error"]["message"])
+        self.assertFalse(self.engine.alive())
+        self.assertEqual(self.engine.starts, 0)
+
+    def test_before_load_timeout_kills_the_process_group(self):
+        if os.name == "nt":
+            self.skipTest("POSIX process groups")
+        mark = Path(tempfile.mkdtemp()) / "child-survived"
+        code = f"import time; time.sleep(30); open({str(mark)!r}, 'w').close()"
+        child = subprocess.list2cmdline([sys.executable, "-c", code])
+        self.svc.before_load = child + " & wait"
+        self.svc.unload()
+        with mock.patch.object(service_module, "BEFORE_LOAD_TIMEOUT", 0.1):
+            status, _ = self.chat()
+        self.assertEqual(status, 503)
+        time.sleep(0.2)
+        self.assertFalse(mark.exists())
+        self.assertFalse(self.engine.alive())
+
+    def test_before_load_windows_timeout_is_bounded(self):
+        for failure in (None, subprocess.TimeoutExpired("taskkill", 5), OSError("no taskkill")):
+            with self.subTest(failure=failure):
+                proc = mock.Mock(pid=123, returncode=None)
+                proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="guard", timeout=1), 0, 0]
+                popen = mock.MagicMock()
+                popen.__enter__.return_value = proc
+                with mock.patch.object(service_module.os, "name", "nt"), \
+                        mock.patch.object(service_module.subprocess, "Popen", return_value=popen), \
+                        mock.patch.object(service_module.subprocess, "run", side_effect=failure) as run:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        service_module._run_before_load("guard")
+                self.assertEqual(run.call_args.kwargs["timeout"], 5)
+                proc.kill.assert_called_once_with()
+                self.assertEqual(proc.wait.call_count, 3)  # timeout, bounded reap, final reap
+
+    def test_before_load_missing_command_refuses_the_load(self):
+        self.svc.before_load = "basalt-no-such-guard-command"
+        self.svc.unload()
+        code, body = self.chat()
+        self.assertEqual(code, 503)
+        self.assertIn("before_load command failed", body["error"]["message"])
+        self.assertFalse(self.engine.alive())
+        self.assertEqual(self.engine.starts, 0)
+
+    def test_before_load_failure_refuses_to_wake(self):
+        self.svc.before_load = "exit 9"
+        self.engine.running, self.engine.unloaded, self.engine.asleep = False, False, True
+        self.engine.wake = mock.Mock(side_effect=AssertionError("wake must not run"))
+        code, body = self.chat()
+        self.assertEqual(code, 503)
+        self.assertIn("before_load command failed", body["error"]["message"])
+        self.engine.wake.assert_not_called()
+        self.assertTrue(self.engine.asleep)
+
+    def test_before_load_runs_before_the_free_vram_check(self):
+        mark = Path(tempfile.mkdtemp()) / "guard-ran"
+        self.svc.before_load = subprocess.list2cmdline([sys.executable, "-c", f"open({str(mark)!r}, 'w').close()"])
+        self.svc.min_free_vram_mib = 8000
+
+        def free_vram():
+            self.assertTrue(mark.exists())
+            return 9000
+
+        self.svc.free_vram_mib = free_vram
+        self.svc.unload()
+        self.assertEqual(self.chat()[0], 200)
+
+    def test_guard_refusal_does_not_start_the_vision_sidecar(self):
+        order = []
+
+        class FakeVision:
+            running = False
+            restarts = 0
+            def alive(self):
+                return self.running
+            def restart(self):
+                self.restarts += 1
+                self.running = True
+                order.append("vision")
+
+        self.svc.vision = FakeVision()
+        self.svc.before_load = "exit 9"
+        self.svc.unload()
+        self.assertEqual(self.chat()[0], 503)
+        self.assertEqual(order, [])
+        self.assertEqual(self.svc.vision.restarts, 0)
+        self.svc.before_load = "exit 0"
+        self.assertEqual(self.chat()[0], 200)
+        self.assertEqual(order, ["vision"])
 
     def test_vision_encoder_unloads_and_starts_first(self):
         order = []
@@ -3076,7 +3192,7 @@ class SharingTheGpu(unittest.TestCase):
         # Engine is already loaded and holding VRAM; restarting only the vision sidecar must not trip
         # min_free_vram_mib or re-run before_load.
         mark = td / "before_load_ran"
-        self.svc.before_load = [sys.executable, "-c", f"open({str(mark)!r}, 'w').close()"]
+        self.svc.before_load = subprocess.list2cmdline([sys.executable, "-c", f"open({str(mark)!r}, 'w').close()"])
         self.svc.min_free_vram_mib = 8000
         self.svc.free_vram_mib = lambda: 500
         img_req = {

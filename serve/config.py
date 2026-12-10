@@ -23,7 +23,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "before-load", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -607,6 +607,13 @@ def cost_rate(text: str) -> float:
     return v
 
 
+def before_load_command(text: str) -> str:
+    """argparse type: a shell command run before loading a model; a non-zero exit refuses the load."""
+    if not text.strip():
+        raise argparse.ArgumentTypeError("expected a non-empty command")
+    return text
+
+
 def video_tokens(text: str) -> int:
     """argparse type: a video's token budget, a whole number from 64 to 262144."""
     try:
@@ -710,6 +717,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")
+    ap.add_argument("--before-load", type=before_load_command, default=None, metavar="COMMAND",
+                    help="shell command to run before loading an unloaded model; a non-zero exit, timeout or failure to "
+                         "start refuses the load with 503. Not run for a loaded model or a vision-sidecar restart")
     ap.add_argument("--model-cache-mib", type=int, default=0, metavar="MIB",
                     help="park a model the router switches away from in RAM, up to this many MiB across all parked "
                          "models (least recently used out first), so switching back is a RAM copy and not a load from the "

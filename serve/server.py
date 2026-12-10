@@ -390,7 +390,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             if mode == "dynamic":
                 vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
             else:
-                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
+                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=False)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
         has_grammar = known is not None and "--grammar" in known
@@ -447,6 +447,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.logs = logs
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
+    svc.before_load = a.before_load
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.answer_room = a.answer_room

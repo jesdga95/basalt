@@ -159,6 +159,17 @@ class Loading(unittest.TestCase):
         self.assertIsNotNone(self.svc.boot_error)
         self.assertEqual(opened, [])
 
+    def test_before_load_failure_is_kept_for_waiting_requests(self):
+        self.svc.before_load = "exit 9"
+        self.svc.start_load()
+        deadline = time.time() + 5
+        while self.svc.boot_error is None and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertIsNotNone(self.svc.boot_error)
+        self.assertIn("before_load command failed", str(self.svc.boot_error))
+        self.assertFalse(self.engine.entered.is_set())
+        self.assertEqual(self.chat()[0], 503)
+
     def test_open_is_immediate_without_a_start_up_load(self):
         opened = []
         open_when_ready(self.svc, "http://x/", now=True, opener=opened.append)
