@@ -120,7 +120,7 @@ at 200 W, all experts in VRAM:
 | nvfp4 | 0.0836 ± 0.0043 | 0.00051 | 1.354 | 93.02 ± 0.27% | 1.0593 ± 0.0032 |
 
 Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.04 points against int8: the price of its
-half-size cache. nvfp4 is opt-in for that reason.
+half-size cache. nvfp4 is opt-in for that reason. On quality suite v2 with the published pack the price against int8 is about +0.004 to +0.008 KLD (int8 is nearly free there); its speed is in the [guide](../models/qwen4-35b-a3b.md#kv-cache-formats).
 
 ### Written conversations in transformers
 

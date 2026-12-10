@@ -11,7 +11,8 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kDmThreads = 256;
-static_assert(kVerifyDmMaxT * 10 <= kDmCap, "a window of the tail's rows fits its entry tables");
+static_assert(kVerifySegMaxT <= kDmMixMaxT, "a solo window (the mixer split's) fits the recurrence block's rows");
+static_assert(kVerifyDmMaxRows * 8 <= kDmCap, "a window of the tail's rows fits its entry tables (8 routed experts a row)");
 
 __device__ __forceinline__ unsigned long long dm_clock() {
     unsigned long long t;
@@ -900,13 +901,13 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
     }
 }
 
-constexpr int kDmMaxEnt = kVerifyDmMaxT;   // entries of one group: at most one per token
+constexpr int kDmTileEnt = 12;            // entries of one group the down phase holds at a time (a group has at most one per token; more run as tiles)
 constexpr int kDmSpan = 64;               // down rows per work item
 
 struct DmShared {
     alignas(16) uint32_t grid[2048];                       // the format's codebook grid (stage_iq_grid)
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (20 q8_1 blocks: n_ff 640; n_ff 512 uses 16)
-    alignas(16) float out[kDmMaxEnt * kDmSpan];            // one item's rows per entry
+    alignas(16) block_q8_1 hq[kDmTileEnt * 20];             // one group's SwiGLU rows (20 q8_1 blocks: n_ff 640; n_ff 512 uses 16)
+    alignas(16) float out[kDmTileEnt * kDmSpan];            // one item's rows per entry
     int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
     int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];
     unsigned long long gptr[kDmCap];
@@ -1048,12 +1049,12 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
     const int ng = gu.ng, nrb = gu.nrb;
     constexpr int R = dm_down_rows<TD>(), SUB = kDmSpan / R;
     const int nsp = (int) ((L.n_embd + kDmSpan - 1) / kDmSpan);
-    int g_staged = -1;
+    int g_waited = -1, g_staged = -1, t_staged = -1;
     for (int it = b; it < ng * nsp; it += nb) {
         const int g = it / nsp, sp = it - g * nsp;
         const int e0 = sm.start[g], e1 = sm.start[g + 1];
         __syncthreads();                         // the previous item's reads of hq and out are done
-        if (g != g_staged) {
+        if (g != g_waited) {
             if (tid == 0) {
                 if (watch == nullptr) {
                     while (*(volatile unsigned int*) (done + g) < (unsigned int) nrb) __nanosleep(20);
@@ -1064,21 +1065,31 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
             }
             __syncthreads();
             if (sm.stop) return;
-            dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
-            g_staged = g;
-            __syncthreads();
+            g_waited = g;
         }
-        for (int sb = 0; sb < SUB; ++sb)
-            dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
-                             sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kDmSpan, sm.gptr[g]);
-        __syncthreads();
-        constexpr int q = kDmSpan / 4;           // kDmSpan floats per entry, 16 bytes per thread
-        const int nq = (e1 - e0) * q;
-        for (int i = tid; i < nq; i += kDmThreads) {
-            const int e = i / q, c = i - e * q;
-            const int r0 = sp * kDmSpan + c * 4;
-            if (r0 < L.n_embd)
-                *(float4*) (out + (size_t) sm.dst[e0 + e] * L.n_embd + r0) = *(const float4*) &sm.out[e * kDmSpan + c * 4];
+        // a group of more entries than hq holds runs as tiles of kDmTileEnt entries: every entry's rows are its own dot
+        // products, so a tile's rows are the group's bit for bit
+        for (int t0 = e0; t0 < e1; t0 += kDmTileEnt) {
+            const int t1 = min(t0 + kDmTileEnt, e1);
+            if (g != g_staged || t0 != t_staged) {
+                if (t0 != e0) __syncthreads();   // the previous tile's reads of hq and out are done
+                dm_swiglu_q8(gate, up, t0, t1, (int) L.n_ff, sm.hq, tid);
+                g_staged = g;
+                t_staged = t0;
+                __syncthreads();
+            }
+            for (int sb = 0; sb < SUB; ++sb)
+                dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, t0, t1,
+                                 sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kDmSpan, sm.gptr[g]);
+            __syncthreads();
+            constexpr int q = kDmSpan / 4;           // kDmSpan floats per entry, 16 bytes per thread
+            const int nq = (t1 - t0) * q;
+            for (int i = tid; i < nq; i += kDmThreads) {
+                const int e = i / q, c = i - e * q;
+                const int r0 = sp * kDmSpan + c * 4;
+                if (r0 < L.n_embd)
+                    *(float4*) (out + (size_t) sm.dst[t0 + e] * L.n_embd + r0) = *(const float4*) &sm.out[e * kDmSpan + c * 4];
+            }
         }
     }
 }
@@ -1367,14 +1378,14 @@ template<int TY>
 __device__ __forceinline__ void dm_mix_rows_t(const uint8_t* w, size_t rb, int rows, int n_in, const block_q8_1* x, int xs,
                                               int nt, float* out, int ld, int gw, int nw, int lane) {
     const int nbk = n_in / Fmt<TY>::qk;
-    int off[kVerifyDmMaxT];
+    int off[kDmMixMaxT];
 #pragma unroll
-    for (int c = 0; c < kVerifyDmMaxT; ++c) off[c] = min(c, nt - 1) * xs;
+    for (int c = 0; c < kDmMixMaxT; ++c) off[c] = min(c, nt - 1) * xs;
     for (int r = gw; r < rows; r += nw) {
-        float s[kVerifyDmMaxT];
-        row_dot_multi<TY, kVerifyDmMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
+        float s[kDmMixMaxT];
+        row_dot_multi<TY, kDmMixMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
 #pragma unroll
-        for (int c = 0; c < kVerifyDmMaxT; ++c)
+        for (int c = 0; c < kDmMixMaxT; ++c)
             if (c < nt && lane == c) out[(size_t) c * ld + r] = s[c];
     }
 }
@@ -1398,16 +1409,16 @@ __device__ __forceinline__ void dm_mix_rows_m_t(const uint8_t* w, size_t rb, int
                                                 int xs, int nt, float* out, int ld, float (*sp)[kDmThreads / 32]) {
     constexpr int WB = kDmThreads / 32;
     const int nbk = n_in / Fmt<TY>::qk, lane = threadIdx.x & 31, wi = threadIdx.x / 32;
-    int off[kVerifyDmMaxT];
+    int off[kDmMixMaxT];
 #pragma unroll
-    for (int c = 0; c < kVerifyDmMaxT; ++c) off[c] = min(c, nt - 1) * xs;
+    for (int c = 0; c < kDmMixMaxT; ++c) off[c] = min(c, nt - 1) * xs;
     for (int r0 = blockIdx.x * WB; r0 < rows; r0 += gridDim.x * WB) {
         const int r = r0 + wi;
         if (r < rows) {
-            float s[kVerifyDmMaxT];
-            row_dot_multi<TY, kVerifyDmMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
+            float s[kDmMixMaxT];
+            row_dot_multi<TY, kDmMixMaxT>(w + (size_t) r * rb, x, off, nt, nbk, lane, s);
 #pragma unroll
-            for (int c = 0; c < kVerifyDmMaxT; ++c)
+            for (int c = 0; c < kDmMixMaxT; ++c)
                 if (c < nt && lane == c) sp[c][wi] = s[c];
         }
         __syncthreads();
@@ -1469,8 +1480,8 @@ constexpr int kDmTmaCap = 128;   // static shared-memory budget keeps TMA tables
 struct DmTmaShared {
     alignas(128) uint8_t stage[kTmaStages][kTmaStage];
     alignas(8) unsigned long long bar[kTmaStages];
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];
-    alignas(16) float out[kDmMaxEnt * kTmaDownRows];
+    alignas(16) block_q8_1 hq[kDmTileEnt * 20];
+    alignas(16) float out[kDmTileEnt * kTmaDownRows];
     int32_t start[kDmTmaCap + 1], tok[kDmTmaCap], dst[kDmTmaCap];
     unsigned long long gptr[kDmTmaCap];
 };

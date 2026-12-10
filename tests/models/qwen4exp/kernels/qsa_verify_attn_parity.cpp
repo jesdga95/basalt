@@ -1,14 +1,17 @@
-// tests/models/qwen4exp/kernels/qsa_verify_attn_parity.cpp - the tensor-core verify attention (INT8 pools, 8 query heads per KV
-// head, Qwen4-35B-A3B's shape): every row of a window, solo (qsa_dec_attn) or segmented (qsa_dec_attn_seg), is bit for bit
-// that row run alone (one-row call), for whole-prefix and sparse selections, masked pages and mixed segment lengths; and the
-// rows stay close to qsa_decode_attn_batch + native_qsa_gate_apply (FP32).  Then a cold microbench line per window shape.
+// tests/models/qwen4exp/kernels/qsa_verify_attn_parity.cpp - the tensor-core verify attention (INT8 and NVFP4 pools, 8 query
+// heads per KV head, Qwen4-35B-A3B's shape): every row of a window, solo (qsa_dec_attn) or segmented (qsa_dec_attn_seg), is
+// bit for bit that row run alone (one-row call), for whole-prefix and sparse selections, masked pages and mixed segment
+// lengths; and the rows stay close to qsa_decode_attn_batch + native_qsa_gate_apply (FP32; NVFP4's rotated output turned back
+// by the FWHT first).  Then a cold microbench line per window shape.
 //   qsa_verify_attn_parity [iters]
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "nvfp4_oracle.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -60,15 +63,31 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_real_distribution<float> ud(0.002f, 0.05f);
 
-    // slots: random INT8 pools, permuted page tables with a few masked pages
+  for (const int mode : {1, 6}) {   // INT8, NVFP4
+    const bool fp4 = mode == 6;
+    std::printf("-- %s pools\n", fp4 ? "NVFP4" : "INT8");
+    // slots: random pools, permuted page tables with a few masked pages
     std::vector<k::QsaSegSlot> hs(NS);
     std::vector<k::QsaAttnPools> pools(NS);
     {
         std::vector<int8_t> c(ROWS * HD);
         std::vector<uint16_t> sc(ROWS * HD / 64);
+        std::vector<k::block_q4_0> b4(ROWS * HD / k::QK4_0);
         std::vector<int32_t> tb(PAGES);
         for (int i = 0; i < NS; ++i) {
             for (int w = 0; w < 2; ++w) {
+                if (fp4) {   // a rotated row's values look Gaussian; a few large ones stretch their group's scale
+                    float x[32];
+                    for (auto& blk : b4) {
+                        for (auto& v : x) v = nd(rng) * (rng() % 16 == 0 ? 4.0f : 1.0f);
+                        nvfp4::block_from_values(x, blk);
+                    }
+                    auto* d4 = dalloc<k::block_q4_0>(b4.size());
+                    up(d4, b4);
+                    (w ? hs[i].v_q4 : hs[i].k_q4) = reinterpret_cast<uint8_t*>(d4);
+                    hs[i].kv_fp4 = true;
+                    continue;
+                }
                 for (auto& v : c) v = (int8_t) ((int) (rng() % 255) - 127);
                 for (auto& v : sc) v = f16(ud(rng));
                 int8_t* q = dalloc<int8_t>(ROWS * HD);
@@ -166,8 +185,9 @@ int main(int argc, char** argv) {
         for (int r = 0; r < R; ++r) {
             auto [qr, ir, sr] = row_args(r);
             k::qsa_dec_attn(qr, pools[slot_of_row[r]], ir, sr, cap, s, scr + sf * r, attn[0] + (size_t) r * NH * HD, 1, cs,
-                            qfull + (size_t) r * NH * 2 * HD, gat[0] + (size_t) r * NH * HD, xq[0] + r * Q8ROW);
+                            qfull + (size_t) r * NH * 2 * HD, gat[0] + (size_t) r * NH * HD, xq[0] + r * Q8ROW, nullptr, fp4);
             k::qsa_decode_attn_batch(qr, pools[slot_of_row[r]], ir, sr, cap, s, scr + sf * r, attn[2] + (size_t) r * NH * HD, 1, cs);
+            if (fp4) k::fwht256_inplace_cuda(attn[2] + (size_t) r * NH * HD, NH, cs);   // H o back to o
             k::native_qsa_gate_apply(attn[2] + (size_t) r * NH * HD, qfull + (size_t) r * NH * 2 * HD, gat[2] + (size_t) r * NH * HD,
                                      NH, HD, cs);
         }
@@ -175,9 +195,9 @@ int main(int argc, char** argv) {
         auto window = [&] {
             if (w.seg) {
                 const k::QsaSegTable t{d_slots, d_rows, d_segs, R, R};
-                k::qsa_dec_attn_seg(q, t, true, ids, steps, cap, s, scr, attn[1], R, cs, qfull, gat[1], xq[1]);
+                k::qsa_dec_attn_seg(q, t, mode, ids, steps, cap, s, scr, attn[1], R, cs, qfull, gat[1], xq[1], fp4);
             } else {
-                k::qsa_dec_attn(q, pools[0], ids, steps, cap, s, scr, attn[1], R, cs, qfull, gat[1], xq[1]);
+                k::qsa_dec_attn(q, pools[0], ids, steps, cap, s, scr, attn[1], R, cs, qfull, gat[1], xq[1], nullptr, fp4);
             }
         };
         window();
@@ -223,6 +243,7 @@ int main(int argc, char** argv) {
             cudaEventDestroy(e1);
         }
     }
+  }
     std::printf("%s\n", g_fail ? "qsa_verify_attn_parity: FAIL" : "qsa_verify_attn_parity: OK");
     return g_fail ? 1 : 0;
 }

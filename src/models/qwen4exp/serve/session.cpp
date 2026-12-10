@@ -46,7 +46,7 @@ int Session::round_rows(int slots) const {
         const int b = batch_rows(), want = slots * max_window();
         return b > 0 && want >= 2 * b ? want / b * b : b;
     }
-    const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyDmMaxT;
+    const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyHostPlanRows;
     return std::min(batch_rows(), std::max(slots, dm));
 }
 
