@@ -143,6 +143,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
     uint64_t avail = available();
+    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
+        main_homes = std::min(main_homes, slots_in(free_b, reserve.homes + vram_floor));
+        copies = std::min(copies, slots_in(free_b, reserve.copies + vram_floor));
+        if (cap_per_layer_ >= 0) {
+            main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+            copies = (int) std::min<int64_t>(copies, cap_per_layer_);
+        }
+    }
     // On a unified-memory GPU (integrated without a separate NVML carve-out), GPU VRAM and host RAM draw from one
     // physical pool: main_homes is not allocated yet, so subtract its planned bytes and full-context prompt reserve
     // before sizing the RAM tier, and keep homes on the GPU rather than duplicating every expert into copies-only.
@@ -239,12 +247,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             const int left = n_expert_ - std::min(peer_slots, n_expert_);
             const int min_main = std::max(s_.top_k, 1);
             int want_ram = 0;
-            if (s_.diag_tier_ram > 0)
+            if (s_.diag_tier_ram > 0) {
                 want_ram = std::min(left, s_.diag_tier_ram);
-            else if (s_.resident_budget > 0)
-                want_ram = (int) std::min<uint64_t>((uint64_t) left, s_.resident_budget / one_each_ram);
-            else
+            } else {
                 want_ram = core::policy::unified_file_cache_slots(n_expert_, main_homes, peer_slots, s_.top_k);
+                if (s_.resident_budget > 0)
+                    want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
+            }
             const int carve = core::policy::unified_carve_homes(
                 avail, main_homes, one_each, one_each_ram, unified_gpu_reserve, tier_reserve, want_ram, min_main);
             main_homes -= carve;

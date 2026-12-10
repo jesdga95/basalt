@@ -667,6 +667,18 @@ int main() {
         CHECK(unified_file_cache_slots(384, 20, 0, 6) == 5);   // capped at main_homes / 4
         CHECK(unified_carve_homes(15 * GiB, 10, one_ds, one_ds, gpu_res, ram_res, 12, 6) == 4);
         CHECK(unified_carve_homes(avail_ds, init_homes, one_ds, one_ds, gpu_res, ram_res, 0, 6) == 0);
+
+        // (f) exact ram_tier_room inverse across varied want_ram counts and aligned vs unaligned GPU/RAM blob sizes
+        const uint64_t one_gpu_pad = one_ds + 4096;
+        for (int w = 1; w <= 32; ++w) {
+            const int c = unified_carve_homes(avail_ds, init_homes, one_gpu_pad, one_ds, gpu_res, ram_res, w, 6);
+            const uint64_t rem = unified_ram_available(avail_ds, init_homes - c, one_gpu_pad, gpu_res);
+            CHECK(ram_room(rem, ram_res) >= (uint64_t) (w + 1) * one_ds);
+            if (c > 0) {
+                const uint64_t rem_less = unified_ram_available(avail_ds, init_homes - (c - 1), one_gpu_pad, gpu_res);
+                CHECK(ram_room(rem_less, ram_res) < (uint64_t) (w + 1) * one_ds);   // minimal carve, never off by one
+            }
+        }
     }
 
     if (g_fail) return 1;
