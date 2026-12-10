@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <type_traits>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
