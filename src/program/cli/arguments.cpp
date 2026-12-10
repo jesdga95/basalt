@@ -206,7 +206,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
                  a == "--conversation-cache-min-tokens" || a == "--conversation-cache-disk-min-tokens" ||
                  a == "--conversation-cache-disk-queue-mib" || a == "--ram-reserve-mib" ||
-                 a == "--checkpoint-pool-mib") {
+                 a == "--checkpoint-pool-mib" || a == "--ram-admit-wait-s" ||
+                 a == "--conversation-cache-stale-tokens") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
@@ -226,6 +227,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--conversation-cache-disk-min-tokens") o.conversation_cache_disk_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
+            else if (a == "--ram-admit-wait-s") o.ram_admit_wait_s = number;
+            else if (a == "--conversation-cache-stale-tokens") o.conversation_cache_stale_tokens = number;
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--conversation-cache-eviction") {

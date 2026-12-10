@@ -203,26 +203,27 @@ Flow Request::restore() {
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         runtime_.shed_if_low();
+        const uint64_t wait_ms = (uint64_t) runtime_.o.ram_admit_wait_s * 1000;
         if (runtime_.ram_low_steady) {
             uint64_t avail = 0, floor = 0;
             (void) basalt::platform::ram_guard_level(&avail, &floor);
             basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
                               "the request starts without waiting", (unsigned long long) (avail >> 20),
                               (unsigned long long) (floor >> 20));
-        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
-                                                          n - resume)) {
+        } else if (wait_ms > 0 && !basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
+                                                                        n - resume)) {
             uint64_t avail = 0, floor = 0;
             (void) basalt::platform::ram_guard_level(&avail, &floor);
             basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard): the request waits up "
                               "to %llu s", (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20),
-                              (unsigned long long) (basalt::platform::kRamAdmitWaitMs / 1000));
+                              (unsigned long long) (wait_ms / 1000));
             basalt::core::progress_at("RAM wait");
             const auto w0 = Clock::now();
             auto waited = [&] {
                 return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - w0).count();
             };
             while (!runtime_.stop_req.load() && !runtime_.stdin_lost.load() &&
-                   basalt::platform::ram_admit_waits(basalt::platform::ram_guard_level(), waited())) {
+                   basalt::platform::ram_admit_waits(basalt::platform::ram_guard_level(), waited(), wait_ms)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 basalt::core::progress_beat();
             }
@@ -259,9 +260,9 @@ Flow Request::restore() {
         // rather than after the file has been read, or a restore from disk looks as quick as one from RAM.
         restore_t0 = Clock::now();
         uint64_t need = runtime_.disk.load_bytes(on_disk);
-        // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk. The same
-        // floor admits the read that leaves the K/V in its files, which holds less still.
-        const uint64_t floor = std::max<uint64_t>(runtime_.guard_floor, basalt::platform::ram_reserve());
+        // a read back pays the conversation floor alone, not the reserve: its traffic is what relieves the RAM guard,
+        // and the streamed read that leaves the K/V in its files holds less still
+        const uint64_t floor = (uint64_t) runtime_.o.conversation_cache_min_free_mib << 20;
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
@@ -270,11 +271,11 @@ Flow Request::restore() {
         // available, although the OS can reclaim them, and the RAM guard gives that view back only within 1 GiB of its
         // floor, far below what a long conversation's image needs.
         basalt::core::Admission why;
-        bool admitted = runtime_.capture_admit(need, floor, &why);
+        bool admitted = runtime_.capture_admit(need, floor, &why, true);
         if (!admitted) {
             basalt::platform::ram_guard_reclaim_now();
             basalt::platform::release_free_heap();
-            admitted = runtime_.capture_admit(need, floor, &why);
+            admitted = runtime_.capture_admit(need, floor, &why, true);
             if (admitted)
                 basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
                                   "experts view given back, and it fits", (long long) on_disk.tokens);

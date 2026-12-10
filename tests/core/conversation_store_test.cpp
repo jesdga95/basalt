@@ -1621,6 +1621,26 @@ int main() {
     read_without_buffers(dir + "-buffers", id);
     bad_block_after_its_reader_left(dir + "-reader-left", id);
     {
+        // live slack 0: the reply past the last turn end is stored whole, not cut back to the checkpoint
+        const std::string d0 = dir + "-slack";
+        std::vector<int32_t> a(12000);
+        for (size_t i = 0; i < a.size(); ++i) a[i] = (int32_t) (i * 11 + 5);
+        const Src T = ConversationCheckpoint::kTurnEnd, P = ConversationCheckpoint::kPeriodic, R = ConversationCheckpoint::kRoot;
+        const SavedConversation sa = chat(a, {{1000, R}, {3000, P}, {4000, T}, {5000, P}, {6000, T}, {7000, T},
+                                              {8000, T}, {9000, T}, {9500, P}});
+        ConversationStore st;
+        st.set_row_cells(4);
+        std::string err;
+        CHECK(st.open(d0, id, 1ull << 30, err));
+        st.set_live_slack(0);
+        CHECK(st.put(SavedConversation(sa), 1ull << 30));
+        std::vector<int32_t> p = a;
+        p.push_back(-5);
+        CHECK(st.best(p.data(), p.size(), {}, true).tokens == (int64_t) a.size());
+        st.flush();
+        remove_dir(d0);
+    }
+    {
         const std::string dir2 = dir + "-rows";
         compressed_rows(dir2);
         std::vector<basalt::platform::DirFile> rows_left;

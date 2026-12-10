@@ -124,10 +124,11 @@ public:
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
     virtual void solo_draft_back(bool) {}
-    /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,
-    /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
-    /// that decided and the host RAM available at that instant.
-    bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
+    /// Whether a capture or a read of `need` bytes of RAM may go ahead: with `floor` left free after it, and, unless
+    /// `leaves_ram` (the copy is written out and freed right after, so a low RAM guard does not block it - that write
+    /// is what relieves the guard), only while the RAM guard reads its level as ok. `verdict` gets the check that
+    /// decided and the host RAM available at that instant.
+    bool capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr, bool leaves_ram = false);
     /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
     bool capture_admit_shedding(uint64_t need, uint64_t floor);
@@ -150,7 +151,8 @@ public:
     /// A capture was admitted: an episode of refusals ends, with one summary line.
     void parking_admitted();
     /// capture_admit, then refuse_parking or parking_admitted by its verdict.
-    bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes);
+    bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
+                       bool leaves_ram = false);
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
@@ -171,7 +173,7 @@ public:
     /// writer.  The disk tier's index may change.  `verdict` gets the last check, as capture_admit's.
     bool admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admission* verdict = nullptr);
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
-    /// starts. The disk tier keeps a GiB above that floor either way.
+    /// starts.
     void start_guard();
     virtual int64_t slot_context(int slot) const = 0;
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
@@ -328,10 +330,8 @@ public:
     int64_t disk_min_floor() const {
         return o.conversation_cache_disk_min_tokens >= 0 ? o.conversation_cache_disk_min_tokens : disk_min_tokens();
     }
-    static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
-    uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
     int64_t pp_from{};

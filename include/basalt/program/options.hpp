@@ -99,6 +99,9 @@ struct CommonOptions {
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
     int64_t ram_reserve_mib = (int64_t) (basalt::platform::kDefaultRamReserveBytes >> 20);
+    /// --ram-admit-wait-s: how long a request that arrives below the guard's floor waits for RAM to come back; 0 starts
+    /// it at once.
+    int64_t ram_admit_wait_s = (int64_t) (basalt::platform::kRamAdmitWaitMs / 1000);
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
@@ -179,6 +182,9 @@ struct CommonOptions {
     /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
     /// its copy off the card until its files are written).  A conversation whose image is larger is not written.
     int64_t conversation_cache_disk_queue_mib = 4096;
+    /// --serve: how far a stored copy may trail the chain's deepest checkpoint and still count as current, in tokens
+    /// (0 = any growth writes the conversation again; the shared cell files make that write mostly the delta)
+    int64_t conversation_cache_stale_tokens = 0;
     /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
     /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
     /// often it was reused and how long it has sat idle since)
