@@ -34,10 +34,10 @@ function counts(r) {
 
 async function get(path) {
   const r = await fetch(path, { cache: "no-store", headers: headers() });
-  if (r.status === 401) { $("#auth").hidden = false; throw new Error(BTI18N.t('monitor.serverNeedsApiKey')); }
+  if (r.status === 401) { BTLock.show(!!apiKey); throw new Error(BTI18N.t('monitor.serverNeedsApiKey')); }
   const body = await r.json();
   if (!r.ok) throw new Error(body.error?.message ?? `HTTP ${r.status}`);
-  $("#auth").hidden = true;
+  BTLock.hide();
   return body;
 }
 
@@ -273,7 +273,7 @@ $("#copy").addEventListener("click", e => { if (detail) copy(e.currentTarget, co
 $("#clear").addEventListener("click", async () => {
   try {
     const r = await fetch("api/monitor/clear", { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: "{}" });
-    if (r.status === 401) { $("#auth").hidden = false; return; }
+    if (r.status === 401) { BTLock.show(!!apiKey); return; }
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
   } catch (err) { drawFoot(err); return; }
   records = []; selected = null; detail = null; unfolded.clear();
@@ -281,9 +281,7 @@ $("#clear").addEventListener("click", async () => {
   drawList(); drawDetail(); refresh();                 // requests still running come straight back
 });
 $("#back").addEventListener("click", () => $("#read").classList.remove("open"));
-$("#auth").addEventListener("submit", e => {
-  e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("basalt.key", apiKey); refresh(); reconnect();
-});
+BTLock.init(key => { apiKey = key; sessionStorage.setItem("basalt.key", apiKey); refresh(); reconnect(); });
 document.addEventListener("keydown", e => {
   if (e.target.matches("input")) { if (e.key === "Escape") e.target.blur(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey) return;

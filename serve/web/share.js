@@ -14,24 +14,25 @@ const ramp=t=>{ // 0..1 : deep ember -> ember -> hot yellow
  for(let i=1;i<st.length;i++)if(t<=st[i][0]){const a=st[i-1],b=st[i],u=(t-a[0])/(b[0]-a[0]);return a[1].map((c,k)=>Math.round(c+(b[1][k]-c)*u))}
  return st[2][1]};
 const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3,0]],[[0,2]],[[0,1],[3,2]],[[0,1]],[[3,1]],[[2,1]],[[3,2]],null];
-function drawCard(c,d){
- const W=1200,H=630,x=c.getContext("2d");
- x.fillStyle="#0E1114";x.fillRect(0,0,W,H);
- // a new terrain each time the card opens: the noise and the ridge's place and angle (kept in the right half, clear of the text)
- const sd=(Math.random()*4294967296)>>>0,rr=mulberry(sd^0x9e3779b9),cx=.79+.09*rr(),cy=.38+.24*rr(),an=(rr()-.5)*.6,ca=Math.cos(.64+an),sa=Math.sin(.64+an);
- const nz=makeNoise(sd),CS=6,gw=W/CS+2,gh=H/CS+2,F=new Float32Array(gw*gh);
+/* The contour terrain, one copy for the Share card and the locked screen: a fresh noise field with an elongated ridge, contour lines
+   (grey, then ember on the high ones) faded by opt.fade(x,y,hot) in 0..1, a base fill and a balanced grain. c is the canvas, W x H the
+   layout size (the backing store is W*dpr), opt.ridge = [cx0,cxSpan,cy0,cySpan] in 0..1 of the canvas. */
+function drawTerrain(c,W,H,dpr,opt){
+ c.width=W*dpr;c.height=H*dpr;const x=c.getContext("2d");x.scale(dpr,dpr);
+ x.fillStyle="#090B0D";x.fillRect(0,0,W,H);
+ // a new terrain each time: the noise and the ridge's place and angle
+ const sd=(Math.random()*4294967296)>>>0,rr=mulberry(sd^0x9e3779b9),[c0,cs,y0,ys]=opt.ridge,cx=c0+cs*rr(),cy=y0+ys*rr(),an=(rr()-.5)*.6,ca=Math.cos(.64+an),sa=Math.sin(.64+an);
+ const nz=makeNoise(sd),CS=6,gw=Math.ceil(W/CS)+2,gh=Math.ceil(H/CS)+2,F=new Float32Array(gw*gh),asp=W/H/1.9;
  for(let j=0;j<gh;j++)for(let i=0;i<gw;i++){
-  const px=i*CS/W,py=j*CS/H,wx=(nz(px*2.1+9,py*2.1)-.5)*.5,wy=(nz(px*2.1,py*2.1+17)-.5)*.5;
-  let h=nz((px+wx)*3.4,(py+wy)*3.4*.6)*.62;
-  const dx=px-cx,dy=(py-cy)*1.35,rot=dx*ca+dy*sa,ort=-dx*sa+dy*ca; // an elongated ridge on the right
-  h+=.5*Math.exp(-(rot*rot/.09+ort*ort/.022));
-  h+=.22*px;F[j*gw+i]=h}
+  const px=i*CS/W,py=j*CS/H,wx=(nz(px*2.1*asp+9,py*2.1)-.5)*.5,wy=(nz(px*2.1*asp,py*2.1+17)-.5)*.5;
+  let h=nz((px*asp+wx)*3.4,(py+wy)*3.4*.6)*.62;
+  const dx=(px-cx)*asp,dy=(py-cy)*1.35,rot=dx*ca+dy*sa,ort=-dx*sa+dy*ca;
+  h+=.5*Math.exp(-(rot*rot/.09+ort*ort/.022));h+=.22*px;F[j*gw+i]=h}
  let mn=1e9,mx=-1e9;for(const v of F){if(v<mn)mn=v;if(v>mx)mx=v}
- const NL=34,sm=(a,b,t)=>{t=Math.min(1,Math.max(0,(t-a)/(b-a)));return t*t*(3-2*t)};
+ const NL=34;
  x.lineCap="round";
  for(let L=0;L<NL;L++){
-  const lv=mn+(mx-mn)*(.06+.9*L/(NL-1)),t=L/(NL-1),hot=t>=.66;
-  const segs=[];
+  const lv=mn+(mx-mn)*(.06+.9*L/(NL-1)),t=L/(NL-1),hot=t>=.66,segs=[];
   for(let j=0;j<gh-1;j++)for(let i=0;i<gw-1;i++){
    const a=F[j*gw+i],b=F[j*gw+i+1],cc=F[(j+1)*gw+i+1],dd=F[(j+1)*gw+i];
    const k=(a>lv?8:0)|(b>lv?4:0)|(cc>lv?2:0)|(dd>lv?1:0),s=ST[k];if(!s)continue;
@@ -39,18 +40,28 @@ function drawCard(c,d){
     if(e===0)return[X+CS*(lv-a)/(b-a),Y];if(e===1)return[X+CS,Y+CS*(lv-b)/(cc-b)];
     if(e===2)return[X+CS*(lv-dd)/(cc-dd),Y+CS];return[X,Y+CS*(lv-a)/(dd-a)]};
    for(const[e1,e2]of s)segs.push([P(e1),P(e2)])}
-  if(!segs.length)continue;
-  x.beginPath();
-  for(const[p,q]of segs){x.moveTo(p[0],p[1]);x.lineTo(q[0],q[1])}
-  const mid=segs[segs.length>>1][0][0];
-  const fade=.22+.78*sm(380,820,mid);
-  if(hot){const u=(t-.66)/.34,[r,g,b]=ramp(u);x.strokeStyle=`rgba(${r},${g},${b},${.55+.4*u})`;x.lineWidth=1.7}
-  else{const g=Math.round(70+60*t);x.strokeStyle=`rgba(${g-8},${g+4},${g+16},${(.28+.35*t)*fade})`;x.lineWidth=1.1}
-  x.stroke()}
- // fine grain
+  for(const[p,q]of segs){
+   const fade=opt.fade(p[0],p[1],hot);
+   x.beginPath();x.moveTo(p[0],p[1]);x.lineTo(q[0],q[1]);
+   if(hot){const u=(t-.66)/.34,[r,g,b]=ramp(u);x.strokeStyle=`rgba(${r},${g},${b},${(.55+.4*u)*fade})`;x.lineWidth=1.7}
+   else{const g=Math.round(70+60*t);x.strokeStyle=`rgba(${g-8},${g+4},${g+16},${(.28+.35*t)*fade})`;x.lineWidth=1.1}
+   x.stroke()}}
+ // fine grain: each pixel black or white with equal chance, so it adds texture without lifting the base
  const gc=document.createElement("canvas");gc.width=W;gc.height=H;const gx=gc.getContext("2d"),im=gx.createImageData(W,H),r=mulberry(7);
- for(let i=0;i<W*H;i++){const v=r()*255;im.data[i*4]=v;im.data[i*4+1]=v;im.data[i*4+2]=v;im.data[i*4+3]=16}
- gx.putImageData(im,0,0);x.drawImage(gc,0,0);
+ for(let i=0;i<W*H;i++){const v=r()<.5?0:255;im.data[i*4]=v;im.data[i*4+1]=v;im.data[i*4+2]=v;im.data[i*4+3]=9}
+ gx.putImageData(im,0,0);x.drawImage(gc,0,0,W,H);
+}
+const smooth=(a,b,t)=>{t=Math.min(1,Math.max(0,(t-a)/(b-a)));return t*t*(3-2*t)};
+// the Share card's terrain: the ridge kept in the right half, clear of the text; the grey lines fade toward the left
+const cardTerrain=c=>drawTerrain(c,1200,630,1,{ridge:[.79,.09,.38,.24],fade:(px,py,hot)=>hot?1:.22+.78*smooth(380,820,px)});
+// the locked screen's backdrop, full size: the ridge toward the lower right, lines quiet toward the middle and at half strength
+function lockTerrain(c){
+ const W=c.clientWidth,H=c.clientHeight;
+ drawTerrain(c,W,H,2,{ridge:[.82,.08,.70,.14],fade:(px,py)=>(.15+.85*smooth(.55,1.25,Math.hypot((px-W/2)/(W*.30),(py-H*.46)/(H*.30))))*.5});
+}
+function drawCard(c,d){
+ const W=1200,H=630,x=c.getContext("2d");
+ cardTerrain(c);
  // text (left zone)
  const L=72;
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);

@@ -184,6 +184,7 @@ const BTBar = (function () {
       + `<div class="hr"></div><div class="lab">${ICO.globe}<span>${esc(t("topbar.language"))}</span></div><div style="height:6px"></div>${langs}${un}`, t("topbar.menu"));
   }
   function markup() {
+    if (locked && !M) return `<a class="brand" href="./" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
     const v = view(), data = shareData(), can = !v.off && !v.none && !!data;
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");

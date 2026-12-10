@@ -934,10 +934,11 @@ function clearLog(note) {
 
 /* ---- streamed state and logs (stream() is topbar.js's) ---- */
 const connectState = stream(() => "api/state/stream", data => {
-  M = data; $("#auth").hidden = true; draw();
+  M = data; BTLock.hide(); draw();
 }, state => {
   if (state === "locked" || state === "offline") {
-    $("#auth").hidden = state !== "locked"; M = null;
+    if (state === "locked") BTLock.show(!!apiKey); else BTLock.hide();
+    M = null;
     BTBar.update(null, state === "locked");
   }
 }, () => apiKey);
@@ -957,10 +958,7 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   if (reset && !fresh.length && !data.dropped) draw();
 }, state => text($("#log-status"), { connecting: BTI18N.t('ui.connecting'), locked: BTI18N.t('ui.apiKeyRequired'),
   live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]), () => apiKey);
-$("#auth").onsubmit = e => {
-  e.preventDefault(); apiKey = $("#key").value.trim(); storeSet("basalt.key", apiKey);
-  connectState(); connectLogs();
-};
+BTLock.init(key => { apiKey = key; storeSet("basalt.key", apiKey); connectState(); connectLogs(); });
 
 /* ---- pricing dialog ---- */
 /* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
