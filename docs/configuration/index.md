@@ -20,7 +20,8 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 - **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
   on in order and asks the engine which it accepts.
 
-A config file is one JSON object. `models` lists the models; `engine` applies to every model that takes it; `server` is shared:
+A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line.
+`models` lists the models; `engine` applies to every model that takes it; `server` is shared:
 
 ```json
 { "version": 2, "models": [{ "model": "model.basalt", "kv": "int8" }],
