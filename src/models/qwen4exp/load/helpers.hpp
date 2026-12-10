@@ -50,7 +50,7 @@ double link_gbps(bool reproducible, std::string* how = nullptr);
 // them into `in`'s place in RAM.  The RAM copy then again holds exactly the experts no core slot does, and no swap
 // reads the file.  Swaps that need no exchange (`out` in the lend region is held in RAM already; or `in` is not) go
 // on as before; ones beyond the buffers' room wait for a later round.  Runs on the adaptive tier's thread while the
-// GPU commits and drafts: `copy_back(layer, slot, dst)` queues the copy of a slot of the layer's own cache (a layer
+// GPU commits and drafts: `copy_back(layer, out, slot, dst)` queues the copy of a slot of the layer's own cache (a layer
 // split keeps one cache per card) into the buffer, and `wait` waits for every queued copy before the refills are queued.
 template <class Swap, class CopyBack, class Wait>
 bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector<int32_t>& host_res, int64_t n_expert,
@@ -60,13 +60,15 @@ bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector
     std::vector<Staged> staged;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const Swap& s : swaps) {
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
+        if (lay.has_per_expert(s.layer) && lay.blob_size(s.layer, s.out) > lay.blob_size(s.layer, s.in)) continue;
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
-        if (!copy_back(s.layer, slot, src.exchange_buffer(q))) return false;
+        if (!copy_back(s.layer, s.out, slot, src.exchange_buffer(q))) return false;
         staged.push_back({s.layer, s.in, s.out, q});
         kept.push_back(s);
     }

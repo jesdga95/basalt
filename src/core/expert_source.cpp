@@ -377,6 +377,7 @@ void FileExpertSource::close() {
     staged_.clear();
     exchanges_ = 0;
     spare_free_.clear();
+    spare_cap_.clear();
     file_reads_.store(0);
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
@@ -451,9 +452,8 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
         if (src.file_extent(layer, expert, fd, off)) {
             it.file = plan.file_fd(fd);
             it.off = off;
-        } else {   // held in RAM already: copied to the card, counted where it was read
+        } else {   // held in RAM already: copied to the card after the pass's reads, counted on the card it lands on
             it.from = src.blob(layer, expert);
-            it.count = 0;
             if (it.from == nullptr) {
                 err = "expert blob " + std::to_string(layer) + "/" + std::to_string(expert) + " is not readable";
                 return false;
@@ -893,6 +893,7 @@ bool FileExpertSource::plan_cache_complement(
     complement_lock_off_ = 0;
     complement_lent_slots_ = lend ? n_slots - keep_from : 0;
     spare_free_.clear();
+    spare_cap_.clear();
     {
         uint64_t at = spare_at;
         for (const auto& [b, n] : spare_sizes)
@@ -1115,7 +1116,13 @@ bool FileExpertSource::home_release(int64_t layer, int64_t expert) {
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement || complement_offsets_[i] < homes_start())
         return false;
-    spare_free_.emplace_back(complement_offsets_[i], blob_bytes_at(layer, expert));
+    const uint64_t off = complement_offsets_[i];
+    uint64_t cap = blob_bytes_at(layer, expert);
+    if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
+        cap = it->second;
+        spare_cap_.erase(it);
+    }
+    spare_free_.emplace_back(off, cap);
     complement_offsets_[i] = kNoComplement;
     return true;
 }
@@ -1133,6 +1140,10 @@ uint64_t FileExpertSource::homes_reclaim() {
                                              return f.first >= r.base && f.first - r.base < r.bytes;
                                          }),
                           spare_free_.end());
+        for (auto it = spare_cap_.begin(); it != spare_cap_.end();) {
+            if (it->first >= r.base && it->first - r.base < r.bytes) it = spare_cap_.erase(it);
+            else ++it;
+        }
         if (r.pinned) (void) cudaFreeHost(r.arena);
         else {
             if (r.locked > 0) basalt::platform::unlock_resident(r.arena, r.locked);
@@ -1323,27 +1334,44 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err) {
     return true;
 }
 
-uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off) {
+uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off, int64_t expert) {
     if (!complement_ready_ || layer < 0 || layer >= n_layers_) return nullptr;
-    const uint64_t need = layer_blob_bytes_[(size_t) layer];
+    const uint64_t need = (expert >= 0 && expert < n_expert_) ? blob_bytes_at(layer, expert) : layer_blob_bytes_[(size_t) layer];
     size_t pick = spare_free_.size();
-    for (size_t i = spare_free_.size(); i-- > 0;)   // a place outside the homes first: those regions can then be freed
-        if (spare_free_[i].second == need && (pick == spare_free_.size() || spare_free_[i].first < homes_start())) {
+    bool pick_non_home = false;
+    uint64_t pick_cap = ~uint64_t{0};
+    const uint64_t hs = homes_start();
+    // Best-fit over places with capacity >= need, preferring places outside homes_ so home regions can be reclaimed.
+    for (size_t i = spare_free_.size(); i-- > 0;) {
+        const uint64_t cap = spare_free_[i].second;
+        if (cap < need) continue;
+        const bool non_home = spare_free_[i].first < hs;
+        if (pick == spare_free_.size() || (non_home && !pick_non_home) ||
+            (non_home == pick_non_home && cap < pick_cap)) {
             pick = i;
-            if (spare_free_[i].first < homes_start()) break;
+            pick_non_home = non_home;
+            pick_cap = cap;
+            if (non_home && cap == need) break;
         }
+    }
     if (pick == spare_free_.size()) return nullptr;
     off = spare_free_[pick].first;
+    const uint64_t cap = spare_free_[pick].second;
+    uint8_t* dst = (uint8_t*) host_at(off, need);
+    if (dst == nullptr) return nullptr;
     spare_free_[pick] = spare_free_.back();
     spare_free_.pop_back();
-    return (uint8_t*) host_at(off, need);
+    spare_cap_[off] = cap;
+    return dst;
 }
 
 bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
     if (!complement_ready_ || layer < 0 || out < 0 || layer >= n_layers_ || out >= n_expert_) return false;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    const uint64_t need = blob_bytes_at(layer, out);
+    if (auto it = spare_cap_.find(off); it != spare_cap_.end() && it->second < need) return false;
     if (i >= complement_offsets_.size() || complement_offsets_[i] != kNoComplement ||
-        host_at(off, blob_bytes_at(layer, out)) == nullptr) return false;
+        host_at(off, need) == nullptr) return false;
     complement_offsets_[i] = off;
     ++exchanges_;
     return true;
@@ -1353,7 +1381,13 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     if (!complement_ready_ || layer < 0 || in < 0 || layer >= n_layers_ || in >= n_expert_) return false;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
-    spare_free_.emplace_back(complement_offsets_[i], blob_bytes_at(layer, in));
+    const uint64_t off = complement_offsets_[i];
+    uint64_t cap = blob_bytes_at(layer, in);
+    if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
+        cap = it->second;
+        spare_cap_.erase(it);
+    }
+    spare_free_.emplace_back(off, cap);
     complement_offsets_[i] = kNoComplement;
     return true;
 }
@@ -1365,7 +1399,13 @@ bool FileExpertSource::equals_file(int64_t layer, int64_t expert, const uint8_t*
 }
 
 void FileExpertSource::spare_return(int64_t layer, uint64_t off) {
-    if (layer >= 0 && layer < n_layers_) spare_free_.emplace_back(off, layer_blob_bytes_[(size_t) layer]);
+    if (layer < 0 || layer >= n_layers_) return;
+    uint64_t cap = layer_blob_bytes_[(size_t) layer];
+    if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
+        cap = it->second;
+        spare_cap_.erase(it);
+    }
+    spare_free_.emplace_back(off, cap);
 }
 
 uint8_t* FileExpertSource::exchange_buffer(int64_t q) const {
@@ -1375,10 +1415,12 @@ uint8_t* FileExpertSource::exchange_buffer(int64_t q) const {
 
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
     if (!has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q) == nullptr) return false;
-    const uint64_t out_bytes = blob_bytes_at(layer, out);
-    if (out_bytes > blob_bytes_at(layer, in)) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    const uint64_t out_bytes = blob_bytes_at(layer, out);
+    uint64_t in_cap = blob_bytes_at(layer, in);
+    if (auto it = spare_cap_.find(complement_offsets_[i_in]); it != spare_cap_.end()) in_cap = it->second;
+    if (out_bytes > in_cap) return false;
     if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
     if (override_[i_out] != nullptr) return false;
     for (const Exchange& x : staged_)
@@ -1419,7 +1461,14 @@ int64_t FileExpertSource::commit_exchanges() {
         const uint8_t* dst = at != kNoComplement ? host_at(at, x.bytes) : nullptr;
         if (src != nullptr && dst != nullptr) {
             if (!done) std::memcpy((uint8_t*) dst, src, (size_t) x.bytes);
-            if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) ++n;
+            const int64_t in_l = (int64_t) (x.in / (size_t) n_expert_);
+            const int64_t in_e = (int64_t) (x.in % (size_t) n_expert_);
+            uint64_t in_cap = blob_bytes_at(in_l, in_e);
+            if (auto it = spare_cap_.find(at); it != spare_cap_.end()) in_cap = it->second;
+            if (detail::exchange_cache_complement(complement_offsets_, x.in, x.out)) {
+                if (in_cap > x.bytes) spare_cap_[at] = in_cap;
+                ++n;
+            }
         }
         override_[x.out] = nullptr;
     }
@@ -1776,7 +1825,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     for (int64_t l = 0; l < n_layers; ++l) {
         bounds.push_back(lay.layer_offset(l));
         loff.push_back(lay.layer_offset(l));
-        lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
+        lbytes.push_back(lay.layer_total_bytes(l));
     }
     bounds.push_back(want);
     PinnedArena* a = new PinnedArena(want + (uint64_t) blob, bounds, shared_arena_file,
@@ -1857,7 +1906,7 @@ void ArenaExpertSource::close() {
 void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    map_.prefetch(lay.blob_offset(layer, expert), lay.blob_bytes(layer));
+    map_.prefetch(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
 }
 
 // Only the pages wholly inside the blob: a page shared with a neighbour the CPU may still read stays (see
@@ -1865,13 +1914,13 @@ void ArenaExpertSource::prefetch(int64_t layer, int64_t expert) {
 uint64_t ArenaExpertSource::release(int64_t layer, int64_t expert) {
     if (!map_ || layer < 0 || expert < 0 || expert >= n_expert_) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    return map_.release(lay.blob_offset(layer, expert), lay.blob_bytes(layer));
+    return map_.release(lay.blob_offset(layer, expert), lay.blob_size(layer, expert));
 }
 
 bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
+    return lay.blob_offset(layer, expert) + lay.blob_size(layer, expert) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
@@ -1880,7 +1929,7 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
     // one registration slice per layer
     if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+    return dev_slice_[(size_t) layer] + (lay.blob_offset(layer, expert) - lay.layer_offset(layer));
 }
 
 const uint8_t* ArenaExpertSource::resident_blob(int64_t layer, int64_t expert) const {

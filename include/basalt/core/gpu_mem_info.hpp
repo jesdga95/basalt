@@ -92,4 +92,12 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
     return e;
 }
 
+/// Whether the current device shares the host's physical RAM pool (an integrated GPU without a dedicated carve-out
+/// reported by NVML, such as GB10 / DGX Spark).
+inline bool current_device_unified_memory() {
+    if (!current_device_integrated()) return false;
+    size_t own_free = 0, own_total = 0;
+    return !nvml_device_memory(own_free, own_total);
+}
+
 }  // namespace basalt::core

@@ -355,6 +355,36 @@ def request_tools(req: dict):
     return (stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
 
 
+def allowed_tool_choice(choice, tools, names):
+    """Resolve a Responses allowlist against the tools this server can offer."""
+    if not isinstance(choice, dict) or choice.get("type") != "allowed_tools":
+        return tools, choice
+    mode = choice.get("mode")
+    if mode not in ("auto", "required"):
+        raise ResponsesError("allowed_tools mode must be auto or required", "tool_choice.mode")
+    entries = choice.get("tools")
+    if not isinstance(entries, list) or not entries:
+        raise ResponsesError("allowed_tools needs a non-empty list of tools", "tool_choice.tools")
+    selected = set()
+    for i, entry in enumerate(entries):
+        param = f"tool_choice.tools[{i}]"
+        if not isinstance(entry, dict):
+            raise ResponsesError("expected a tool object", param)
+        kind, name, namespace = entry.get("type"), entry.get("name"), entry.get("namespace")
+        if kind not in ("function", "custom") or not isinstance(name, str) or not name:
+            raise ResponsesError("expected a named function or custom tool", param)
+        if namespace is not None and (not isinstance(namespace, str) or not namespace):
+            raise ResponsesError("namespace must be a non-empty string", param + ".namespace")
+        flat = f"{namespace}.{name}" if namespace else name
+        if names.get(flat) != (namespace, name, kind):
+            raise ResponsesError("the allowed tool must match a tool declared in this request", param)
+        selected.add(flat)
+    filtered = [tool for tool in tools or [] if tool["name"] in selected]
+    if len(filtered) != len(selected):
+        raise ResponsesError("allowed tool names must be unambiguous", "tool_choice.tools")
+    return filtered, mode
+
+
 def text_format(req: dict):
     """`text.format` -> the chat path's response_format (None: plain text)."""
     text = req.get("text")
@@ -609,7 +639,7 @@ class Assembler:
         return item
 
     def finish(self, done: dict) -> list[dict]:
-        """Close open items, then response.completed (or .incomplete on length)."""
+        """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
         unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
@@ -635,9 +665,10 @@ class Assembler:
             "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
             "total_tokens": prompt + n}
-        if length:
+        if length or unfinished:
             self.response["status"] = "incomplete"
-            self.response["incomplete_details"] = {"reason": "max_output_tokens"}
+            if length:
+                self.response["incomplete_details"] = {"reason": "max_output_tokens"}
             return out + [self.event("response.incomplete", response=self.snapshot())]
         self.response["status"] = "completed"
         self.response["completed_at"] = int(time.time())

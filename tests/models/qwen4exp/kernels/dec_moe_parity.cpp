@@ -4,7 +4,7 @@
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
 //                                                 experts, 256 experts top-8, windows of 1..32 rows; the fused VRAM check
-//                                                 at windows of up to kVerifyDmMaxT rows, the most a peer window routes)
+//                                                 at windows of up to kVerifyDmMaxRows rows, and a two-card window of every width up to them)
 //     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant pairs of the Unsloth files, CUDA0's tail only)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
@@ -125,6 +125,26 @@ std::vector<uint8_t> nvfp4_blobs(const K::NativeExpertLayout& L, int nx, std::mt
             for (int j = 0; j < 4; ++j) p[o + j] = nvfp4_scale_byte(x % 3, rng);
         const float t[4] = {nvfp4_tail_scale(x % 3, rng), nvfp4_tail_scale(x % 3, rng), nvfp4_tail_scale(x % 3, rng), 0.0f};
         std::memcpy(p + q, t, sizeof t);
+    }
+    return b;
+}
+
+// NX synthetic MXFP8 expert blobs (132-byte blocks: 4 UE8M0 scale bytes, 128 finite E4M3 codes, no tail).
+std::vector<uint8_t> mxfp8_blobs(const K::NativeExpertLayout& L, int nx, std::mt19937& rng) {
+    std::vector<uint8_t> b((size_t) nx * L.bytes);
+    std::uniform_int_distribution<int> byte(0, 255);
+    constexpr size_t bs = 132;
+    for (int x = 0; x < nx; ++x) {
+        uint8_t* p = b.data() + (size_t) x * L.bytes;
+        for (size_t o = 0; o + bs <= L.bytes; o += bs) {
+            for (int j = 0; j < 4; ++j)
+                p[o + j] = (x % 3 == 2 && rng() % 8 == 0) ? 0x00 : (uint8_t) (114 + (rng() % 7));
+            for (size_t j = 4; j < bs; ++j) {
+                uint8_t c = (uint8_t) byte(rng);
+                if ((c & 0x7Fu) == 0x7Fu) c &= 0xFEu;   // keep E4M3 codes finite
+                p[o + j] = c;
+            }
+        }
     }
     return b;
 }
@@ -567,6 +587,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
+                     "       dec_moe_parity --a3b-mxfp8 [--bench]\n"
                      "       dec_moe_parity --kq [--bench]\n");
         return 2;
     }
@@ -588,10 +609,12 @@ int main(int argc, char** argv) {
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
     const bool a3b_kq = std::strcmp(argv[1], "--a3b-kq") == 0;
-    const bool a3b = a3b_kq || std::strcmp(argv[1], "--a3b") == 0;
-    const bool nvfp4 = (a3b && !a3b_kq) || std::strcmp(argv[1], "--nvfp4") == 0, kq = a3b_kq || std::strcmp(argv[1], "--kq") == 0;
+    const bool a3b_mx8 = std::strcmp(argv[1], "--a3b-mxfp8") == 0;
+    const bool a3b = a3b_kq || a3b_mx8 || std::strcmp(argv[1], "--a3b") == 0;
+    const bool nvfp4 = (a3b && !a3b_kq && !a3b_mx8) || std::strcmp(argv[1], "--nvfp4") == 0;
+    const bool kq = a3b_kq || std::strcmp(argv[1], "--kq") == 0;
     if (a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
-    const bool synth = nvfp4 || kq;
+    const bool synth = nvfp4 || a3b_mx8 || kq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
     int ndev = 0;
@@ -602,6 +625,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int, int>> fmt(64, {-1, -1});
     std::vector<int> auto_layers;
     if (nvfp4) { fmt[0] = {40, 40}; auto_layers.push_back(0); layers.clear(); }
+    if (a3b_mx8) { fmt[0] = {46, 46}; auto_layers.push_back(0); layers.clear(); }
     if (a3b_kq) {   // the pairs of Unsloth's Qwen4-35B-A3B Q4_K_M / Q4_K_XL / Q6_K / Q8_0 files
         fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
         auto_layers = {0, 1, 2, 3, 4, 5}; stress_n = 0;
@@ -655,8 +679,9 @@ int main(int argc, char** argv) {
         if (!tail_ok || (!a3b && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
-        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
-                                                                    : std::vector<uint8_t>((size_t) NX * L.bytes);
+        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : a3b_mx8 ? mxfp8_blobs(L, NX, rng)
+                                                                     : kq ? kq_blobs(L, NX, rng)
+                                                                     : std::vector<uint8_t>((size_t) NX * L.bytes);
         for (int x = 0; !synth && x < NX; ++x) {
             const basalt::GgufFile& gguf = *gguf_p;
             const auto* tg = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
@@ -727,6 +752,33 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "peer math");
             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
+            {   // groups past the rows a tile holds (the persistent kernel runs them in tiles), up to a group of 64
+                Groups W;
+                const int wsizes[] = {13, 16, 25, 32, 40, 64};
+                int we = 0;
+                std::vector<int> wrows;
+                for (int g = 0; g < 6; ++g) {
+                    W.ptr.push_back((unsigned long long) (dv[d].blob + (size_t) ((g * 7 + 2) % NX) * L.bytes));
+                    W.start.push_back(we);
+                    for (int j = 0; j < wsizes[g]; ++j, ++we) {
+                        W.tok.push_back((g + 5 * j) % MT);
+                        W.dst.push_back(perm[we]);
+                        wrows.push_back(perm[we]);
+                    }
+                }
+                W.start.push_back(we);
+                W.upload();
+                ck(cudaMemsetAsync(dv[d].out, 0xff, (size_t) K::kDmCap * H * 4, s), "memset");
+                ck(cudaMemsetAsync(dv[d].out2, 0xff, (size_t) K::kDmCap * H * 4, s), "memset");
+                K::native_expert_grouped(L, W.d_ptr, W.d_start, W.d_n, W.d_dst, W.d_tok, K::kDmCap, K::kDmCap, dv[d].xq,
+                                         dv[d].scr, dv[d].out, s);
+                K::dec_moe_peer_math_test(L, W.d_ptr, W.d_start, (int) W.ptr.size(), W.d_tok, W.d_dst, dv[d].xq,
+                                          dv[d].scr2, dv[d].out2, s);
+                ck(cudaStreamSynchronize(s), "wide peer math");
+                const auto wa = down(dv[d].out, (size_t) K::kDmCap * H), wb = down(dv[d].out2, (size_t) K::kDmCap * H);
+                report(d ? "peer math, wide groups (device 1)" : "peer math, wide groups (device 0)", l,
+                       ndiff_rows(wa, wb, wrows), wrows.size() * H);
+            }
             const bool iq_ref = kq && dt == GGML_TYPE_Q5_1 &&
                                 (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S);
             if (d == 0 && (iq_ref || (nvfp4 && a3b))) {
@@ -1466,8 +1518,8 @@ int main(int argc, char** argv) {
             }
 
             // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows); its shared rows hold
-            // kDmMaxEnt entries a group, the most a peer window routes (--a3b windows past kVerifyDmMaxT rows are CUDA0-only)
-            if (peer_ok && T <= K::kVerifyDmMaxT) {
+            // the persistent kernels run a group past a tile of 12 entries in tiles, so every window the tail holds runs here
+            if (peer_ok) {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
@@ -1481,6 +1533,8 @@ int main(int argc, char** argv) {
                 for (int kind : {1, 2, 3}) {
                     // the TMA kernel stages 8 gate/up or 32 down rows in 11776 bytes: wider rows have no such kernel
                     if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
+                    // its shared rows hold 12 entries of a group: a wider window's group has no such kernel
+                    if (kind == 1 && T > 12) continue;
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
                     ck(cudaStreamSynchronize(s0), "vram kind");
@@ -1560,7 +1614,10 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < KK; ++j) ids[t * KK + j] = (t * 7 + j * 13) % 64;
             for (int i = 0; i < n; ++i) np += res0[ids[i]] < 0 && res1[ids[i]] >= 0;
             ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
-            auto run_window = [&](bool peer_on, bool vram, int rings) {
+            // `r0` / `r1` / `pt`: other residency tables and the peer's pointer table than the window's own (null: its own)
+            int wT = T, xoff = 4;   // the window's rows, and the row offset the rings alternate their inputs by
+            auto run_window = [&](bool peer_on, bool vram, int rings, const int32_t* r0 = nullptr, const int32_t* r1 = nullptr,
+                                  const unsigned long long* pt = nullptr) {
                 std::memset(h_words, 0, 256);
                 h_words[48] = 0xfffffff0u;   // no CPU wait
                 if (peer_on) {
@@ -1568,7 +1625,7 @@ int main(int argc, char** argv) {
                     ck(cudaMemsetAsync(parr, 0, 16, s1), "arrive");
                     K::DmPeerArgs pa;
                     pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride; pa.seq_m = h_words + 16;
-                    pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
+                    pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = pt != nullptr ? pt : d_ptab; pa.lay = d_lay;
                     pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = rings;
                     pa.scratch = pscr; pa.arrive = parr;
                     if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
@@ -1576,9 +1633,10 @@ int main(int argc, char** argv) {
                 }
                 for (int r = 0; r < rings; ++r) {
                     K::DmRouteArgs ra;
-                    ra.ids = d_ids; ra.x = dv[0].x + (size_t) (r % 2) * 4 * H;   // rings alternate inputs
-                    ra.n_tok = T; ra.k = (int) KK; ra.n_embd = (int) H;
-                    ra.n_expert = (int) NE; ra.layer = l; ra.res0 = d_res0; ra.res1 = peer_on ? d_res1 : nullptr;
+                    ra.ids = d_ids; ra.x = dv[0].x + (size_t) (r % 2) * xoff * H;   // rings alternate inputs
+                    ra.n_tok = wT; ra.k = (int) KK; ra.n_embd = (int) H;
+                    ra.n_expert = (int) NE; ra.layer = l; ra.res0 = r0 != nullptr ? r0 : d_res0;
+                    ra.res1 = !peer_on ? nullptr : r1 != nullptr ? r1 : d_res1;
                     ra.cache_base = dv[0].blob; ra.blob = (long long) L.bytes; ra.plan = d_plan; ra.xq = d_xq2;
                     ra.ring_m = h_rings + r; ra.x_m = h_x + (size_t) r * MT * H; ra.xq_m = h_xq + r * xq_stride;
                     ra.host_seq_m = h_words; ra.peer_seq_m = h_words + 16; ra.ring = (uint32_t) r + 1; ra.ctr = d_ctr;
@@ -1622,6 +1680,138 @@ int main(int argc, char** argv) {
                 // a window whose last ring sends the peer nothing has no done count to check
                 bool done_ok = rows.empty() || h_words[32] == (uint32_t) RINGS;
                 if (!done_ok) { std::printf("  peer done word %u, want %d\n", h_words[32], RINGS); ++g_fail; }
+            }
+            // a copy: an expert both cards hold gives the peer's rows the same bits as CUDA0's, once CUDA0 gives its copy up.
+            // Both cards hold every blob (the expert's slot is its blob on each); window A has CUDA0 hold the copies, window B
+            // has it evicted, so the route sends them to the peer
+            {
+                std::vector<int32_t> mres0 = res0, mres1 = res1, gone = res0;
+                std::vector<int> copied;
+                for (int i = 0; i < n && copied.size() < 3 * (size_t) KK; ++i) {
+                    const int e = ids[i];
+                    if (std::find(copied.begin(), copied.end(), e) != copied.end() || i % 3 == 2) continue;
+                    copied.push_back(e);
+                    mres0[e] = e % NX;
+                    mres1[e] = e % NX;
+                    gone[e] = -1;
+                }
+                std::vector<unsigned long long> mptab((size_t) 64 * NE, 0ull);
+                for (int e = 0; e < NE; ++e)
+                    if (mres1[e] >= 0) mptab[(size_t) l * NE + e] = (unsigned long long) (dv[1].blob + (size_t) mres1[e] * L.bytes);
+                ck(cudaSetDevice(0), "dev0");
+                int32_t *d_mres0 = dmal<int32_t>(NE), *d_mres1 = dmal<int32_t>(NE), *d_gone = dmal<int32_t>(NE);
+                ck(cudaMemcpy(d_mres0, mres0.data(), NE * 4, cudaMemcpyHostToDevice), "copy res0");
+                ck(cudaMemcpy(d_mres1, mres1.data(), NE * 4, cudaMemcpyHostToDevice), "copy res1");
+                ck(cudaMemcpy(d_gone, gone.data(), NE * 4, cudaMemcpyHostToDevice), "copy gone");
+                ck(cudaSetDevice(1), "dev1");
+                unsigned long long* d_mptab = dmal<unsigned long long>(mptab.size());
+                ck(cudaMemcpy(d_mptab, mptab.data(), mptab.size() * 8, cudaMemcpyHostToDevice), "copy ptab");
+                ck(cudaSetDevice(0), "dev0");
+                constexpr int MR = 2;
+                // window A: CUDA0 holds the copies, its grouped call computes their rows into d_parts
+                ck(cudaMemsetAsync(d_parts, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
+                run_window(true, true, MR, d_mres0, d_mres1, d_mptab);
+                ck(cudaStreamSynchronize(s0), "copy window A");
+                ck(cudaSetDevice(1), "dev1");
+                ck(cudaStreamSynchronize(s1), "copy window A peer");
+                ck(cudaSetDevice(0), "dev0");
+                const auto a = down(d_parts, (size_t) K::kDmCap * H);
+                int main_kind = 0;
+                std::vector<int> rows;
+                for (int i = 0; i < n; ++i)
+                    if (std::find(copied.begin(), copied.end(), ids[i]) != copied.end()) {
+                        rows.push_back(i);
+                        main_kind += h_rings[MR - 1].kind[i] == 0;
+                    }
+                // window B: the same copies on the peer, CUDA0's copies gone
+                run_window(true, false, MR, d_gone, d_mres1, d_mptab);
+                ck(cudaStreamSynchronize(s0), "copy window B");
+                ck(cudaSetDevice(1), "dev1");
+                ck(cudaStreamSynchronize(s1), "copy window B peer");
+                ck(cudaSetDevice(0), "dev0");
+                int peer_kind = 0;
+                for (int i : rows) peer_kind += h_rings[MR - 1].kind[i] == 2;
+                const std::vector<float> b(h_peer, h_peer + (size_t) K::kDmCap * H);
+                char what[96];
+                std::snprintf(what, sizeof what, "copy: peer rows vs CUDA0's (%d entries)", (int) rows.size());
+                report(what, l, ndiff_rows(a, b, rows), rows.size() * H);
+                if (rows.empty() || main_kind != (int) rows.size() || peer_kind != (int) rows.size()) {
+                    std::printf("  copy routing: %d of %d entries on CUDA0 while it holds them, %d on the peer once it does not\n",
+                                main_kind, (int) rows.size(), peer_kind);
+                    ++g_fail;
+                }
+                cudaFree(d_mres0); cudaFree(d_mres1); cudaFree(d_gone);
+                ck(cudaSetDevice(1), "dev1");
+                cudaFree(d_mptab);
+                ck(cudaSetDevice(0), "dev0");
+            }
+            // wide windows: every width up to the rows CUDA0's tail holds (kVerifyDmMaxRows at 8 routed experts), every token
+            // routing to one peer expert, so the peer's group has an entry a token: the peer's rows are bitwise
+            // native_expert_grouped's on the peer and on CUDA0
+            {
+                const std::vector<int> widths = a3b ? std::vector<int>{13, 24, (int) K::kVerifyDmMaxRows} : std::vector<int>{(int) MT};
+                int pe = -1;
+                for (int e = 0; e < 64 && pe < 0; ++e)
+                    if (res0[e] < 0 && res1[e] >= 0) pe = e;
+                for (const int W : widths) {
+                    const int wn = W * (int) KK;
+                    if (pe < 0 || wn > K::kDmCap || W > MT) continue;
+                    std::vector<int32_t> wids;
+                    for (int t = 0; t < W; ++t) {
+                        std::vector<int32_t> tk{(int32_t) pe};
+                        for (int j = 0; (int) tk.size() < KK; ++j) {
+                            const int32_t e = (t * 7 + j * 13) % 64;
+                            if (std::find(tk.begin(), tk.end(), e) == tk.end()) tk.push_back(e);
+                        }
+                        wids.insert(wids.end(), tk.begin(), tk.end());
+                    }
+                    ck(cudaMemcpy(d_ids, wids.data(), (size_t) wn * 4, cudaMemcpyHostToDevice), "wide ids");
+                    wT = W;
+                    xoff = W + 4 <= MT ? 4 : 0;
+                    constexpr int WR = 2;
+                    run_window(true, false, WR);
+                    ck(cudaStreamSynchronize(s0), "wide window");
+                    ck(cudaSetDevice(1), "dev1");
+                    ck(cudaStreamSynchronize(s1), "wide window peer");
+                    ck(cudaSetDevice(0), "dev0");
+                    const std::vector<float> got(h_peer, h_peer + (size_t) K::kDmCap * H);
+                    for (int d = 1; d >= 0; --d) {   // the peer's card, then CUDA0 (the same blobs, the same rows)
+                        ck(cudaSetDevice(d), "dev");
+                        Groups G;
+                        std::vector<int> rows;
+                        int e = 0;
+                        for (int i = 0; i < wn; ++i) {
+                            if (!(res0[wids[i]] < 0 && res1[wids[i]] >= 0)) continue;
+                            bool first = true;
+                            for (int j = 0; j < i; ++j) first &= wids[j] != wids[i];
+                            if (!first) continue;
+                            G.ptr.push_back((unsigned long long) (dv[d].blob + (size_t) res1[wids[i]] * L.bytes));
+                            G.start.push_back(e);
+                            for (int j = i; j < wn; ++j)
+                                if (wids[j] == wids[i]) { G.dst.push_back(j); G.tok.push_back(j / (int) KK + ((WR - 1) % 2) * xoff); rows.push_back(j); ++e; }
+                        }
+                        G.start.push_back(e);
+                        G.upload();
+                        const cudaStream_t s = d ? s1 : s0;
+                        ck(cudaMemsetAsync(dv[d].out, 0, (size_t) K::kDmCap * H * 4, s), "memset");
+                        K::native_expert_grouped(L, G.d_ptr, G.d_start, G.d_n, G.d_dst, G.d_tok, wn, wn, dv[d].xq, dv[d].scr,
+                                                 dv[d].out, s);
+                        ck(cudaStreamSynchronize(s), "wide ref");
+                        const auto a = down(dv[d].out, (size_t) K::kDmCap * H);
+                        char what[96];
+                        std::snprintf(what, sizeof what, "wide window T=%d: peer rows vs %s (%d entries, a group of %d)", W,
+                                      d ? "the peer's grouped call" : "CUDA0's grouped call", (int) rows.size(), W);
+                        report(what, l, ndiff_rows(a, got, rows), rows.size() * H);
+                        if (d == 1) {
+                            const bool done_ok = h_words[32] == (uint32_t) WR;
+                            if (!done_ok) { std::printf("  wide window T=%d: peer done word %u, want %d\n", W, h_words[32], WR); ++g_fail; }
+                        }
+                    }
+                    ck(cudaSetDevice(0), "dev0");
+                }
+                wT = T;
+                xoff = 4;
+                ck(cudaMemcpy(d_ids, ids.data(), (size_t) n * 4, cudaMemcpyHostToDevice), "ids back");
             }
             ck(cudaSetDevice(0), "dev0");
             if (bench) {

@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/kv_stream.cu - see include/basalt/models/qwen4exp/kernels/kv_stream.hpp.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -57,16 +58,24 @@ __host__ __device__ Runs runs_k8v5(const QsaAttnPools& slots, const KvHostPools&
     return r;
 }
 
+// The Q4_0 and NVFP4 pools' runs: packed K blocks, then packed V blocks (host and device callers).
+__host__ __device__ Runs runs_q4(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
+    // (kv_q4_bytes_per_head is host-only; the same size from the block layout)
+    const int bytes = (int) (s.n_head_kv * s.page_size) * (int) (s.head_dim / QK4_0) * (int) sizeof(block_q4_0);
+    Runs r{};
+    r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
+    r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
+    r.n = 2;
+    return r;
+}
+
 Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
     const int rows = (int) (s.n_head_kv * s.page_size);
     Runs r{};
     if (fmt == kKvK8V5) {
         r = runs_k8v5(slots, host, s);
     } else if (fmt == kKvQ4) {
-        const int bytes = rows * (int) kv_q4_bytes_per_head((int) s.head_dim);
-        r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
-        r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
-        r.n = 2;
+        r = runs_q4(slots, host, s);
     } else if (fmt == kKvInt8) {
         r = runs_int8(slots, host, s);
     } else {
@@ -103,20 +112,22 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
-// One map's resolve by the whole block (RT threads): resolve_kernel's body, and each block's of resolve_seg_kernel.
-__device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
-                              int n_q, int cap, int page_size) {
-    __shared__ int s_nmiss, s_lookups, s_cut;
+// One block's part of a map's resolve (RT threads): phase 1 over the ids `chunk`, `chunk + n_chunks`, ... (RT each) of
+// the rows [0, n_q) of `ids`; the last of the map's `n_blocks` blocks to finish runs phases 2 and 3 on the lists the
+// others filled. The miss list's order follows the order the threads find the misses, as it always has.
+__device__ void resolve_part(const KvStreamMap& m, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                             int n_q, int cap, int page_size, int chunk, int n_chunks, int n_blocks) {
+    __shared__ int s_lookups, s_cut, s_last;
     __shared__ int warp_sums[32];
-    const int epoch = m.ctl[0] + 1;
-    if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
+    const int epoch = m.ctl[0] + 1;   // read before this block arrives: only the last block moves it
+    if (threadIdx.x == 0) s_lookups = 0;
     __syncthreads();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
-        for (int i = threadIdx.x; i < width; i += RT) {
+        for (int i = chunk * RT + (int) threadIdx.x; i < width; i += n_chunks * RT) {
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
@@ -125,23 +136,31 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                const int idx = atomicAdd(&s_nmiss, 1);
+                const int idx = atomicAdd(&m.ctl[10], 1);
                 if (idx < (int) m.n_slots) m.miss_block[idx] = b;
                 else m.page_table[b] = -1;
             }
         }
     }
     if (lookups > 0) atomicAdd(&s_lookups, lookups);   // most threads see none: skip the shared atomic
+    __threadfence();                                   // this thread's stamps and claims, before the block arrives
     __syncthreads();
+    if (threadIdx.x == 0) {
+        if (s_lookups > 0) atomicAdd(reinterpret_cast<unsigned long long*>(m.ctl + 4) + 1, (unsigned long long) s_lookups);
+        s_last = atomicAdd(&m.ctl[12], 1) == n_blocks - 1;
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();   // the other blocks' stores are visible below; they are read past L1 (__ldcg)
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int raw_need = s_nmiss, n = (int) m.n_slots;
+    const int raw_need = __ldcg(&m.ctl[10]), n = (int) m.n_slots;
     const int need = raw_need < n ? raw_need : n;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
-        const bool mine = m.slot_stamp[j] == epoch;
-        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+        const bool mine = __ldcg(&m.slot_stamp[j]) == epoch;
+        const bool cand = !mine && (m.slot_block[j] < 0 || __ldcg(&m.slot_ref[j]) == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;
@@ -163,7 +182,7 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
     // 3. re-point the table; the copy kernel fills the slots
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
-        const int b = m.miss_block[k];
+        const int b = __ldcg(&m.miss_block[k]);
         if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
@@ -180,14 +199,19 @@ __device__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ 
         if (placed < raw_need) m.ctl[3] = 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
-        c[1] += (unsigned long long) s_lookups;
         c[2] += 1ull;
+        m.ctl[10] = 0;   // ready for the next call
+        m.ctl[12] = 0;
     }
 }
 
+// Grid (chunks, queries): block (c, q) walks chunk c of query q's ids.
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                     const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
-    resolve_block(m, ids, steps, n_q, cap, page_size);
+                                                     const int32_t* __restrict__ steps, int cap, int page_size) {
+    pdl_launch_dependents();
+    pdl_wait();
+    resolve_part(m, ids + (long long) blockIdx.y * cap, steps + (long long) blockIdx.y * kStepCount, 1, cap, page_size,
+                 (int) blockIdx.x, (int) gridDim.x, (int) (gridDim.x * gridDim.y));
 }
 
 // Blocks blk, blk + nblk, ... of a copy: each copies one missed block's runs from the host copy into its slot, 16 B
@@ -204,27 +228,38 @@ __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nb
     }
 }
 
-__global__ void copy_kernel(KvStreamMap m, Runs r) { copy_misses(m, r, blockIdx.x, gridDim.x); }
+__global__ void copy_kernel(KvStreamMap m, Runs r) {
+    pdl_launch_dependents();
+    pdl_wait();
+    copy_misses(m, r, blockIdx.x, gridDim.x);
+}
 
-// Block j: segment j's rows resolve into its slot's map.  A segment without a slot or rows, or a resident slot (null
-// map), does nothing.  The segments name distinct slots, so no two blocks touch one map.
+// Grid (chunks, segments): block (c, j) walks chunk c of segment j's rows, which resolve into its slot's map. A segment
+// without a slot or rows, or a resident slot (null map), does nothing. The segments name distinct slots, so no two
+// segments touch one map.
 __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const int32_t* __restrict__ ids,
                                                          const int32_t* __restrict__ steps, int cap, int page_size) {
-    const QsaSeg sg = t.segs[blockIdx.x];
+    pdl_launch_dependents();
+    pdl_wait();
+    const QsaSeg sg = t.segs[blockIdx.y];
     if (sg.slot < 0 || sg.len <= 0) return;
     const KvStreamMap m = t.slots[sg.slot].map;
     if (m.ctl == nullptr) return;
-    resolve_block(m, ids + (long long) sg.first * cap, steps + (long long) sg.first * kStepCount, sg.len, cap,
-                  page_size);
+    resolve_part(m, ids + (long long) sg.first * cap, steps + (long long) sg.first * kStepCount, sg.len, cap, page_size,
+                 (int) blockIdx.x, (int) gridDim.x, (int) gridDim.x);
 }
 
 // Grid (copy blocks, segments): segment blockIdx.y's misses into its slot's pool.
 __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
+    pdl_launch_dependents();
+    pdl_wait();
     const QsaSeg sg = t.segs[blockIdx.y];
     if (sg.slot < 0 || sg.len <= 0) return;
     const QsaSegSlot& sl = t.slots[sg.slot];
     if (sl.map.ctl == nullptr) return;
-    const Runs r = sl.k_q80 != nullptr ? runs_k8v5(sl.pools(), sl.host, s) : runs_int8(sl.pools(), sl.host, s);
+    const Runs r = sl.k_q80 != nullptr ? runs_k8v5(sl.pools(), sl.host, s)
+                   : sl.k_q4 != nullptr ? runs_q4(sl.pools(), sl.host, s)
+                                        : runs_int8(sl.pools(), sl.host, s);
     copy_misses(sl.map, r, blockIdx.x, gridDim.x);
 }
 
@@ -276,9 +311,10 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    launch_pdl(resolve_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) n_q), dim3(RT), 0, (cudaStream_t) stream,
+               m, ids, steps, (int) cap, (int) s.page_size);
     check("resolve");
-    copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    launch_pdl(copy_kernel, dim3(96), dim3(128), 0, (cudaStream_t) stream, m, runs_of(slots, host, fmt, s));
     check("copy");
 }
 
@@ -291,9 +327,10 @@ void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32
         std::exit(1);
     }
     // the slots' pool sizes live in the device table: the caller holds every streamed slot to kKvStreamMinSlots
-    resolve_seg_kernel<<<t.n_seg, RT, 0, (cudaStream_t) stream>>>(t, ids, steps, (int) cap, (int) s.page_size);
+    launch_pdl(resolve_seg_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) t.n_seg), dim3(RT), 0,
+               (cudaStream_t) stream, t, ids, steps, (int) cap, (int) s.page_size);
     check("resolve seg");
-    copy_seg_kernel<<<dim3(96, (unsigned) t.n_seg), 128, 0, (cudaStream_t) stream>>>(t, s);
+    launch_pdl(copy_seg_kernel, dim3(96, (unsigned) t.n_seg), dim3(128), 0, (cudaStream_t) stream, t, s);
     check("copy seg");
 }
 

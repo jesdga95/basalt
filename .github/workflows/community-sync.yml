@@ -1,7 +1,9 @@
 name: community sync
 
-# Mirrors the community run files into the Cloudflare D1 table the landing page reads. Every run rebuilds the table from
-# the files on main: no diff, so no drift. See tools/community_sync.py for how readers never see a half-filled table.
+# Publishes the community run files as the R2 snapshot (basalt-community/runs.json) the landing page serves. Every run
+# rebuilds it from the files on main: no diff, so no drift. See tools/community_sync.py. R2_ACCESS_KEY_ID and
+# R2_SECRET_ACCESS_KEY are the S3 credentials of an R2 token with Object Read & Write on the basalt-community bucket only.
+
 on:
   push:
     branches: [main]
@@ -27,9 +29,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Rebuild the D1 table
+      - name: Write the R2 snapshot
         env:
-          CLOUDFLARE_D1_TOKEN: ${{ secrets.CLOUDFLARE_D1_TOKEN }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          COMMUNITY_D1_ID: ${{ vars.COMMUNITY_D1_ID }}
         run: python3 tools/community_sync.py docs/community
