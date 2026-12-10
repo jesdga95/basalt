@@ -101,6 +101,11 @@ with drafting on or off. The converter gives the drafter a draft vocabulary (`da
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
 head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
+`--draft-vocab FILE` replaces the pack's list at load for every drafter, without converting again: FILE holds int32 token
+ids in the converter's `--draft-vocab` form, a base tier in id order, then optionally an added tier in id order (the head
+scores it too for 32 rounds after a window holds one of its tokens). Each draft step reads one head row per listed token,
+so a shorter base tier makes the steps cheaper; tokens it lacks are proposed only from the context rows. Output is the
+same either way: the list moves acceptance, never what verify keeps.
 
 `--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). With KV streaming enabled
 (`--kv-resident` above 0), a window shorter than the configured context can keep the draft KV in a GPU ring backed by

@@ -37,6 +37,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error("--model: " + merr);
         }
         basalt::core::model_sources(model_file, srcs);
+        // --draft-vocab FILE: the drafters read FILE's int32 token ids (the converter's --draft-vocab form) where they
+        // would read the pack's mtp/draft_vocab section; each drafter checks the ids as it binds them
+        if (!o.draft_vocab.empty()) {
+            const basalt::core::FileRange list(o.draft_vocab);
+            const uint64_t bytes = list.size();
+            if (bytes == 0 || bytes % 4 != 0)
+                return fatal_start_error("--draft-vocab " + o.draft_vocab + ": not a file of int32 token ids");
+            srcs.mtp_draft_vocab = list;
+            basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s", (unsigned long long) (bytes / 4),
+                              o.draft_vocab.c_str());
+        }
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
