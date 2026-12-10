@@ -97,6 +97,12 @@ Command line `--name`; the Where column says which config block takes it.
 | `script` | server | string, repeatable | a short greeting | The mock engine's answers, in turn; the last one repeats. |
 | `tokenizer` | server | directory | `pack/full/tokenizer` | The mock engine's tokenizer (a byte tokenizer if absent). |
 
+### Allowed tools in Responses requests
+
+`/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`.
+List names and types of function or custom tools declared in the same request. For a tool in a
+namespace, supply its `namespace` alongside its `name`. The server offers only these tools to the model.
+
 ## Model and GPUs
 
 | Setting | Where | Type, values | Default | What it does |

@@ -1227,8 +1227,9 @@ def make_handler(target: Service | Router):
                 self.svc.foreign_compaction_noted = True
                 print("[server] warning: /v1/responses skipped compaction history it cannot decode", flush=True)
             tools, names, skipped = responses_api.request_tools(req)
+            tools, choice = responses_api.allowed_tool_choice(req.get("tool_choice"), tools, names)
             try:
-                tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+                tools, force = forced_call(choice, tools, self.svc.dialect.forced_opening)
             except ValueError as e:
                 raise ResponsesError(str(e), "tool_choice") from None
             kw = responses_api.template_kwargs(req)
@@ -1242,7 +1243,7 @@ def make_handler(target: Service | Router):
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
             try:
                 req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-                    tools, req.get("tool_choice"), req.get("tools"), responses_api.text_format(req)))
+                    tools, choice, req.get("tools"), responses_api.text_format(req)))
             except ValueError as e:
                 raise ResponsesError(str(e), "grammar") from None
             noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool (bounded)
