@@ -11,8 +11,8 @@ from unittest import mock
 
 from serve import checkimage, service
 from serve.engine.image_source import source_kind
-from serve.engine.vision import (EngineVision, ImageInfo, VideoInfo, image_format, parse_ok, stored_size,
-                                 video_info)
+from serve.engine.vision import (EngineVision, ImageInfo, VideoInfo, fitted_size, image_format, parse_ok,
+                                 stored_size, video_info)
 from serve.prometheus import PromStats, render_prometheus
 
 
@@ -34,6 +34,13 @@ class Parsing(unittest.TestCase):
         ok = parse_ok("OK 432 24 18 118")
         self.assertEqual((ok.tokens, ok.nx, ok.ny, ok.ms), (432, 24, 18, 118.0))
         self.assertEqual(parse_ok("OK 64 8 8 12 media=epoch:1").fields, {"media": "epoch:1"})
+
+    def test_a_seq_reply_carries_the_canvas_it_read(self):
+        ok = parse_ok("OK 300 0 0 118 fit=1024x768")
+        self.assertEqual((ok.nx, ok.ny, fitted_size(ok.fields)), (0, 0, (1024, 768)))
+        self.assertEqual(fitted_size(parse_ok("OK 4 0 0 12 fit=64x64 media=epoch:1").fields), (64, 64))
+        self.assertIsNone(fitted_size({"fit": "nonsense"}))
+        self.assertIsNone(fitted_size({}))
 
     def test_a_line_that_is_not_an_ok_reply(self):
         self.assertIsNone(parse_ok("ERR cannot read the image /x"))
@@ -126,6 +133,28 @@ class Report(unittest.TestCase):
         self.assertTrue(fresh.digest)
         self.assertTrue(hit.hit)
         self.assertEqual(fresh.digest, hit.digest)
+
+
+class FitEng:
+    """A model that places its rows as a sequence: the reply has no grid, and the canvas it read is its fit."""
+
+    def encode_images(self, jobs):
+        for _, out in jobs:
+            out.write_bytes(sve(4, 0, 0))
+        return ["OK 4 0 0 12 fit=64x64"] * len(jobs)
+
+
+class SeqReport(unittest.TestCase):
+    def test_a_seq_model_carries_its_canvas_into_a_hit(self):
+        v = EngineVision({})
+        self.addCleanup(v.close)
+        v.attach(FitEng())
+        v.encode([b"a"])
+        fresh = v.report()[0]
+        v.encode([b"a"])
+        hit = v.report()[0]
+        self.assertEqual((fresh.fit, hit.fit), ((64, 64), (64, 64)))   # the entry keeps it for the hit
+        self.assertEqual((hit.nx, hit.ny, hit.hit), (0, 0, True))
 
 
 class Svc:
@@ -221,6 +250,22 @@ class Line(unittest.TestCase):
         self.assertNotIn("status=refused", lines[0])
         self.assertIn("status=refused", lines[1])
         self.assertNotIn("status=refused", lines[2])
+
+    def test_a_seq_model_shows_the_canvas_its_encoder_read(self):
+        svc = Svc([ImageInfo(300, 0, 0, 118.0, False, "6f2c1a9b", (1024, 768))])
+        lines = self.lines(svc, self.images("data:image/png;base64,AAAA"), [png(4032, 3024)], read_ms=[12.4])
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"size=4032x3024 canvas=1024x768 tokens=300 cache=new read_ms=12\.4 ms=118\.0 "
+                                   r"scaled=6% digest=6f2c1a9b")
+        self.assertRegex(lines[1], r"warning: image 1 is 4032x3024 and the canvas keeps 6% of its pixels "
+                                   r"\(1024x768\); fine detail in it may be lost")
+
+    def test_a_seq_model_with_no_canvas_still_says_seq(self):
+        lines = self.lines(Svc([ImageInfo(300, 0, 0, 5.0, False)]), self.images("data:image/png;base64,AAAA"),
+                           [png(4032, 3024)])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("canvas=seq tokens=300", lines[0])
+        self.assertNotIn("scaled=", lines[0])
 
     def test_a_picture_much_smaller_than_the_canvas_warns(self):
         svc = Svc([ImageInfo(64, 8, 8, 9.0, False)])

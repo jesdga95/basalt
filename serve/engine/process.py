@@ -44,7 +44,8 @@ Protocol (one line each):
     one TRACE at a time, one that comes while a dump has not finished is dropped.  A long decode gap
     (`--trace-gap-ms MS`) dumps the recorder on its own too, at most once a minute.
   * `ENC <image> <out> [<image> <out> ...]` (--vision): one `ENC OK <n> <nx> <ny> <ms>` per image, or `ENC ERR`;
-    `ENCM`, advertised by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
+    a model that places its rows as a sequence adds `fit=WxH`, the canvas it read the picture at. `ENCM`, advertised
+    by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a

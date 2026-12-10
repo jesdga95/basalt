@@ -39,14 +39,15 @@ _decodes = threading.Semaphore(4)               # reads run outside the request 
 
 # -------------------------------------------------------------------------------------- what an image is, for a log line
 class ImageInfo(NamedTuple):
-    """One image's figures for the debug line: the encoder's token count, grid and time, whether it encoded it now, and
-    a short digest of the rows it published."""
+    """One image's figures for the debug line: the encoder's token count, grid and time, whether it encoded it now, a
+    short digest of the rows it published, and the canvas in pixels for a model that places no merged grid."""
     tokens: int
     nx: int
     ny: int
     ms: float
     hit: bool
     digest: str = ""
+    fit: tuple[int, int] | None = None
 
 
 class VideoInfo(NamedTuple):
@@ -157,15 +158,37 @@ def video_info(line: str) -> VideoInfo | None:
     return VideoInfo(groups, rows, groups * rows, times[-1] if times else 0.0, ms, False)
 
 
+def fitted_size(fields: dict) -> tuple[int, int] | None:
+    """A reply's `fit=WxH`: the canvas an encoder read a picture at, which is what a model that places no merged grid
+    has to report. None for no field, or one this cannot read."""
+    w, sep, h = fields.get("fit", "").partition("x")
+    try:
+        if sep and int(w) > 0 and int(h) > 0:
+            return int(w), int(h)
+    except ValueError:
+        pass
+    return None
+
+
+def image_canvas(info: ImageInfo | None) -> tuple[int, int] | None:
+    """The canvas the encoder kept, in pixels: a merged grid's cells (32 pixels each), or the size the encoder read the
+    picture at. None when the encoder reported neither."""
+    if info is None:
+        return None
+    if info.nx and info.ny:
+        return info.nx * 32, info.ny * 32
+    return info.fit
+
+
 def kept_percent(data: bytes, info: ImageInfo | None) -> int | None:
-    """The share of the picture's own pixels the canvas holds, in percent; None without a stored size or a grid. Above
+    """The share of the picture's own pixels the canvas holds, in percent; None without a stored size or a canvas. Above
     100 the canvas is larger than the picture, and below 100 it is smaller: both are the encoder's doing."""
     if data is None:
         return None
-    size = stored_size(data)
-    if not size or size[0] <= 0 or size[1] <= 0 or info is None or not (info.nx and info.ny):
+    size, canvas = stored_size(data), image_canvas(info)
+    if not size or size[0] <= 0 or size[1] <= 0 or not canvas:
         return None
-    return round((info.nx * 32) * (info.ny * 32) * 100 / (size[0] * size[1]))
+    return round(canvas[0] * canvas[1] * 100 / (size[0] * size[1]))
 
 
 def strip_scratch(text: str, folder) -> str:
@@ -179,15 +202,15 @@ def image_line(n: int, kind: str, data: bytes | None, info: ImageInfo | None, re
     """One image's lines for --debug: what the encoder was given, what it cost, and a warning when the canvas keeps
     less than half of the picture's pixels or more than twice as many. The source's own path or URL stays out of them.
     `data` None: the source was never read, so its bytes and header are unknown."""
-    size = stored_size(data) if data is not None else None
+    size, canvas = (stored_size(data) if data is not None else None), image_canvas(info)
     if info is None:                                    # no figure came back: say so, do not invent one
-        canvas, tokens, cache = "?", "?", "?"
+        shown, tokens, cache = "?", "?", "?"
     else:
-        canvas = f"{info.nx * 32}x{info.ny * 32}" if info.nx and info.ny else ("seq" if info.tokens else "?")
+        shown = f"{canvas[0]}x{canvas[1]}" if canvas else ("seq" if info.tokens else "?")
         tokens, cache = str(info.tokens), ("hit" if info.hit else "new")
     fields = [f"[server] image {n}", f"src={kind}", f"bytes={len(data) if data is not None else '?'}",
               f"format={image_format(data) if data is not None else '?'}",
-              f"size={f'{size[0]}x{size[1]}' if size else '?'}", f"canvas={canvas}", f"tokens={tokens}",
+              f"size={f'{size[0]}x{size[1]}' if size else '?'}", f"canvas={shown}", f"tokens={tokens}",
               f"cache={cache}"]
     if read_ms is not None:
         fields.append(f"read_ms={read_ms:.1f}")
@@ -202,10 +225,10 @@ def image_line(n: int, kind: str, data: bytes | None, info: ImageInfo | None, re
     lines = [" ".join(fields)]
     if kept is not None and info is not None and kept < 50:
         lines.append(f"[server] warning: image {n} is {size[0]}x{size[1]} and the canvas keeps {kept}% of its pixels "
-                     f"({info.nx * 32}x{info.ny * 32}); fine detail in it may be lost")
+                     f"({canvas[0]}x{canvas[1]}); fine detail in it may be lost")
     elif kept is not None and info is not None and kept > 200:
         lines.append(f"[server] warning: image {n} is {size[0]}x{size[1]} and the canvas is "
-                     f"{info.nx * 32}x{info.ny * 32}, {kept}% of its pixels; the extra tokens add no detail")
+                     f"{canvas[0]}x{canvas[1]}, {kept}% of its pixels; the extra tokens add no detail")
     return lines
 
 
@@ -838,17 +861,18 @@ class Vision:
                                                                      if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             os.replace(part, out)                                      # published whole: a reader never sees half of it
-            blob, n = self._remember(key, out, int(line.split()[1]))
-            ok = parse_ok(line)
+            n, ok = int(line.split()[1]), parse_ok(line)
+            fit = fitted_size(ok.fields) if ok else None
+            blob, _ = self._remember(key, out, n, fit)
             self._note(ImageInfo(n, ok.nx if ok else 0, ok.ny if ok else 0, ok.ms if ok else 0.0, False,
-                                 self.cache[key][3][:8]))
+                                 self.cache[key][3][:8], fit))
             return blob, n
 
     def _note_hit(self, key: str, blob: bytes) -> tuple[bytes, int]:
         """A cached image's answer, noted as a hit: its grid comes from the file's own header, and it cost no time now."""
-        grid = _sve_grid(blob)
-        self._note(ImageInfo(self.cache[key][1], grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True,
-                             self.cache[key][3][:8]))
+        grid, entry = _sve_grid(blob), self.cache[key]
+        self._note(ImageInfo(entry[1], grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, entry[3][:8],
+                             entry[4] if len(entry) > 4 else None))
         return blob, self.cache[key][1]
 
     def _enc(self, img: Path, out: Path) -> str:
@@ -874,11 +898,12 @@ class Vision:
             self._cleanup_proc()
         return line
 
-    def _remember(self, key: str, out: Path, n: int) -> tuple[bytes, int]:
+    def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None) -> tuple[bytes, int]:
         """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
-        published them sends the very bytes it verified rather than trusting a later read of a Low-writable file."""
+        published them sends the very bytes it verified rather than trusting a later read of a Low-writable file. `fit`
+        is the canvas the encoder read (a model with no merged grid): a hit says it again from the entry."""
         blob = out.read_bytes()
-        self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest(), fit)
         self.cache_bytes += len(blob)
         if getattr(self, "media_cache", False):
             self._verified_blobs[key] = blob
@@ -929,9 +954,9 @@ class Vision:
                 break
             getattr(self, "_media_handles", {}).pop(k, None)
             getattr(self, "_verified_blobs", {}).pop(k, None)
-            path, _, size, _ = self.cache.pop(k)
-            _unlink_quietly(path)
-            self.cache_bytes -= size
+            entry = self.cache.pop(k)
+            _unlink_quietly(entry[0])
+            self.cache_bytes -= entry[2]
             self.videos.pop(k, None)
 
     def _quit(self):
@@ -1038,6 +1063,7 @@ class EngineVision(Vision):
             for k in keys:
                 self._pin(k, pins)
             results = {}                                  # key -> (verified bytes, tokens): the same read the model gets
+            parsed: dict[str, Encoded | None] = {}
             todo = []
             for k in dict.fromkeys(keys):
                 blob = self._read_verified(k)
@@ -1062,7 +1088,8 @@ class EngineVision(Vision):
                         n = int(line.split()[1])              # an ERR line raises here, as it did before
                         out = self.dir / f"{k}.sve"
                         os.replace(part, out)                 # published whole: a reader never sees half of it
-                        results[k] = self._remember(k, out, n)
+                        ok = parsed[k] = parse_ok(line)
+                        results[k] = self._remember(k, out, n, fitted_size(ok.fields) if ok else None)
                         replies[k] = line
                         handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                         if register and handle:
@@ -1075,11 +1102,13 @@ class EngineVision(Vision):
                 blob, n = results[k]
                 digest = self.cache[k][3][:8] if k in self.cache else ""
                 if k in replies:
-                    ok = parse_ok(replies[k])
-                    self._note(ImageInfo(n, ok.nx if ok else 0, ok.ny if ok else 0, ok.ms if ok else 0.0, False, digest))
+                    ok = parsed.get(k)
+                    self._note(ImageInfo(n, ok.nx if ok else 0, ok.ny if ok else 0, ok.ms if ok else 0.0, False, digest,
+                                         fitted_size(ok.fields) if ok else None))
                 else:
-                    grid = _sve_grid(blob)
-                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, digest))
+                    grid, entry = _sve_grid(blob), self.cache.get(k, ())
+                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, digest,
+                                         entry[4] if len(entry) > 4 else None))
             return [results[k] for k in keys]
 
 

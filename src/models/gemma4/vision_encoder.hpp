@@ -36,8 +36,9 @@ public:
     /// The device bytes of the region a request's pictures take.
     size_t region_bytes() const;
 
-    /// A picture file's rows [cells][n_embd] (the cells in raster order); opens the region when none is open.
-    bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err);
+    /// A picture file's rows [cells][n_embd] (the cells in raster order); opens the region when none is open. `w` and
+    /// `h` take the size the processor read the picture at (the plan's), so the server can tell what the encoder kept.
+    bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h, std::string& err);
     /// The region goes back to the driver and its room to the lender.
     void release() { region_.release(); }
 

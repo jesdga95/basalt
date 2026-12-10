@@ -2412,7 +2412,8 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     return Flow::proceed;
 }
 
-// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`.
+// ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
+// <message>`. `fit` is the canvas the encoder read, for a model that places its rows as a sequence (no grid).
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
@@ -2499,8 +2500,11 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
                 handle = media_cache.put(std::move(block));
             }
+            // fit=WxH: the canvas a model that places its rows as a sequence read the picture at (a merged grid's cells
+            // already say it), so the server can tell what share of the picture the encoder kept.
+            const std::string fit = grid.w > 0 && grid.h > 0 ? " fit=" + std::to_string(grid.w) + "x" + std::to_string(grid.h) : "";
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
-                              std::to_string(ms_since(te)) + (handle.empty() ? "" : " media=" + handle));
+                              std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));
         }
     }
     session().images_done();

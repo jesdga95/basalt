@@ -146,9 +146,12 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
+/// are the canvas the encoder read, in pixels (0: not reported): a model that places its rows as a sequence has no merged
+/// grid to give the size, and this tells what the picture was resized to.
 struct ImageGrid {
     int nx = 0, ny = 0;
+    int w = 0, h = 0;
 };
 
 /// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
