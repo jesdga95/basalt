@@ -490,9 +490,21 @@ uint64_t sample_available_memory(LoadMemorySample* sample = nullptr) {
 }
 }  // namespace
 
+namespace {
+std::atomic<uint64_t> g_ram_claim{0};
+}  // namespace
+
+uint64_t ram_claim() { return g_ram_claim.load(); }
+
+void set_ram_claim(uint64_t bytes) { g_ram_claim = bytes; }
+
 bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const std::string& self_cgroup_arg,
                            const std::string& cgroup_root_arg) {
-    return read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg);
+    if (!read_host_available_memory(m, meminfo_arg, self_cgroup_arg, cgroup_root_arg)) return false;
+    const uint64_t claim = ram_claim();
+    m.available -= std::min(m.available, claim);
+    m.pinnable -= std::min(m.pinnable, claim);
+    return true;
 }
 
 uint64_t available_memory() { return sample_available_memory(); }
