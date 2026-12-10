@@ -180,12 +180,9 @@ def image_canvas(info: ImageInfo | None) -> tuple[int, int] | None:
     return info.fit
 
 
-def kept_percent(data: bytes, info: ImageInfo | None) -> int | None:
+def kept_percent(size: tuple[int, int] | None, canvas: tuple[int, int] | None) -> int | None:
     """The share of the picture's own pixels the canvas holds, in percent; None without a stored size or a canvas. Above
     100 the canvas is larger than the picture, and below 100 it is smaller: both are the encoder's doing."""
-    if data is None:
-        return None
-    size, canvas = stored_size(data), image_canvas(info)
     if not size or size[0] <= 0 or size[1] <= 0 or not canvas:
         return None
     return round(canvas[0] * canvas[1] * 100 / (size[0] * size[1]))
@@ -215,7 +212,7 @@ def image_line(n: int, kind: str, data: bytes | None, info: ImageInfo | None, re
     if read_ms is not None:
         fields.append(f"read_ms={read_ms:.1f}")
     fields.append(f"ms={info.ms if info else 0.0:.1f}")
-    kept = kept_percent(data, info)
+    kept = kept_percent(size, canvas)                     # one header read for the line and the share
     if kept is not None and kept != 100:
         fields.append(f"scaled={kept}%")
     if info is not None and info.digest:
@@ -871,8 +868,7 @@ class Vision:
     def _note_hit(self, key: str, blob: bytes) -> tuple[bytes, int]:
         """A cached image's answer, noted as a hit: its grid comes from the file's own header, and it cost no time now."""
         grid, entry = _sve_grid(blob), self.cache[key]
-        self._note(ImageInfo(entry[1], grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, entry[3][:8],
-                             entry[4] if len(entry) > 4 else None))
+        self._note(ImageInfo(entry[1], grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, entry[3][:8], entry[4]))
         return blob, self.cache[key][1]
 
     def _enc(self, img: Path, out: Path) -> str:
@@ -901,7 +897,8 @@ class Vision:
     def _remember(self, key: str, out: Path, n: int, fit: tuple[int, int] | None = None) -> tuple[bytes, int]:
         """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
         published them sends the very bytes it verified rather than trusting a later read of a Low-writable file. `fit`
-        is the canvas the encoder read (a model with no merged grid): a hit says it again from the entry."""
+        is the canvas the encoder read (a model with no merged grid): a hit says it again from the entry, which holds
+        (path, tokens, bytes, digest, canvas)."""
         blob = out.read_bytes()
         self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest(), fit)
         self.cache_bytes += len(blob)
@@ -1106,9 +1103,8 @@ class EngineVision(Vision):
                     self._note(ImageInfo(n, ok.nx if ok else 0, ok.ny if ok else 0, ok.ms if ok else 0.0, False, digest,
                                          fitted_size(ok.fields) if ok else None))
                 else:
-                    grid, entry = _sve_grid(blob), self.cache.get(k, ())
-                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, digest,
-                                         entry[4] if len(entry) > 4 else None))
+                    grid, entry = _sve_grid(blob), self.cache[k]
+                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, digest, entry[4]))
             return [results[k] for k in keys]
 
 

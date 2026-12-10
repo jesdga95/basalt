@@ -11,7 +11,7 @@ from unittest import mock
 
 from serve import checkimage, service
 from serve.engine.image_source import source_kind
-from serve.engine.vision import (EngineVision, ImageInfo, VideoInfo, fitted_size, image_format, parse_ok,
+from serve.engine.vision import (EngineVision, ImageInfo, VideoInfo, fitted_size, image_format, image_line, parse_ok,
                                  stored_size, video_info)
 from serve.prometheus import PromStats, render_prometheus
 
@@ -40,6 +40,7 @@ class Parsing(unittest.TestCase):
         self.assertEqual((ok.nx, ok.ny, fitted_size(ok.fields)), (0, 0, (1024, 768)))
         self.assertEqual(fitted_size(parse_ok("OK 4 0 0 12 fit=64x64 media=epoch:1").fields), (64, 64))
         self.assertIsNone(fitted_size({"fit": "nonsense"}))
+        self.assertIsNone(fitted_size({"fit": "0x768"}))         # a size of 0 says nothing
         self.assertIsNone(fitted_size({}))
 
     def test_a_line_that_is_not_an_ok_reply(self):
@@ -155,6 +156,7 @@ class SeqReport(unittest.TestCase):
         hit = v.report()[0]
         self.assertEqual((fresh.fit, hit.fit), ((64, 64), (64, 64)))   # the entry keeps it for the hit
         self.assertEqual((hit.nx, hit.ny, hit.hit), (0, 0, True))
+        self.assertIn("canvas=64x64 tokens=4 cache=hit", image_line(1, "data", png(64, 64), hit)[0])
 
 
 class Svc:
@@ -259,6 +261,12 @@ class Line(unittest.TestCase):
                                    r"scaled=6% digest=6f2c1a9b")
         self.assertRegex(lines[1], r"warning: image 1 is 4032x3024 and the canvas keeps 6% of its pixels "
                                    r"\(1024x768\); fine detail in it may be lost")
+
+    def test_a_merged_grid_is_the_canvas_when_the_reply_has_both(self):
+        svc = Svc([ImageInfo(64, 8, 8, 5.0, False, "", (1024, 768))])   # a grid model: its cells are the canvas
+        lines = self.lines(svc, self.images("data:image/png;base64,AAAA"), [png(256, 256)])
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"canvas=256x256 tokens=64 cache=new ms=5\.0")
 
     def test_a_seq_model_with_no_canvas_still_says_seq(self):
         lines = self.lines(Svc([ImageInfo(300, 0, 0, 5.0, False)]), self.images("data:image/png;base64,AAAA"),

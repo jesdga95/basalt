@@ -67,10 +67,11 @@ Every request with media prints one line with its totals:
 
 `src` is `data`, `url`, `file` (a `file:` URL) or `path`. `bytes` is the picture as the encoder read it, after the server
 converted a format it does not read itself to PNG. `format` and `size` come from those bytes' own header (`size=?` for a
-format whose header carries no size), so a JPEG the server converts shows as `PNG`. `canvas` is the picture after it was
-fitted to the encoder's token budget, 32 pixels per token side, so it differs from `size` when the picture was scaled.
-`canvas=seq` means the model places the picture's tokens as a sequence and its encoder reported no size, and `canvas=?`
-that no figure came back. `tokens` is the image tokens the prompt gets.
+format whose header carries no size), so a JPEG the server converts shows as `PNG`. `canvas` is the picture after the
+encoder fitted it: 32 pixels per token side for a merged grid, or the size its processor read it at for a model that
+places its rows as a sequence (the reply's `fit=WxH`). It differs from `size` when the picture was scaled. `canvas=seq`
+means the model places the picture's tokens as a sequence and its encoder reported no size, and `canvas=?` that no figure
+came back. `tokens` is the image tokens the prompt gets.
 
 `read_ms` is the server's own time to fetch the source and convert it (a hit skips the conversion, so it is the fetch),
 and `ms` the encoder's time for the picture, `0.0` on a hit. `scaled=N%` is the share of the picture's own pixels the
@@ -93,10 +94,7 @@ it cost, so the log says which picture the error is about.
 `python3 -m serve.checkimage FILE --model PACK` encodes one picture with the sidecar, with no model loaded, and prints
 the same line: it tells an encoder fault from a model fault, and it runs where the pack does not fit the card. The pack
 must carry a sidecar encoder: a model whose pictures are encoded inside the engine (Gemma 4, DeepSeek-V4, Inkling 2,
-Hy4-flash) needs `--vision dynamic` on a real server, and the check refuses it. A model that places a picture's tokens
-as a sequence (Gemma 4) has no merged grid, so the engine's reply carries the canvas its processor read the picture at
-(`fit=WxH`): the line shows it as `canvas=WxH`, and `scaled` and its warning work there too. `canvas=seq` means the
-encoder reported no size, so there is no share to print.
+Hy4-flash) needs `--vision dynamic` on a real server, and the check refuses it.
 
 `/v1/status` carries the totals since start as `media`: `images`, `image_hits`, `image_tokens`, `image_refusals`,
 `last_ms`, `videos` and `video_tokens`. `images` counts every picture a request asked for, so the total does not depend
