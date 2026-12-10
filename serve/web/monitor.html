@@ -1,15 +1,22 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" translate="no">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Basalt requests</title>
+<title data-i18n="static.monitor.basaltRequests">Basalt requests</title>
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="web/app.css">
+<script src="web/picker.js"></script>
+<script src="web/i18n-en.js"></script>
+<script src="web/i18n-es.js"></script>
+<script src="web/i18n-ru.js"></script>
+<script src="web/i18n-zh.js"></script>
+<script src="web/i18n.js"></script>
 <script defer src="web/monitor.js"></script>
 </head>
 <body>
@@ -18,40 +25,41 @@
   <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></div>
   <div class="crumb">
     <span class="crumb-sep" aria-hidden="true">/</span>
-    <span class="model">Requests</span>
+    <span class="model" data-i18n="static.monitor.requests">Requests</span>
   </div>
   <span class="grow"></span>
   <span class="where" id="host"></span>
-  <button type="button" class="unload quiet" id="clear">Clear all</button>
-  <a class="unload link" href="/">Back to Basalt</a>
+  <div class="ms lang" id="lang" role="group" aria-label="Language" data-i18n-aria-label="static.language"></div>
+  <button type="button" class="unload quiet" id="clear" data-i18n="static.monitor.clearAll">Clear all</button>
+  <a class="unload link" href="/" data-i18n="static.monitor.backToBasalt">Back to Basalt</a>
 </header>
 
 <form class="auth" id="auth" hidden>
-  <label for="key">API key</label>
-  <input id="key" type="password" autocomplete="off" placeholder="Required by this server">
-  <button>Connect</button>
+  <label for="key" data-i18n="static.monitor.apiKey">API key</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Required by this server" data-i18n-placeholder="static.monitor.apiKeyPlaceholder">
+  <button data-i18n="static.monitor.connect">Connect</button>
 </form>
 
 <main>
   <div class="mon">
-    <section class="mon-idx" aria-label="Requests">
-      <input id="search" type="search" autocomplete="off" aria-label="Filter requests" placeholder="Filter by id, path or model">
-      <div class="tog" id="mfilter" role="group" aria-label="Show">
-        <button type="button" data-f="all" aria-pressed="true">All <em id="n-all"></em></button><span aria-hidden="true">·</span><button type="button" data-f="active" aria-pressed="false">Active <em id="n-active"></em></button><span aria-hidden="true">·</span><button type="button" data-f="error" aria-pressed="false">Errors <em id="n-error"></em></button>
+    <section class="mon-idx" aria-label="Requests" data-i18n-aria-label="static.monitor.requests">
+      <input id="search" type="search" autocomplete="off" aria-label="Filter requests" data-i18n-aria-label="static.monitor.filterRequests" placeholder="Filter by id, path or model" data-i18n-placeholder="static.monitor.filterByIdPath">
+      <div class="tog" id="mfilter" role="group" aria-label="Show" data-i18n-aria-label="static.monitor.show">
+        <button type="button" data-f="all" aria-pressed="true"><span data-i18n="static.monitor.all">All</span> <em id="n-all"></em></button><span aria-hidden="true">·</span><button type="button" data-f="active" aria-pressed="false"><span data-i18n="static.monitor.active">Active</span> <em id="n-active"></em></button><span aria-hidden="true">·</span><button type="button" data-f="error" aria-pressed="false"><span data-i18n="static.monitor.errors">Errors</span> <em id="n-error"></em></button>
       </div>
-      <div class="mon-list" id="rows" role="listbox" aria-label="Requests"></div>
+      <div class="mon-list" id="rows" role="listbox" aria-label="Requests" data-i18n-aria-label="static.monitor.requests"></div>
     </section>
 
-    <article class="mon-read" id="read" aria-label="Request">
+    <article class="mon-read" id="read" aria-label="Request" data-i18n-aria-label="static.monitor.request">
       <div class="mon-none" id="empty"></div>
       <div class="mon-page" id="sel" hidden>
         <div class="mon-col">
-          <button type="button" class="mon-back" id="back">Requests</button>
+          <button type="button" class="mon-back" id="back" data-i18n="static.monitor.requests">Requests</button>
           <div class="mon-kick" id="d-kick"></div>
-          <nav class="tabs" aria-label="Request content">
+          <nav class="tabs" aria-label="Request content" data-i18n-aria-label="static.monitor.requestContent">
             <div id="mtabs" role="tablist"></div>
             <span class="grow"></span>
-            <button type="button" class="jump" id="copy">Copy</button>
+            <button type="button" class="jump" id="copy" data-i18n="static.monitor.copy">Copy</button>
           </nav>
           <div id="d-body"></div>
           <p class="mon-colo" id="d-colo"></p>
@@ -63,8 +71,8 @@
 </main>
 
 <footer class="tail">
-  <span class="grow" id="foot">Connecting</span>
-  <span class="tot mon-keys"><b>j</b> <b>k</b> move · <b>1</b>–<b>4</b> tabs · <b>c</b> copy</span>
+  <span class="grow" id="foot" data-i18n="static.monitor.connecting">Connecting</span>
+  <span class="tot mon-keys"><b>j</b> <b>k</b> <span data-i18n="static.monitor.move">move</span> · <b>1</b>–<b>4</b> <span data-i18n="static.monitor.tabs">tabs</span> · <b>c</b> <span data-i18n="static.monitor.copyHint">copy</span></span>
 </footer>
 
 </body>

@@ -5,13 +5,13 @@
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_session.hpp"
+#include "session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
-uint64_t QfnEngine::row_hash(int t) {
+uint64_t Engine::row_hash(int c, int t) {
     lh_buf.resize((size_t) n_vocab);
-    if (!ver.copy_logits(t, lh_buf.data())) return 0;
+    if (!chain(c).v0->copy_logits(t, lh_buf.data())) return 0;
     uint64_t h = 1469598103934665603ull;
     const uint32_t* w = reinterpret_cast<const uint32_t*>(lh_buf.data());
     for (size_t i = 0; i < lh_buf.size(); ++i) { h ^= w[i]; h *= 1099511628211ull; }
@@ -21,18 +21,35 @@ uint64_t QfnEngine::row_hash(int t) {
 // Before each round of the shared engine: the adaptive tier follows what all the slots' rows route (a round every
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
-bool QfnEngine::round_begin(int running, std::string& e) {
+bool Engine::round_begin(int running, std::string& e) {
     if (loan_return_.residency_pending && !finish_loan_return(true, e)) return false;
-    if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
+    if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
+        ++bt_drain;
+        if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
+    }
+    pipe_since_upkeep_ = 0;   // (nothing is in flight here: the pipeline's upkeep is this call)
+    pipe_ok_ = false;
+    if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
         release_kept_own();
     }
     const Clock::time_point rb0 = Clock::now();
     if (last_window_end_ != Clock::time_point{}) bt_gap += std::chrono::duration<double, std::milli>(rb0 - last_window_end_).count();
     if (bt_windows >= 256) {   // the engine's share of a round and the window's, over the last 256 windows
         const double w = (double) bt_windows;
+        const double st0_ms = ver.ms_stage_run + (pipe_batch_on ? ver_b.ms_stage_run : 0.0);
+        const double st1_ms = n_stages > 1 ? stage_ver(1).ms_stage_run + (pipe_batch_on ? stage_verb(1).ms_stage_run : 0.0) : 0.0;
+        const double pj = (double) std::max<int64_t>(1, bt_pipe);
         basalt::log::info("basalt batch", "%lld windows, %.2f rows each: window %.2f ms (commit %.2f, draft %.2f), between windows %.2f ms, "
-                          "round upkeep %.2f ms", (long long) bt_windows, bt_rows / w, bt_run / w, bt_commit / w, bt_draft / w,
-                          bt_gap / w, bt_up / w);
+                          "round upkeep %.2f ms, stage0 %.2f ms, stage1 %.2f ms, pipelined %lld (chain A %lld, chain B %lld), s0 %.2f ms, s1 %.2f ms, drains %lld (%lld for upkeep)",
+                          (long long) bt_windows, bt_rows / w, bt_run / w, bt_commit / w, bt_draft / w, bt_gap / w, bt_up / w, st0_ms / w, st1_ms / w,
+                          (long long) bt_pipe, (long long) bt_chain[0], (long long) bt_chain[1], bt_s0 / pj, bt_s1 / pj,
+                          (long long) bt_drain, (long long) bt_drain_upkeep);
+        for (int st = 0; st < n_stages; ++st) stage_ver(st).ms_stage_run = 0;
+        if (pipe_batch_on)
+            for (int st = 0; st < 2; ++st) stage_verb(st).ms_stage_run = 0;
+        bt_pipe = bt_chain[0] = bt_chain[1] = 0;
+        bt_drain = bt_drain_upkeep = 0;
+        bt_s0 = bt_s1 = 0;
         {   // the windows' host side by section, and the experts the CPU served, a window and a layer
             const auto& d = drive.d;
             const DispSnap n1{ver.ms_wait, ver.ms_pool, ver.ms_host, d.ms_plan, d.ms_actq, d.ms_jobs, d.ms_run, d.multi_misses, d.multi_entries, d.cache_hits, d.pcie_experts, d.peer_entries};
@@ -55,6 +72,12 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     }
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
+    chains_[1].unkept = false;   // nothing is in flight here: a stage 0 that failed after its reserve must not hold the flag
+    if (give_back_due_) {
+        give_back_due_ = false;
+        std::string ge;
+        if (!pipe_give_back(ge) && !ge.empty()) basalt::log::warn("basalt serve", "pipe batch: chain B keeps its VRAM (%s)", ge.c_str());
+    }
     room_take();
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(-1);
@@ -137,20 +160,59 @@ bool QfnEngine::round_begin(int running, std::string& e) {
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
         }
     }
+    {   // the pipeline's standing conditions: nothing changes them until the next round_begin (a KV move clears pipe_ok_;
+        // swaps start here, loans and reads are commands, which drain the pipeline first, and a window whose graphs are
+        // held captures nothing)
+        int why = 0, why_v = -1, why_r = 0;
+        if (!pipe_batch_on || n_stages != 2) why = 1;
+        else if (!mrope_host.empty()) why = 2;
+        else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
+        else if (!pipe_experts_home()) why = 7;
+        else {
+            basalt::core::Verifier* const vs[4] = {chains_[0].v0, chains_[0].v1, chains_[1].v0, chains_[1].v1};
+            for (int k = 0; k < 4 && why == 0; ++k) {
+                if (!vs[k]->zero_doorbell()) why = 4;
+                else if (vs[k]->batch_streamed()) why = 5;
+                else
+                    for (int R = 1; R <= ver.max_t() && why == 0; ++R)
+                        if (!vs[k]->batch_rows_held(R)) { why = 6; why_r = R; }
+                if (why != 0) why_v = k;
+            }
+        }
+        pipe_ok_ = why == 0;
+        if (pipe_batch_on && !o.diag_batch_check && why != pipe_why_) {   // once per change
+            static const char* const text[8] = {"on", "off: no second chain", "off: pictures are loaded (the image positions reach one chain)",
+                                                "off: an expert swap is in flight", "off: a verifier's windows ring the host (not zero-doorbell)",
+                                                "off: a slot's K/V is streamed", "off: a row count's graphs are not captured",
+                                                "off: experts are out of VRAM"};
+            basalt::log::info("basalt batch", "pipe batch: %s (verifier %d of A0 A1 B0 B1, rows %d)", text[why], why_v, why_r);
+            pipe_why_ = why;
+        }
+    }
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
     Host::mark(-1);
     return true;
 }
 
 // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
-// commit lands first; each row's pick goes to win_out.
-bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
+// commit lands first; each row's pick goes to win_out.  The window is two halves: s0 runs settle, the rings, the slot
+// tables and the card-0 stage; s1 runs the stages after it (the chain's tail) and the counters.
+bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
+    WinArgs w;
+    return slot_windows_s0(ss, reqs, n, 0, w, e) && slot_windows_s1(w, e);
+}
+
+bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, int c, WinArgs& w, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     solo_leave(e);
+    // both chains settle: the other chain's open commit must land before this window reads the slot state
     if (!commit_settle(e)) return false;
-    int slots[MR] = {}, lens[MR] = {};
-    int64_t pos[MR] = {};
-    int32_t tok[MR] = {};
+    w.chain = c & 1;
+    Chain& ch = chain(c);
+    int* const slots = w.slots;
+    int* const lens = w.lens;
+    int64_t* const pos = w.pos;
+    int32_t* const tok = w.tok;
     int R = 0, pen_h = 0;
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
     for (int i = 0; i < n; ++i)
@@ -158,7 +220,8 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
         if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
-        QfnSession& s = *ss[i];
+        Session& s = *ss[i];
+        s.chain_ = c & 1;
         slots[i] = s.b_;
         {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
             basalt::kernels::SamplerParams sp;
@@ -187,7 +250,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
                     sp.q_n = dflash2.config().top_k;
                 }
             }
-            ver.set_slot_sampling(s.b_, sp);
+            ch.v0->set_slot_sampling(s.b_, sp);
         }
         lens[i] = r.n_tokens;
         pos[i] = r.pos;
@@ -195,12 +258,15 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         s.rows_ = r.n_tokens;
         s.pos0_ = r.pos;
         s.own_ = r.drawn_drafts;
+        s.reading_win_ = r.sampling == nullptr;
+        if (df_on && s.reading_win_) dflash2.note_prompt(r.tokens, r.n_tokens);   // folded prompt read: rare words for the draft list
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
         R += r.n_tokens;
         if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);
     }
     // the penalty histories, one row of pen_h per window row: a segment's rows as its window gave them, -1 in front (the
     // sampler reads only a row's last penalty_last_n); a window without penalties hands the sampler no buffer
+    int32_t* const dh = (c & 1) != 0 && d_hist_b != nullptr ? d_hist_b : d_hist;   // each chain its own buffer
     if (pen_h > 0) {
         for (int i = 0; i < n; ++i) {
             const basalt::model::DecodeRequest& r = reqs[i];
@@ -212,37 +278,61 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             }
         }
         const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (basalt::core::device_copy(dh, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             e = "batch: the penalty histories could not be staged";
             return false;
         }
     }
-    ver.set_batch_history(pen_h > 0 ? d_hist : nullptr, pen_h);
-    drive.d.layers = 0;
-    drive.d.experts = 0;
-    drive.d.failed = false;
+    ch.v0->set_batch_history(pen_h > 0 ? dh : nullptr, pen_h);
+    if (!w.piped) {   // (a staged window rings no layer: it never reaches the host dispatch, and another thread may)
+        drive.d.layers = 0;
+        drive.d.experts = 0;
+        drive.d.failed = false;
+    }
     if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
-    const Clock::time_point w0 = Clock::now();
-    if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
-        if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+    w.n = n;
+    w.R = R;
+    w.w0 = Clock::now();
+    if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
+        if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
+        return false;
+    }
+    return true;
+}
+
+// The chain's tail: each stage after the card-0 one runs its window, one after the other, into the same picks.
+bool Engine::slot_windows_s1(WinArgs& w, std::string& e) {
+    bool ok = true;
+    Chain& ch = chain(w.chain);
+    for (basalt::core::Verifier* v = ch.v0; ok && v->continues();) {
+        basalt::core::Verifier* nx = v->next_stage();
+        ok = nx->run_slot_segs_one(w.slots, w.lens, w.n, w.tok, w.pos, win_pool_fn, v->next_user(), ch.out, e);
+        v = nx;
+    }
+    const bool rang = !w.piped || !(ch.v0->zero_doorbell() && ch.v1->zero_doorbell());   // a piped window that rang the host
+    if (!ok || (rang && drive.d.failed)) {
+        if (rang && drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
     if (loan_return_.state.active()) ++loan_return_.windows;
-    win_rows = R;
-    win_segs = n;
-    measure_link();
-    bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    const int R = w.R;
+    const int n = w.n;
+    ch.rows = R;
+    ch.segs = n;
+    if (!w.piped) measure_link(w.chain);
+    bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w.w0).count();
     ++bt_windows;
     bt_rows += R;
     last_window_end_ = Clock::now();
     return true;
 }
 
-void QfnEngine::measure_link() {
+void Engine::measure_link(int c) {
     const std::vector<int32_t>& fg = drive.d.fetch_groups;
-    if (o.reproducible || fg.empty() || win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
+    basalt::core::Verifier& cv = *chain(c).v0;
+    if (o.reproducible || fg.empty() || chain(c).rows <= (cv.dm_rows() > 0 ? cv.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
     std::vector<unsigned long long> st;
-    if (!ver.link_stamps(st)) return;
+    if (!cv.link_stamps(st)) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     double bytes = 0.0, ns = 0.0;
     for (size_t l = 0; l < fg.size() && 2 * l + 1 < st.size(); ++l) {
@@ -258,16 +348,21 @@ void QfnEngine::measure_link() {
 }
 
 // The last window's commit, when it ran beside the drafts, lands (once).
-bool QfnEngine::commit_settle(std::string& e) {
-    if (!commit_open) return true;
-    commit_open = false;
+bool Engine::commit_settle(std::string& e) {
+    return commit_settle(0, e) && commit_settle(1, e);
+}
+
+bool Engine::commit_settle(int c, std::string& e) {
+    Chain& ch = chain(c);
+    if (!ch.commit_open) return true;
+    ch.commit_open = false;
     const Clock::time_point c0 = Clock::now();
-    const bool ok = ver.commit_slots_end(e);
+    const bool ok = ch.v0->commit_slots_end(e);
     bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     return ok;
 }
 
-bool QfnEngine::window_parts(basalt::core::WindowParts& p) const {
+bool Engine::window_parts(basalt::core::WindowParts& p) const {
     // both chains' stages: the dedup guards against the two chains overlapping or a chain cycling (ver_same can be
     // its own next with split_same), so no Verifier is summed twice and a cycle stops the walk instead of looping
     const basalt::core::Verifier* seen[16];

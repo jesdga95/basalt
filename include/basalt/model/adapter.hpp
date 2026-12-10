@@ -225,11 +225,11 @@ public:
     /// False: the draft policies price a window's rows by a fixed model, not by the wall-clock time rounds took, so the window
     /// widths a request runs (and with them everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
-    /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
-    /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), where that gave more tokens a ms.
-    /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps
-    /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
-    /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
+    /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp). When routed_experts() is
+    /// non-zero, DraftCost prices each draft row against a fitted single-window cost model (superseding group splitting and
+    /// whole-round draft switching); otherwise GroupPolicy cuts rounds into groups and SpecPolicy toggles drafts per round.
+    /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
+    /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
     /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
@@ -251,6 +251,9 @@ public:
     /// True when the drafter lives on card 1 (head card) rather than card 0,
     /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
     virtual bool split_pipeline_draft_on_stage1() const { return false; }
+    /// True when the batch check may run its overlapped pass on these sessions: decode_batch_stage0 of one call on the
+    /// calling thread while decode_batch_stage1 of the call before it (other sessions) runs on a second thread.
+    virtual bool split_pipeline_overlap_check() const { return false; }
     /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
     /// distinct sessions of this model (this one first).
     virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {

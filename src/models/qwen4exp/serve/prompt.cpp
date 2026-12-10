@@ -2,7 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -11,11 +11,11 @@ namespace {
 constexpr int kFullRing = 1 << 20;
 }  // namespace
 
-int64_t QfnEngine::part_slots(const PfPart& p, int64_t c) {
+int64_t Engine::part_slots(const PfPart& p, int64_t c) {
     return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c));
 }
 
-uint64_t QfnEngine::part_bytes(const PfPart& p, int32_t first) {
+uint64_t Engine::part_bytes(const PfPart& p, int32_t first) {
     basalt::core::ExpertCache& xc = *p.cache;
     return xc.slot_offsets() ? (uint64_t) (xc.bytes() - (int64_t) xc.slot_offsets()[first])
                              : (uint64_t) (xc.slots() - first) *
@@ -25,7 +25,7 @@ uint64_t QfnEngine::part_bytes(const PfPart& p, int32_t first) {
 // A layer split's prompt paths, one per stage, each handing its chunk's rows to the next.  A stage's cache is sized
 // before its prompt path's own buffers are priced, so a chunk that does not fit is tried one size smaller, down to
 // 512 tokens, instead of stopping the start.
-int QfnEngine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
+int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
         st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
@@ -53,7 +53,7 @@ int QfnEngine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fail
 // ---- the prompt-time split's stages on the tier cards.  A stage's place, from the end of its tier's slots: the
 // weights, the session (for the whole context here; for its prompt's cells and layers at each read), then the
 // prompt buffers.  The layout is made over live slots and writes nothing until a read lends them.
-bool QfnEngine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at) {
+bool Engine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at) {
     const basalt::core::ExpertCache& pc = st.tier->cache();
     uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
     auto down = [](uint8_t* p) { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
@@ -65,7 +65,7 @@ bool QfnEngine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int6
     return b_at >= base + pc.bytes() / 10;
 }
 
-int QfnEngine::init_prompt() {
+int Engine::init_prompt() {
     if ((!no_spec && (o.spec < 2 || (o.mtp.empty() && o.dflash2.empty()))) || o.prefill_chunk <= 0 ||
         (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
         basalt::log::error("basalt serve", "needs --spec T (0 for none; T >= 2 also needs the model's draft layer) "

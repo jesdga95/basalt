@@ -1,9 +1,9 @@
-// src/models/qwen4exp/serve/qfn_commands.cpp - the protocol commands that reach Flash-Next's tiers.
+// src/models/qwen4exp/serve/commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_session.hpp"
+#include "session.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "../../../program/tokenizer/unicode_flags.hpp"
@@ -11,7 +11,7 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-int64_t QfnEngine::gpu_slots() const {
+int64_t Engine::gpu_slots() const {
     int64_t n = xcache.slots();
     for (const auto& st : stages) n += st->cache.slots();
     if (peer.valid()) n += peer.cache().slots();
@@ -21,7 +21,7 @@ int64_t QfnEngine::gpu_slots() const {
 }
 
 // the experts each card holds: the main card's cache, each layer split stage's, each tier card's
-std::vector<basalt::model::ModelSession::CardExperts> QfnEngine::cards_experts() {
+std::vector<basalt::model::ModelSession::CardExperts> Engine::cards_experts() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
     std::vector<basalt::model::ModelSession::CardExperts> out{{dev, (int64_t) xcache.slots(), (uint64_t) xcache.mapped_bytes()}};
@@ -32,13 +32,13 @@ std::vector<basalt::model::ModelSession::CardExperts> QfnEngine::cards_experts()
     return out;
 }
 
-basalt::program::serve::LookupCounts QfnEngine::lookup_counts() {
+basalt::program::serve::LookupCounts Engine::lookup_counts() {
     const basalt::core::ExpertDispatch& d = drive.d;   // DONE's counts (done_counts)
     return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads()};
 }
 
 // a sampled expert's home as the start's tier report (report_expert_tiers) counts it: a card's cache, the peer tier, RAM, the file
-bool QfnEngine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     basalt::core::ExpertMapTally& m = drive.d.map;
     if (!m.is_open()) m.open((int) g.n_layers, (int) g.n_expert);
     total = m.total();
@@ -59,7 +59,7 @@ bool QfnEngine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vec
 }
 
 
-basalt::model::Result QfnEngine::probe_env(basalt::program::ProbeEnv& penv) {
+basalt::model::Result Engine::probe_env(basalt::program::ProbeEnv& penv) {
     ba_join();
     penv.pool = &pool;
     penv.ram_blob = [this](int64_t l, int64_t e) { return srcp->resident_blob(l, e); };
@@ -71,7 +71,7 @@ basalt::model::Result QfnEngine::probe_env(basalt::program::ProbeEnv& penv) {
     return {};
 }
 
-bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
+bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // Every peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
     // checkpoint would map the copy into every context again on restore), once every card is idle: nothing queued
     // may still read the copy, and an error a card holds fails the SLEEP here instead of the WAKE after it.  WAKE
@@ -132,13 +132,13 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     return verr.empty();
 }
 
-bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
+bool Engine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
     const bool ok = vram_command(mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(mib), e, false, &vram_line_);
     slots_now = gpu_slots();
     return ok;
 }
 
-QfnEngine::~QfnEngine() {
+Engine::~Engine() {
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {
@@ -151,7 +151,6 @@ QfnEngine::~QfnEngine() {
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
-        if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
@@ -174,6 +173,8 @@ QfnEngine::~QfnEngine() {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);
         d_hist = nullptr;
+        if (d_hist_b != nullptr) cudaFree(d_hist_b);
+        d_hist_b = nullptr;
     }
     for (auto& [d, p] : fixed_res_d) {
         if (p == nullptr) continue;
@@ -183,7 +184,7 @@ QfnEngine::~QfnEngine() {
     fixed_res_d.clear();
 }
 
-void QfnEngine::at_exit() {
+void Engine::at_exit() {
     std::string e;
     (void) finish_loan_return(true, e);
     ba_join();
@@ -195,7 +196,7 @@ void QfnEngine::at_exit() {
 }
 
 // what the server's Monitor tab shows (the server skips unknown lines until READY): the engine's own INFO words
-std::string QfnEngine::info_words() {
+std::string Engine::info_words() {
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     // "Experts in VRAM" is every stage's cache, not one card's.  The caches hold disjoint pairs, so they add.
@@ -208,7 +209,7 @@ std::string QfnEngine::info_words() {
     std::snprintf(line, sizeof line,
                   "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                   "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
-                  "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                  "vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "
                   "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d "
                   "ram_experts_mib=%lld ",
@@ -217,8 +218,8 @@ std::string QfnEngine::info_words() {
                                    ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                   (long long) slots_all, (long long) mib_all,
                   (long long) slots_primary, (long long) mib_primary,
-                  o.spec, o.mtp_max_t,
-                  o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
+                  o.spec,
+                  (long long) (free_b >> 20), cvec_summary.c_str(),
                   (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
                   pool.workers(), o.pcie_frac,
                   (long long) o.conversation_cache_mib, o.conversation_cache_slots,
@@ -232,7 +233,7 @@ std::string QfnEngine::info_words() {
 
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made
 // here, and the shared server takes over (it says READY once the sessions are prepared).
-int QfnEngine::init() {
+int Engine::init() {
     (void) home_dev();   // capture CUDA0 here, on the engine's own thread, before a stage's OnDevice can make the first call
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
@@ -243,7 +244,7 @@ int QfnEngine::init() {
 }
 
 int run(Context& context) {
-    QfnEngine engine(context);
+    Engine engine(context);
     if (const int code = engine.init()) return code;
     return engine.serve();
 }

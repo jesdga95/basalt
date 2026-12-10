@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/qfn_runtime.hpp - the persistent driver over startup's loaded engine.
+// src/models/qwen4exp/serve/runtime_figures.hpp - the persistent driver over startup's loaded engine.
 #pragma once
 
 #include "basalt/model/stage_tuner.hpp"
@@ -29,6 +29,8 @@ namespace serve {
 
 /// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
 inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
+/// The reserve (MiB) that the pipelined batch's second chain takes beyond the model's spare, on the first card.
+inline constexpr int kPipeReserveMib = 280;
 /// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).
 inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
 /// The device memory the draft layer's graphs take (MtpDrafter::prewarm: each draft-head tier's, every window width).
@@ -51,7 +53,7 @@ struct Context {
     std::vector<int>& split_devs;
     bool& split_same;
     bool& multi_gpu;
-    const bool& pipe_want;
+    const bool& pipe_batch_want;
     const bool& no_spec;
     std::string& err;
     double& main_link_gbps;

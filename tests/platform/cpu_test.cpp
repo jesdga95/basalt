@@ -33,6 +33,33 @@ int main() {
               "an unknown Arm part is named by its ids");
         check(arm_cpu_name("processor\t: 0\nmodel name\t: AMD Ryzen 9 9950X\n").empty(), "an x86 cpuinfo gives no Arm name");
     }
+    {   // one owner per physical core, from fixtures rather than this machine's sysfs: a (package, core) pair can
+        // repeat across cores, so a core is what the OS says its sibling CPUs are, and the pair only stands in alone
+        const auto id = [](int cpu, long pkg, long core, std::vector<int> sibs) {
+            detail::CpuIdentity i;
+            i.cpu = cpu;
+            i.pkg = pkg;
+            i.core = core;
+            i.siblings = std::move(sibs);
+            return i;
+        };
+        check(detail::core_owners({id(0, 0, 0, {0, 4}), id(1, 0, 1, {1, 5}), id(4, 0, 0, {0, 4}), id(5, 0, 1, {1, 5})}) ==
+                  std::vector<int>({0, 1}),
+              "SMT siblings give one owner and one worker each");
+        check(detail::core_owners({id(0, 0, 0, {0, 1}), id(1, 0, 0, {0, 1}), id(2, 0, 0, {2, 3}), id(3, 0, 0, {2, 3})}) ==
+                  std::vector<int>({0, 2}),
+              "cores numbered with one pair per cluster are still counted apart");
+        check(detail::core_owners({id(0, 0, 0, {0}), id(1, 0, 0, {1}), id(2, 0, 0, {2}), id(3, 0, 0, {3})}) ==
+                  std::vector<int>({0, 1, 2, 3}),
+              "a pair shared by cores that each name only themselves keeps all four");
+        check(detail::core_owners({id(0, 0, 0, {}), id(1, 0, 1, {}), id(4, 0, 0, {})}) == std::vector<int>({0, 1}),
+              "with no sibling list anywhere the pair still groups a core");
+        check(detail::core_owners({id(2, 0, 0, {2, 3}), id(3, 0, 0, {2, 3}), id(4, 0, 2, {}), id(5, 0, 2, {})}) ==
+                  std::vector<int>({2, 4}),
+              "a pair-matched core is not taken by a sibling group of the same number");
+        check(detail::core_owners({id(6, 0, 6, {}), id(7, 0, 6, {6, 7})}) == std::vector<int>({6}),
+              "a CPU whose own list is missing joins the sibling group that names it");
+    }
     const CpuTopology all = detect_cpu_topology(false, CpuAffinity::All);
     check(!all.worker_cores.empty(), "at least one worker core is found");
     check(all.host_core == -1, "without skip_first no core is reserved");

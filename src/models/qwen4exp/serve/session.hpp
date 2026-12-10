@@ -1,16 +1,16 @@
-// src/models/qwen4exp/serve/qfn_session.hpp - a Flash-Next slot as a session of the shared engine: its windows on the engine's
+// src/models/qwen4exp/serve/session.hpp - a Flash-Next slot as a session of the shared engine: its windows on the engine's
 // verifier over the slot's own state, its cells and running state, its prompt reads and its drafts.
 #pragma once
 
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 #include <limits>
 
 namespace basalt::models::qwen4exp::serve {
 
-class QfnSession final : public basalt::model::BatchSession {
+class Session final : public basalt::model::BatchSession {
 public:
     static constexpr int kBetweenRows = 8192;   ///< a read's chunk while other slots decode (prefill_window_rows)
-    QfnSession(QfnEngine& e, int b) : e_(e), b_(b) {}
+    Session(Engine& e, int b) : e_(e), b_(b) {}
     int slot() const { return b_; }
 
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
@@ -34,6 +34,7 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int prompt_fold_window() const override;
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
@@ -49,6 +50,7 @@ public:
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
+    bool split_pipeline_overlap_check() const override;
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
@@ -118,15 +120,25 @@ protected:
     bool batch_captured() const override { return false; }
     void batch_take(const basalt::model::BatchView& v, int i) override;
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
+    // the 2-card split-pipeline hooks: the batch check's staged passes, and serve's two-group pipeline (chain B on, pipe_batch_on)
+    bool batch_stage0_capable() const override;
+    cudaStream_t batch_stream_stage0() const override;
+    cudaStream_t batch_stream_stage1() const override;
+    bool batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage1(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_forward_stage0(const basalt::model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage1(const basalt::model::BatchView& v, std::string& err) override;
 
 private:
-    friend class QfnEngine;
-    QfnEngine& e_;
+    friend class Engine;
+    Engine& e_;
     const int b_;
     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;
     bool own_ = false;
+    bool reading_win_ = false;   ///< the last batch window was a forced prompt-fold read (not speculative drafts)
+    int chain_ = 0;   ///< the window chain (Engine::chain) its last batch window ran on: every hook after the window reads this one
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};

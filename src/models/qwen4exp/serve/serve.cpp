@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/qfn_serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
+// src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -7,7 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
-#include "qfn_session.hpp"
+#include "session.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -15,9 +15,9 @@ namespace {
 
 // The engine's face as a loaded model: what the shared server asks of a model besides its sessions.  The start itself ran
 // before (the engine's own placement of every byte), so plan and attach have nothing left to do.
-class QfnModel final : public basalt::model::LoadedModel {
+class ServedModel final : public basalt::model::LoadedModel {
 public:
-    QfnModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
+    ServedModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
         desc_.arch = "qwen4exp";
         desc_.n_vocab = n_vocab;
         desc_.n_embd = n_embd;
@@ -38,13 +38,13 @@ private:
 
 }  // namespace
 
-int QfnEngine::init_slots() {
+int Engine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     // stage_evicted is sized in init_verify; kv_side() hands out pointers into it, so keep it here
     if (stage_evicted.size() != stages.size()) stage_evicted.assign(stages.size(), {});
     vis_slot.assign((size_t) std::max(o.batch, 1), SlotVision{});
-    commit_open = false;
+    for (Chain& c : chains_) c.commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot)
     batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
     S_all = S;
@@ -71,13 +71,13 @@ int QfnEngine::init_slots() {
     drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
     drive.d.fixed_costs = o.reproducible;
     // (the idle link; the windows measure what the copies reach beside the pool)
-    drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (QfnEngine::measure_link)
+    drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (Engine::measure_link)
     return 0;
 }
 
 // A card that keeps experts out of VRAM plans them on the host, so its windows hold at most a slot's draft rows: the
 // row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
-void QfnEngine::warm_host_planned_graphs() {
+void Engine::warm_host_planned_graphs() {
     if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
     const auto t0 = Clock::now();
     std::string err;
@@ -98,9 +98,75 @@ void QfnEngine::warm_host_planned_graphs() {
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
 }
 
-void QfnEngine::warm_batch_graphs() {
+void Engine::warm_pipe_graphs() {
+    // chain B warms whenever chain A's batch graphs warm, on the same path and with the same row counts: host-planned (1..S+1)
+    // or zero-doorbell (1..2*S, a job of two chats). ver_b.zero_doorbell() is not the test: it is false when every expert is
+    // resident, and then chain B never warmed.
+    const bool a_zero = ver.zero_doorbell();
+    const bool pipe_ok = !solo() && !turns && ver.max_t() >= 2 && (a_zero || batch_spec);
+    if (pipe_batch_on && pipe_ok && ver_b.max_t() >= 2) {
+        // chain B: each row count captured on both cards
+        const int dev1 = stages[0]->dev;
+        auto free_mib = [&](int dev) {
+            const basalt::core::OnDevice on(dev);
+            size_t f = 0, t = 0;
+            basalt::core::gpu_mem_info(&f, &t);
+            return (double) f / 1048576.0;
+        };
+        cudaDeviceSynchronize();
+        const double a0 = free_mib(0), b0 = free_mib(dev1);
+        const int top = std::min(a_zero ? ver.max_t() : S + 1, ver_b.max_t());
+        int n = 0;
+        std::string err_b;
+        for (int R = 1; R <= top; ++R) {
+            if (a_zero && R != basalt::core::Verifier::batch_graph_bucket(R, ver.max_t())) continue;
+            if (free_mib(0) < 256 || free_mib(dev1) < 256) {
+                basalt::log::warn("basalt serve", "pipe batch: stopped warming at %d rows, under 256 MiB free", R);
+                break;
+            }
+            bool ok = true;
+            if (a_zero) {   // chain A's card-0 graphs too: the start's loop stops at window_graph_bytes, this one does not
+                const basalt::core::OnDevice on(0);
+                ok = ver.capture_batch_rows(R, err_b);
+            }
+            for (int k = 0; k < 2 && ok; ++k) {
+                const basalt::core::OnDevice on(k == 0 ? 0 : dev1);
+                ok = stage_verb(k).capture_batch_rows(R, err_b);
+            }
+            if (ok) {   // chain A's tail too (the start warms only chain A's card-0 half): no window captures on a worker thread
+                const basalt::core::OnDevice on(dev1);
+                ok = stage_ver(1).capture_batch_rows(R, err_b);
+            }
+            if (!ok) {
+                basalt::log::warn("basalt serve", "pipe batch: a %d-row graph of the pipe's chains did not capture (%s)", R, err_b.c_str());
+                break;
+            }
+            ++n;
+        }
+        cudaDeviceSynchronize();
+        const double a1 = free_mib(0), b1 = free_mib(dev1);
+        basalt::log::info("basalt serve", "pipe batch: chain B warmed %d row counts, %.0f MiB cuda0, %.0f MiB cuda1", n,
+                          std::max(0.0, a0 - a1), std::max(0.0, b0 - b1));
+        // the gate's own test (batch.cpp:158-166): the four verifiers hold every row count up to ver.max_t()
+        basalt::core::Verifier* const vs[4] = {&ver, &stage_ver(1), &ver_b, &stage_verb(1)};
+        int lack_v = -1, lack_r = 0;
+        for (int k = 0; k < 4 && lack_v < 0; ++k)
+            for (int R = 1; R <= ver.max_t() && lack_v < 0; ++R)
+                if (!vs[k]->batch_rows_held(R)) { lack_v = k; lack_r = R; }
+        if (lack_v < 0)
+            basalt::log::info("basalt serve", "pipe batch: every row count up to %d is captured", ver.max_t());
+        else
+            basalt::log::warn("basalt serve", "pipe batch: verifier %d of A0 A1 B0 B1 lacks its %d-row graphs: the pipeline "
+                              "waits for a window to capture them", lack_v, lack_r);
+    }
+}
+
+void Engine::warm_batch_graphs() {
     warm_host_planned_graphs();
-    if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
+    if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2 || o.window_graph_bytes <= 0) {
+        warm_pipe_graphs();
+        return;
+    }
     const auto t0 = Clock::now();
     size_t f0 = 0, f1 = 0, total_b = 0;
     cudaDeviceSynchronize();
@@ -112,7 +178,7 @@ void QfnEngine::warm_batch_graphs() {
     int n = 0, last = 0;
     std::string err;
     for (int R = 1; R <= ver.max_t(); ++R) {
-        if (R > kBatchGraphDense && R % kBatchGraphStep != 0) continue;
+        if (R != basalt::core::Verifier::batch_graph_bucket(R, ver.max_t())) continue;
         size_t fr = 0;
         basalt::core::gpu_mem_info(&fr, &total_b);
         if ((int64_t) fr < keep + step || (int64_t) f0 - (int64_t) fr + step > o.window_graph_bytes) break;
@@ -128,14 +194,15 @@ void QfnEngine::warm_batch_graphs() {
         last = R;
     }
     basalt::core::gpu_mem_info(&f1, &total_b);
-    batch_graphs_warm = last == ver.max_t() || (last >= kBatchGraphDense && last + kBatchGraphStep > ver.max_t());
+    batch_graphs_warm = last == ver.max_t();
     basalt::log::info("basalt serve", "batch window graphs: %d row counts up to %d captured at the start in %.1f s, %.0f MiB%s", n,
                       last, std::chrono::duration<double>(Clock::now() - t0).count(),
                       f0 > f1 ? (double) (f0 - f1) / 1048576.0 : 0.0,
                       batch_graphs_warm ? "" : " (not every count: the rest capture on first use)");
+    warm_pipe_graphs();
 }
 
-void QfnEngine::warm_prompt_path(QfnSession& s) {
+void Engine::warm_prompt_path(Session& s) {
     if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0) return;
     const auto t0 = Clock::now();
     const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
@@ -180,7 +247,7 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
 // The elastic KV's ceiling with everything loaded, warmed and reserved: the start states it once, as the log line and as
 // the word the INFO facts carry at READY (its cells, and the VRAM the sessions' state can still take on the card).  On a
 // layer split there is one word per card: the same cells, and the bytes that card's sessions take to hold them.
-void QfnEngine::state_kv_ceiling() {
+void Engine::state_kv_ceiling() {
     const basalt::program::KvCeiling c = kv_ceiling_fit();
     if (c.cells < 0) return;
     const int n = std::max(o.batch, 1);
@@ -197,7 +264,7 @@ void QfnEngine::state_kv_ceiling() {
 }
 
 // A layer split: each stage's card gets its own plan, sampled on that card as CUDA0's is below.
-void QfnEngine::init_repro_stage_budgets() {
+void Engine::init_repro_stage_budgets() {
     if (!o.reproducible || kv_floor <= 0 || stages.empty() || !stage_repro_kv_budget_.empty()) return;
     stage_repro_prompt_bytes_ = std::make_unique<std::atomic<uint64_t>[]>(stages.size());
     stage_repro_kv_budget_.assign(stages.size(), std::nullopt);
@@ -219,7 +286,7 @@ void QfnEngine::init_repro_stage_budgets() {
     }
 }
 
-void QfnEngine::init_repro_kv_budget() {
+void Engine::init_repro_kv_budget() {
     init_repro_stage_budgets();
     if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
     const basalt::core::OnDevice on_main(0);
@@ -236,7 +303,7 @@ void QfnEngine::init_repro_kv_budget() {
                       (long long) ((*repro_kv_budget_ - tracked) >> 20));
 }
 
-basalt::model::Result QfnSession::prepare() {
+basalt::model::Result Session::prepare() {
     // Take the shared snapshot once, after the server has reserved its checkpoint buffers; the ceiling is stated then too,
     // with nothing left to allocate.
     if (b_ == 0) {
@@ -246,12 +313,12 @@ basalt::model::Result QfnSession::prepare() {
     return {};
 }
 
-int QfnEngine::serve() {
+int Engine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
     basalt::model::Started started;
-    started.model = std::make_unique<QfnModel>(n_vocab, g.n_embd, g.n_layers);
-    for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<QfnSession>(*this, b));
+    started.model = std::make_unique<ServedModel>(n_vocab, g.n_embd, g.n_layers);
+    for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<Session>(*this, b));
     const basalt::model::ModelAdapter* adapter = basalt::model::find_adapter("qwen4exp");
     if (adapter == nullptr) {
         basalt::log::error("basalt serve", "the qwen4exp adapter is not registered");
@@ -264,7 +331,7 @@ int QfnEngine::serve() {
     warm_solo_graphs();
     warm_batch_graphs();
     warm_dflash2_commit();
-    warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    warm_prompt_path(static_cast<Session&>(*started.sessions[0]));
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
         init_repro_kv_budget();
         const int rc = batch_check(started);
@@ -278,7 +345,7 @@ int QfnEngine::serve() {
 }
 
 // --diag-batch-check: the shared batch check over the slots' sessions (model/batch_check.hpp) in place of serving (after the same warm-up)
-int QfnEngine::batch_check(basalt::model::Started& started) {
+int Engine::batch_check(basalt::model::Started& started) {
     if (started.sessions.size() < 2) {
         basalt::log::error("basalt batch", "the batch check needs --max-running 2 or more slots");
         return 1;

@@ -27,6 +27,7 @@
 
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
@@ -114,12 +115,40 @@ DecodeEvents& decode_events();
 class Verifier {
 public:
     static constexpr uint64_t kBatchGraphBytes = 28ull << 20;   ///< room budget for one row count's window and commit graphs
+    static constexpr int kBatchGraphDense = 32;                 ///< exact batch graphs for R = 1..32
+    static constexpr int kBatchGraphMid = 64, kBatchGraphMidStep = 8;   ///< step 8 for R = 33..64 (40..64)
+    static constexpr int kBatchGraphStep = 16;                  ///< step 16 for R > 64 (80..max_t)
+    /// Bucketed graph row count for an R-row zero-doorbell batch window: exact up to 32, step 8 up to 64, step 16 past 64.
+    static constexpr int batch_graph_bucket(int R, int max_t) {
+        if (R <= kBatchGraphDense) return R;
+        const int step = R <= kBatchGraphMid ? kBatchGraphMidStep : kBatchGraphStep;
+        const int rounded = ((R + step - 1) / step) * step;
+        return rounded < max_t ? rounded : max_t;
+    }
+    /// Number of distinct bucketed batch graph row counts in [1, max_t].
+    static constexpr int batch_graph_count(int max_t) {
+        if (max_t <= 0) return 0;
+        int n = 0, prev = 0;
+        for (int r = 1; r <= max_t; ++r) {
+            const int b = batch_graph_bucket(r, max_t);
+            if (b != prev) { ++n; prev = b; }
+        }
+        return n;
+    }
+    /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
+    /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
+    int batch_graph_rows(int R) const {
+        return ar_on() ? batch_graph_bucket(R, max_t_) : R;
+    }
     uint64_t batch_graph_charge() const;
     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
     /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
     Verifier() = default;
     ~Verifier();
+    /// Frees the window's device graphs and arenas, so the card's room is back. The window cannot run again after it.
+    /// Each card's memory is freed on that card.
+    void give_back();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).
@@ -187,6 +216,15 @@ public:
                (segmented_rows == 0 || (batch_dm_ && segmented_rows <= dm_rows_));
     }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
+    /// The R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
+    bool batch_rows_held(int R) const {
+        const int rb = batch_graph_rows(R);
+        const auto x = exec_bm_.find(bkey(rb));
+        const auto c = commit_bm_.find(rb);
+        return x != exec_bm_.end() && x->second != nullptr && c != commit_bm_.end() && c->second != nullptr;
+    }
+    /// A slot's QSA K/V is streamed from RAM (batch windows resolve it before they attend).
+    bool batch_streamed() const { return batch_stream_; }
     /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
     bool capture_batch_rows(int R, std::string& err) {
         return refresh_ar(err) && capture_batch(R, err) && capture_commit_batch(R, err);
@@ -210,6 +248,7 @@ public:
     /// parameters would otherwise be baked forever - so this can change between requests freely.
     void set_sampling(const basalt::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
+        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         if (next_) next_->set_sampling(sp);
     }
@@ -357,6 +396,9 @@ public:
     /// not listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_segs(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                        PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// This stage's part of run_slot_segs only: its window, no next stage.  `out` is filled when this is the last stage.
+    bool run_slot_segs_one(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
+                           PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Keep the first n_keep[s] (1..lens[s]) rows of segment s: its slot's state advances by those tokens only and
     /// is exactly what a solo commit of that many leaves.
     bool commit_slots(const int* n_keep, std::string& err);
@@ -383,6 +425,8 @@ public:
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
+        // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
+        phase_.reset(sp.think_temperature, sp.think_close_id, sp.think_close_seq, sp.think_close_seq_n);
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
@@ -420,13 +464,6 @@ public:
     bool link_stamps(std::vector<unsigned long long>& out);
 
     // ---- PIPELINED WINDOWS (a layer split of two stages with two chains of verifiers over the same sessions, A and B).
-    // Window A runs; once its stage 0 is done, stage 0 commits A as if every row were kept (the state it reaches when the
-    // guess below holds) and starts window B, whose first token is the guess for A's next token, while stage 1 still runs
-    // A.  A held (every row accepted, and A's last pick is B's first token): stage 1 commits A and runs B (`pair_hold`).
-    // A missed: B's stage 0 drains and stage 0's state is put back as before that commit (`pair_miss`); the caller then
-    // commits A with its real count as for any window.  The head of each chain calls these.
-    /// Before init, on a chain's first stage: the verifier keeps a snapshot of its state in `snap` (`pair_snapshot_bytes`).
-    void set_pipelined(void* snap) { pair_snap_ = snap; }
     /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
@@ -448,19 +485,12 @@ public:
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
-    static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
-    /// `guess` runs once this window's stage 0 has served its last ring: it writes the next window's tokens to `tokb` and
-    /// returns their count, or 0 for no guess (then this is `run`).  `tb` gets that count.
-    bool run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, const std::function<int(int32_t*)>& guess,
-                  int32_t* tokb, int& tb, PoolMultiFn pool, void* usera, void* userb, int32_t* outa, std::string& err);
-    bool pair_hold_commit(int ta, std::string& err);
-    bool pair_hold_begin(Verifier& b, int ta, int64_t pa, int tb, const int32_t* tokb, std::string& err);
-    /// The next window's first stage, served to its end (the card is then free for the drafter), and its last stage.
-    bool pair_hold_finish_first(Verifier& b, PoolMultiFn pool, void* userb, std::string& err);
-    bool pair_hold_finish(Verifier& b, PoolMultiFn pool, void* userb, int32_t* outb, std::string& err);
-    bool pair_miss(Verifier& b, PoolMultiFn pool, void* userb, std::string& err);
 
     Verifier* next_stage() const { return next_; }
+    /// run_slot_segs goes on into next_stage() after this stage's window (not the last stage).
+    bool continues() const { return next_ != nullptr && le_ < g_->n_layers; }
+    /// The user pointer next_stage()'s pool calls get.
+    void* next_user() const { return next_user_; }
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
@@ -471,6 +501,7 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     double ms_launch = 0;   ///< host time inside the window graph's launch
+    double ms_stage_run = 0;   ///< host time from the window graph's launch to the end of its sync (run_slot_segs)
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
@@ -540,20 +571,11 @@ private:
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
-    // the pair's snapshot and optimistic commit
-    void* pair_snap_ = nullptr;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
-    int64_t snap_pos0_ = 0;
-    int32_t snap_ple_[2] = {-1, -1};
-    bool pl_save(std::string& err);
-    bool pl_qsa_copy(bool save, std::string& err);
-    static constexpr int kPairRows = 4;     ///< indexer pooled rows a commit of one window can complete
-    bool pl_restore(std::string& err);
-    bool pl_commit_opt(int n_keep, std::string& err);
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
     bool pdl_off_ = false;                 ///< ... a window failed to capture with it: the later ones go without
     // batch windows (see init_slots)
@@ -563,7 +585,8 @@ private:
     /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
     /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
     std::map<uint64_t, cudaGraphExec_t> exec_bm_;
-    std::map<int, cudaGraphExec_t> commit_bm_;
+    std::map<int, cudaGraphExec_t> commit_bm_;   // the indexer, PLE and table commits, on the window's stream
+    std::map<int, cudaGraphExec_t> commit_gm_;   // the GDN commit, on the commit stream
     std::map<int, uint64_t> bm_used_;     ///< the window counter of each row count's last window (the graphs the least lately used go first)
     uint64_t bm_tick_ = 0;
     /// Destroys the graphs of the row count whose last window is the oldest (not `keep`, not the last window's): the device
@@ -610,6 +633,8 @@ private:
     bool capture_batch(int R, std::string& err);
     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
     bool capture_commit_batch(int R, std::string& err);
+    bool capture_commit_side_batch(int R, std::string& err);
+    bool capture_commit_gdn_batch(int R, std::string& err);
     bool stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0, std::string& err);
     /// A zero-doorbell batch window's PLE rows are gathered after its graph is launched (the graph reads them behind the hand-off's
     /// flag): stage_batch leaves their keys here and run_slot_segs gathers them before ar_handoff.
@@ -621,6 +646,7 @@ private:
         s.temperature = 0.0f;
         return s;
     }();   ///< greedy by default; per-request via set_sampling
+    basalt::models::qwen4exp::PhaseSampler phase_;   ///< per-phase sampling (thinking temperature until the `</think>` token)
     const int32_t* hist_d_ = nullptr;   // penalty-history row (set_history); null = no penalties apply
     int hist_len_ = 0;
     int head_from_ = 0;
@@ -682,6 +708,7 @@ private:
     const NativeHead* head_ = nullptr;
     int max_t_ = 0;
     int last_t_ = 0;
+    int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[basalt::kernels::kVerifyMaxT] = {};
     int64_t n_vocab_ = 0;
@@ -894,6 +921,12 @@ private:
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
+
+static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);
+static_assert(Verifier::batch_graph_bucket(33, 256) == 40 && Verifier::batch_graph_bucket(64, 256) == 64);
+static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_graph_bucket(255, 256) == 256);
+static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
+static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
 
 /// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.
 bool hc8_table_has(const std::string& name, int rows, int cols);

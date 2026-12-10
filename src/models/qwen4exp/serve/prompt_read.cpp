@@ -1,8 +1,8 @@
-// src/models/qwen4exp/serve/qfn_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
+// src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_read.hpp"
+#include "prompt_read.hpp"
 #include "slot_read.hpp"
 
 #include <system_error>
@@ -14,7 +14,7 @@ namespace {
 constexpr int kFullRing = 1 << 20;
 }  // namespace
 
-struct QfnEngine::LoanEvents {
+struct Engine::LoanEvents {
     LoanReturn& job;
     std::string error;
     bool copy_failed;
@@ -70,7 +70,7 @@ struct QfnEngine::LoanEvents {
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool QfnRead::refill_issue(PfPart& p, std::string& e, bool assign) {
+bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
@@ -82,7 +82,7 @@ bool QfnRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     return true;
 }
 
-bool QfnRead::refill_wait(PfPart& p, std::string& e) {
+bool PromptRead::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
     p.lent.clear();
@@ -90,7 +90,7 @@ bool QfnRead::refill_wait(PfPart& p, std::string& e) {
     return true;
 }
 
-bool QfnRead::refill_one(PfPart& p, std::string& e) {
+bool PromptRead::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
     if (ov_copied) {
         for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
@@ -105,7 +105,7 @@ bool QfnRead::refill_one(PfPart& p, std::string& e) {
 // the memory a read beside the decoding slots holds its buffers in, given back: Prefill exposes no wait for the
 // prompt path's streams of its own, and another stream (a draft layer's K/V work during the read) may still read
 // rows from the region
-void QfnRead::free_own(PfPart& p) {
+void PromptRead::free_own(PfPart& p) {
     if (p.own == nullptr) return;
     const basalt::core::OnDevice on(p.dev);
     (void) cudaDeviceSynchronize();
@@ -119,7 +119,7 @@ void QfnRead::free_own(PfPart& p) {
 
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
-bool QfnRead::refill(std::string& e) {
+bool PromptRead::refill(std::string& e) {
     int64_t n_lent = 0, n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
         if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
@@ -137,12 +137,12 @@ bool QfnRead::refill(std::string& e) {
     return true;
 }
 
-bool QfnEngine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
+bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     // Only the single-slot doorbell path is known to send a temporarily missing expert to the CPU.
     LoanReturn& job = loan_return_;
     if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.adapt_swaps == 0 ||
         o.batch > 1 || o.no_pool || o.diag_fixed_experts ||
-        turns || pipe_on || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
+        turns || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
         d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
         srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
         return false;
@@ -196,7 +196,7 @@ bool QfnEngine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) 
     return true;
 }
 
-void QfnEngine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
+void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
     LoanReturn& job = loan_return_;
     if (const cudaError_t device = cudaSetDevice(0); device != cudaSuccess) {
         job.copy_error = cudaGetErrorString(device);
@@ -235,7 +235,7 @@ void QfnEngine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
     }
 }
 
-bool QfnEngine::finish_loan_return(bool wait, std::string& e) {
+bool Engine::finish_loan_return(bool wait, std::string& e) {
     LoanReturn& job = loan_return_;
     if (!job.state.active() && !job.residency_pending) return true;
     const basalt::core::OnDevice on(0);
@@ -277,7 +277,7 @@ bool QfnEngine::finish_loan_return(bool wait, std::string& e) {
 
 // What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
 // full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
-uint64_t QfnEngine::read_room_wanted(int64_t tokens) {
+uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     if (keep_loan) return 0;
@@ -301,7 +301,7 @@ uint64_t QfnEngine::read_room_wanted(int64_t tokens) {
 // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
 // participant's own cache, and marking only that participant's own layers
 // `chunk` > 0: that chunk (a split read's), its first one `head` tokens (0: none)
-bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) {
+bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) {
     // whether the slots decode while this part is read: it decides the layout, and read_part() reads the part alone
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
@@ -503,7 +503,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
 }
 
 
-bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
+bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
     const auto on_chunk = [this](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
@@ -606,7 +606,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
 }
 
 // the whole part on the main card, in the prompt path's own chunks
-bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
+bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
     if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }
@@ -615,12 +615,31 @@ bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     return ok;
 }
 
-void QfnEngine::release_kept_own() {
-    QfnRead rd(*this, nullptr, nullptr, 0);
-    for (PfPart& p : pf_parts) rd.free_own(p);
+void Engine::release_kept_own() {
+    // a read claims its slot before it can lend a kept region, so the reclaim is ordered against the claim: swap the
+    // regions out under the claim's lock - a read that claims after this finds them gone and lends fresh ones - then
+    // give them back off the lock, where the device sync and the free run.
+    struct Freed { void* ptr; int dev; const basalt::core::ExpertCache* cache; };
+    std::vector<Freed> freed;
+    if (!reading_claims.reclaim_if_no_read([&] {
+            for (PfPart& p : pf_parts) {
+                if (p.own == nullptr) continue;
+                freed.push_back({p.own, p.dev, p.cache});
+                p.own = nullptr;
+                p.own_bytes = 0;
+                p.own_now = false;
+                p.first_now = -1;   // laid out again at the next loan
+            }
+        })) return;
+    for (const Freed& f : freed) {
+        const basalt::core::OnDevice on(f.dev);
+        (void) cudaDeviceSynchronize();
+        (void) cudaFree(f.ptr);
+        repro_prompt_note(f.cache, 0);
+    }
 }
 
-bool QfnRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool release_own) {
+bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool release_own) {
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any

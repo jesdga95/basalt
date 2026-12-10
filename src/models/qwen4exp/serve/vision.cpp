@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/qfn_vision.cpp - pictures on Flash-Next's slots: the encoder on the expert cache's lent tail, the
+// src/models/qwen4exp/serve/vision.cpp - pictures on Flash-Next's slots: the encoder on the expert cache's lent tail, the
 // pictures' rows through the prompt path, and every slot's own rows of the image position table.
 //
 // The rope kernels read a cell's (t, h, w) from one table (basalt/kernels/mrope.hpp).  It holds an identity range, which
@@ -13,7 +13,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
-#include "qfn_session.hpp"
+#include "session.hpp"
 
 #include <cstring>
 
@@ -24,7 +24,7 @@ using basalt::model::Status;
 
 // ---- the table's rows
 
-bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
+bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
     SlotVision& sv = vis_slot[(size_t) b];
     const int64_t cells = mrope_cells();
     const int ranges = (int) ((int64_t) mrope_host.size() / 3 / cells);
@@ -35,6 +35,9 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
         sv.imgs = std::move(imgs);
         sv.range = 0;
         sv.off = (int32_t) shift;
+        sv.dirty_from = 0;
+        sv.uploaded_to = 0;
+        sv.needs_sync = false;
         ver.set_slot_rope_offset(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
@@ -50,37 +53,24 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
             return false;
         }
         range = r;
-    }
-    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
-    int32_t* t = mrope_host.data() + (size_t) range * (size_t) cells * 3;
-    int64_t delta = 0, c = 0;
-    const auto text_to = [&](int64_t end) {
-        for (; c < end && c < cells; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
-    };
-    for (const VisImg& im : imgs) {
-        text_to(im.start);
-        const int64_t p = im.start + delta;
-        const bool grid = im.grid();
-        for (int64_t j = 0; j < im.n && c < cells; ++j, ++c) {
-            t[c * 3] = (int32_t) (grid ? p : p + j);
-            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
-            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
+        sv.dirty_from = 0;
+        sv.uploaded_to = 0;
+        sv.needs_sync = true;   // newly acquired range: sync once before overwriting any prior owner's device rows
+    } else {
+        size_t same = 0;
+        while (same < sv.imgs.size() && same < imgs.size() &&
+               sv.imgs[same].start == imgs[same].start && sv.imgs[same].n == imgs[same].n &&
+               sv.imgs[same].nx == imgs[same].nx && sv.imgs[same].ny == imgs[same].ny)
+            ++same;
+        int64_t diff_pos = cells;
+        if (same < sv.imgs.size()) diff_pos = std::min<int64_t>(diff_pos, sv.imgs[same].start);
+        if (same < imgs.size()) diff_pos = std::min<int64_t>(diff_pos, imgs[same].start);
+        if (diff_pos < sv.uploaded_to) {
+            sv.needs_sync = true;   // overwriting cells previously uploaded to device
+            sv.uploaded_to = diff_pos;
         }
-        if (grid) delta += std::max(im.nx, im.ny) - im.n;
+        sv.dirty_from = std::min(sv.dirty_from, diff_pos);
     }
-    text_to(cells);
-    const size_t off = (size_t) range * (size_t) cells * 3, bytes = (size_t) cells * 3 * sizeof(int32_t);
-    if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    bool ok = true;
-    {
-        const basalt::core::OnDevice on0(0);
-        ok = basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    for (auto& st : stages) {
-        const basalt::core::OnDevice on(st->dev);
-        ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    if (!ok) { e = "the image position upload failed"; return false; }
     sv.imgs = std::move(imgs);
     sv.range = range;
     sv.off = (int32_t) (range * cells);
@@ -89,10 +79,91 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
     return true;
 }
 
+bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& e) {
+    if (mrope_host.empty()) return true;
+    SlotVision& sv = vis_slot[(size_t) b];
+    if (sv.range == 0) return true;
+    const int64_t cells = mrope_cells();
+    const int64_t target = std::clamp<int64_t>(need_end, 0, cells);
+    const int64_t from = std::clamp<int64_t>(std::min(sv.dirty_from, sv.uploaded_to), 0, cells);
+    if (from >= target) return true;
+
+    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
+    int32_t* t = mrope_host.data() + (size_t) sv.range * (size_t) cells * 3;
+    int64_t delta = 0;
+    size_t idx = 0;
+    while (idx < sv.imgs.size() && (int64_t) sv.imgs[idx].start + sv.imgs[idx].n <= from) {
+        const VisImg& im = sv.imgs[idx++];
+        if (im.grid()) delta += std::max(im.nx, im.ny) - im.n;
+    }
+    int64_t c = from;
+    const auto text_to = [&](int64_t end) {
+        const int64_t stop = std::min(end, target);
+        for (; c < stop; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
+    };
+    for (; idx < sv.imgs.size() && c < target; ++idx) {
+        const VisImg& im = sv.imgs[idx];
+        text_to(im.start);
+        if (c >= target) break;
+        const int64_t p = im.start + delta;
+        const bool grid = im.grid();
+        const int64_t j0 = std::max<int64_t>(0, c - im.start);
+        const int64_t j_end = std::min<int64_t>(im.n, target - im.start);
+        for (int64_t j = j0; j < j_end; ++j, ++c) {
+            t[c * 3] = (int32_t) (grid ? p : p + j);
+            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
+            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
+        }
+        if (c >= (int64_t) im.start + im.n && grid) delta += std::max(im.nx, im.ny) - im.n;
+    }
+    text_to(target);
+
+    if (sv.needs_sync) {
+        {
+            const basalt::core::OnDevice on0(0);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        for (auto& st : stages) {
+            const basalt::core::OnDevice on(st->dev);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        sv.needs_sync = false;
+    }
+
+    const size_t off = ((size_t) sv.range * (size_t) cells + (size_t) from) * 3;
+    const size_t bytes = (size_t) (target - from) * 3 * sizeof(int32_t);
+    bool ok = true;
+    {
+        const basalt::core::OnDevice on0(0);
+        ok = (sync_upload
+                  ? basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  : cudaMemcpyAsync(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, main_stream)) ==
+             cudaSuccess;
+    }
+    for (auto& st : stages) {
+        const basalt::core::OnDevice on(st->dev);
+        ok = ok &&
+             (sync_upload
+                  ? basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  : cudaMemcpyAsync(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, st->stream)) ==
+                 cudaSuccess;
+    }
+    if (!ok) { e = "the image position upload failed"; return false; }
+    sv.dirty_from = target;
+    sv.uploaded_to = target;
+    return true;
+}
+
 // the prompt path's rope kernels read the slot's rows as their table, until vis_unselect.  A shift (a negative offset)
 // starts the table before the identity rows, but a read takes text cells past the slot's pictures only, and those
 // pictures hold at least as many cells as the shift takes away, so no cell reads before the table's start.
-void QfnEngine::vis_table_shift(int32_t off) {
+void Engine::vis_table_shift(int32_t off) {
     const int64_t shift = (int64_t) off * 3;
     {
         const basalt::core::OnDevice on0(0);
@@ -104,19 +175,19 @@ void QfnEngine::vis_table_shift(int32_t off) {
     }
 }
 
-void QfnEngine::vis_select(int b) {
+void Engine::vis_select(int b) {
     const int32_t off = vis_rope_offset(b);
     vis_table_shift(off);
     vis_sel_off_ = off;
 }
 
-void QfnEngine::vis_unselect() {
+void Engine::vis_unselect() {
     vis_table_shift(0);
     vis_sel_off_ = 0;
 }
 
 // the pictures a running state at `pos` names: those that start before it
-std::vector<QfnEngine::VisImg> QfnEngine::vis_head_imgs(int b, int64_t pos) const {
+std::vector<Engine::VisImg> Engine::vis_head_imgs(int b, int64_t pos) const {
     std::vector<VisImg> out;
     if (mrope_host.empty()) return out;
     for (const VisImg& im : vis_slot[(size_t) b].imgs)
@@ -126,7 +197,7 @@ std::vector<QfnEngine::VisImg> QfnEngine::vis_head_imgs(int b, int64_t pos) cons
 
 // ---- the picture rows through the prompt path
 
-Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
     if (mrope_host.empty()) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     if (n_rows <= 0) return {};
     if (pos < 0 || pos + n_rows > o.max_context) return {Status::Error, "qwen4exp: the picture passes the context"};
@@ -168,7 +239,7 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
 
 // The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
 // missing meanwhile, and vis_detach gives each its expert back from RAM.
-bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
+bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
     if (pf_parts.empty()) { e = "the in-engine image encoder needs an expert cache"; return false; }
     if (vis_attached_tokens >= tokens) return true;
@@ -229,7 +300,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
 }
 
 // the lent slots get their experts back from RAM, in the same slots, then the table goes up again
-void QfnEngine::vis_detach() {
+void Engine::vis_detach() {
     if (pf_parts.empty()) return;
     // the refill targets the main card's cache: its own device must be current while the copies are queued
     const basalt::core::OnDevice on_main(0);
@@ -256,7 +327,7 @@ void QfnEngine::vis_detach() {
     res_upload();
 }
 
-bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
+bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
@@ -267,9 +338,9 @@ bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Si
 
 // ---- the session's side
 
-bool QfnSession::reads_patches() const { return e_.o.vision_in_engine; }
+bool Session::reads_patches() const { return e_.o.vision_in_engine; }
 
-Result QfnSession::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     basalt::vision::Image img;
     std::string err;
@@ -285,15 +356,15 @@ Result QfnSession::encode_image(const uint8_t* data, size_t bytes, std::vector<f
     return {};
 }
 
-Result QfnSession::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
+Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
     std::string err;
     if (!e_.vis_encode(patches, basalt::vision::Size{w, h}, rows, err)) return {Status::Error, err};
     return {};
 }
 
-void QfnSession::images_done() { e_.vis_detach(); }
+void Session::images_done() { e_.vis_detach(); }
 
-Result QfnSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
     reading_ = true;
     return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
 }
