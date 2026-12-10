@@ -1,11 +1,14 @@
 // include/basalt/models/qwen4exp/decode/dflash2_vocab.hpp - the DFlash 2 head's draft vocabulary (host only): which rows
-// the head scores, the pack's list as bind accepts it, and the context rows a conversation adds to it.
+// the head scores, the pack's list as bind accepts it, the context rows a conversation adds to it, and a list given
+// on its own (--draft-vocab) read and checked once for every drafter.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -148,5 +151,43 @@ private:
 
 /// The positions the head scores for a list of `n_base` tokens: those and the context rows, in whole 128-row producers.
 inline int64_t dflash2_listed_rows(int64_t n_base) { return (n_base + Dflash2CtxRows::kRows + 127) / 128 * 128; }
+
+/// What a draft vocabulary given on its own must be: int32 token ids (the converter's --draft-vocab form), a base tier in
+/// strictly ascending order, then optionally an added tier in strictly ascending order (the tiers part at the one
+/// descent), no id twice, every id inside the vocabulary of `n_vocab`, and at most n_vocab - Dflash2CtxRows::kRows ids,
+/// so any drafter's context rows fit beside them in a row per vocabulary token.  Empty when `bytes` is such a list,
+/// else what is wrong.
+inline std::string draft_list_check(const std::vector<uint8_t>& bytes, int64_t n_vocab) {
+    if (bytes.empty() || bytes.size() % 4 != 0) return "not a file of int32 token ids";
+    const int64_t n = (int64_t) (bytes.size() / 4);
+    if (n > n_vocab - Dflash2CtxRows::kRows)
+        return std::to_string(n) + " ids: more than the " + std::to_string(n_vocab - Dflash2CtxRows::kRows) +
+               " a vocabulary of " + std::to_string(n_vocab) + " leaves beside the context rows";
+    std::vector<int32_t> ids((size_t) n);
+    std::memcpy(ids.data(), bytes.data(), bytes.size());
+    std::vector<uint8_t> seen((size_t) n_vocab, 0);
+    int descents = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t t = ids[(size_t) i];
+        if (t < 0 || t >= n_vocab) return "token id " + std::to_string(t) + " is outside the vocabulary";
+        if (seen[(size_t) t] != 0) return "token id " + std::to_string(t) + " is listed twice";
+        seen[(size_t) t] = 1;
+        if (i > 0 && t < ids[(size_t) i - 1] && ++descents > 1) return "the ids are not one or two ascending runs";
+    }
+    return "";
+}
+
+/// Reads the draft vocabulary file `path` once and checks it (draft_list_check): `out` is a range over the bytes read,
+/// which every drafter then reads in place of the pack's section.  False with `err` otherwise.
+inline bool draft_list_read(const std::string& path, int64_t n_vocab, FileRange& out, std::string& err) {
+    FileRange file(path);
+    auto bytes = std::make_shared<std::vector<uint8_t>>();
+    if (!read_range(file, *bytes, err)) return false;
+    err = draft_list_check(*bytes, n_vocab);
+    if (!err.empty()) return false;
+    file.held = std::move(bytes);
+    out = std::move(file);
+    return true;
+}
 
 }  // namespace basalt::core

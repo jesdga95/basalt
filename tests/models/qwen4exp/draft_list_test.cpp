@@ -1,0 +1,88 @@
+// tests/models/qwen4exp/draft_list_test.cpp - a draft vocabulary given on its own (--draft-vocab): the lists the check
+// accepts and refuses (order, repeats, range, size, the room the context rows need), and the bytes read once at start,
+// which every reader then sees whatever the file holds later - host only.
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace basalt::core;
+
+static int failures = 0;
+static void check(bool ok, const char* what) {
+    std::printf("%s   %s\n", ok ? "ok" : "FAIL", what);
+    if (!ok) ++failures;
+}
+
+static std::vector<uint8_t> bytes_of(const std::vector<int32_t>& ids) {
+    std::vector<uint8_t> b(ids.size() * 4);
+    if (!ids.empty()) std::memcpy(b.data(), ids.data(), b.size());
+    return b;
+}
+
+static bool accepted(const std::vector<int32_t>& ids, int64_t n_vocab) { return draft_list_check(bytes_of(ids), n_vocab).empty(); }
+
+static std::string write_file(const std::string& name, const std::vector<uint8_t>& b) {
+    const std::string path = "draft_list_test_" + name + ".bin";
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) {
+        std::printf("FAIL   cannot write the fixture %s\n", path.c_str());
+        ++failures;
+        return path;
+    }
+    if (!b.empty()) std::fwrite(b.data(), 1, b.size(), f);
+    std::fclose(f);
+    return path;
+}
+
+int main() {
+    std::printf("qwen4exp_draft_list_test:\n");
+    const int64_t V = 4096;   // a vocabulary with room for 4096 - 1024 listed ids beside the context rows
+    // the lists the converter's form allows and the tiers the drafters read
+    check(accepted({0, 5, 9, 4000}, V), "one ascending tier");
+    check(accepted({3, 7, 11, 1, 2, 9}, V), "a base tier then an added tier");
+    std::vector<int32_t> most;
+    for (int32_t i = 0; i < V - Dflash2CtxRows::kRows; ++i) most.push_back(i);
+    check(accepted(most, V), "as many ids as leave room for the context rows");
+    // refused
+    check(!accepted({}, V), "empty: refused");
+    check(draft_list_check({1, 0, 0, 0, 2}, V) == "not a file of int32 token ids", "not whole int32 ids: refused");
+    check(!accepted({1, 5, 5, 9}, V), "a repeat inside a tier: refused");
+    check(!accepted({1, 5, 9, 2, 5}, V), "an id in both tiers: refused");
+    check(!accepted({5, 3, 4, 1, 2}, V), "three ascending runs: refused");
+    check(!accepted({9, 8, 7}, V), "descending: refused");
+    check(!accepted({0, 4096}, V), "an id past the vocabulary: refused");
+    check(!accepted({-1, 0, 1}, V), "a negative id: refused");
+    check(!accepted({0, 1, 2, -1}, V), "a trailing -1 after a valid base: refused");
+    most.push_back(V - Dflash2CtxRows::kRows);
+    check(!accepted(most, V), "too many ids for the context rows: refused");
+    std::vector<int32_t> all;
+    for (int32_t i = 0; i < V; ++i) all.push_back(i);
+    check(!accepted(all, V), "every id of the vocabulary: refused");
+
+    // read once: the range answers from the bytes read, not from the file
+    FileRange r;
+    std::string err;
+    check(!draft_list_read("draft_list_test_absent.bin", V, r, err) && !err.empty(), "a missing file: refused");
+    const std::string bad = write_file("bad", bytes_of({4, 2, 3, 1}));
+    check(!draft_list_read(bad, V, r, err) && err == "the ids are not one or two ascending runs", "a malformed file: refused with why");
+    const std::vector<int32_t> ids = {2, 6, 30, 1, 4};
+    const std::string good = write_file("good", bytes_of(ids));
+    err.clear();
+    const bool read = draft_list_read(good, V, r, err);
+    check(read && err.empty() && r.held != nullptr && r.size() == ids.size() * 4 && r.exists(), "a valid file: held");
+    write_file("good", bytes_of({7, 8}));   // the file changes after the read
+    std::vector<uint8_t> back;
+    check(read_range(r, back, err) && back == bytes_of(ids), "the held bytes, not the file's new ones");
+    int32_t third = 0;
+    check(read_range_at(r, 8, &third, 4, err) && third == 30, "a read inside the held bytes");
+    check(!read_range_at(r, 16, &third, 8, err), "a read past the held bytes: refused");
+    std::vector<int32_t> base;
+    check(dflash2_read_list(r, V, 2, base, err) && base == std::vector<int32_t>({2, 6, 30}), "a block drafter reads its base tier");
+    std::remove(bad.c_str());
+    std::remove(good.c_str());
+    std::printf("qwen4exp_draft_list_test: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}

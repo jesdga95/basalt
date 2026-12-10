@@ -14,6 +14,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
@@ -37,30 +38,32 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error("--model: " + merr);
         }
         basalt::core::model_sources(model_file, srcs);
-        // --draft-vocab FILE: the drafters read FILE's int32 token ids (the converter's --draft-vocab form) where they
-        // would read the pack's mtp/draft_vocab section; each drafter checks the ids as it binds them
-        if (!o.draft_vocab.empty()) {
-            const basalt::core::FileRange list(o.draft_vocab);
-            const uint64_t bytes = list.size();
-            if (bytes == 0 || bytes % 4 != 0)
-                return fatal_start_error("--draft-vocab " + o.draft_vocab + ": not a file of int32 token ids");
-            srcs.mtp_draft_vocab = list;
-            basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s", (unsigned long long) (bytes / 4),
-                              o.draft_vocab.c_str());
-        }
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
         {
             basalt::core::ModelGeometry gm;
+            int64_t n_vocab = 0;   // the head's rows
             try {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
                     return fatal_start_error(o.model + ": " + refused);
+                const basalt::TensorInfo* head = pack_meta.find("output.weight");
+                if (head != nullptr && head->shape.size() == 2) n_vocab = (int64_t) head->shape[1];
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
+            // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
+            // where they would read the pack's mtp/draft_vocab section
+            if (!o.draft_vocab.empty()) {
+                std::string verr = n_vocab > 0 ? "" : "the pack has no output.weight to size the vocabulary";
+                if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
+                    verr = verr.empty() ? "cannot be read" : verr;
+                if (!verr.empty()) return fatal_start_error("--draft-vocab " + o.draft_vocab + ": " + verr);
+                basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s",
+                                  (unsigned long long) (srcs.mtp_draft_vocab.size() / 4), o.draft_vocab.c_str());
+            }
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
