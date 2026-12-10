@@ -430,13 +430,19 @@ struct DsparkDrafter::Impl {
 
         // scratch
         const size_t V = (size_t) main.geo().n_vocab;
-        if (device != head_dev && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
+        // --draft-head exact: no proxy here, so run_head takes the exact native_mmvq (as before 0.7.2's shared q6k_vhead)
+        if (!main.tiers().draft_head_exact && device != head_dev && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
             const size_t pb = kernels::q6k_vproxy_bytes(kN, (int64_t) V);
             if (pb > 0 && !alloc(&own_vproxy, pb)) {
                 own_vproxy = nullptr;
                 cudaGetLastError();
             }
         }
+        basalt::log::info("basalt deepseek41", "drafter head: %s",
+                          main.tiers().draft_head_exact ? "exact (--draft-head exact)"
+                          : device == head_dev           ? "proxy q6k_vhead (the head card's)"
+                          : own_vproxy                   ? "proxy q6k_vhead (its own copy)"
+                                                         : "exact (no room for a proxy copy)");
         float tab[kRopePairs];
         rope_freq_table(RopeParams{}, tab);
         if (!upload(tab, sizeof(tab), (void**) &freq)) return false;
@@ -689,7 +695,8 @@ struct DsparkDrafter::Impl {
         // to exact native_mmvq. Draft-only logits are verified against exact target logits (and lossless rejection
         // sampling holds for any valid proposal distribution), so approximate tail logits beneath the Markov bias
         // cannot affect target correctness.
-        const void* vp = device == main.card_device(main.head_card()) ? main.head_vproxy() : own_vproxy;
+        const void* vp = main.tiers().draft_head_exact ? nullptr
+                         : device == main.card_device(main.head_card()) ? main.head_vproxy() : own_vproxy;
         if (vp && vhead_scratch && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n)) {
             kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_scratch, st);
         } else {
@@ -837,7 +844,8 @@ struct DsparkDrafter::Impl {
             head_in = cur;
         }
         kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
-        const void* vp = device == main.card_device(main.head_card()) ? main.head_vproxy() : own_vproxy;
+        const void* vp = main.tiers().draft_head_exact ? nullptr
+                         : device == main.card_device(main.head_card()) ? main.head_vproxy() : own_vproxy;
         if (vp && vhead_scratch && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, 1)) {
             const size_t xrow = kernels::native_q8_1_bytes(kN, 1);
             for (int c = 0; c < total_n; c += 8) {

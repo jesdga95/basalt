@@ -130,6 +130,7 @@ struct CommonOptions {
     bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
+    bool draft_head_exact = false;     ///< --draft-head exact: the drafter scores with the exact head, not the proxy (q6k_vhead)
     int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds

@@ -144,6 +144,8 @@ void usage() {
                  "                       with several cards)\n"
                  "  --draft-experts N    a DSpark drafter keeps each stage's N most routed experts by the shipped ranking\n"
                  "                       (32, 64, 96 or 128; default 32; 0 = all)\n"
+                 "  --draft-head auto|exact  DeepSeek: the drafter's output head. auto: the two-stage proxy (q6k_vhead) where\n"
+                 "                       it has one; exact: native_mmvq, as before 0.7.2 (faster on a small drafter card)\n"
                  "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
                  "                       the target's own draw differs: faster, but NOT the exact sampling distribution\n"
                  "                       (docs/precision/qwen38-flash-next.md#relaxed-drafting).\n"

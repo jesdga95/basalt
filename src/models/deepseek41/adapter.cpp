@@ -90,6 +90,15 @@ public:
         else if (a == "--kv") o.kv = args.next("--kv");
         else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
         else if (a == "--draft-experts") o.draft_experts = std::atoi(args.next("--draft-experts"));
+        else if (a == "--draft-head") {
+            const std::string v = args.next("--draft-head");
+            if (v != "auto" && v != "exact") {
+                basalt::log::error("basalt deepseek41", "--draft-head %s: auto (the default) or exact", v.c_str());
+                code = 2;
+                return true;
+            }
+            o.draft_head_exact = v == "exact";
+        }
         else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
         else if (a == "--diag-teacher") o.diag_teacher = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");

@@ -458,6 +458,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.drafter_device = o.drafter_device;
         lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
         lreq.draft_experts = o.draft_experts;
+        lreq.draft_head_exact = o.draft_head_exact;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
         lreq.ple_io = o.ple_io;
