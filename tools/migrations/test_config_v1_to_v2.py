@@ -115,15 +115,18 @@ class Migration(unittest.TestCase):
                 "gpu-mode": "peer",
                 "gpu-share": "3,1",
                 "reasoning-effort": "high",
+                "reasoning-wrap-up": "model",
                 "video-max-tokens": 4096,
             },
-            "engine": {"max-context": 8192},
+            "engine": {"max-context": 8192, "reasoning_wrap_up": "bare"},
         }
         new = migrate.migrated(old)
         self.assertEqual(new["server"], {"host": "127.0.0.1"})
         entry = new["models"][0]
         for k, v in (("gpu-mode", "peer"), ("gpu-share", "3,1"), ("reasoning-effort", "high"), ("video-max-tokens", 4096)):
             self.assertEqual(entry[k], v)
+        self.assertEqual(entry["reasoning-wrap-up"], "bare")
+        self.assertNotIn("reasoning-wrap-up", new.get("engine", {}))
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "v2.json"
             out.write_text(json.dumps(new))
@@ -132,6 +135,7 @@ class Migration(unittest.TestCase):
             self.assertIn("--gpu-mode", cfg.models[0].argv)
             self.assertIn("--gpu-share", cfg.models[0].argv)
             self.assertIn("--reasoning-effort", cfg.models[0].argv)
+            self.assertEqual(build_parser().parse_args(cfg.models[0].argv).reasoning_wrap_up, "bare")
             self.assertIn("--video-max-tokens", cfg.models[0].argv)
 
     def test_refuses_non_object_sections(self):
