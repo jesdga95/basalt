@@ -1070,7 +1070,11 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     bool pos_ok = true;
     for (int i = 0; i < count; ++i) {
         if (pos[i] < 0 || pos[i] + B > INT_MAX) pos_ok = false;
-        if (from_[(size_t) sess[i]] > 0 && pos[i] - c_.window < from_[(size_t) sess[i]]) pos_ok = false;
+        // pos_ok gates the unclamped graph path (emit_draft_pass runs with min_pos=0 there), so this
+        // read must hold from_mu_ like every other from_ access: a concurrent skip_prompt_gap (read
+        // worker) or forget_before (slot checkpoint) can raise from_[sess] for the same session.
+        { std::lock_guard<std::mutex> guard(from_mu_);
+          if (from_[(size_t) sess[i]] > 0 && pos[i] - c_.window < from_[(size_t) sess[i]]) pos_ok = false; }
         for (int t = 0; t < B; ++t) {
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
             int32_t* p3 = hp + (size_t) (i * B + t) * 3;
