@@ -63,11 +63,11 @@ bool Verifier::dm_init(std::string& err) {
     // grouped kernels take on one card stays off here. 640-wide layers still join, as they do on a peer.
     const bool split = lb_ != 0 || layer_end != g.n_layers;
     const int rows = peers ? (int) kVerifyDmMaxT : std::min((int) kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, ss_->k)));
-    // One card's whole model that starts with every expert in VRAM runs the zero-doorbell graph and takes the tail once
-    // some leave (refresh_ar), so its tail is built here all the same.  A stage of a layer split or beside a peer card
-    // keeps the host-planned doorbell graph for those windows (beside a peer the tail brings the head and mixer splits
-    // with it), and a forced zero-doorbell graph never leaves.
-    const bool leaves = !peers && !split && !ar_forced_;
+    // A model that starts with every expert of its card in VRAM runs the zero-doorbell graph and takes the tail once
+    // some leave (refresh_ar), so its tail is built here all the same; beside a peer card the experts that leave are the
+    // ones the peer holds copies of, and the tail brings the head and mixer splits with it.  A stage of a layer split
+    // keeps the host-planned doorbell graph for those windows, and a forced zero-doorbell graph never leaves.
+    const bool leaves = !split && !ar_forced_;
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_ && !leaves) { why = "every expert is resident"; fine = true; }
     else if (hits_.h_res == nullptr) why = "no host residency table";

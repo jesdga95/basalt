@@ -86,7 +86,9 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room.
 - **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
-  (up to 8) take the same flags as there; neither is measured on this model. With several cards the MTP drafts: the DFlash 2
+  (up to 8) take the same flags as there; neither is measured on this model. A peer also takes the experts the elastic KV pushes off the
+  main card: its room past the experts the main card lacks holds copies of the main card's coldest experts, so a long context's KV does not
+  move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)). With several cards the MTP drafts: the DFlash 2
   drafter does not run with a layer split, and `--drafter dflash2` asks for it in the modes that allow it. The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).

@@ -1560,7 +1560,9 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < KK; ++j) ids[t * KK + j] = (t * 7 + j * 13) % 64;
             for (int i = 0; i < n; ++i) np += res0[ids[i]] < 0 && res1[ids[i]] >= 0;
             ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
-            auto run_window = [&](bool peer_on, bool vram, int rings) {
+            // `r0` / `r1` / `pt`: other residency tables and the peer's pointer table than the window's own (null: its own)
+            auto run_window = [&](bool peer_on, bool vram, int rings, const int32_t* r0 = nullptr, const int32_t* r1 = nullptr,
+                                  const unsigned long long* pt = nullptr) {
                 std::memset(h_words, 0, 256);
                 h_words[48] = 0xfffffff0u;   // no CPU wait
                 if (peer_on) {
@@ -1568,7 +1570,7 @@ int main(int argc, char** argv) {
                     ck(cudaMemsetAsync(parr, 0, 16, s1), "arrive");
                     K::DmPeerArgs pa;
                     pa.rings_m = h_rings; pa.xq_m = h_xq; pa.xq_stride = xq_stride; pa.seq_m = h_words + 16;
-                    pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = d_ptab; pa.lay = d_lay;
+                    pa.done_m = h_words + 32; pa.rows_m = h_peer; pa.ptr = pt != nullptr ? pt : d_ptab; pa.lay = d_lay;
                     pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = rings;
                     pa.scratch = pscr; pa.arrive = parr;
                     if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
@@ -1578,7 +1580,8 @@ int main(int argc, char** argv) {
                     K::DmRouteArgs ra;
                     ra.ids = d_ids; ra.x = dv[0].x + (size_t) (r % 2) * 4 * H;   // rings alternate inputs
                     ra.n_tok = T; ra.k = (int) KK; ra.n_embd = (int) H;
-                    ra.n_expert = (int) NE; ra.layer = l; ra.res0 = d_res0; ra.res1 = peer_on ? d_res1 : nullptr;
+                    ra.n_expert = (int) NE; ra.layer = l; ra.res0 = r0 != nullptr ? r0 : d_res0;
+                    ra.res1 = !peer_on ? nullptr : r1 != nullptr ? r1 : d_res1;
                     ra.cache_base = dv[0].blob; ra.blob = (long long) L.bytes; ra.plan = d_plan; ra.xq = d_xq2;
                     ra.ring_m = h_rings + r; ra.x_m = h_x + (size_t) r * MT * H; ra.xq_m = h_xq + r * xq_stride;
                     ra.host_seq_m = h_words; ra.peer_seq_m = h_words + 16; ra.ring = (uint32_t) r + 1; ra.ctr = d_ctr;
@@ -1622,6 +1625,70 @@ int main(int argc, char** argv) {
                 // a window whose last ring sends the peer nothing has no done count to check
                 bool done_ok = rows.empty() || h_words[32] == (uint32_t) RINGS;
                 if (!done_ok) { std::printf("  peer done word %u, want %d\n", h_words[32], RINGS); ++g_fail; }
+            }
+            // a copy: an expert both cards hold gives the peer's rows the same bits as CUDA0's, once CUDA0 gives its copy up.
+            // Both cards hold every blob (the expert's slot is its blob on each); window A has CUDA0 hold the copies, window B
+            // has it evicted, so the route sends them to the peer
+            {
+                std::vector<int32_t> mres0 = res0, mres1 = res1, gone = res0;
+                std::vector<int> copied;
+                for (int i = 0; i < n && copied.size() < 3 * (size_t) KK; ++i) {
+                    const int e = ids[i];
+                    if (std::find(copied.begin(), copied.end(), e) != copied.end() || i % 3 == 2) continue;
+                    copied.push_back(e);
+                    mres0[e] = e % NX;
+                    mres1[e] = e % NX;
+                    gone[e] = -1;
+                }
+                std::vector<unsigned long long> mptab((size_t) 64 * NE, 0ull);
+                for (int e = 0; e < NE; ++e)
+                    if (mres1[e] >= 0) mptab[(size_t) l * NE + e] = (unsigned long long) (dv[1].blob + (size_t) mres1[e] * L.bytes);
+                ck(cudaSetDevice(0), "dev0");
+                int32_t *d_mres0 = dmal<int32_t>(NE), *d_mres1 = dmal<int32_t>(NE), *d_gone = dmal<int32_t>(NE);
+                ck(cudaMemcpy(d_mres0, mres0.data(), NE * 4, cudaMemcpyHostToDevice), "copy res0");
+                ck(cudaMemcpy(d_mres1, mres1.data(), NE * 4, cudaMemcpyHostToDevice), "copy res1");
+                ck(cudaMemcpy(d_gone, gone.data(), NE * 4, cudaMemcpyHostToDevice), "copy gone");
+                ck(cudaSetDevice(1), "dev1");
+                unsigned long long* d_mptab = dmal<unsigned long long>(mptab.size());
+                ck(cudaMemcpy(d_mptab, mptab.data(), mptab.size() * 8, cudaMemcpyHostToDevice), "copy ptab");
+                ck(cudaSetDevice(0), "dev0");
+                constexpr int MR = 2;
+                // window A: CUDA0 holds the copies, its grouped call computes their rows into d_parts
+                ck(cudaMemsetAsync(d_parts, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
+                run_window(true, true, MR, d_mres0, d_mres1, d_mptab);
+                ck(cudaStreamSynchronize(s0), "copy window A");
+                ck(cudaSetDevice(1), "dev1");
+                ck(cudaStreamSynchronize(s1), "copy window A peer");
+                ck(cudaSetDevice(0), "dev0");
+                const auto a = down(d_parts, (size_t) K::kDmCap * H);
+                int main_kind = 0;
+                std::vector<int> rows;
+                for (int i = 0; i < n; ++i)
+                    if (std::find(copied.begin(), copied.end(), ids[i]) != copied.end()) {
+                        rows.push_back(i);
+                        main_kind += h_rings[MR - 1].kind[i] == 0;
+                    }
+                // window B: the same copies on the peer, CUDA0's copies gone
+                run_window(true, false, MR, d_gone, d_mres1, d_mptab);
+                ck(cudaStreamSynchronize(s0), "copy window B");
+                ck(cudaSetDevice(1), "dev1");
+                ck(cudaStreamSynchronize(s1), "copy window B peer");
+                ck(cudaSetDevice(0), "dev0");
+                int peer_kind = 0;
+                for (int i : rows) peer_kind += h_rings[MR - 1].kind[i] == 2;
+                const std::vector<float> b(h_peer, h_peer + (size_t) K::kDmCap * H);
+                char what[96];
+                std::snprintf(what, sizeof what, "copy: peer rows vs CUDA0's (%d entries)", (int) rows.size());
+                report(what, l, ndiff_rows(a, b, rows), rows.size() * H);
+                if (rows.empty() || main_kind != (int) rows.size() || peer_kind != (int) rows.size()) {
+                    std::printf("  copy routing: %d of %d entries on CUDA0 while it holds them, %d on the peer once it does not\n",
+                                main_kind, (int) rows.size(), peer_kind);
+                    ++g_fail;
+                }
+                cudaFree(d_mres0); cudaFree(d_mres1); cudaFree(d_gone);
+                ck(cudaSetDevice(1), "dev1");
+                cudaFree(d_mptab);
+                ck(cudaSetDevice(0), "dev0");
             }
             ck(cudaSetDevice(0), "dev0");
             if (bench) {

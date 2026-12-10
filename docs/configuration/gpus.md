@@ -72,14 +72,15 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
 | split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
-| peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first | free VRAM of the peers |
+| peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first. Flash-Next and Qwen4-35B-A3B then deal copies of the main card's coldest experts until the peers' room is gone | free VRAM of the peers |
 | peer, prompt layers | the layers of a long prompt's chunk: the main card reads the first part, each card the next by share | memory bandwidth |
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 
 A part that still does not fit its card is refused with the numbers (what it needs, what is free); lower that card's `gpu-share`,
 `max-context` or `max-running`. A split cut that already fits is left as the share of every byte. Without `gpu-share`, one that does
 not fit moves layers onto a card with room before the refusal. A peer that would hold nothing (the main card holds every expert,
-or its room is gone) is refused too, with `use gpu 0`.
+or its room is gone) is refused too, with `use gpu 0`. Flash-Next and Qwen4-35B-A3B refuse a peer only when its room is gone: beside a
+main card that holds every expert a peer holds copies only.
 
 ## Peer mode
 
@@ -114,6 +115,15 @@ or its room is gone) is refused too, with `use gpu 0`.
   - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)).
+- **Copies of the main card's experts (Flash-Next, Qwen4-35B-A3B).** A peer fills the room left after the experts the main card
+  does not hold (all of it, beside a main card that holds every expert) with copies of the main card's experts, coldest first. The
+  elastic KV takes the main card's coldest slots as a context grows, in steps of any size; an expert with a copy stays on a GPU,
+  where without one it would be read from RAM, and its rows are computed on the peer in the next window. A copy serves no route
+  while the main card holds its expert, so an idle peer costs a window nothing, and it is the first to give its slot to an expert
+  the adaptive rounds or the KV move to the peer. When the KV gives its cells back, the main card takes experts a peer holds into
+  its slots again, at a lower weight than ones nothing holds. The start line says how many there are (`peer GPU 1: N experts, ...
+  M of them copies`). Copies come from the RAM copy, so there are none with `peer-exclusive`. A peer shared with another service
+  needs a larger `peer-reserve-mib`, since the start fills the card to it.
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM a peer keeps free beside its experts and prompt buffers; `peer-exclusive`
   keeps the peer's experts out of RAM when RAM is short; `gpu 0` keeps everything on the main card.
 
@@ -165,7 +175,8 @@ model's experts or caches.
 `gpu "0,1"` with `gpu-mode "peer"` on two cards of 16 GB (two RTX 5080s, say) has each card hold experts in what its VRAM has left. The
 engine sizes the second card to leave room for its prompt buffers (about 200 MiB, computed) and `peer-reserve-mib` more (default
 600 MiB, at least 128). If the start prints `prefill peer: the peer's buffers do not fit`, raise `peer-reserve-mib` (a display or
-another program may be using the card) and its experts shrink by the same amount. `peer GPU 1: N experts` says how many it holds.
+another program may be using the card) and its experts shrink by the same amount. `peer GPU 1: N experts` says how many it holds, and on
+Flash-Next and Qwen4-35B-A3B how many of them are copies of the main card's experts.
 For Hy4-flash on two equal 16 GB Blackwell cards, `gpu-mode "split"` is an alternative that splits both the layers' dense/KV footprint
 and the expert tiers across both cards.
 

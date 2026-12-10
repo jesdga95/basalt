@@ -19,13 +19,13 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // Seeds the adaptive tier's usage counts from the routing of the prompt just read, so the first adaptation rounds
 // of a request already move the experts the new topic uses toward the GPUs.  The earlier usage decays to kSeedKeep and
 // the prompt adds its routed-entry counts scaled to kSeedTokens tokens of usage.  Resident experts are always seeded;
-// of the rest only the kSeedTop with the most prompt entries are (a peer-held one weighs kSeedPeerWeight, since it
+// of the rest only the kSeedTop with the most prompt entries are (a peer-held one weighs kPeerHeldWeight, since it
 // costs less to leave where it is than a CPU one).
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
                             int64_t n_expert, const basalt::core::PeerExperts& peer) {
     constexpr double kSeedTokens = 64.0;
-    constexpr float kSeedKeep = 0.3f, kSeedPeerWeight = 0.35f;
+    constexpr float kSeedKeep = 0.3f;
     constexpr size_t kSeedTop = 32;
     if (tokens <= 0 || usage.empty() || hist.size() != usage.size() || host_res.size() != usage.size()) return;
     std::vector<uint8_t> allow(hist.size(), 1);
@@ -35,7 +35,7 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
         if (hist[i] == 0 || host_res[i] >= 0 || (!loan_experts.empty() && loan_experts[i])) continue;
         allow[i] = 0;
         const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
-        rank.emplace_back((float) hist[i] * (on_peer ? kSeedPeerWeight : 1.0f), i);
+        rank.emplace_back((float) hist[i] * (on_peer ? kPeerHeldWeight : 1.0f), i);
     }
     const size_t k = std::min(rank.size(), kSeedTop);
     std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t) k, rank.end(),
