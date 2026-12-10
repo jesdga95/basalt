@@ -29,7 +29,9 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 ## Quick start
 
 Prebuilt Linux and Windows archives for x64 and Arm64 are attached to each
-[release](https://github.com/jesdga95/basalt/releases) ([what they need](docs/platforms.md#release-archives)); otherwise build from source:
+[release](https://github.com/jesdga95/basalt/releases). On Windows, put the CUDA 13 runtime and cuBLAS libraries on `PATH` before starting `basalt.exe`. See [release archive requirements](docs/platforms.md#release-archives) for the architecture-specific runtime.
+
+To build from source:
 
 ```sh
 git clone https://github.com/jesdga95/basalt && cd basalt
@@ -40,7 +42,12 @@ cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basa
                                         # Ninja runs one compile a CPU thread; another generator: [building](docs/building.md#the-generator)
                                         # -DBASALT_MODELS is required: all, or the ids of the models you want, such as -DBASALT_MODELS=qwen4exp ([building](docs/building.md#building-only-some-models))
 pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt --local-dir models
+```
+
+This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
+
+```sh
+hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
 ```
 
 Put the settings in `basalt_config.json`:
@@ -48,8 +55,7 @@ Put the settings in `basalt_config.json`:
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt", "gpu": "0,1", "gpu-mode": "peer", "kv": "int8" }],
-  "engine": { "resident-experts": true },
+  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
   "server": { "port": 8080 }
 }
 ```
@@ -58,8 +64,23 @@ Put the settings in `basalt_config.json`:
 bin/basalt serve --config basalt_config.json
 ```
 
-The server listens on 127.0.0.1. Every setting: [configuration](docs/configuration/index.md). More examples:
-[example configurations](docs/configuration/examples.md).
+On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
+
+Send the first message with the OpenAI-compatible API:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
+```
+
+In PowerShell:
+
+```powershell
+$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
+(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
+```
+
+See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
 
 ## Models
 
