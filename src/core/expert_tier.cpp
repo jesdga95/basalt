@@ -110,10 +110,17 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const uint64_t ram_reserve = platform::ram_reserve();
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     const uint64_t vram_floor = unified ? std::max(asked_free, ram_reserve) : asked_free;
-    int copies = slots_in(free_b, reserve.copies + vram_floor);
-    if (any_per_expert)
-        copies = (int) std::max<int64_t>(copies, fit_tiered_slots(free_b, reserve.copies, vram_floor, n_expert_));
-    int main_homes = slots_in(free_b, reserve.homes + vram_floor);
+    auto copies_in = [&](uint64_t room) {
+        int n = slots_in(room, reserve.copies + vram_floor);
+        if (any_per_expert)
+            n = (int) std::max<int64_t>(n, fit_tiered_slots(room, reserve.copies, vram_floor, n_expert_));
+        return n;
+    };
+    auto main_homes_in = [&](uint64_t room) {
+        return slots_in(room, reserve.homes + vram_floor);
+    };
+    int copies = copies_in(free_b);
+    int main_homes = main_homes_in(free_b);
     start_floor_ = free_floor_ = vram_floor;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
@@ -144,11 +151,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
     uint64_t avail = available();
     if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
-        main_homes = std::min(main_homes, slots_in(free_b, reserve.homes + vram_floor));
-        int new_copies = slots_in(free_b, reserve.copies + vram_floor);
-        if (any_per_expert)
-            new_copies = (int) std::max<int64_t>(new_copies, fit_tiered_slots(free_b, reserve.copies, vram_floor, n_expert_));
-        copies = std::min(copies, new_copies);
+        main_homes = std::min(main_homes, main_homes_in(free_b));
+        copies = std::min(copies, copies_in(free_b));
         if (cap_per_layer_ >= 0) {
             main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
             copies = (int) std::min<int64_t>(copies, cap_per_layer_);
