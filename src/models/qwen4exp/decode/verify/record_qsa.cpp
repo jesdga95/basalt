@@ -55,10 +55,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
                            qsa_dec_fused_supported(s);
     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
-    // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. Mode 0 only; a streamed q4_0
-    // cache keeps the per-token path, which writes the host copy.
-    const bool fused_q4 = !fused_pre && st.kv_q4 && st.kv_rot && st.kv_mode == 0 && st.host.k_q4 == nullptr &&
-                          qsa_dec_fused_supported(s);
+    // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. The prelude's append writes the
+    // streamed cache's host copy (kp.host) as the per-token append does.
+    const bool fused_q4 = !fused_pre && st.kv_q4 && st.kv_rot && qsa_dec_fused_supported(s);
     auto kv_post_args = [&] {
         QsaDecKvPost kp;
         kp.kcur = v_.kcur_; kp.vcur = v_.vcur_; kp.pos_k = pos_k;
@@ -304,11 +303,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
-        if (v_.batch_stream_) {
-            if (qsa_kv_ssd_enabled()) {
-                kv_ssd_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
-            } else {
-                kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+        {
+            PdlScope pr(pdl, qsaf_wide);   // after the top-k, or (wide) after the join of the selection's branch
+            if (v_.batch_stream_) {
+                if (qsa_kv_ssd_enabled()) {
+                    kv_ssd_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+                } else {
+                    kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+                }
             }
         }
         stamp(l, 12);
@@ -336,7 +338,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-    qsa_kv_resolve(st, *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
+    {
+        PdlScope pr(pdl, qsaf_wide);   // after the top-k, or (wide) after the join of the selection's branch
+        qsa_kv_resolve(st, *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
+    }
     stamp(l, 12);
     const QsaAttnPools pools = qsa_attn_pools(st);
     // staged chunks and the gate in the merge, the same bits. A `--kv q4_0`/nvfp4 cache has rotated keys: the

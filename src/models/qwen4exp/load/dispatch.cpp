@@ -13,7 +13,7 @@ int dispatch(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& split_same = *context.split_same;
     auto& multi_gpu = *context.multi_gpu;
-    auto& pipe_want = *context.pipe_want;
+    auto& pipe_batch_want = *context.pipe_batch_want;
     auto& no_spec = *context.no_spec;
     auto& err = *context.err;
     auto& main_link_gbps = *context.main_link_gbps;
@@ -88,8 +88,8 @@ int dispatch(Context& context) {
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_bytes(l);
             for (int64_t e = 0; e < g.n_expert; ++e) {
+                const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 const size_t i = (size_t) (l * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
@@ -159,7 +159,7 @@ int dispatch(Context& context) {
             .split_devs = split_devs,
             .split_same = split_same,
             .multi_gpu = multi_gpu,
-            .pipe_want = pipe_want,
+            .pipe_batch_want = pipe_batch_want,
             .no_spec = no_spec,
             .err = err,
             .main_link_gbps = main_link_gbps,

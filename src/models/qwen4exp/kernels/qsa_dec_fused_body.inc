@@ -159,8 +159,8 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
     __syncthreads();
 }
 
-// Scale first, then visit the index bits in ascending order, as fwht256_kernel does.
-// Keep the first five butterflies in registers and exchange only across warps through scratch.
+// Scale first, then visit the index bits in ascending order, as fwht256_kernel does: the five low bits in registers
+// across each warp, then one exchange through scratch and the three high bits of each thread's column in registers.
 template <int N>
 __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int d) {
 #pragma unroll
@@ -174,16 +174,26 @@ __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int 
         }
     }
 #pragma unroll
-    for (int bit = 32; bit < HD; bit <<= 1) {
-        if (bit != 32) __syncthreads();  // the previous exchange must finish before reusing scratch
+    for (int i = 0; i < N; ++i) scratch[i * HD + d] = value[i];
+    __syncthreads();
 #pragma unroll
-        for (int i = 0; i < N; ++i) scratch[i * HD + d] = value[i];
-        __syncthreads();
+    for (int i = 0; i < N; ++i) {
+        float reg[HD / 32];
 #pragma unroll
-        for (int i = 0; i < N; ++i) {
-            const float peer = scratch[i * HD + (d ^ bit)];
-            value[i] = (d & bit) ? __fsub_rn(peer, value[i]) : __fadd_rn(value[i], peer);
+        for (int j = 0; j < HD / 32; ++j) reg[j] = scratch[i * HD + j * 32 + (d & 31)];
+#pragma unroll
+        for (int step = 1; step < HD / 32; step *= 2) {   // bit 32 step
+#pragma unroll
+            for (int j = 0; j < HD / 32; j += 2 * step) {
+#pragma unroll
+                for (int k = 0; k < step; ++k) {
+                    const float x = reg[j + k], y = reg[j + k + step];
+                    reg[j + k] = __fadd_rn(x, y);
+                    reg[j + k + step] = __fsub_rn(x, y);
+                }
+            }
         }
+        value[i] = reg[d >> 5];
     }
 }
 

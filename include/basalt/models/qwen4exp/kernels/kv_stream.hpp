@@ -8,10 +8,11 @@
 // Every reader (`qsa_decode_attn_*`, `kv_gather_*`) is unchanged: it goes through the page table as before. What
 // changes is that after the selection and before the attention, `kv_stream_resolve` makes every block the
 // selection names resident - on device, inside the captured graphs:
-//   1. one block of 1,024 threads walks the selected ids: a resident block gets this call's epoch and its clock
-//      reference bit, a missing block is claimed once (page_table -1 -> -2) into a miss list;
-//   2. the same block picks one victim slot per miss with a CLOCK sweep (second chance) that never takes a slot
-//      this call uses, re-points the page table (old block -> -1, new block -> slot);
+//   1. blocks of 1,024 threads walk the selected ids side by side (one block per query and 1,024-id chunk): a
+//      resident block gets this call's epoch and its clock reference bit, a missing block is claimed once
+//      (page_table -1 -> -2) into a miss list;
+//   2. the last of those blocks to finish picks one victim slot per miss with a CLOCK sweep (second chance) that
+//      never takes a slot this call uses, re-points the page table (old block -> -1, new block -> slot);
 //   3. a copy kernel reads the missed blocks from the host copy (zero-copy, over PCIe) into their slots.
 // Writers (`kv_append_*`) write the host copy always, and the slot only if the block is resident, so the slots
 // never go stale and nothing needs invalidating - not after a rejected draft, not on a conversation-cache resume.
@@ -61,7 +62,7 @@ struct KvStreamMap {
     int64_t n_slots = 0;
 };
 
-inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] misses found so far, [12] blocks arrived (both 0 between calls)
 /// The fewest slots a streamed map may have: one step of the resolve's clock sweep (one thread per slot).
 inline constexpr int64_t kKvStreamMinSlots = 1024;
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.

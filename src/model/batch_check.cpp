@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <thread>
 
 namespace basalt::model {
@@ -47,8 +48,10 @@ uint64_t logits_sum(const std::vector<float>& v) {
 
 std::string BatchCheck::summary() const {
     return "batch check: " + std::to_string(compared) + " windows compared, " + std::to_string(differ) + " differ, " +
-           std::to_string(unstable) + " not repeatable alone, " + std::to_string(control_differ) +
-           " differ in the control pass: " + (failed() ? "FAILED" : "PASSED") + "\n";
+           std::to_string(unstable) + " not repeatable alone, " + std::to_string(staged_differ) +
+           " differ in the staged pass, " + std::to_string(overlap_differ) + " differ in the overlapped pass, " +
+           std::to_string(control_differ) + " differ in the control pass: " +
+           (failed() ? "FAILED" : "PASSED") + "\n";
 }
 
 Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int steps, int64_t n_vocab, BatchCheck& out) {
@@ -152,8 +155,8 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         ref[(size_t) i] = std::move(pass[0]);
     }
     // A company pass: all sessions read the prompt from their starts (a fresh start), then the planned calls run in order. Each
-    // window's picks and logits hash are kept in call order, so a later pass compares bitwise with this one. vs_alone: this is
-    // the company pass compared with the solo windows (per-call lines, the solo rule).
+    // window's picks and logits hash are kept in call order, so later passes compare bitwise with this one. vs_alone: this is the
+    // company pass compared with the solo windows (per-call lines, the solo rule). staged: each call runs as stage 0 then stage 1.
     struct Pass {
         std::vector<std::vector<int32_t>> picks;
         std::vector<uint64_t> sums;
@@ -161,7 +164,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         int compared = 0, differ = 0;
         std::string first;               ///< the first differing window's name, or empty
     };
-    const auto company = [&](bool vs_alone, Pass& ps) -> Result {
+    const auto company = [&](bool staged, bool vs_alone, Pass& ps) -> Result {
         std::vector<std::vector<int32_t>> seq((size_t) n);
         for (int i = 0; i < n; ++i)
             if (Result r = read_prompt(i, seq[(size_t) i]); !r.ok()) return r;
@@ -183,7 +186,12 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                 reqs.push_back(r);
                 peers.push_back(ss[p.session]);
             }
-            if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
+            if (staged) {
+                if (Result e = peers[0]->decode_batch_stage0(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
+                if (Result e = peers[0]->decode_batch_stage1(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
+            } else if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) {
+                return e;
+            }
             const std::vector<int> ones(peers.size(), 1);
             if (Result e = peers[0]->decode_kept(peers.data(), ones.data(), (int) peers.size()); !e.ok()) return e;
             std::string line = "round " + std::to_string(c.round) + ", session:window x rows:";
@@ -212,7 +220,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         }
         return {};
     };
-    // the control pass: the company pass's calls again, from a fresh start; compared bitwise with the company pass window by window
+    // the passes after the solo comparison: each compared bitwise with the company pass, window by window
     const auto compare = [](const Pass& base, Pass& other) {
         for (size_t k = 0; k < base.picks.size() && k < other.picks.size(); ++k) {
             ++other.compared;
@@ -226,13 +234,119 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         return std::string(what) + ": " + std::to_string(p.compared) + " windows compared, " + std::to_string(p.differ) +
                " differ, first differing window: " + (p.first.empty() ? std::string("none") : p.first) + "\n";
     };
-    Pass company_p, control_p;
-    if (Result r = company(true, company_p); !r.ok()) return r;
+    Pass company_p, control_p, staged_p;
+    if (Result r = company(false, true, company_p); !r.ok()) return r;
     out.report += pass_line("company pass", company_p);
-    if (Result r = company(false, control_p); !r.ok()) return r;
+    // control: the same company pass again, from a fresh start; must be bitwise the first one
+    if (Result r = company(false, false, control_p); !r.ok()) return r;
     compare(company_p, control_p);
     out.control_differ = control_p.differ;
     out.report += pass_line("control pass (company again)", control_p);
+    // staged: the same company windows through the two split-pipeline stages; must be bitwise the company pass
+    if (ss[0]->split_pipeline_capable()) {
+        if (Result r = company(true, false, staged_p); !r.ok()) return r;
+        compare(company_p, staged_p);
+        out.staged_differ = staged_p.differ;
+        out.report += pass_line("staged pass (stage 0 then stage 1 per call)", staged_p);
+    } else {
+        out.report += "staged pass: not run (the sessions have no split pipeline)\n";
+    }
+    // overlapped: two groups of sessions that share none take turns ({0,1} and {2,3}, then {0} and {1}), each session with its
+    // next alone window. A call's stage 0 runs here while the call before it runs its stage 1 on a second thread, then that
+    // call's kept rows are taken: the serve scheduler's order. Every window must be bitwise the session's alone window.
+    if (ss[0]->split_pipeline_capable() && ss[0]->split_pipeline_overlap_check()) {
+        struct Job {
+            std::vector<Part> parts;
+            std::vector<std::vector<int32_t>> picks;
+            std::vector<std::vector<float>> logits;
+            std::vector<DecodeRequest> reqs;
+            std::vector<ModelSession*> peers;
+            Result res;
+        };
+        std::vector<std::unique_ptr<Job>> jobs;
+        std::vector<int> used((size_t) n, 0);
+        const auto room = [&](const std::vector<int>& g) {
+            return std::all_of(g.begin(), g.end(), [&](int i) { return used[(size_t) i] < count[(size_t) i]; });
+        };
+        const auto add = [&](const std::vector<int>& g) {
+            auto j = std::make_unique<Job>();
+            for (int i : g) j->parts.push_back({i, used[(size_t) i]++});
+            jobs.push_back(std::move(j));
+        };
+        if (n >= 4 && cap >= 6) {   // (a window holds at most 3 rows)
+            const std::vector<int> a{0, 1}, b{2, 3};
+            const int half = std::min(std::min(count[0], count[1]), std::min(count[2], count[3])) / 2;
+            for (int k = 0; k < half && room(a) && room(b); ++k) {
+                add(a);
+                add(b);
+            }
+        }
+        if (cap >= 3) {
+            const std::vector<int> a{0}, b{1};
+            while (room(a) && room(b)) {
+                add(a);
+                add(b);
+            }
+        }
+        Pass ps;
+        const auto fill = [&](Job& j) {   // the call's buffers (made late and dropped early: a row's logits are large)
+            for (const Part& p : j.parts) {
+                const WinRec& w = ref[(size_t) p.session][(size_t) p.k];
+                j.picks.emplace_back(w.tokens.size(), -1);
+                j.logits.emplace_back(w.tokens.size() * (size_t) n_vocab, 0.f);
+                DecodeRequest r;
+                r.tokens = w.tokens.data();
+                r.n_tokens = (int) w.tokens.size();
+                r.pos = w.pos;
+                r.row_tokens = j.picks.back().data();
+                r.logits = j.logits.back().data();
+                j.reqs.push_back(r);
+                j.peers.push_back(ss[p.session]);
+            }
+        };
+        const auto finish = [&](Job& j) -> Result {   // after its stage 1 was joined: the kept rows, then the comparison
+            if (!j.res.ok()) return j.res;
+            const std::vector<int> ones(j.peers.size(), 1);
+            if (Result e = j.peers[0]->decode_kept(j.peers.data(), ones.data(), (int) j.peers.size()); !e.ok()) return e;
+            for (size_t k = 0; k < j.parts.size(); ++k) {
+                const Part& p = j.parts[k];
+                const WinRec& w = ref[(size_t) p.session][(size_t) p.k];
+                ++ps.compared;
+                if (j.picks[k] != w.picks || logits_sum(j.logits[k]) != w.sum) {
+                    ++ps.differ;
+                    if (ps.first.empty()) ps.first = "session " + std::to_string(p.session) + ":window " + std::to_string(p.k);
+                }
+            }
+            return {};
+        };
+        if (jobs.size() >= 2) {
+            std::vector<std::vector<int32_t>> seq((size_t) n);
+            for (int i = 0; i < n; ++i)
+                if (Result r = read_prompt(i, seq[(size_t) i]); !r.ok()) return r;
+            std::thread th;
+            for (size_t j = 0; j < jobs.size(); ++j) {
+                Job& cur = *jobs[j];
+                fill(cur);
+                const Result r0 = cur.peers[0]->decode_batch_stage0(cur.peers.data(), cur.reqs.data(), (int) cur.peers.size());
+                if (th.joinable()) th.join();   // (joined before any return below)
+                if (j > 0) {
+                    if (Result e = finish(*jobs[j - 1]); !e.ok()) return e;
+                    jobs[j - 1].reset();
+                }
+                if (!r0.ok()) return r0;
+                Job* const cj = &cur;
+                th = std::thread([cj] {
+                    cj->res = cj->peers[0]->decode_batch_stage1(cj->peers.data(), cj->reqs.data(), (int) cj->peers.size());
+                });
+            }
+            th.join();
+            if (Result e = finish(*jobs.back()); !e.ok()) return e;
+            out.overlap_differ = ps.differ;
+            out.report += pass_line("overlapped pass (stage 0 beside the call before's stage 1)", ps);
+        } else {
+            out.report += "overlapped pass: not run (too few windows or rows)\n";
+        }
+    }
     return {};
 }
 
