@@ -699,7 +699,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, /*every_card=*/!peers_.empty())) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }

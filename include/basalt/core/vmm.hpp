@@ -18,10 +18,11 @@ uint64_t granularity();
 uint64_t host_granularity();
 /// Whether GPU `dev` can be given access to host VMM memory.
 bool host_mappable(int dev);
-/// CUDA-pinned system memory accessible to the CPU, the current GPU and every other GPU host_mappable names (a layer
-/// split's later stages read the RAM copy's device aliases on their own cards).  Returns the padded mapping size for
-/// free_host; no portable registration is involved.
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped);
+/// CUDA-pinned system memory accessible to the CPU and the current GPU; other GPUs may copy through host endpoints.
+/// `every_card`: also accessible to every other GPU host_mappable names, for a range whose device aliases kernels on
+/// other cards read (a layer split's later stages, the RAM copy).  The driver counts a range once per card that maps it,
+/// against one allowance.  Returns the padded mapping size for free_host; no portable registration is involved.
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool every_card = false);
 void free_host(uint8_t* ptr, uint64_t mapped);
 /// Reserves `bytes` of address space (a multiple of the granularity); null on failure.
 uint8_t* reserve(uint64_t bytes);

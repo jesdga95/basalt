@@ -165,7 +165,8 @@ int main() {
             // One expert can straddle the boundary between two physical backing allocations.
             constexpr uint64_t boundary = 2ull << 30;
             RamAllocation spanning;
-            require(spanning.allocate(boundary + chunk) && spanning.allocation_pinned(), "multi-piece host mapping");
+            require(spanning.allocate(boundary + chunk, true, true, /*every_card=*/true) && spanning.allocation_pinned(),
+                    "multi-piece host mapping");
             std::memset(spanning.data() + boundary - chunk, 0x2b, 2 * chunk);
             roundtrip(spanning.data() + boundary - chunk, 2 * chunk, cards);
             // A kernel on every card that can map host VMM memory reads the range, not only the card that made it: a

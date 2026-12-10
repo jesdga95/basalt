@@ -354,7 +354,7 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool every_card) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -362,10 +362,10 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge) {
         if (pin) {
             uint64_t budget = 0;
             std::string why;
-            // Skip host VMM upfront when the span exceeds the current adapter's non-local budget,
+            // Skip host VMM upfront when the span exceeds the non-local budget of the adapters it is mapped for,
             // falling straight through to ordinary memory and bounded registration.
-            if (!query_host_pin_budget(budget, why, /*current_only=*/true) || bytes <= budget)
-                data_ = vmm::alloc_host(bytes, capacity_);
+            if (!query_host_pin_budget(budget, why, /*current_only=*/!every_card) || bytes <= budget)
+                data_ = vmm::alloc_host(bytes, capacity_, every_card);
         }
         allocation_pinned_ = data_ != nullptr;
     }
