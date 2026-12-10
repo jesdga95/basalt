@@ -1,0 +1,71 @@
+// src/models/deepseek41/stq_peer_prefill.hpp - one STQ/EXL3 layer's routed experts on the second card beside the main
+// card (--gpu-mode peer). The main card gathers the chunk's activations once and copies them over; the second card runs
+// the same fused (small experts) and FP16-dequant + GEMM (large experts) products as the single-card prompt path with
+// the existing kernels only, and copies each expert's rows back into the main card's row block. The split of the RAM
+// experts is priced by the caller (prefill::peer_take); this class only executes what it is given.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "basalt/kernels/iq_kernels.hpp"
+
+namespace basalt::models::deepseek41 {
+
+class StqPeerPrefill {
+public:
+    struct Dims {
+        int main_device = 0;
+        int peer_device = 1;
+        int n_embd = 0;
+        int n_ff = 0;
+        int max_tokens = 0;               // prompt chunk cap (e.g. 4096)
+        int64_t max_rows = 0;             // max total rows peer may compute in one layer
+        size_t max_blob_bytes = 0;        // largest expert blob across layers
+        uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
+    };
+
+    struct Expert {
+        const uint8_t* blob = nullptr;    // peer device ptr if on_peer, else pinned host ptr
+        bool on_peer = false;
+        kernels::NativeExpertLayout L{};
+        uint64_t ebytes = 0;
+        const int32_t* tok = nullptr;     // [n] token indices in [0, n_tokens)
+        int n = 0;                        // row count (> 0)
+        int64_t out_off = 0;              // row offset into dst_main (relative to dst_main)
+    };
+
+    StqPeerPrefill();
+    ~StqPeerPrefill();
+    StqPeerPrefill(const StqPeerPrefill&) = delete;
+    StqPeerPrefill& operator=(const StqPeerPrefill&) = delete;
+
+    /// Picks the largest chunk_rows in {2048, 1024, 512} (clamped to max_rows) whose exact buffer footprint plus
+    /// 64 MiB fits in the peer's free VRAM beside d.peer_reserve_bytes. On tight peer VRAM or any CUDA/cuBLAS
+    /// allocation failure: cleans up completely (0 leaked allocations) and returns false so callers fall back
+    /// gracefully to single-GPU copy.
+    bool open(const Dims& d, std::string& err);
+    void close();
+    bool is_open() const;
+
+    /// Launches one layer asynchronously on an internal worker thread (one persistent worker thread created in open(),
+    /// joined in close() — never spawn a fresh std::thread per layer!).
+    /// `x_main` is [n_tokens][n_embd] fp32 on main_device, ready on `main_stream`.
+    /// Copies `experts` metadata and all `tok` indices synchronously into internal pinned staging BEFORE returning,
+    /// so caller vectors may be destroyed right after `run()` returns.
+    /// Writes each expert's output rows to `dst_main + e.out_off * n_embd` on main_device.
+    bool run(const float* x_main, int n_tokens, float clamp_limit, const std::vector<Expert>& experts,
+             float* dst_main, void* main_stream, std::string& err);
+
+    /// Waits on host only until the worker thread finishes queuing peer work & D2Main copies, then orders
+    /// `main_stream` (on main_device) behind `layer_done_ev_` via `cudaStreamWaitEvent`.
+    /// Returns false with `err` if any CUDA/cuBLAS call failed on the worker.
+    bool join(void* main_stream, std::string& err);
+
+private:
+    struct Impl;
+    Impl* m_ = nullptr;
+};
+
+}  // namespace basalt::models::deepseek41
