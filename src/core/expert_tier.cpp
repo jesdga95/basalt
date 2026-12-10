@@ -145,7 +145,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     uint64_t avail = available();
     if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
         main_homes = std::min(main_homes, slots_in(free_b, reserve.homes + vram_floor));
-        copies = std::min(copies, slots_in(free_b, reserve.copies + vram_floor));
+        int new_copies = slots_in(free_b, reserve.copies + vram_floor);
+        if (any_per_expert)
+            new_copies = (int) std::max<int64_t>(new_copies, fit_tiered_slots(free_b, reserve.copies, vram_floor, n_expert_));
+        copies = std::min(copies, new_copies);
         if (cap_per_layer_ >= 0) {
             main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
             copies = (int) std::min<int64_t>(copies, cap_per_layer_);
@@ -154,7 +157,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // On a unified-memory GPU (integrated without a separate NVML carve-out), GPU VRAM and host RAM draw from one
     // physical pool: main_homes is not allocated yet, so subtract its planned bytes and full-context prompt reserve
     // before sizing the RAM tier, and keep homes on the GPU rather than duplicating every expert into copies-only.
-    const uint64_t unified_gpu_reserve = reserve.homes + asked_free;
+    // Subtract only the excess of vram_floor over ram_reserve here since ram_tier_room subtracts ram_reserve itself.
+    const uint64_t unified_gpu_reserve = reserve.homes + (unified ? vram_floor - ram_reserve : 0);
     auto ram_avail_for = [&](uint64_t host_avail, int homes) -> uint64_t {
         return unified ? core::policy::unified_ram_available(host_avail, homes, one_each, unified_gpu_reserve) : host_avail;
     };
