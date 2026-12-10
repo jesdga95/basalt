@@ -740,10 +740,15 @@ a.tot { color: inherit; text-decoration: none; }
 @media (prefers-reduced-motion: reduce) { #chat, #chat.open { transition: none; } }
 #chat .x { display: grid; place-items: center; width: 28px; height: 28px; margin-right: -6px; border-radius: 4px; color: var(--fg-3); }
 #chat .x:hover { color: var(--fg); background: var(--surface); }
+#chat .x.nw { margin-right: -8px; }
+#chat .x.nw .ic { width: 18px; height: 18px; }
+/* thinking switch: a brain left of the field, accent when on, dim when off */
+#chat .bt { flex: none; display: grid; place-items: center; width: 40px; height: 40px; border: 1px solid var(--line); border-radius: 8px; color: var(--fg-3); background: transparent; }
+#chat .bt .ic { width: 20px; height: 20px; stroke-width: 1.5; }
+#chat .bt:hover { color: var(--fg-2); }
+#chat .bt[aria-pressed="true"] { color: var(--accent); border-color: var(--accent-line); }
 #chat .chd { flex: none; display: flex; align-items: center; gap: 14px; height: 44px; padding: 0 16px; border-bottom: 1px solid var(--line-soft); }
 #chat .mdl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 12px/1 var(--font-mono); color: var(--fg-3); }
-#chat .lnk { flex: none; font: 500 13px/1 var(--font-sans); color: var(--fg-3); padding: 6px 0; }
-#chat .lnk:hover { color: var(--fg); }
 #chat .clog { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
 #chat .nil { margin: auto; max-width: 240px; text-align: center; font: 400 13px/1.5 var(--font-sans); color: var(--fg-3); }
 #chat .cm { display: flex; flex-direction: column; max-width: 88%; min-width: 0; }
