@@ -967,6 +967,17 @@ static void test_open_parameters() {
     CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + tail));
     CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + par("detail", "all of it") + tail));
     CHECK(declared_open && !pre(declared_open, head + par("detail", "early")));
+    auto boolean_open = tool(R"({"type":"object","properties":{"include_bearing":{"type":"boolean"},
+        "reserved":false,"extra-name":{"type":"integer"}},"additionalProperties":true})");
+    CHECK(boolean_open && call_ok(boolean_open, head + par("include_bearing", "true") + tail));
+    CHECK(boolean_open && !call_ok(boolean_open, head + par("include_bearing", "True") + tail));
+    CHECK(boolean_open && !call_ok(boolean_open, head + par("include_bearing", "1") + tail));
+    CHECK(boolean_open && !call_ok(boolean_open, head + par("reserved", "anything") + tail));
+    CHECK(boolean_open && call_ok(boolean_open, head + par("extra-name", "3") + tail));
+    CHECK(boolean_open && !call_ok(boolean_open, head + par("extra-name", "three") + tail));
+    CHECK(boolean_open && call_ok(boolean_open, head + par("include", "True") + tail));
+    CHECK(boolean_open && call_ok(boolean_open, head + par("include_bearing2", "1") + tail));
+    CHECK(boolean_open && call_ok(boolean_open, head + par("include_bearings-extra", "free form") + tail));
     // a schema for additionalProperties types the values it takes
     auto typed = tool(R"({"type":"object","additionalProperties":{"type":"integer"}})");
     CHECK(typed && call_ok(typed, head + par("start", "3") + par("count", "10") + tail));

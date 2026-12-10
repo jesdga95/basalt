@@ -688,7 +688,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             if (extra_raw) extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
         }
         auto make_extra_param = [&]() {
-            const std::string name = c.add_rule(fn_id + "-extra-name", "[a-zA-Z_][a-zA-Z0-9_.-]*");
+            const std::string name = c.add_extra_parameter_name(fn_id + "-extra-name", props);
             if (extra_split) {
                 return c.add_rule(fn_id + "-extra-param",
                                   literal(form.param_open) + " " + name + " (" + literal(form.param_mid_text) + " " +
