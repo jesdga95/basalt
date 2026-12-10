@@ -1,0 +1,36 @@
+{
+  "submitter": "syaffers",
+  "date": "2026-12-10",
+  "commit": "a4013f2663",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Gemma-4-26B-A4B",
+  "gpus": [
+    {
+      "name": "RTX 5050",
+      "vram_gib": 8,
+      "power_w": 130,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.4
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 5 7600, 6 cores",
+  "ram_gbps": 63.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 2066.8,
+  "prefill_64k_tps": 1354.1,
+  "decode_tps": 98.3,
+  "decode_conv_tps": 68.5,
+  "decode_struct_tps": 115.2,
+  "decode_prose_tps": 57.7,
+  "accept_conv_pct": 63.8,
+  "accept_struct_pct": 98.2,
+  "accept_prose_pct": 58.3,
+  "draft_len_conv": 3.4,
+  "draft_len_struct": 5.9,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 65361"
+}
