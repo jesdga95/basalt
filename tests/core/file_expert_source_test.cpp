@@ -312,6 +312,10 @@ void test_file_cache_keep() {
             "the file cache keeps at least its minimum");
     // everything in the file (no RAM above the reserve): the whole largest layer twice and a chunk
     require(file_cache_floor(want, want, FileCache{4 * kGiB, kGiB}) == 9 * kGiB + 2, "two whole layers and a chunk");
+    // --drop-expert-pages gives the pages back, so the same expert set keeps no floor: the RAM tier takes it instead
+    require(file_cache_floor(want, want, FileCache{4 * kGiB, kGiB, true}) == 0, "a drop-pages floor was kept");
+    require(file_cache_keep(avail, reserve, false, want, FileCache{kGiB / 4, 0, true}) == 0,
+            "a drop-pages cache kept a floor");
     // a sliver short (#905: 42.71 GiB free, a 4.2 GiB reserve, a 37.6 GiB complement page-locked): the cache keeps the
     // shortfall, not its whole floor, so about twice the sliver is left in the file instead of the floor and the sliver
     const uint64_t tight_avail = (uint64_t) (42.71 * kGiB), tight_reserve = (uint64_t) (4.2 * kGiB);
@@ -699,6 +703,110 @@ void test_host_memory_namespaced() {
     }
 }
 
+// CS-T: the bounded SSD page cache.  A file-served blob is tracked in LRU on every touch; once the tracked bytes
+// pass the budget the least-recent blobs give their pages back to the file, and a later read of an evicted blob
+// still returns its bytes (the mapping stays valid and the pages fault back in from the file).
+void test_ssd_expert_cache() {
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 3;
+    constexpr int64_t experts = 4;
+    constexpr int64_t embedding = 2560;
+    constexpr int64_t feed_forward = 640;
+    TempDirectory dir;
+
+    NativeFmt fmt;
+    std::string err;
+    require(native_fmt(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, embedding, feed_forward, fmt, err),
+            "IQ2_XS/IQ4_NL synthetic format is unavailable: " + err);
+    const uint64_t blob = (uint64_t) fmt.bytes;
+    const uint64_t layer_bytes = blob * (uint64_t) experts;
+    const uint64_t total = layer_bytes * (uint64_t) layers;
+
+    std::vector<std::pair<uint64_t, char>> markers;
+    std::ostringstream layout;
+    for (int64_t l = 0; l < layers; ++l) {
+        layout << l << ' ' << GGML_TYPE_IQ2_XS << ' ' << GGML_TYPE_IQ4_NL << ' ' << l * layer_bytes << ' ' << blob
+               << '\n';
+        for (int64_t e = 0; e < experts; ++e)
+            markers.emplace_back((uint64_t) l * layer_bytes + (uint64_t) e * blob,
+                                 (char) ('a' + l * experts + e));
+    }
+    create_experts(dir.path, total, markers);
+    require(expert_layout_load_text(layout.str(), layers, experts, err, embedding, feed_forward),
+            "could not load the SSD-cache layout: " + err);
+
+    FileExpertSource source;
+    require(source.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "could not map the SSD-cache experts: " + err);
+
+    auto touch = [&](int64_t l, int64_t e) {
+        const uint8_t* p = source.blob(l, e);
+        require(p != nullptr, "SSD-cache blob lookup failed");
+        require(p[0] == (uint8_t) ('a' + l * experts + e), "SSD-cache blob changed across page drops");
+    };
+
+    // a budget of three blobs: the fourth distinct touch gives back exactly the oldest one
+    source.set_ssd_expert_cache(3 * blob, 0);
+    require(source.ssd_expert_cache_bytes() == 0 && source.ssd_expert_cache_evictions() == 0,
+            "a fresh SSD cache is not empty");
+    touch(0, 0);
+    touch(0, 1);
+    touch(0, 2);
+    require(source.ssd_expert_cache_bytes() == 3 * blob && source.ssd_expert_cache_evictions() == 0,
+            "the SSD cache evicted below its budget");
+    touch(0, 3);
+    require(source.ssd_expert_cache_bytes() == 3 * blob && source.ssd_expert_cache_evictions() == 1,
+            "the SSD cache did not evict to its budget");
+    touch(0, 0);   // (0,0) was the victim; the read faults it back and makes it most recent
+    require(source.ssd_expert_cache_evictions() == 2, "re-touching a cached blob did not evict the next victim");
+    touch(1, 0);
+    require(source.ssd_expert_cache_bytes() == 3 * blob && source.ssd_expert_cache_evictions() == 3,
+            "the SSD cache lost its LRU order across touches");
+
+    // an already-tracked blob is refreshed, not duplicated, and never evicts
+    touch(0, 3);
+    require(source.ssd_expert_cache_bytes() == 3 * blob && source.ssd_expert_cache_evictions() == 3,
+            "re-touching a tracked blob changed the cache size or evicted");
+
+    // an explicit release forgets its node before `release` drops the pages itself
+    const uint64_t freed = source.release(0, 0);
+    require(freed == blob && source.ssd_expert_cache_bytes() == 2 * blob &&
+                source.ssd_expert_cache_evictions() == 3, "release did not forget the tracked SSD blob");
+
+    // both limits zero: the hot path is off again
+    source.set_ssd_expert_cache(0, 0);
+    touch(2, 0);
+    touch(2, 1);
+    require(source.ssd_expert_cache_bytes() == 0 && source.ssd_expert_cache_evictions() == 0,
+            "a disabled SSD cache still tracked or evicted");
+
+    // `--drop-expert-pages` works without the cache: `release` drops an untracked blob's pages too, and a later read
+    // of it comes back from the file
+    source.set_drop_expert_pages(true);
+    require(source.release(2, 0) == blob, "release did not drop the pages of an untracked blob");
+    touch(2, 0);
+
+    // headroom alone, with the machine far from its floor: nothing is dropped
+    source.set_ssd_expert_cache(0, 64 * 1024);
+    touch(2, 0);
+    touch(2, 1);
+    touch(2, 2);
+    touch(2, 3);
+    require(source.ssd_expert_cache_bytes() == 4 * blob && source.ssd_expert_cache_evictions() == 0,
+            "a satisfied headroom floor evicted SSD pages");
+
+    // close resets the accounting
+    source.set_ssd_expert_cache(2 * blob, 0);
+    touch(1, 1);
+    touch(1, 2);
+    touch(1, 3);
+    require(source.ssd_expert_cache_evictions() == 1, "the budget did not survive a reset");
+    source.close();
+    require(source.ssd_expert_cache_bytes() == 0 && source.ssd_expert_cache_evictions() == 0,
+            "close kept SSD cache state");
+}
+
 }  // namespace
 
 int main() {
@@ -716,6 +824,7 @@ int main() {
         test_host_memory_namespaced();
         test_native_variable_layout();
         test_v8_mixed_layout();
+        test_ssd_expert_cache();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

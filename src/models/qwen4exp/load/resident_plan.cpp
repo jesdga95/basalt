@@ -142,6 +142,7 @@ int resident_plan(Context& context) {
     // what experts left in the file read through the OS file cache: every expert of the largest layer, and one prompt
     // chunk's reads for the lent slots the copy leaves out (sized below, with the lent slots)
     basalt::core::FileCache file_cache;
+    file_cache.drop = o.drop_expert_pages;   // the pages are given back, so no floor is kept for them
     for (int64_t l = 0; l < g.n_layers; ++l)
         file_cache.layer_bytes = std::max<uint64_t>(file_cache.layer_bytes,
                                                     (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l));

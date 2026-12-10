@@ -399,6 +399,19 @@ void FileExpertSource::close() {
     file_read_bytes_.store(0);
     file_us_.store(0);
     basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
+    {
+        std::lock_guard<std::mutex> g(ssd_cache_mu_);
+        ssd_cache_budget_ = 0;
+        ssd_cache_headroom_ = 0;
+        ssd_cache_bytes_ = 0;
+        ssd_cache_tick_ = 0;
+        ssd_cache_lru_.clear();
+        ssd_cache_map_.clear();
+        ssd_cache_in_.clear();
+        ssd_cache_headroom_tick_ = 0;
+        ssd_cache_on_.store(false, std::memory_order_relaxed);
+    }
+    ssd_cache_evictions_.store(0, std::memory_order_relaxed);
     view_.reset();
     platform::close_fd(fd_);
     fd_ = -1;
@@ -1447,9 +1460,12 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
     }
     if (from_files) {
         result = mapped_blob(layer, expert);
-        if (result != nullptr)
+        if (result != nullptr) {
             file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-        if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+            if (complement_ready_)
+                file_reads_.fetch_add(1, std::memory_order_relaxed);
+            note_file_expert(layer, expert);
+        }
     }
     if (result != nullptr) ++reads_;
     return result;
@@ -1699,6 +1715,144 @@ bool shared_arena_range_hash(const ExpertFiles& files, const basalt::kernels::cp
 }
 
 }  // namespace
+
+uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    const uint64_t bytes = blob_bytes_at(layer, expert);
+    bool drop_pages = false;
+    {
+        std::lock_guard<std::mutex> g(ssd_cache_mu_);
+        (void) drop_ssd_expert_locked(layer, expert, true);
+        drop_pages = drop_expert_pages_;
+    }
+    // Drop the pages of this blob's range (safe even if it is not tracked as SSD-cached).  The place comes from
+    // `mapped_blob`, the accessor `file_extent` uses, so a range outside the mapping is refused here rather than
+    // handed to the unmap and the fadvise at a recomputed stride.
+    const uint8_t* b = mapped_blob(layer, expert);
+    if (b == nullptr) return 0;
+    const uint64_t off = (uint64_t) (b - base_);
+    const bool dropped = basalt::platform::drop_mapped_view(base_, mapped_bytes_, off, bytes);
+    if (drop_pages && fd_ >= 0) basalt::platform::advise_dontneed(fd_, file_off_ + off, bytes);
+    return dropped ? bytes : 0;
+}
+
+void FileExpertSource::set_ssd_expert_cache(uint64_t budget_bytes, uint64_t headroom_bytes) {
+    {
+        std::lock_guard<std::mutex> g(ssd_cache_mu_);
+        ssd_cache_budget_ = budget_bytes;
+        ssd_cache_headroom_ = headroom_bytes;
+        ssd_cache_bytes_ = 0;
+        ssd_cache_tick_ = 0;
+        ssd_cache_headroom_tick_ = 0;
+        ssd_cache_lru_.clear();
+        ssd_cache_map_.clear();
+        ssd_cache_in_.clear();
+        if ((budget_bytes != 0 || headroom_bytes != 0) && n_layers_ > 0 && n_expert_ > 0) {
+            const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+            ssd_cache_map_.assign(n, {ssd_cache_lru_.end(), 0});
+            ssd_cache_in_.assign(n, 0);
+        }
+        ssd_cache_on_.store(budget_bytes != 0 || headroom_bytes != 0, std::memory_order_relaxed);
+        ssd_cache_evictions_.store(0, std::memory_order_relaxed);
+    }
+}
+
+uint64_t FileExpertSource::ssd_expert_cache_bytes() const {
+    std::lock_guard<std::mutex> g(ssd_cache_mu_);
+    return ssd_cache_bytes_;
+}
+
+void FileExpertSource::set_drop_expert_pages(bool on) {
+    std::lock_guard<std::mutex> g(ssd_cache_mu_);
+    drop_expert_pages_ = on;
+}
+
+uint64_t FileExpertSource::drop_ssd_expert_locked(int64_t layer, int64_t expert, bool forget) {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    uint64_t bytes = 0;
+    if (i < ssd_cache_in_.size() && ssd_cache_in_[i]) {
+        auto it = ssd_cache_map_[i].first;
+        if (it != ssd_cache_lru_.end()) {
+            bytes = it->bytes;
+            if (ssd_cache_bytes_ >= bytes) ssd_cache_bytes_ -= bytes;
+            else ssd_cache_bytes_ = 0;
+            ssd_cache_lru_.erase(it);
+        }
+        ssd_cache_map_[i] = {ssd_cache_lru_.end(), 0};
+        ssd_cache_in_[i] = 0;
+    }
+    if (forget || base_ == nullptr) return bytes;
+    const uint64_t blob_bytes = blob_bytes_at(layer, expert);
+    const uint8_t* b = mapped_blob(layer, expert);
+    if (b == nullptr) return bytes;   // no pages mapped for this blob; its node is already gone
+    const uint64_t off = (uint64_t) (b - base_);
+    (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, off, blob_bytes);
+    // The hint after the drop takes the clean pages out of the file cache too, so the OS keeps only what the engine
+    // still counts; the next use re-reads them from the file.
+    if (drop_expert_pages_ && fd_ >= 0) basalt::platform::advise_dontneed(fd_, file_off_ + off, blob_bytes);
+    ssd_cache_evictions_.fetch_add(1, std::memory_order_relaxed);
+    return bytes;
+}
+
+void FileExpertSource::evict_ssd_cache_headroom_locked() {
+    if (ssd_cache_headroom_ == 0 || ssd_cache_lru_.empty()) return;
+    // MemAvailable counts this cache's clean mapped pages as reclaimable, so they are subtracted: the floor is the
+    // RAM free for the rest of the system once these experts are dropped, which is what the growth was crowding out.
+    for (int round = 0; round < 8 && !ssd_cache_lru_.empty(); ++round) {
+        const uint64_t avail = basalt::platform::available_memory();
+        if (avail == 0) return;
+        const uint64_t elsewhere = avail > ssd_cache_bytes_ ? avail - ssd_cache_bytes_ : 0;
+        if (elsewhere >= ssd_cache_headroom_) return;
+        uint64_t need = ssd_cache_headroom_ - elsewhere;
+        while (need > 0 && !ssd_cache_lru_.empty()) {
+            const SsdCacheNode victim = ssd_cache_lru_.front();
+            const uint64_t freed = drop_ssd_expert_locked(victim.layer, victim.expert, false);
+            need = freed >= need ? 0 : need - freed;
+        }
+    }
+}
+
+void FileExpertSource::note_file_expert(int64_t layer, int64_t expert) {
+    // The gate is read before the lock so an off cache costs one relaxed load and no mutex on the hot path; it is
+    // checked again under the lock, where the flag can also turn off.
+    if (!ssd_cache_on_.load(std::memory_order_relaxed)) return;
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return;
+    const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    const uint64_t b = blob_bytes_at(layer, expert);
+    std::lock_guard<std::mutex> g(ssd_cache_mu_);
+    if (!ssd_cache_on_.load(std::memory_order_relaxed)) return;
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    if (ssd_cache_map_.size() != n) {
+        ssd_cache_map_.assign(n, {ssd_cache_lru_.end(), 0});
+        ssd_cache_in_.assign(n, 0);
+        ssd_cache_lru_.clear();
+        ssd_cache_bytes_ = 0;
+        ssd_cache_tick_ = 0;
+        ssd_cache_headroom_tick_ = 0;
+    }
+    if (ssd_cache_in_[i]) {   // touched again: most recent, and its size is the layer's
+        auto it = ssd_cache_map_[i].first;
+        if (it != ssd_cache_lru_.end()) {
+            ssd_cache_lru_.splice(ssd_cache_lru_.end(), ssd_cache_lru_, it);
+        } else {
+            ssd_cache_in_[i] = 0;
+        }
+    }
+    if (!ssd_cache_in_[i]) {
+        ssd_cache_lru_.push_back(SsdCacheNode{layer, expert, b});
+        ssd_cache_map_[i] = {std::prev(ssd_cache_lru_.end()), 0};
+        ssd_cache_in_[i] = 1;
+        ssd_cache_bytes_ += b;
+    }
+    while (ssd_cache_budget_ != 0 && ssd_cache_bytes_ > ssd_cache_budget_ && !ssd_cache_lru_.empty()) {
+        const SsdCacheNode victim = ssd_cache_lru_.front();
+        (void) drop_ssd_expert_locked(victim.layer, victim.expert, false);
+    }
+    // The meminfo read is not free: the floor is checked every 32 touches, which is well under a decode step.
+    if (ssd_cache_headroom_ != 0 && (++ssd_cache_headroom_tick_ & 31u) == 0)
+        evict_ssd_cache_headroom_locked();
+}
 
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 

@@ -59,6 +59,17 @@ int sources(Context& context) {
         if (!src.open(expert_files.experts, g.n_layers, g.n_expert, err)) {
             return fatal_start_error(err);
         }
+        const int64_t ssd_cache_mib = std::max<int64_t>(0, o.ssd_expert_cache_mib);
+        const int64_t ssd_headroom_mib = std::max<int64_t>(0, o.ssd_expert_cache_headroom_mib);
+        // Disabled for now: 4096 MiB in the resident mode unless the flag says otherwise (an explicit 0 keeps it off).
+        // if (!o.ssd_expert_cache_given && ssd_headroom_mib == 0 && o.resident_cpu_experts) ssd_cache_mib = 4096;
+        src.set_ssd_expert_cache((uint64_t) ssd_cache_mib << 20, (uint64_t) ssd_headroom_mib << 20);
+        if (ssd_cache_mib > 0 || ssd_headroom_mib > 0)
+            basalt::log::info("basalt generate", "SSD expert cache: budget %lld MiB, headroom %lld MiB",
+                         (long long) ssd_cache_mib, (long long) ssd_headroom_mib);
+        src.set_drop_expert_pages(o.drop_expert_pages);
+        if (o.drop_expert_pages)
+            basalt::log::info("basalt generate", "expert file pages are given back on release (--drop-expert-pages)");
         basalt::log::info("basalt generate", "experts via mmap (--mmap-experts)");
         srcp = &src;
     } else {
@@ -72,6 +83,9 @@ int sources(Context& context) {
                      (double) basalt::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
         srcp = &arena_src;
+        if (o.drop_expert_pages)
+            basalt::log::warn("basalt generate", "--drop-expert-pages needs --mmap-experts or --resident-experts: the "
+                                                 "arena path reads each expert once");
     }
     // the pool is built once the start-up picks are known (below, with the resident RAM plan)
     std::optional<basalt::kernels::cpu::ExpertPool> pool_store;
