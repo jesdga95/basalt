@@ -681,6 +681,66 @@ int main() {
         }
     }
 
+    // compact_peer_slots: exact 256B-aligned per-expert peer sizing across single/multi-peer topologies
+    {
+        const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+        // Ground-truth hand-calculated case: 2 layers, 10 experts/layer, rank offset = 2.
+        // Experts r=2..9 have sizes: r=2..5 are 4 MiB, r=6..9 are 8 MiB (max_blob = 12 MiB for r=0..1).
+        // Per-step costs across 2 layers: steps 0..3 cost 8 MiB each (cum: 8, 16, 24, 32 MiB);
+        // steps 4..7 cost 16 MiB each (cum: 48, 64, 80, 96 MiB).
+        std::vector<std::vector<uint64_t>> rb(2, std::vector<uint64_t>(10, 4 * MiB));
+        for (int l = 0; l < 2; ++l) {
+            rb[l][0] = rb[l][1] = 12 * MiB;
+            for (int r = 6; r < 10; ++r) rb[l][r] = 8 * MiB;
+        }
+        const PeerBlocks b1 = split_layers(2, 1);
+        const std::vector<int> off2 = {2, 2};
+        const uint64_t res = 10 * MiB;
+        // Exact 48 MiB usable + 64B read_past -> 5 experts/layer (4*8 + 1*16 = 48 MiB); 1 byte less -> 4 experts/layer.
+        CHECK(compact_peer_slots(b1, rb, off2, {res + 48 * MiB + 64}, {res}, 10) == 5);
+        CHECK(compact_peer_slots(b1, rb, off2, {res + 48 * MiB + 63}, {res}, 10) == 4);
+        // Uniform max_blob (12 MiB * 2 = 24 MiB/slot) would only fit 48 / 24 = 2 slots/layer, vs. 5 compact.
+        CHECK(uniform_peer_slots({res + 48 * MiB + 64}, {24 * MiB}, res, 10) == 2);
+        // Huge card caps cleanly at n_expert - rank_offset = 10 - 2 = 8 (never exceeds available experts).
+        CHECK(compact_peer_slots(b1, rb, off2, {64 * GiB}, {res}, 10) == 8);
+        // Below reserve -> 0.
+        CHECK(compact_peer_slots(b1, rb, off2, {res}, {res}, 10) == 0);
+
+        // Multi-topology sweep (40 layers, 384 experts, mixed 10.7 MiB hot / 7.5 MiB mid / 6.0 MiB cold):
+        std::vector<std::vector<uint64_t>> ds_rb(40, std::vector<uint64_t>(384, 6 * MiB));
+        for (int l = 0; l < 40; ++l) {
+            for (int r = 0; r < 24; ++r) ds_rb[l][r] = 11000000ull;   // ~10.49 MiB (unaligned, tests 256B rounding)
+            for (int r = 24; r < 120; ++r) ds_rb[l][r] = 7500000ull;
+            for (int r = 120; r < 384; ++r) ds_rb[l][r] = 6000000ull;
+        }
+        const uint64_t max_b_aligned = (11000000ull + 255) / 256 * 256;
+        const std::vector<uint64_t> lb40(40, max_b_aligned);
+        const uint64_t peer_res = 600 * MiB + 448 * MiB;
+        const std::vector<int> ds_off(40, 20);
+        // Single peer across 8 / 12 / 16 / 24 / 32 / 48 / 96 GB cards: compact >= uniform, bounded by 384 - 20 = 364.
+        int prev_c = -1;
+        for (uint64_t gb : {8ull, 12ull, 16ull, 24ull, 32ull, 48ull, 96ull}) {
+            const uint64_t room = gb * GiB - 512 * MiB;
+            int uni_h = 0;
+            const PeerBlocks b = split_by_bytes(lb40, {room}, peer_res, 384, uni_h);
+            const int comp_h = compact_peer_slots(b, ds_rb, ds_off, {room}, {peer_res}, 384);
+            CHECK(comp_h >= uni_h);
+            CHECK(comp_h <= 384 - 20);
+            CHECK(comp_h >= prev_c);
+            if (gb >= 12 && gb <= 32) CHECK(comp_h > uni_h);
+            prev_c = comp_h;
+        }
+        // Asymmetric 3-GPU (1 main + 2 peers: 32 GB + 8 GB) via split_by_bytes: both peers fit compact >= uniform.
+        {
+            const std::vector<uint64_t> rooms = {31 * GiB, 7 * GiB};
+            int uni_h = 0;
+            const PeerBlocks ba = split_by_bytes(lb40, rooms, peer_res, 384, uni_h);
+            CHECK(ba.lo.size() == 2 && ba.hi[0] - ba.lo[0] > ba.hi[1] - ba.lo[1]);
+            const int comp_h = compact_peer_slots(ba, ds_rb, ds_off, rooms, {peer_res, peer_res}, 384);
+            CHECK(comp_h > uni_h && comp_h <= 364);
+        }
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;
