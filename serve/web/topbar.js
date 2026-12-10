@@ -140,6 +140,9 @@ const BTBar = (function () {
   }
 
   /* what the Share card shows: the state's best decode and best prefill, the model, the cards and the host */
+  // the engine build for the card: v0.7.2 · 4503d9a78a (the commit only when the engine knows it)
+  const buildOf = e => [e.version ? (/^v/.test(String(e.version)) ? String(e.version) : `v${e.version}`) : "",
+                        e.commit && e.commit !== "unknown" ? String(e.commit) : ""].filter(Boolean).join(" \u00b7 ");
   function shareData() {
     if (!M || !M.live) return null;
     const best = M.best || {}, dec = best.decode, pre = bestRead(best, M.requests || []);
@@ -149,7 +152,7 @@ const BTBar = (function () {
     const ram = isNum(hw.ram_total) && hw.ram_total > 0 ? `${Math.round(hw.ram_total / 1024 ** 3)} GB RAM` : "";
     const cpu = [shortCpu(st.cpu_name), ram].filter(Boolean).join("  /  ");
     return { model: (M.engine || {}).model || lastName, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
-             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu, cpu };
+             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu, cpu, build: buildOf(M.engine || {}) };
   }
 
   /* ---- markup ---- */

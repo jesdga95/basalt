@@ -1,8 +1,8 @@
 "use strict";
-/* The Share card: a 1200x630 canvas (contour terrain, the mark, the model, best decode, best prefill, the hardware, the date) in a
+/* The Share card: a 1200x630 canvas (contour terrain, mark, model, best decode and prefill, hardware, date, engine build) in a
    dialog over a dimmed, blurred page. The close, Copy image and Download controls are DOM over the canvas, so the exported PNG is
    clean. The card is always English: it is an image to post, and the canvas fonts are Geist's Latin subset.
-   BTShare.open({ model, dec, pre, gpu, cpu }) takes the figures from topbar.js (the state's best record). */
+   BTShare.open({ model, dec, pre, gpu, cpu, build }) takes the figures from topbar.js (the state's best record). */
 function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
 function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P.push(r());
  const g=(x,y)=>P[((y&255)<<8)|(x&255)],sm=t=>t*t*(3-2*t);
@@ -65,7 +65,7 @@ function drawCard(c,d){
  x.font='500 24px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,488);
  x.font='400 18px "Geist Mono"';x.fillStyle="#7E8993";if(d.cpu)x.fillText(d.cpu,L,522);
  x.fillStyle="rgba(46,56,66,.9)";x.fillRect(L,560,W-2*L,1);
- x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.date,L,592);
+ x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
  x.textAlign="right";x.fillText("basalt.jgulfo.com",W-L,592);x.textAlign="left";
 }
 
@@ -134,7 +134,7 @@ const BTShare = (function () {
     if (host !== mine) return;
     const canvas = host.querySelector("#sh-card");
     const date = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-    drawCard(canvas, { model: d.model, dec: d.dec, pre: d.pre, gpu: d.gpu, cpu: d.cpu, date, markImg });
+    drawCard(canvas, { model: d.model, dec: d.dec, pre: d.pre, gpu: d.gpu, cpu: d.cpu, build: d.build, date, markImg });
     canvas.toBlob(b => {
       if (host !== mine || !b) return;
       blob = b;
