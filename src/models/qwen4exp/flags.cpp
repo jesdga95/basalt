@@ -156,9 +156,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
             const std::string k = kv.substr(0, eq);
             if (k == "dmtp_case") basalt::core::diagnostics().exp_case = kv.substr(eq + 1);   // a path, not a number
-            else if (k == "ple_service") basalt::core::diagnostics().exp_ple_service = kv.substr(eq + 1);
             else if (k == "ple_file") basalt::core::diagnostics().exp_ple_file = kv.substr(eq + 1);
-            else if (k == "ple_service_lib") basalt::core::diagnostics().exp_ple_service_lib = kv.substr(eq + 1);
             else basalt::core::diagnostics().exp[k] = std::atof(kv.c_str() + eq + 1);
         }
     }

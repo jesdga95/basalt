@@ -29,13 +29,8 @@
 #include <memory>
 #include <thread>
 #include <vector>
-#include <chrono>
-#include <string>
 #include <stdexcept>
 #include "basalt/log.hpp"
-#include "basalt/core/diag.hpp"
-#include "basalt/platform/dynlib.hpp"
-#include "basalt/platform/process.hpp"
 
 
 namespace basalt::kernels {
@@ -172,138 +167,6 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
 }
 
 // ---------------------------------------------------------------------------------------------------
-// service-ple: the table's rows from a service-ple agent instead of the pack (`--exp ple_service=ADDRESS`, an address as
-// libserviceple takes it, such as "unix:/run/service-ple/agent.sock;host:18460"). The client library is loaded at run time
-// (`--exp ple_service_lib=FILE`, default libserviceple.so on the loader's search path), so the build does not depend on it.
-// The service serves BF16 rows in the order of the pack's table. The pack's table stays open as the last resort: rows the
-// service cannot give come from the pack, with an error line at most every 10 s. Switching between the agent's network and
-// its local file is the agent's own; here a read gives the rows or it does not.
-struct SpleClient {
-    using OpenFn = void* (*)(const char*, char*, int);
-    using InfoFn = int (*)(void*, uint64_t*, uint32_t*, uint16_t*, uint64_t*);
-    using RowsFn = int (*)(void*, const int64_t*, uint64_t, int64_t, int64_t, uint8_t*, char*, int);
-    using CloseFn = void (*)(void*);
-    basalt::platform::DynLib lib;
-    void* h = nullptr;
-    OpenFn abrir = nullptr;
-    InfoFn info = nullptr;
-    RowsFn filas = nullptr;
-    CloseFn cerrar = nullptr;
-    std::string address;
-    uint64_t n_rows = 0;
-    int hd = 0;
-    float scale = 1.0f;
-    std::mutex open_mu;
-    std::chrono::steady_clock::time_point next_open{};
-    std::atomic<uint64_t> rows_service{0}, rows_pack{0}, failures{0};
-    std::atomic<int64_t> last_alarm_ms{0};
-
-    bool enabled() const { return !address.empty(); }
-
-    void alarm(const char* what, const std::string& why) {
-        ++failures;
-        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch()).count();
-        int64_t last = last_alarm_ms.load();
-        if (now - last >= 10000 && last_alarm_ms.compare_exchange_strong(last, now))
-            basalt::log::warn("service-ple", "%s (%s); rows from the pack's own table (%llu so far, %llu failures)",
-                               what, why.c_str(), (unsigned long long) rows_pack.load(), (unsigned long long) failures.load());
-    }
-
-    // Connects, or reconnects after a failed open at most every 30 s; the service's table must have the pack's rows and width.
-    bool connect() {
-        if (h != nullptr) return true;
-        std::lock_guard<std::mutex> lk(open_mu);
-        if (h != nullptr) return true;
-        const auto now = std::chrono::steady_clock::now();
-        if (now < next_open) return false;
-        next_open = now + std::chrono::seconds(30);
-        char err[256] = {};
-        void* c = abrir(address.c_str(), err, (int) sizeof err);
-        if (c == nullptr) { alarm("cannot connect to service-ple", err); return false; }
-        uint64_t rows = 0, fp = 0;
-        uint32_t row_bytes = 0;
-        uint16_t sc = 0;
-        info(c, &rows, &row_bytes, &sc, &fp);
-        if (rows != n_rows || row_bytes != (uint32_t) hd * 2) {
-            char buf[200];
-            std::snprintf(buf, sizeof buf, "service table %llu rows x %u B, pack table %llu rows x %d BF16 values",
-                          (unsigned long long) rows, row_bytes, (unsigned long long) n_rows, hd);
-            cerrar(c);
-            address.clear();   // another table: off for the rest of the run
-            basalt::log::warn("service-ple", "service-ple off: %s; the pack's own table is used", buf);
-            return false;
-        }
-        if (sc != 0 && sc != 0x3f80) {
-            const uint32_t w = (uint32_t) sc << 16;
-            std::memcpy(&scale, &w, 4);
-        }
-        basalt::log::info("service-ple", "connected to %s: %llu rows x %d BF16, fingerprint %016llx, scale %g", address.c_str(),
-                          (unsigned long long) rows, hd, (unsigned long long) fp, (double) scale);
-        h = c;
-        return true;
-    }
-
-    bool open(uint64_t rows, int head_dim) {
-        const basalt::core::Diag& d = basalt::core::diagnostics();
-        if (d.exp_ple_service.empty()) return false;
-        const std::string file = d.exp_ple_service_lib.empty() ? std::string("libserviceple.so") : d.exp_ple_service_lib;
-        const size_t slash = file.find_last_of("/\\");
-        lib = slash == std::string::npos ? basalt::platform::DynLib::open_app(file)
-                                         : basalt::platform::DynLib::open_app(file.substr(slash + 1), file.substr(0, slash));
-        if (!lib) {
-            basalt::log::warn("service-ple", "%s does not load; the pack's own table is used", file.c_str());
-            return false;
-        }
-        abrir = lib.sym<OpenFn>("sple_abrir");
-        info = lib.sym<InfoFn>("sple_info");
-        filas = lib.sym<RowsFn>("sple_filas");
-        cerrar = lib.sym<CloseFn>("sple_cerrar");
-        if (!abrir || !info || !filas || !cerrar) {
-            basalt::log::warn("service-ple", "%s lacks the sple_* functions; the pack's own table is used", lib.path().c_str());
-            lib.reset();
-            return false;
-        }
-        // a failed read must come back as a failure, not as zero rows, so the pack's table can answer it
-        basalt::platform::set_env("SERVICE_PLE_DEGRADAR", "0");
-        address = d.exp_ple_service;
-        n_rows = rows;
-        hd = head_dim;
-        basalt::log::info("service-ple", "n-gram rows from %s, the pack's table as the last resort", address.c_str());
-        connect();
-        return enabled();
-    }
-
-    // rows[n] -> out[n * hd] floats; false when the service cannot give them (the caller reads the pack)
-    bool read(const uint32_t* rows, size_t n, float* out) {
-        if (!enabled() || !connect()) return false;
-        std::vector<int64_t> ids(rows, rows + n);
-        std::vector<uint8_t> raw(n * (size_t) hd * 2);
-        char err[256] = {};
-        if (filas(h, ids.data(), n, 0, (int64_t) n_rows, raw.data(), err, (int) sizeof err) != 0) {
-            alarm("service-ple gave no rows", err);
-            return false;
-        }
-        for (size_t i = 0; i < n * (size_t) hd; ++i) {
-            uint16_t u;
-            std::memcpy(&u, raw.data() + 2 * i, 2);
-            const uint32_t w = (uint32_t) u << 16;
-            float f;
-            std::memcpy(&f, &w, 4);
-            out[i] = f * scale;
-        }
-        rows_service += n;
-        return true;
-    }
-
-    void close() {
-        if (h != nullptr && cerrar != nullptr) cerrar(h);
-        h = nullptr;
-        address.clear();
-        lib.reset();
-    }
-};
-
 enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, EXL3 };
 
 struct PleTable::Impl {
@@ -317,14 +180,12 @@ struct PleTable::Impl {
     PleIo mode = PleIo::Mmap;
     basalt::ngram::PleReader reader;
     basalt::core::RamTable ram;   // --ple-io ram: the table whole in memory
-    SpleClient svc;   // service-ple first with --exp ple_service; the reader or mapping above is the last resort
     // `ring_mu` guards the single-token slot (ticket, pending, rows) and the prefetch ring (n_prefetch,
     // prefetch_tickets, prefetch_keys). It is held only to read or change those fields, never across a reader
     // wait or an SSD read. The ring and the slot belong to the decode path; the prompt path uses `gather_rows`.
     std::mutex ring_mu;
     basalt::ngram::PleReader::Ticket ticket;
     bool pending = false;
-    bool svc_issued = false;   // the pending token was issued in service mode: no reader ticket
     bool locked = false;
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
@@ -590,7 +451,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->locked = impl_->ram.held();
     }
     impl_->mode = io.mode;
-    impl_->svc.open(impl_->n_rows, impl_->hd);
     return true;
 }
 
@@ -609,7 +469,6 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
-    if (impl_->svc.enabled()) return;   // the service is asked at collect time
     if (impl_->mode != PleIo::Direct) {
         if (!impl_->locked && impl_->ram.data() == nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
@@ -631,7 +490,6 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 }
 
 void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
-    if (impl_->svc.enabled()) return;
     if (impl_->mode != PleIo::Direct) {
         if (!impl_->locked && impl_->ram.data() == nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
@@ -649,7 +507,6 @@ void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
 
 void PleTable::close() {
     wait_prefetches();
-    impl_->svc.close();
     impl_->reader.close();
     impl_->ram.close();
     impl_->pending = false;
@@ -678,7 +535,6 @@ const char* PleTable::format() const {
 PleIo PleTable::mode() const { return impl_->mode; }
 
 bool PleTable::host_view(PleHostView& v) const {
-    if (impl_->svc.enabled()) return false;   // rows come from service-ple: no device gather of the pack
     if (impl_->mode != PleIo::Mmap || impl_->data == nullptr) return false;
     if (impl_->fmt != PleFormat::IQ4_NL && impl_->fmt != PleFormat::EXL3 && impl_->fmt != PleFormat::Q8_0) return false;
     static const Mul1BySum cb;
@@ -698,14 +554,6 @@ int PleTable::head_dim() const { return impl_->hd; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
-    if (impl_->svc.enabled()) {
-        if (impl_->svc.read(&row, 1, out160)) return;
-        ++impl_->svc.rows_pack;
-    }
-    read_row_pack(row, out160);
-}
-
-void PleTable::read_row_pack(uint32_t row, float* out160) const {
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         uint8_t raw[PLE_ROW_BYTES_MAX];
         std::string err;
@@ -730,13 +578,6 @@ bool PleTable::issue(const uint32_t* rows16) {
     wait_prefetches();
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
-        if (impl_->svc.enabled()) {
-            if (impl_->pending) return false;
-            std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
-            impl_->pending = true;
-            impl_->svc_issued = true;
-            return true;
-        }
         if (impl_->mode == PleIo::Direct) {
             if (impl_->pending) return false;              // one token in flight per table
             std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
@@ -754,19 +595,11 @@ bool PleTable::issue(const uint32_t* rows16) {
 
 bool PleTable::collect(float* out2560, std::string& err) {
     basalt::ngram::PleReader::Ticket t;
-    bool svc = false;
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
         if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
         impl_->pending = false;
         t = impl_->ticket;
-        svc = impl_->svc_issued;
-        impl_->svc_issued = false;
-    }
-    if (svc) {
-        if (impl_->svc.read(impl_->rows, PLE_N_HEADS, out2560)) return true;
-        impl_->svc.rows_pack += PLE_N_HEADS;
-        return gather_rows_pack(impl_->rows, 1, out2560, err);
     }
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(t, err)) return false;
@@ -775,7 +608,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row_pack(impl_->rows[h], out2560 + (size_t) h * impl_->hd);
+    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->hd);
     return true;
 }
 
@@ -864,14 +697,6 @@ void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.s
 #endif
 
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
-    if (impl_->svc.enabled()) {
-        if (impl_->svc.read(rows, n_tokens * (size_t) PLE_N_HEADS, out)) return true;
-        impl_->svc.rows_pack += n_tokens * (size_t) PLE_N_HEADS;
-    }
-    return gather_rows_pack(rows, n_tokens, out, err);
-}
-
-bool PleTable::gather_rows_pack(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
@@ -903,14 +728,14 @@ bool PleTable::gather_rows_pack(const uint32_t* rows, size_t n_tokens, float* ou
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows + i0, k);
         for (size_t j = 0; j < k; ++j) {
             const size_t i = i0 + j;
-            read_row_pack(rows[i], out + i * impl_->hd);
+            read_row(rows[i], out + i * impl_->hd);
         }
     }
     return true;
 }
 
 bool PleTable::warm_rows(const uint32_t* rows, size_t n_tokens, std::string& err) {
-    if (impl_->svc.enabled() || impl_->mode != PleIo::Direct) return true;
+    if (impl_->mode != PleIo::Direct) return true;
     std::vector<uint8_t> raw(n_tokens * (size_t) PLE_N_HEADS * impl_->rb);
     return impl_->reader.collect(impl_->reader.issue(rows, n_tokens * (size_t) PLE_N_HEADS, raw.data()), err);
 }
@@ -957,13 +782,6 @@ void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_del
 void PleTable::rearm_keepalive() { impl_->reader.rearm_keepalive(); }
 
 std::string PleTable::io_report() const {
-    if (impl_->svc.enabled() || impl_->svc.rows_pack > 0) {
-        char b[200];
-        std::snprintf(b, sizeof b, "ple service-ple: %llu rows from the service, %llu from the pack (last resort), %llu failures",
-                      (unsigned long long) impl_->svc.rows_service.load(), (unsigned long long) impl_->svc.rows_pack.load(),
-                      (unsigned long long) impl_->svc.failures.load());
-        return b;
-    }
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
     const basalt::ngram::ReaderStats s = impl_->reader.snapshot();
     char buf[400];
@@ -981,14 +799,6 @@ std::string PleTable::io_report() const {
 }
 
 void PleTable::gather(const uint32_t* rows16, float* out2560) const {
-    if (impl_->svc.enabled()) {
-        if (impl_->svc.read(rows16, PLE_N_HEADS, out2560)) return;
-        impl_->svc.rows_pack += PLE_N_HEADS;
-        std::string err;
-        if (!const_cast<PleTable*>(this)->gather_rows_pack(rows16, 1, out2560, err))
-            std::memset(out2560, 0, (size_t) PLE_N_HEADS * impl_->hd * sizeof(float));
-        return;
-    }
     if (impl_->mode == PleIo::Direct) {
         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
         PleTable* self = const_cast<PleTable*>(this);
@@ -1014,7 +824,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
     if (!impl_->locked)
         basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row_pack(rows16[h], out2560 + (size_t) h * impl_->hd);
+    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->hd);
 }
 
 }  // namespace basalt::kernels

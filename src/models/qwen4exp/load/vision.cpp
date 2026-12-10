@@ -58,7 +58,7 @@ int vision(Context& context) {
         }
         std::string ple_path = o.model;
         if (const std::string& pf = basalt::core::diagnostics().exp_ple_file; !pf.empty()) {
-            // --exp ple_file: the table from the BF16 safetensors file (the one service-ple serves), not the pack
+            // --exp ple_file: the table from the BF16 safetensors file of the checkpoint's own shards, not the pack
             const std::string why = basalt::kernels::register_safetensors_ple(pf);
             if (!why.empty()) return fatal_start_error(why);
             ple_path = pf;
