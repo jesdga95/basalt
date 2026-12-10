@@ -1,6 +1,7 @@
 """A request waiting for its turn, or whose tool argument is held back, keeps the stream alive."""
 import threading
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from serve import service as service_module
@@ -56,6 +57,56 @@ class QueueKeepAlive(unittest.TestCase):
         self.assertEqual(svc.status["queued"], 0)
         self.assertEqual(svc.engine.requests, [])
         svc.fifo.release()
+
+    def test_cancelled_request_does_not_start_when_fifo_becomes_free(self):
+        for mode in ("chat", "raw"):
+            with self.subTest(mode=mode):
+                svc, tok = service("ok")
+                cancel = threading.Event()
+
+                def request(event):
+                    if mode == "raw":
+                        return svc.run_raw(tok.encode("hi"), 200, {}, event)
+                    return run(svc, tok, event)
+
+                with svc.fifo:
+                    gen = request(cancel)
+                    self.assertEqual(next(gen)[0], "ping")
+                    self.assertEqual(svc.status["queued"], 1)
+                    cancel.set()
+                # The prior request released the FIFO before the waiting generator resumed.
+                with patch.object(svc, "ensure_loaded", wraps=svc.ensure_loaded) as load:
+                    events = list(gen)
+                self.assertEqual(svc.engine.requests, [])
+                load.assert_not_called()
+                self.assertEqual([(kind, data["finish"]) for kind, data in events], [("done", "cancel")])
+                self.assertEqual(svc.status["queued"], 0)
+                self.assertEqual(len(svc.waiting), 0)
+                self.assertTrue(svc.fifo.acquire(blocking=False))
+                svc.fifo.release()
+                self.assertEqual(list(request(threading.Event()))[-1][0], "done")
+                self.assertTrue(svc.engine.requests)
+
+    def test_cancel_during_fifo_acquire_releases_the_turn(self):
+        svc, tok = service("ok")
+        cancel = threading.Event()
+        lock = svc.fifo
+        fifo = Mock(wraps=lock)
+
+        def acquire(*args, **kwargs):
+            got = lock.acquire(*args, **kwargs)
+            if got:
+                cancel.set()
+            return got
+
+        fifo.acquire.side_effect = acquire
+        with patch.object(svc, "fifo", fifo):
+            events = list(run(svc, tok, cancel))
+        self.assertEqual(svc.engine.requests, [])
+        self.assertEqual([(kind, data["finish"]) for kind, data in events], [("done", "cancel")])
+        fifo.release.assert_called_once_with()
+        self.assertTrue(lock.acquire(blocking=False))
+        lock.release()
 
     def test_a_request_closed_while_waiting_is_no_longer_queued(self):
         svc, tok = service("ok")
