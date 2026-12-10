@@ -181,6 +181,11 @@ struct PleHostView {
     const float* mul1_by_sum = nullptr; ///< EXL3: 1021 values
 };
 
+/// --exp ple_file: registers PATH, a safetensors file holding the n-gram table as BF16 shards
+/// (`...ngram_embedding.shard_K.weight`, [rows, width], contiguous in shard order), as a GGUF view with one
+/// `per_layer_token_embd.weight` tensor, so PleTable::open(PATH) reads it in place. Empty string on success.
+std::string register_safetensors_ple(const std::string& path);
+
 class PleTable {
 public:
     PleTable();
@@ -260,6 +265,9 @@ public:
     bool host_view(PleHostView& v) const;
 
 private:
+    /// The pack's own table (mapping or SSD reader), without asking service-ple: its last resort.
+    bool gather_rows_pack(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    void read_row_pack(uint32_t row, float* out160) const;
     struct Impl;
     Impl* impl_ = nullptr;
 };

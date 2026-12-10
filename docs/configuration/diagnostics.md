@@ -119,6 +119,7 @@ other slots' work and must not be summed across slots.
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
+- `ple_service=ADDRESS` (Qwen4-35B-A3B): read the n-gram rows from a service-ple agent (`unix:SOCKET`, `host:port`, or both as `unix:SOCKET;host:port`); it must serve the pack's table in BF16 with the same rows. Rows the service cannot give come from the pack's own table, with an error line at most every 10 s. `ple_service_lib=FILE` names the client library (default `libserviceple.so` on the loader's search path).
 
 ## `basalt-plan`
 
