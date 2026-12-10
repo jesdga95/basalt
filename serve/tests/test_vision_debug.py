@@ -112,6 +112,19 @@ class Line(unittest.TestCase):
         self.assertNotIn("example.com", out.getvalue())
         self.assertNotIn("clip.mp4", out.getvalue())
 
+    def test_a_model_with_no_grid_says_seq_and_a_missing_figure_says_unknown(self):
+        class Svc:
+            vision = type("V", (), {"report": staticmethod(lambda: [ImageInfo(264, 0, 0, 63.0, False)])})()
+
+        media = [{"type": "image", "source": "data:image/png;base64,AAAA"},
+                 {"type": "image", "source": "data:image/png;base64,BBBB"}]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            service.Service._debug_images(Svc(), media, [png(800, 600), png(800, 600)])
+        lines = out.getvalue().splitlines()
+        self.assertRegex(lines[0], r"canvas=seq tokens=264")
+        self.assertRegex(lines[1], r"canvas=\? tokens=\? cache=\?")   # no second figure: the line does not guess one
+
 
 if __name__ == "__main__":
     unittest.main()

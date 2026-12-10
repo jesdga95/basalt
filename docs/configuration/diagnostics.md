@@ -65,9 +65,12 @@ Every request with media prints one line with its totals:
 `src` is `data`, `url`, `file` (a `file:` URL) or `path`. `bytes` is the picture as the encoder read it, after the server
 converted a format it does not read itself to PNG. `format` and `size` come from those bytes' own header (`size=?` for a
 format whose header carries no size). `canvas` is the picture after it was fitted to the encoder's token budget, 32 pixels
-per token side, so it differs from `size` when the picture was scaled. `tokens` is the image tokens the prompt gets.
+per token side, so it differs from `size` when the picture was scaled. `canvas=seq` means the model places the picture's
+tokens as a sequence with no 2-D grid (Gemma 4), and `canvas=?` that no figure came back. `tokens` is the image tokens the
+prompt gets.
 `cache=new` means this request encoded the picture and `cache=hit` that an earlier one did. `ms` is the encoder's own time
-for that picture, `0.0` on a hit.
+for that picture, `0.0` on a hit. A refused picture still gets its line, with `canvas=?`, `tokens=?` and `cache=?`, so the
+log says which picture the error is about.
 
 ## Dumps and speculation tests
 

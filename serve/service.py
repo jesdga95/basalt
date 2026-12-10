@@ -1561,6 +1561,8 @@ class Service:
                     ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)
+                    if DEBUG:                           # the lines still say what the request held; the refused image has no figure
+                        self._debug_images(media, datas)
                     raise
         finally:
             with self.images_lock:
@@ -1584,10 +1586,16 @@ class Service:
             info = infos[k] if k < len(infos) else None
             k += 1
             size = stored_size(data)
-            canvas = f"{info.nx * 32}x{info.ny * 32}" if info and info.nx and info.ny else "?"
+            if info is None:                                # no figure for this image: say so, do not invent one
+                canvas = "?"
+            elif info.nx and info.ny:
+                canvas = f"{info.nx * 32}x{info.ny * 32}"
+            else:                                           # the model places the tokens as a sequence: no 2-D grid
+                canvas = "seq" if info.tokens else "?"
+            cache = "hit" if info and info.hit else ("new" if info else "?")   # no figure: no answer on the cache
             print(f"[server] image {k} src={source_kind(item['source'])} bytes={len(data)} "
                   f"format={image_format(data)} size={f'{size[0]}x{size[1]}' if size else '?'} canvas={canvas} "
-                  f"tokens={info.tokens if info else '?'} cache={'hit' if info and info.hit else 'new'} "
+                  f"tokens={info.tokens if info else '?'} cache={cache} "
                   f"ms={info.ms if info else 0.0:.1f}", flush=True)
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
