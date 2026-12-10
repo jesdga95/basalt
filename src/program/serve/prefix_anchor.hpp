@@ -28,18 +28,16 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
     return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
 }
 
-/// The held ids past the common prefix that may be respelled: a reply's worth.
-constexpr int64_t kRespellMax = 1 << 17;
-
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
 /// shorter than it: the prompt's last token always starts the first window. With `respell` false only an exact
-/// prefix meets the prompt.
+/// prefix meets the prompt. The held ids past the first respelled reply are walked to their end, however many: every
+/// later turn of the chat continues the respelled ids, so that span grows with the conversation, not with one reply.
 template <class Bytes>
 HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
-    if (!respell || k == 0 || h - k > kRespellMax) return {};
+    if (!respell || k == 0) return {};
     int64_t i = k, j = k;
     std::string want;
     while (i < h) {

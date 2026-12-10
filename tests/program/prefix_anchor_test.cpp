@@ -112,13 +112,18 @@ int run_prefix_anchor_test() {
         // a marker at the end of held still leaves room for the prompt's last token
         check(meet({10, 11, 3, 12}, {10, 11, 1, 2, 12}).held == 0, "a trailing marker at the prompt's end does not meet");
     }
-    {   // a reply of 1<<17 + 1 pieces is another conversation, not a reply sent back
-        Ids held = {10, 11}, prompt = {10, 11};
-        for (int i = 0; i < (1 << 17) + 1; ++i) held.push_back(5);
-        for (int i = 0; i < (1 << 17) + 1; ++i) prompt.push_back(5);
-        prompt[2] = 3;
+    {   // a reply respelled early in a long chat: every later turn continues the respelled ids, so the span from the
+        // first respelled reply to the held end grows with the chat (here past 2^17 tokens) and still meets
+        Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3};
+        for (int i = 0; i < (1 << 17) + 1; ++i) held.push_back(6);
+        for (int i = 0; i < (1 << 17) + 1; ++i) prompt.push_back(6);
         prompt.push_back(4);
-        check(meet(prompt, held).held == 0, "more than a reply's worth past the shared start: as it is");
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == (int64_t) held.size() && m.resume == (int64_t) prompt.size() - 1 && m.respelled(),
+              "a respelled reply more than 2^17 tokens back still meets");
+        Ids other = prompt;
+        other[other.size() - 2] = 1;
+        check(meet(other, held).held == 0, "other bytes at the end of a long respelled span: as it is");
     }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};
