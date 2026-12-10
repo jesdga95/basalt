@@ -29,7 +29,9 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 ## Quick start
 
 Prebuilt Linux and Windows archives for x64 and Arm64 are attached to each
-[release](https://github.com/jesdga95/basalt/releases) ([what they need](docs/platforms.md#release-archives)); otherwise build from source:
+[release](https://github.com/jesdga95/basalt/releases). On Windows, put the CUDA 13 runtime and cuBLAS libraries on `PATH` before starting `basalt.exe`. See [release archive requirements](docs/platforms.md#release-archives) for the architecture-specific runtime.
+
+To build from source:
 
 ```sh
 git clone https://github.com/jesdga95/basalt && cd basalt
@@ -40,7 +42,12 @@ cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basa
                                         # Ninja runs one compile a CPU thread; another generator: [building](docs/building.md#the-generator)
                                         # -DBASALT_MODELS is required: all, or the ids of the models you want, such as -DBASALT_MODELS=qwen4exp ([building](docs/building.md#building-only-some-models))
 pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt --local-dir models
+```
+
+This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
+
+```sh
+hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
 ```
 
 Put the settings in `basalt_config.json`:
@@ -48,8 +55,7 @@ Put the settings in `basalt_config.json`:
 ```json
 {
   "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt", "gpu": "0,1", "gpu-mode": "peer", "kv": "int8" }],
-  "engine": { "resident-experts": true },
+  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
   "server": { "port": 8080 }
 }
 ```
@@ -58,8 +64,23 @@ Put the settings in `basalt_config.json`:
 bin/basalt serve --config basalt_config.json
 ```
 
-The server listens on 127.0.0.1. Every setting: [configuration](docs/configuration/index.md). More examples:
-[example configurations](docs/configuration/examples.md).
+On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
+
+Send the first message with the OpenAI-compatible API:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
+```
+
+In PowerShell:
+
+```powershell
+$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
+(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
+```
+
+See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
 
 ## Models
 
@@ -68,7 +89,7 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
 | [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
 | [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) | [precision](docs/precision/qwen4-35b-a3b.md) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
 | [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
 | [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
 | [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
@@ -78,7 +99,7 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
 
 Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
 
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller RAM footprints and lower KLD at matched size; currently supported for DeepSeek-V4.1-Flash (single GPU and two-GPU `--gpu-mode split`), with `--gpu-mode peer` and further models to follow.
+STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU and two-GPU `--gpu-mode split`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with `--gpu-mode peer` and further models to follow.
 
 All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
 

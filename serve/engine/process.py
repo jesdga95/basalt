@@ -1304,10 +1304,9 @@ class ProcessEngine:
             if line.startswith(until) or line.startswith("ERR"):
                 return line
 
-    def _release_slot_when_done(self, slot: int, stream: int | None = None, wait_s: float = 0.0, cancel=None,
+    def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
                                 born: int | None = None):
-        """BSTOP a slot whose consumer left and free it at BDONE; `stream` (the tokens of the prompt and the tokens so
-        far) becomes what the slot holds. Waits up to `wait_s` for the BDONE (or, while `cancel` is unset, until the
+        """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background)."""
         with self.slot_cv:
@@ -1322,7 +1321,6 @@ class ProcessEngine:
         proc, q = target[0], slots[slot]
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
-        tail = [stream or 0]                            # the tokens the slot holds so far, one counted past the fed ones
 
         def drain(end, stop_ev=None):   # "done" (fields) | "gone" (engine ended) | "wait" (not yet)
             nonlocal heard
@@ -1340,18 +1338,13 @@ class ProcessEngine:
                 except queue.Empty:
                     if silence and time.monotonic() >= heard + silence:
                         self._batch_timeout(proc, f"the engine stopped answering BSTOP for slot {slot}")
-                        tail[0] = 0
                         return "gone", None
                     if stop_ev is not None and not self.alive():
-                        tail[0] = 0
                         return "gone", None
                     continue
                 if line is None:
-                    tail[0] = 0
                     return "gone", None
                 heard = time.monotonic()
-                if line.startswith("BT "):
-                    tail[0] += len(line.split()) - 2
                 if line.startswith("BDONE "):
                     f = line.split()
                     return "done", f
@@ -1364,7 +1357,10 @@ class ProcessEngine:
                 if fields is not None:
                     self._note_bdone(slot, fields)
                 cancelled = bool(cancel is not None and cancel.is_set())
-                self._hold(slot, tail[0] - 1 if stream and tail[0] else 0, cancelled=cancelled)
+                # BDONE counts the whole slot run even when the consumer closed partway through a BT line.
+                generated = int(fields[2]) if fields and len(fields) > 2 and fields[2].isdigit() else 0
+                self._hold(slot, prompt_size + generated - 1 if prompt_size is not None and generated else 0,
+                           cancelled=cancelled)
                 self.slot_busy[slot] = False
                 self.slot_cv.notify_all()
                 return fields
@@ -1968,8 +1964,7 @@ class ProcessEngine:
                 self.slot_used[slot] = time.time()
                 if phase == "slot":
                     self._hold(slot, 0)
-                    stream = size() + len(out) - gen0 if gen0 is not None and len(out) > gen0 else None
-                    f = self._release_slot_when_done(slot, stream, wait_s=self.BDONE_WAIT_S, cancel=cancel,
+                    f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
                                                      born=slot_gen)
                     if f is not None:
                         self._bdone_last(f)

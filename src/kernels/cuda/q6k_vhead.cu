@@ -20,12 +20,13 @@ namespace {
 
 constexpr int QK = 256, Q8K = 32, WARP = 32;
 constexpr int VT = 4;                // virtual threads per lane: native_mmvq's four warps of one row
-constexpr int VHIST = 1024;          // bins per column of the block-maximum histogram
+constexpr int VHIST = 1024;          // bins per column of the disjoint-chunk maximum histogram
 constexpr float VBIN = 8.0f;         // bins per logit unit, centred on zero
 constexpr int VRESCORE = 512;        // threads of a rescoring block
 constexpr int VLIST = 8 * VRESCORE;  // its list: two scan steps of 4 rows per thread
 constexpr float VDELTA = 4.0f;       // rescored: within this of the column's 64th best (approximate) logit
 constexpr int VKEEP = 64;            // the sampler's widest list
+constexpr int VTARGET = 2048;        // target disjoint tile-group maxima in the histogram (independent of SM count)
 
 struct Q6KBlock {
     uint8_t ql[128];
@@ -155,9 +156,22 @@ __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t 
     sc[(((tile * VQ + q) * 8 + gg) * 4 + k) * 2 + hi8] = hs;
 }
 
+// Flush one disjoint chunk of tiles' column maxima (16 lanes per column) into the histogram and reset vmax.
+template <int NC>
+__device__ __forceinline__ void emit_vscore_max(float& vmax, int lane, int ocol, VScratch* vs) {
+#pragma unroll
+    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+    if ((lane & 15) == 0 && ocol < NC && vmax > __int_as_float(0xff800000)) {
+        const int bin = min(VHIST - 1, max(0, (int) floorf(vmax * VBIN) + VHIST / 2));
+        atomicAdd(&vs->hist[ocol][bin], 1u);
+    }
+    vmax = __int_as_float(0xff800000);
+}
+
 // Approximate logits of every row into y, persistent blocks of WARPS warps (4 for BPR=10, 8 for BPR=20);
 // warp w holds groups 20w..20w+19 of every tile (its column fragments stay in registers) and the block adds the
-// partial sums in warp order.  Each block adds its per-column maximum to the histogram.
+// partial sums in warp order.  Each block flushes disjoint tile-group maxima into the histogram so even GPUs with
+// fewer than VKEEP active blocks collect >> VKEEP maxima.
 template <int BPR, int NC>
 __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const uint4* __restrict__ wq,
                                                                           const uint4* __restrict__ sc,
@@ -216,6 +230,8 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
     }
     __syncthreads();
     const int orow = tid & 15, ocol = tid >> 4;
+    const int chunk = max(1, n_tiles / VTARGET);
+    int sub = 0;
     float vmax = __int_as_float(0xff800000);
     for (; tile < n_tiles; tile += gridDim.x) {
         const int nt = tile + gridDim.x;
@@ -262,15 +278,13 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 5; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
+        if (++sub == chunk) {
+            emit_vscore_max<NC>(vmax, lane, ocol, vs);
+            sub = 0;
+        }
     }
-    // the block's column maxima (16 lanes per column) into the histogram
-#pragma unroll
-    for (int o = 8; o; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
-    if ((lane & 15) == 0 && ocol < NC && vmax > __int_as_float(0xff800000)) {
-        const int bin = min(VHIST - 1, max(0, (int) floorf(vmax * VBIN) + VHIST / 2));
-        atomicAdd(&vs->hist[ocol][bin], 1u);
-    }
-    // the last block: each column's threshold, the lower edge of the bin holding the 64th largest block maximum
+    if (sub > 0) emit_vscore_max<NC>(vmax, lane, ocol, vs);
+    // the last block: each column's threshold, the lower edge of the bin holding the 64th largest chunk maximum
     // (so at or below the 64th largest logit) less VDELTA; then the histogram is cleared
     __shared__ bool last;
     __syncthreads();

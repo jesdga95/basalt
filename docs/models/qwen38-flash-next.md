@@ -34,7 +34,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 - **Cards:** `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); one card is the default, and the
   start warns when `gpu` is unset and more are visible.
   - `peer` (up to four cards): the main card runs every layer; each peer holds experts the main card does not, computes their rows
-    in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. A peer faster
+    in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. Room the peer has
+    left holds copies of the main card's coldest experts, so the experts the elastic KV pushes off the main card are
+    already on the peer ([GPUs](../configuration/gpus.md#peer-mode)). A peer faster
     than the main card also takes a share of each GDN mixer and of the head. The peer run scores BF16 KLD 0.06174 against
     0.06221 on one card, top-1 91.84% against 91.80% ([wikitext KLD](../precision/quality.md#wikitext-kld)).
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
@@ -72,8 +74,7 @@ and prose least.
 Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64
 ([running](../running.md#concurrent-requests)), and the batch windows are sized for N slots, so more slots leave a smaller
 expert cache. A start whose KV is not elastic (`--kv-resident`, `--vram-elastic`, a context the elastic base
-covers) gives each of its N slots the whole context. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5` (resident or streamed) and resident
-`nvfp4` run the slots' rows in shared windows, `q4_0` and `k8v4` have no shared-window attention kernel and streamed `nvfp4` no segment stream resolve, so their
+covers) gives each of its N slots the whole context. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5`, `q4_0` and `nvfp4` (resident or streamed) run the slots' rows in shared windows, and `k8v4` and streamed `fp16` have no shared-window attention kernel, so their
 slots take turns on the single-stream
 window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
 holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when

@@ -514,13 +514,6 @@ __device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, ui
     odd = *reinterpret_cast<const uint32_t*>(&vo);
 }
 
-// The two E4M3 scale bytes of one raw NVFP4 block (db = the 16-bit pair, low byte = group 2b) as the FP16 pair
-// {s_2b, s_2b + 1}. E4M3 -> FP16 is exact, subnormals included.
-__device__ __forceinline__ __half2 nv4_scale_pair(uint32_t db) {
-    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) db, __NV_E4M3);
-    return *reinterpret_cast<const __half2*>(&hr);   // the codes convert to their true E2M1 values: the scale stays raw
-}
-
 // The two FP16 B registers of one 16-dim NVFP4 K group, from the four raw code bytes the lane's fragment needs (byte
 // j of a block holds dim j's low nibble and dim 16 + j's high one): h = 0 for the low nibbles (group 2b), 1 for the
 // high ones (group 2b + 1). b0 = {c0, c1} and b1 = {c2, c3} - the same registers widen_codes builds from the same

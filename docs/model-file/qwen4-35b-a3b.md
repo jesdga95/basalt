@@ -70,7 +70,7 @@ python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --experts-mxfp8 0-39
 | Drafters | the MTP layer from the checkpoint's `mtp.*` tensors, DFlash 2 as `dflash2` (`--drafter`) |
 
 A checkpoint revision that changes only the MTP weights is built from a directory that links the base shards and holds the new
-ones. The pack runs on one GPU like every MXFP8 pack; its experts are 33.2 GB, and what the card cannot hold streams over PCIe.
+ones. The pack runs on one GPU or across peer GPUs (`--gpu-mode peer`); its experts are 33.2 GB, and what fits on peer GPUs or in RAM stays off the SSD while uncached experts stream over PCIe.
 
 ## Sections
 

@@ -374,8 +374,10 @@ public:
     bool all_on_main() const;
     /// The experts only the file holds.
     program::ExpertSpill spill() const;
-    /// The server's expert map: the sample's pairs of all, each one's home and its lookups since the last call (the first
-    /// call starts counting them).
+    /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
+    /// call starts counting them): what a model with several tiers joins before it builds one map (core::expert_map_build).
+    void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
+    /// The server's expert map of this tier alone (core::expert_map_build over expert_pairs).
     void expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
     /// What `PROBE rates` measures: this tier's pool, RAM blobs, formats and second card.
     void probe_env(program::ProbeEnv& env);
@@ -608,7 +610,7 @@ private:
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 
-    core::ExpertMapTally map_;              ///< the expert map's sample, counted from the first expert_map()
+    core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_map()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
 

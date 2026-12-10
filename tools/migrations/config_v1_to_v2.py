@@ -13,6 +13,9 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.util.config_json import load_config_json  # noqa: E402
+
 VERSION = 2
 # stays with the model: its identity, what it costs and how it answers
 ENTRY_KEYS = {"model", "alias", "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "slot-full-context",
@@ -68,8 +71,7 @@ def main(argv=None) -> int:
     ap.add_argument("-o", "--output", help="write here instead of printing; the file must not exist")
     a = ap.parse_args(argv)
     try:
-        with open(a.config, encoding="utf-8") as f:
-            new = migrated(json.load(f))
+        new = migrated(load_config_json(a.config))
     except (OSError, ValueError) as e:
         print(f"{a.config}: {e}", file=sys.stderr)
         return 2

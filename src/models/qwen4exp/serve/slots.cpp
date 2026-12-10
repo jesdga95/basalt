@@ -129,10 +129,11 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
         basalt::core::SessionState& u = stage_state((size_t) k, b);
         if (basalt::core::session_kv_cells(u) <= agreed) continue;
         std::string re;
+        const uint64_t was = basalt::core::session_kv_mapped_bytes(u);
         // a failed give-back only leaves that side more cells than it needs: said, not refused
         if (!kv_release_side(kv_side(k), u, agreed, re, false))
             basalt::log::warn("basalt serve", "slot %d, KV side %d keeps its extra cells: %s", b, k, re.c_str());
-        regrow_due_ = true;
+        if (basalt::core::session_kv_mapped_bytes(u) != was) regrow_due_ = true;
     }
     for (int k = 0; k < n_sides; ++k)
         if (fresh[(size_t) k]) basalt::core::slot_state_remap(stage_state((size_t) k, b));
@@ -264,7 +265,8 @@ bool Engine::cards_idle(const char* what, std::string& e) {
 bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
-    if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
+    if (save && (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) ||
+                 !cards_idle("running state", e))) return false;   // every stream is idle
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -344,7 +346,8 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
                                basalt::core::ConversationSegmentPool* pool,
                                basalt::core::ConversationKvReuse* reuse, size_t* reused_bytes) {
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("saving cells", e))
+        return false;
     if (reused_bytes) *reused_bytes = 0;
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += size_t(stage_state(k, b).qsa_alloc);
@@ -423,7 +426,8 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
         return false;
     }
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
+    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
+        return false;
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
@@ -612,7 +616,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         }
     } mixed_rows_guard{*this, r, has_mixed_images};
     const bool own_table = vis_rope_offset(b) != 0;
-    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
+    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // prompt-path rows use the main store. vis_set sets the slot store's offset
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
@@ -718,12 +722,11 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         if (!res.ok()) { e = res.message; return false; }
         if (!commit_settle(e)) return false;
         if (mtp_on) {
-            // a window that ran in a batch is the slot's own: its draft rows go to the slot's K/V, and the draft layer's
-            // PLE rows follow the slot's state
+            // The slot owns its draft K/V even when its short read runs alone. Only a batch window switches the PLE session.
             const bool own = !self.solo_now();
             if (own) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
-            const bool ok = own && batch_spec ? mtp.prefill_store(self.slot(), ver.final_R_all(), nxt.data(), T, q, e)
-                                              : mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
+            const bool ok = batch_spec ? mtp.prefill_store(self.slot(), ver.final_R_all(), nxt.data(), T, q, e)
+                                       : mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
             if (own) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
         }
