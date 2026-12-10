@@ -960,6 +960,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_q6_k.cu
     src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
     src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu

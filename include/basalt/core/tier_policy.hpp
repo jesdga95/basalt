@@ -231,6 +231,42 @@ inline int32_t local_slot(const PeerBlocks& b, int homes_peer, int layer, int n)
     return (int32_t) ((layer - b.lo[(size_t) owner_of(b, layer)]) * homes_peer + n);
 }
 
+/// Exact uniform peer homes per layer when each peer slot is sized to its assigned expert's 256-byte-aligned blob
+/// (`ranked_bytes[layer][rank_offset[layer] + s]`). Each peer card `c` owns `[blocks.lo[c], blocks.hi[c])` and must fit
+/// all `h` slots across its block plus `read_past` within `room[c] - reserve[c]`. Caps at `n_expert - rank_offset[l]`.
+inline int compact_peer_slots(const PeerBlocks& blocks, const std::vector<std::vector<uint64_t>>& ranked_bytes,
+                              const std::vector<int>& rank_offset, const std::vector<uint64_t>& room,
+                              const std::vector<uint64_t>& reserve, int n_expert, uint64_t read_past = 64) {
+    if (blocks.lo.empty() || blocks.lo.size() != blocks.hi.size() || blocks.lo.size() != room.size() ||
+        blocks.lo.size() != reserve.size() || n_expert <= 0)
+        return 0;
+    int best = n_expert;
+    for (size_t c = 0; c < blocks.lo.size(); ++c) {
+        const uint64_t cap = room[c] > reserve[c] + read_past ? room[c] - reserve[c] - read_past : 0;
+        int max_c = n_expert;
+        for (int l = blocks.lo[c]; l < blocks.hi[c]; ++l) {
+            if (l < 0 || l >= (int) ranked_bytes.size()) return 0;
+            const int off = l < (int) rank_offset.size() ? std::max(0, rank_offset[(size_t) l]) : 0;
+            const int avail = std::min(n_expert, (int) ranked_bytes[(size_t) l].size()) - off;
+            max_c = std::min(max_c, std::max(0, avail));
+        }
+        uint64_t used = 0;
+        int h = 0;
+        for (; h < max_c; ++h) {
+            uint64_t step = 0;
+            for (int l = blocks.lo[c]; l < blocks.hi[c]; ++l) {
+                const int off = l < (int) rank_offset.size() ? std::max(0, rank_offset[(size_t) l]) : 0;
+                const uint64_t b = ranked_bytes[(size_t) l][(size_t) (off + h)];
+                step += (b + 255) / 256 * 256;
+            }
+            if (used + step > cap) break;
+            used += step;
+        }
+        best = std::min(best, h);
+    }
+    return best;
+}
+
 /// Slots per layer in proportion to `weights` (one per layer), `per_layer` a layer on average: the same total as every layer
 /// holding `per_layer`, each layer within [lo, hi]. Shares are rounded down, then the slots left go one at a time to the
 /// layers furthest below their exact share (the lower layer first on a tie), so the same weights always give the same
