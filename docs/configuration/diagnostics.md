@@ -58,8 +58,8 @@ Every request with media prints one line with its totals:
 `basalt serve --debug` adds one line per image and one per video. A line never names the source's path or URL:
 
 ```
-[server] image 1 src=data bytes=48213 format=PNG size=4032x3024 canvas=768x576 tokens=432 cache=new read_ms=12.4 ms=118.4 scaled=23% digest=6f2c1a9b
-[server] warning: image 1 is 4032x3024 and the canvas keeps 23% of its pixels (768x576); fine detail in it may be lost
+[server] image 1 src=data bytes=48213 format=PNG size=4032x3024 canvas=768x576 tokens=432 cache=new read_ms=12.4 ms=118.4 scaled=4% digest=6f2c1a9b
+[server] warning: image 1 is 4032x3024 and the canvas keeps 4% of its pixels (768x576); fine detail in it may be lost
 [server] image 2 src=url bytes=30122 format=PNG size=800x600 canvas=800x600 tokens=475 cache=hit read_ms=3.1 ms=0.0 digest=c4e1d20f
 [server] video 1 src=data bytes=7412003 groups=12 rows=256 tokens=3072 seconds=0.48 cache=new ms=812.0 digest=8a1b2c3d
 [server] image 3 src=file bytes=? format=? size=? canvas=? tokens=? cache=? ms=0.0 status=refused
@@ -92,8 +92,9 @@ it cost, so the log says which picture the error is about.
 
 `python3 -m serve.checkimage FILE --model PACK` encodes one picture with the sidecar, with no model loaded, and prints
 the same line: it tells an encoder fault from a model fault, and it runs where the pack does not fit the card. The pack
-must carry a sidecar encoder: a model whose pictures are encoded inside the engine (Gemma 4, Qwen3.8, Inkling 2,
-Hy4-flash, DeepSeek-V4) needs `--vision dynamic` on a real server, and the check refuses it.
+must carry a sidecar encoder: a model whose pictures are encoded inside the engine (Gemma 4, DeepSeek-V4, Inkling 2,
+Hy4-flash) needs `--vision dynamic` on a real server, and the check refuses it. `scaled` and its warning need a 2-D
+canvas, so a model that places a picture's tokens as a sequence (Gemma 4: `canvas=seq`) shows neither.
 
 `/v1/status` carries the totals since start as `media`: `images`, `image_hits`, `image_tokens`, `image_refusals`,
 `last_ms`, `videos` and `video_tokens`. `images` counts every picture a request asked for, so the total does not depend

@@ -210,6 +210,18 @@ class Line(unittest.TestCase):
         self.assertRegex(lines[1], r"video 1 src=path bytes=\? groups=\? .* status=refused")
         self.assertNotIn("a.png", out.getvalue())
 
+    def test_a_read_failure_marks_only_the_picture_that_failed(self):
+        media = self.images("data:image/png;base64,AAAA", "data:image/png;base64,BBBB",
+                            "data:image/png;base64,CCCC")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            service.Service._debug_unread(Svc([], []), media, [], 1)   # the reader named the second picture
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertNotIn("status=refused", lines[0])
+        self.assertIn("status=refused", lines[1])
+        self.assertNotIn("status=refused", lines[2])
+
     def test_a_picture_much_smaller_than_the_canvas_warns(self):
         svc = Svc([ImageInfo(64, 8, 8, 9.0, False)])
         lines = self.lines(svc, self.images("data:image/png;base64,AAAA"), [png(16, 16)])
@@ -235,6 +247,23 @@ class ReadTiming(unittest.TestCase):
         self.assertEqual(len(times), 2)
         self.assertTrue(all(t >= 0.0 for t in times))
         self.assertEqual(v.read_report(), times)             # the report is a copy, not the live list
+
+    def test_an_encode_clears_the_read_times_it_did_not_take(self):
+        v = EngineVision({})
+        self.addCleanup(v.close)
+        v.read(["data:image/png;base64," + base64.b64encode(png(8, 8)).decode()])
+        self.assertEqual(len(v.read_report()), 1)
+        v.attach(Eng())
+        v.encode([b"a"])
+        self.assertEqual(v.read_report(), [])                # no stale time survives into the next request
+
+    def test_a_read_failure_names_the_picture_that_failed(self):
+        v = EngineVision({})
+        self.addCleanup(v.close)
+        good = "data:image/png;base64," + base64.b64encode(png(8, 8)).decode()
+        with self.assertRaises(ValueError) as caught:
+            v.read([good, "data:image/png;base64,!!!!not-base64", good])
+        self.assertEqual(getattr(caught.exception, "source_index", None), 1)
 
 
 class Counts(unittest.TestCase):

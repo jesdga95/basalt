@@ -1547,13 +1547,13 @@ class Service:
             print(f"[server] error: {e.log_line}", flush=True)
             self._note_refusal(len(images))             # nothing was read: every picture of the request is refused
             if DEBUG:                                   # the lines still say which request held the picture
-                self._debug_unread(media, datas)
+                self._debug_unread(media, datas, getattr(e, "source_index", None))
             raise
         except ValueError as e:
             print(f"[server] error: {e}", flush=True)
             self._note_refusal(len(images))
             if DEBUG:
-                self._debug_unread(media, datas)
+                self._debug_unread(media, datas, getattr(e, "source_index", None))
             raise
         held = sum(len(d) for d in {id(d): d for d in datas}.values())
         with self.images_lock:
@@ -1648,19 +1648,21 @@ class Service:
             for line in lines:
                 print(line, flush=True)
 
-    def _debug_unread(self, media, datas) -> None:
+    def _debug_unread(self, media, datas, failed=None) -> None:
         """--debug: the lines of a request whose sources could not be read. Nothing is known of a picture that was never
-        read: no bytes, no header, no figures, so every field that would come from it says ?."""
+        read: no bytes, no header, no figures, so every field that would come from it says ?. `failed` is the index in
+        the request's images of the picture that could not be read, when the reader says which one; None marks them all."""
         k = kv = 0
         for i, item in enumerate(media):
             kind = source_kind(item["source"])
             data = datas[i] if i < len(datas) else None
             if item["type"] == "image":
                 k += 1
-                lines = image_line(k, kind, data, None, None, True)
+                refuse = failed is None or failed == k - 1
+                lines = image_line(k, kind, data, None, None, refuse)
             else:
                 kv += 1
-                lines = video_line(kv, kind, data, None, None, True)
+                lines = video_line(kv, kind, data, None, None, failed is None)
             for line in lines:
                 print(line, flush=True)
 

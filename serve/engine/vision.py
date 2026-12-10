@@ -533,10 +533,14 @@ class Vision:
         lock = getattr(self, "lock", None)
         raw_keys = getattr(self, "raw_keys", None)
         cache = getattr(self, "cache", None)
-        for source in sources:
+        for i, source in enumerate(sources):
             t0 = time.monotonic()
             if not isinstance(source, str) or source not in seen:
-                raw = load_image(source, allowed)
+                try:
+                    raw = load_image(source, allowed)
+                except ValueError as e:                  # which picture of the request this is, for the debug line
+                    e.source_index = i
+                    raise
                 hit = False
                 rkey = None
                 if lock is not None and raw_keys is not None and cache is not None:
@@ -633,7 +637,7 @@ class Vision:
         local = getattr(self, "local", None)
         if local is None:
             local = self.local = threading.local()
-        local.report, local.videos = [], []
+        local.report, local.videos, local.read_ms = [], [], []
 
     def _note(self, info: ImageInfo) -> None:
         local = getattr(self, "local", None)

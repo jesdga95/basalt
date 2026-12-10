@@ -5,8 +5,8 @@
 It reads the picture as a request would (converted and turned upright the same way), encodes it with the vision sidecar,
 and prints the same line `--debug` prints. A slow or wrong encode can then be told apart from the model, and the check
 runs on a machine where the pack does not fit the card. The pack must carry a sidecar encoder: a model whose pictures
-are encoded inside the engine (Gemma 4, Qwen3.8, Inkling 2, Hy4-flash, DeepSeek-V4) needs `--vision dynamic` on a real
-server, and this check refuses it.
+are encoded inside the engine (Gemma 4, DeepSeek-V4, Inkling 2, Hy4-flash) needs `--vision dynamic` on a real server,
+and this check refuses it.
 """
 from __future__ import annotations
 
