@@ -69,7 +69,7 @@ Every request with media prints one line with its totals:
 converted a format it does not read itself to PNG. `format` and `size` come from those bytes' own header (`size=?` for a
 format whose header carries no size), so a JPEG the server converts shows as `PNG`. `canvas` is the picture after the
 encoder fitted it: 32 pixels per token side for a merged grid, or the size its processor read it at for a model that
-places its rows as a sequence (the reply's `fit=WxH`). It differs from `size` when the picture was scaled. `canvas=seq`
+places its rows as a sequence (Gemma 4, DeepSeek-V4: the reply's `fit=WxH`). It differs from `size` when the picture was scaled. `canvas=seq`
 means the model places the picture's tokens as a sequence and its encoder reported no size, and `canvas=?` that no figure
 came back. `tokens` is the image tokens the prompt gets.
 
