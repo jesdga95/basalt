@@ -120,15 +120,11 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is
   re-recorded or retuned from one machine. `gqa_attn_parity`'s frozen hashes have a set for each library's draws and take the MSVC
   one on this machine, so its difference is not the draws: the runs that read the int8 cache answer the recorded bits and the ones
-  that read the fp16 cache do not. What looked like an engine failure is the check's own: `dense_tc_parity`'s swiglu-down uploads
-  its weights and its gate and up with `cudaMemcpy`, which is the legacy stream, and then launches on the non-blocking stream the
-  file uses everywhere else, where its other two launch sites put a device synchronize first for exactly that reason. A pageable
-  copy inside the driver's staging window can still be in flight when the launch runs, and the reductions that fail are the ones
-  whose gate and up vectors land in that window (of 512, 768, 1024, 1536, 2048, 2560 and 4096, the middle three; their vectors are
-  64, 96, 128, 192, 256, 320 and 512 KiB), which is why the 32-wide window there answered zeros and the narrow windows, launched
-  after a stream synchronize, answered values. Queueing the same three copies on the launch's own stream leaves every comparison
-  bitwise equal, and the reference buffer filled with `0xff` beforehand comes back holding none of it either way, so nothing was
-  unwritten: the wide launch multiplied what had not landed yet. No engine path is implicated.
+  that read the fp16 cache do not. What looked like an engine failure here was the check's own: `dense_tc_parity`'s
+  swiglu-down uploaded its weights and its gate and up with `cudaMemcpy`, which is the legacy stream, and launched them on
+  the non-blocking stream the file uses everywhere else, so a pageable copy still in flight raced the launch; the file's
+  other two launch sites put a device synchronize first for that reason. #2085 queued the three copies on the launch's own
+  stream and the check passes; no engine path was involved.
 
 ## Building on Windows
 
