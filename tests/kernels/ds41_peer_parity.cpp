@@ -438,7 +438,11 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
         ++g_fail;
         return;
     }
-    peer.set_stq_layer(0, gu_types, d_types);
+    if (!peer.set_stq_layer(0, gu_types, d_types, err)) {
+        std::printf("FAIL: set_stq_layer: %s\n", err.c_str());
+        ++g_fail;
+        return;
+    }
     if (!peer.open_slots(slot_sizes, err) || !peer.open_scratch(4, max_bytes, err)) {
         std::printf("FAIL: stq slots: %s\n", err.c_str());
         ++g_fail;
