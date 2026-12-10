@@ -38,6 +38,22 @@ python3 tools/convert/dspark_ernie55_attach.py \
 - Bundled DSpark drafter (`dspark`, `10.28 GiB`): attached in ~15 s without reconverting the main model (`--undo-dir DIR` keeps
   rollback state for `--roll-back`).
 
+### STQ-Trellis pack
+
+The per-expert mixed-rate STQ-Trellis `PAIR1` (`# experts v8`) pack `ERNIE-5.5-Flash-Preview-STQ-2.500bpw-FullLDLQ.basalt`
+(`100.64 GiB` / `108.06 GB`, SHA-256 `80a4778d76a66e209b4701000248bd54e0ecddf2109d304010cb02e0e4e7cdc3`) is available on
+[Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-STQ-Basalt):
+
+```sh
+hf download florian862-art/ERNIE-5.5-Flash-Preview-STQ-Basalt ERNIE-5.5-Flash-Preview-STQ-2.500bpw-FullLDLQ.basalt --local-dir models
+```
+
+- Routed experts (`79.24 GiB`, `-40.8%` vs. MXFP4 `133.88 GiB`): quantized directly from `baidu/ERNIE-5.5-Flash-Preview-BF16` into
+  per-expert mixed-rate STQ-Trellis `PAIR1` (`2.500 bpw` average), shrinking the total pack by `54.63 GiB` (`-35.2%`) and fitting
+  in 128 GB RAM + dual 16 GB GPUs with room to spare.
+- Dense projections (`11.08 GiB`), bundled DSpark drafter (`10.28 GiB`), and tokenizer (`0.04 GiB`): preserved bit-for-bit from the
+  base pack.
+
 ## Architecture
 
 The `ernie55` architecture (code in `src/models/ernie55/`): 43 layers (1 dense + 42 Latent MoE), mHC 4-stream Sinkhorn-Knopp
@@ -74,10 +90,11 @@ residuals, and hybrid attention:
 
 - **One card (`"gpu": "0"`):** dense weights, KV cache, and the hottest routed experts sit on GPU 0; the remaining experts live
   in page-locked RAM and run on the CPU pool (multi-row AVX2 / AVX-VNNI `vpdpbusd` MXFP4 kernels) in parallel with GPU 0.
-- **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 4 cards (main + 3 peers). Each peer holds a contiguous block of MoE
+- **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 4 cards (main + 3 peers) for MXFP4 packs. Each peer holds a contiguous block of MoE
   layers' experts, computes its resident experts and a multi-token-prioritized share of RAM experts over PCIe during decode, and
   splits prompt MoE work 50/50 via `PeerShare` (with cross-layer `PeerShare::prepare()` read-ahead). Best for strongly asymmetric
-  pairs (such as a large main card with a smaller/slower peer) or 3 to 4 cards.
+  pairs (such as a large main card with a smaller/slower peer) or 3 to 4 cards. Refused at startup for STQ/EXL3 packs (use
+  `split` or a single GPU instead).
 - **Split (`"gpu": "0,1", "gpu-mode": "split"`):** two-card layer split. Card 0 runs embeddings and layers `0..cut-1`, Card 1 runs
   layers `cut..42` together with the output head, sampling, and the DSpark drafter (`cut <= 40` when drafting); each card runs its
   own expert tier and `DecodeMoe` graph over one shared CPU expert pool, and the 4-stream mHC state crosses the cut via P2P (or
@@ -155,3 +172,18 @@ The model runs one slot and takes no slot flag (`--max-running`).
 | **Decode @ `16K / 24K` ctx** | **40.9 / 42.0 t/s** | `ctx=65536` |
 | **DSpark Draft Latency** | **4.27 ms** | `conv --spec 3` |
 | **CPU MXFP4 Kernel (1-thread, 2-tok down)** | **700 µs (8.95 GB/s)** | **8.3×** vs. ggml (`5805 µs`), bitwise `memcmp == 0` |
+
+### STQ-Trellis `2.500 bpw` (`--kv fp8`, `--gpu 0,1 --gpu-mode split`, lossless routing)
+
+Measured on the same 2× RTX 5070 Ti (`16 GB` each, `300 W`) + 192 GB DDR5-6200 machine:
+
+| Metric | MXFP4 (`155.27 GiB`, `peer`) | STQ `2.500 bpw` (`100.64 GiB`, `split`) | Delta |
+|---|---:|---:|---:|
+| Routed experts | `133.88 GiB` | `79.24 GiB` | `-40.8%` (`-54.64 GiB`) |
+| VRAM expert slots | `672` (GPU 0) | `4,916` (GPU 0 + GPU 1) | `7.3×` |
+| Load time (weights / READY) | `~68 s` | `23 s / 27 s` | `-60%` |
+| `pp8192` | `~840 t/s` | **`1,215 t/s`** | `+45%` |
+| `pp16384` | `751 t/s` | **`1,348 t/s`** | `+79%` |
+| `tg conv` | `37–40 t/s` | **`55.4 t/s`** | `+40%–50%` |
+| `tg struct` | `88 t/s` | **`148.0 t/s`** | `+68%` |
+| `tg prose` | `45–46 t/s` | **`71.1 t/s`** | `+55%–58%` |
