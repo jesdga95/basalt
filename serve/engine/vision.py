@@ -39,12 +39,26 @@ _decodes = threading.Semaphore(4)               # reads run outside the request 
 
 # -------------------------------------------------------------------------------------- what an image is, for a log line
 class ImageInfo(NamedTuple):
-    """One image's figures for the debug line: the encoder's token count, grid and time, and whether it encoded it now."""
+    """One image's figures for the debug line: the encoder's token count, grid and time, whether it encoded it now, and
+    a short digest of the rows it published."""
     tokens: int
     nx: int
     ny: int
     ms: float
     hit: bool
+    digest: str = ""
+
+
+class VideoInfo(NamedTuple):
+    """One video's figures for the debug line: its records, its rows, its token count, the last frame's time and the
+    encoder's time."""
+    groups: int
+    rows: int
+    tokens: int
+    seconds: float
+    ms: float
+    hit: bool
+    digest: str = ""
 
 
 class Encoded(NamedTuple):
@@ -127,6 +141,76 @@ def _sve_grid(blob: bytes) -> tuple[int, int] | None:
     if len(blob) < 20 or blob[:4] != b"SVE1":
         return None
     return int.from_bytes(blob[8:12], "little"), int.from_bytes(blob[12:16], "little")
+
+
+def video_info(line: str) -> VideoInfo | None:
+    """A video reply's `OK <groups> <nx> <ny> <ms> <time,...>` as VideoInfo; None for a line this cannot read."""
+    w = line.split()
+    if len(w) < 6 or w[0] != "OK":
+        return None
+    try:
+        groups, nx, ny, ms = int(w[1]), int(w[2]), int(w[3]), float(w[4])
+        times = [float(t) for t in w[5].split(",") if t]
+    except ValueError:
+        return None
+    rows = nx * ny
+    return VideoInfo(groups, rows, groups * rows, times[-1] if times else 0.0, ms, False)
+
+
+def kept_percent(data: bytes, info: ImageInfo | None) -> int | None:
+    """The share of the picture's own pixels the canvas keeps, in percent; None without a stored size or a grid.
+    This is the figure that says a picture was made small: a camera photo kept at 20% is a detail loss, not a cost."""
+    size = stored_size(data)
+    if not size or size[0] <= 0 or size[1] <= 0 or info is None or not (info.nx and info.ny):
+        return None
+    return round((info.nx * 32) * (info.ny * 32) * 100 / (size[0] * size[1]))
+
+
+def image_line(n: int, kind: str, data: bytes, info: ImageInfo | None, read_ms: float | None = None,
+               refused: bool = False) -> list:
+    """One image's lines for --debug: what the encoder was given, what it cost, and a warning when the canvas keeps
+    less than half of the picture's pixels. The source's own path or URL stays out of them."""
+    size = stored_size(data)
+    if info is None:                                    # no figure came back: say so, do not invent one
+        canvas, tokens, cache = "?", "?", "?"
+    else:
+        canvas = f"{info.nx * 32}x{info.ny * 32}" if info.nx and info.ny else ("seq" if info.tokens else "?")
+        tokens, cache = str(info.tokens), ("hit" if info.hit else "new")
+    fields = [f"[server] image {n}", f"src={kind}", f"bytes={len(data)}", f"format={image_format(data)}",
+              f"size={f'{size[0]}x{size[1]}' if size else '?'}", f"canvas={canvas}", f"tokens={tokens}",
+              f"cache={cache}"]
+    if read_ms is not None:
+        fields.append(f"read_ms={read_ms:.1f}")
+    fields.append(f"ms={info.ms if info else 0.0:.1f}")
+    kept = kept_percent(data, info)
+    if kept is not None and kept < 100:
+        fields.append(f"scaled={kept}%")
+    if info is not None and info.digest:
+        fields.append(f"digest={info.digest}")
+    if refused:
+        fields.append("status=refused")
+    lines = [" ".join(fields)]
+    if kept is not None and kept < 50 and info is not None:
+        lines.append(f"[server] warning: image {n} is {size[0]}x{size[1]} and the canvas keeps {kept}% of its pixels "
+                     f"({info.nx * 32}x{info.ny * 32}); fine detail in it may be lost")
+    return lines
+
+
+def video_line(n: int, kind: str, data: bytes, info: VideoInfo | None, refused: bool = False) -> list:
+    """One video's line for --debug: its records, rows, tokens, last frame and the encoder's time."""
+    if info is None:
+        groups = rows = tokens = seconds = cache = "?"
+        ms = 0.0
+    else:
+        groups, rows, tokens, seconds = str(info.groups), str(info.rows), str(info.tokens), f"{info.seconds:.2f}"
+        cache, ms = ("hit" if info.hit else "new"), info.ms
+    fields = [f"[server] video {n}", f"src={kind}", f"bytes={len(data)}", f"groups={groups}", f"rows={rows}",
+              f"tokens={tokens}", f"seconds={seconds}", f"cache={cache}", f"ms={ms:.1f}"]
+    if info is not None and info.digest:
+        fields.append(f"digest={info.digest}")
+    if refused:
+        fields.append("status=refused")
+    return [" ".join(fields)]
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -424,13 +508,16 @@ class Vision:
 
     def read(self, sources: list, allowed: ImageSources | None = None) -> list[bytes]:
         """The request's images, read under its policy and normalized, each source once. Called outside the request
-        turn, so a slow source holds up only its own request."""
+        turn, so a slow source holds up only its own request. Each image's read and convert time is noted for this
+        thread, in the same order, so the debug line can tell a slow source from a slow encoder."""
+        timing: list = []
         seen: dict[str, bytes] = {}
         out, total = [], 0
         lock = getattr(self, "lock", None)
         raw_keys = getattr(self, "raw_keys", None)
         cache = getattr(self, "cache", None)
         for source in sources:
+            t0 = time.monotonic()
             if not isinstance(source, str) or source not in seen:
                 raw = load_image(source, allowed)
                 hit = False
@@ -455,6 +542,11 @@ class Vision:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
                 seen[source] = data
             out.append(seen[source])
+            timing.append((time.monotonic() - t0) * 1000.0)   # a source read twice is a copy, not another read
+        local = getattr(self, "local", None)
+        if local is None:
+            local = self.local = threading.local()
+        local.read_ms = timing
         return out
 
     @staticmethod
@@ -524,7 +616,7 @@ class Vision:
         local = getattr(self, "local", None)
         if local is None:
             local = self.local = threading.local()
-        local.report = []
+        local.report, local.videos = [], []
 
     def _note(self, info: ImageInfo) -> None:
         local = getattr(self, "local", None)
@@ -534,15 +626,28 @@ class Vision:
             local.report = []
         local.report.append(info)
 
-    def _note_line(self, line: str) -> None:
-        """Note an encoder's reply for the debug line: its token count, grid and time."""
-        ok = parse_ok(line)
-        self._note(ImageInfo(ok.tokens, ok.nx, ok.ny, ok.ms, False) if ok else ImageInfo(0, 0, 0, 0.0, False))
+    def _note_video(self, info: VideoInfo) -> None:
+        local = getattr(self, "local", None)
+        if local is None:
+            local = self.local = threading.local()
+        if not hasattr(local, "videos"):
+            local.videos = []
+        local.videos.append(info)
 
     def report(self) -> list:
         """The images of the encode this thread just ran, in prompt order, each an ImageInfo; [] before one."""
         local = getattr(self, "local", None)
         return list(getattr(local, "report", [])) if local is not None else []
+
+    def videos_report(self) -> list:
+        """The videos of the encode this thread just ran, in prompt order, each a VideoInfo; [] before one."""
+        local = getattr(self, "local", None)
+        return list(getattr(local, "videos", [])) if local is not None else []
+
+    def read_report(self) -> list:
+        """Each image's read and convert time in ms for the read this thread just ran, in prompt order; [] before one."""
+        local = getattr(self, "local", None)
+        return list(getattr(local, "read_ms", [])) if local is not None else []
 
     def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""
@@ -619,6 +724,9 @@ class Vision:
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None and key in self.videos:
+                rows = self.videos[key]
+                self._note_video(VideoInfo(rows.groups, rows.rows, rows.groups * rows.rows,
+                                           rows.times[-1] if rows.times else 0.0, 0.0, True, self.cache[key][3][:8]))
                 return blob, self.videos[key]
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
             vid, part, out = self.dir / f"{key}-{tag}.vid", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
@@ -635,6 +743,10 @@ class Vision:
             rows = video_rows(line)
             self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
+            info = video_info(line)
+            self._note_video(VideoInfo(rows.groups, rows.rows, rows.groups * rows.rows,
+                                       rows.times[-1] if rows.times else 0.0, info.ms if info else 0.0, False,
+                                       self.cache[key][3][:8]))
             return blob, rows
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
@@ -703,13 +815,17 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             os.replace(part, out)                                      # published whole: a reader never sees half of it
-            self._note_line(line)
-            return self._remember(key, out, int(line.split()[1]))
+            blob, n = self._remember(key, out, int(line.split()[1]))
+            ok = parse_ok(line)
+            self._note(ImageInfo(n, ok.nx if ok else 0, ok.ny if ok else 0, ok.ms if ok else 0.0, False,
+                                 self.cache[key][3][:8]))
+            return blob, n
 
     def _note_hit(self, key: str, blob: bytes) -> tuple[bytes, int]:
         """A cached image's answer, noted as a hit: its grid comes from the file's own header, and it cost no time now."""
         grid = _sve_grid(blob)
-        self._note(ImageInfo(self.cache[key][1], grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True))
+        self._note(ImageInfo(self.cache[key][1], grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True,
+                             self.cache[key][3][:8]))
         return blob, self.cache[key][1]
 
     def _enc(self, img: Path, out: Path) -> str:
@@ -931,12 +1047,13 @@ class EngineVision(Vision):
                     _unlink_quietly(part)
             for k in keys:                                    # the request's order, not the engine's
                 blob, n = results[k]
+                digest = self.cache[k][3][:8] if k in self.cache else ""
                 if k in replies:
                     ok = parse_ok(replies[k])
-                    self._note(ImageInfo(n, ok.nx if ok else 0, ok.ny if ok else 0, ok.ms if ok else 0.0, False))
+                    self._note(ImageInfo(n, ok.nx if ok else 0, ok.ny if ok else 0, ok.ms if ok else 0.0, False, digest))
                 else:
                     grid = _sve_grid(blob)
-                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True))
+                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True, digest))
             return [results[k] for k in keys]
 
 

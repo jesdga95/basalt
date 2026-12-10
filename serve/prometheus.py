@@ -12,6 +12,7 @@ CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 TTFT_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 E2E_BUCKETS = (0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 TPOT_BUCKETS = (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0)
+IMAGE_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
 STATES = ("idle", "reading", "generating", "loading", "asleep", "unloaded")
 
 
@@ -48,6 +49,12 @@ class PromStats:
         self.finished: dict[str, int] = {}
         self.drafts_offered = 0
         self.drafts_accepted = 0
+        # image input, since start: a request's pictures, how many the cache answered, and the encoder's time
+        self.images = 0
+        self.image_hits = 0
+        self.image_tokens = 0
+        self.image_refusals = 0
+        self.image_encode = Histogram(IMAGE_BUCKETS)
 
     def record(self, *, finish: str, ttft_s: float | None, duration_s: float | None,
                decode_ms: float | None, output_tokens: int,
@@ -65,6 +72,16 @@ class PromStats:
         if drafts_accepted:
             self.drafts_accepted += int(drafts_accepted)
 
+    def record_image(self, *, images: int, hits: int, tokens: int, seconds: float, refusals: int = 0) -> None:
+        """One request's image figures: the pictures it asked for, the cache's answers, the tokens, the encoder's
+        seconds over the pictures it encoded, and the pictures it refused."""
+        self.images += max(0, int(images))
+        self.image_hits += max(0, int(hits))
+        self.image_tokens += max(0, int(tokens))
+        self.image_refusals += max(0, int(refusals))
+        if seconds > 0:
+            self.image_encode.observe(seconds)
+
     def snapshot(self) -> dict:
         return {
             "ttft": self.ttft.snapshot(),
@@ -73,6 +90,11 @@ class PromStats:
             "finished": dict(self.finished),
             "drafts_offered": self.drafts_offered,
             "drafts_accepted": self.drafts_accepted,
+            "images": self.images,
+            "image_hits": self.image_hits,
+            "image_tokens": self.image_tokens,
+            "image_refusals": self.image_refusals,
+            "image_encode": self.image_encode.snapshot(),
         }
 
 
@@ -208,6 +230,22 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
         b.add_histogram("basalt_time_to_first_token_seconds", "Histogram of time to first token in seconds.", ml, p["ttft"])
         b.add_histogram("basalt_request_duration_seconds", "Histogram of end to end request latency in seconds.", ml, p["e2e"])
         b.add_histogram("basalt_time_per_output_token_seconds", "Histogram of time per output token in seconds.", ml, p["tpot"])
+
+        # ---- image input ----
+        if p.get("images") is not None:
+            b.add("basalt_images_total", "counter", "Images that requests asked for, cache hits included.",
+                  ml, int(p["images"]))
+            b.add("basalt_image_cache_hits_total", "counter", "Images answered from the embedding cache.",
+                  ml, int(p.get("image_hits") or 0))
+            b.add("basalt_image_tokens_total", "counter", "Image tokens that requests put in their prompts.",
+                  ml, int(p.get("image_tokens") or 0))
+            b.add("basalt_image_refusals_total", "counter", "Images a request asked for and did not get.",
+                  ml, int(p.get("image_refusals") or 0))
+            snap_img = p.get("image_encode")
+            if snap_img is not None:
+                b.add_histogram("basalt_image_encode_seconds",
+                                "Histogram of one request's image encode time in seconds, one sample per request that "
+                                "encoded a picture.", ml, snap_img)
 
         # ---- Basalt-specific engine metrics ----
         cur_state = str(live.get("state") or "idle")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import ctypes
+import hashlib
 import inspect
 import subprocess
 import threading
@@ -27,7 +28,7 @@ from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources, source_kind
 from serve.engine.vision import (IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision, image_format,
-                                 stored_size)
+                                 image_line, video_line)
 from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
@@ -82,6 +83,27 @@ BEST_MAX_READ_TOK_S = 200000  # a prompt read faster than this pairs the wrong t
 RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean with the span floored
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
+DUMP_IMAGE = None        # --dump-image DIR: write each request's images as the encoder received them
+IMAGE_EXT = {"PNG": "png", "JPEG": "jpg", "GIF": "gif", "BMP": "bmp", "WEBP": "webp", "HEIF": "heif",
+             "TIFF": "tif"}
+
+
+def dump_images(media, datas) -> None:
+    """--dump-image: write each image's bytes as the encoder received them, under a name that says which one it is.
+    This is the file to look at when the model's answer looks wrong and the input may be the cause."""
+    folder = Path(DUMP_IMAGE)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        k = 0
+        for item, data in zip(media, datas):
+            if item["type"] != "image":
+                continue
+            k += 1
+            ext = IMAGE_EXT.get(image_format(data), "bin")
+            digest = hashlib.sha256(data).hexdigest()[:8]
+            (folder / f"image-{k}-{digest}.{ext}").write_bytes(data)
+    except OSError as e:
+        print(f"[server] warning: --dump-image could not write to {folder}: {e}", flush=True)
 
 
 class Outcome(str):
@@ -267,6 +289,8 @@ class Service:
         self.totals = {"prompt": 0, "reused": 0, "written": 0, "prompt_ms": 0.0, "decode_ms": 0.0}   # their sums
         from serve.prometheus import PromStats
         self.prom = PromStats()                          # latency histograms & finish/draft totals for /metrics
+        # image totals since start, for /v1/status and /metrics: a request's images are counted whether or not --debug
+        self.media_stats = {"images": 0, "image_hits": 0, "image_tokens": 0, "image_refusals": 0, "last_ms": None}
         self.totals_path = None                          # persistent counters file (None: this start only)
         self.cost_input_per_million = 0.0                # what a million input tokens costs (US dollars)
         self.cost_output_per_million = 0.0               # what a million output tokens costs
@@ -1278,6 +1302,7 @@ class Service:
         with self.status_lock:
             s = dict(self.status)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
+            media = dict(self.media_stats)
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
         gpus, gpus_static = (tel.get("now") or {}).get("gpus") or [], (tel.get("static") or {}).get("gpus") or []
         hw, name = (gpus[0] if gpus else {}), (gpus_static[0].get("name") if gpus_static else None)
@@ -1306,6 +1331,8 @@ class Service:
                             **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
+            # images since start: what arrived, what the cache answered, the tokens, and the refusals
+            "media": media,
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
@@ -1523,6 +1550,8 @@ class Service:
             self._video_state_check()
         try:                                            # before the fifo: a slow source must not hold the turn
             read = iter(self.vision.read(images, image_access)) if images else iter(())
+            timed = getattr(self.vision, "read_report", None)
+            read_ms = timed() if callable(timed) else []    # each image's fetch and convert time, in the media's order
             datas, video_bytes = [], 0
             for item in media:
                 if item["type"] == "image":
@@ -1535,9 +1564,11 @@ class Service:
                     datas.append(data)
         except ImageRefused as e:
             print(f"[server] error: {e.log_line}", flush=True)
+            self._note_refusal(len(images))
             raise
         except ValueError as e:
             print(f"[server] error: {e}", flush=True)
+            self._note_refusal(len(images))
             raise
         held = sum(len(d) for d in {id(d): d for d in datas}.values())
         with self.images_lock:
@@ -1561,42 +1592,67 @@ class Service:
                     ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)
+                    self._note_refusal(len(images))
                     if DEBUG:                           # the lines still say what the request held; the refused image has no figure
-                        self._debug_images(media, datas)
+                        self._debug_images(media, datas, read_ms, refused=True)
                     raise
         finally:
             with self.images_lock:
                 self.images_waiting -= held
         tokens = sum(r for r in results if isinstance(r, int))
+        self._count_media(len(images), tokens)
+        if DUMP_IMAGE and datas:
+            dump_images(media, datas)
         print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
               f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
         if DEBUG:
-            self._debug_images(media, datas)
+            self._debug_images(media, datas, read_ms)
         return results
 
-    def _debug_images(self, media, datas) -> None:
-        """--debug: one line per image of the request: what the encoder was given, and what it cost. The source's own
-        path or URL stays out of it, as it stays out of every line."""
+    def _count_media(self, images: int, tokens: int) -> None:
+        """One request's images, counted for /metrics and /v1/status: how many arrived, how many the cache answered,
+        the image tokens the prompt got, and the encoder's time over them."""
         said = getattr(self.vision, "report", None)
         infos = said() if callable(said) else []
-        k = 0
+        hits = sum(1 for i in infos if i.hit)
+        seconds = sum(i.ms for i in infos) / 1000.0
+        with self.status_lock:
+            self.media_stats["images"] += images
+            self.media_stats["image_hits"] += hits
+            self.media_stats["image_tokens"] += tokens
+            if seconds > 0:                              # a request of nothing but hits encodes nothing to time
+                self.media_stats["last_ms"] = round(sum(i.ms for i in infos), 1)
+            self.prom.record_image(images=images, hits=hits, tokens=tokens, seconds=seconds)
+
+    def _note_refusal(self, images: int) -> None:
+        """An image a request asked for and did not get: counted, so a client that retries does not look like load."""
+        if not images:
+            return
+        with self.status_lock:
+            self.media_stats["image_refusals"] += images
+            self.prom.record_image(images=0, hits=0, tokens=0, seconds=0.0, refusals=images)
+
+    def _debug_images(self, media, datas, read_ms=None, refused=False) -> None:
+        """--debug: one line per image and per video of the request: what the encoder was given, and what it cost.
+        The source's own path or URL stays out of it, as it stays out of every line."""
+        said = getattr(self.vision, "report", None)
+        infos = said() if callable(said) else []
+        said = getattr(self.vision, "videos_report", None)
+        vinfos = said() if callable(said) else []
+        ki = kv = 0
         for item, data in zip(media, datas):
-            if item["type"] != "image":
-                continue
-            info = infos[k] if k < len(infos) else None
-            k += 1
-            size = stored_size(data)
-            if info is None:                                # no figure for this image: say so, do not invent one
-                canvas = "?"
-            elif info.nx and info.ny:
-                canvas = f"{info.nx * 32}x{info.ny * 32}"
-            else:                                           # the model places the tokens as a sequence: no 2-D grid
-                canvas = "seq" if info.tokens else "?"
-            cache = "hit" if info and info.hit else ("new" if info else "?")   # no figure: no answer on the cache
-            print(f"[server] image {k} src={source_kind(item['source'])} bytes={len(data)} "
-                  f"format={image_format(data)} size={f'{size[0]}x{size[1]}' if size else '?'} canvas={canvas} "
-                  f"tokens={info.tokens if info else '?'} cache={cache} "
-                  f"ms={info.ms if info else 0.0:.1f}", flush=True)
+            kind = source_kind(item["source"])
+            if item["type"] == "image":
+                info = infos[ki] if ki < len(infos) else None
+                ms = read_ms[ki] if read_ms is not None and ki < len(read_ms) else None
+                ki += 1
+                lines = image_line(ki, kind, data, info, ms, refused)
+            else:
+                info = vinfos[kv] if kv < len(vinfos) else None
+                kv += 1
+                lines = video_line(kv, kind, data, info, refused)
+            for line in lines:
+                print(line, flush=True)
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
