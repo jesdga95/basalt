@@ -88,7 +88,7 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
                !pre ? "its setup failed: " + got : !refused ? std::string("not refused") : why ? got : "refused for another reason: " + got);
     };
     const int k32[2] = {3, 2};
-    bool ok = window(3) && keep(win_ticket, ord, gens, k32);
+    bool ok = window(3) && keep(chain(0).ticket, ord, gens, k32);
     report("a window kept", ok, e);
     if (ok) { pos[0] += 3; pos[1] += 2; }
 
@@ -105,10 +105,10 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
             ok ? why0 + "; " + pend0 + "; " + note : pend0 + (held ? "" : ", not held") + "; " + note, "the staging failed (planted)");
 
     // window A confirmed; its restage on the same slots fails: A is no longer keepable, all else about the keep is right
-    ok = window(3) && keep(win_ticket, ord, gens, k32);
+    ok = window(3) && keep(chain(0).ticket, ord, gens, k32);
     if (ok) { pos[0] += 3; pos[1] += 2; }
     ok = ok && window(3);
-    const uint64_t t2 = win_ticket;
+    const uint64_t t2 = chain(0).ticket;
     ver.fold_fail_next_stage();
     const bool restaged = window(3);
     ok = ok && !restaged && e.find("the staging failed (planted)") != std::string::npos;
@@ -120,7 +120,7 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
 
     // one live window, each keep wrong in one way only
     ok = window(3);
-    const uint64_t t3 = win_ticket;
+    const uint64_t t3 = chain(0).ticket;
     const uint32_t stale[2] = {gens[0] + 1, gens[1]}, gens_rev[2] = {gens[1], gens[0]};
     const int k23[2] = {2, 3};
     r = !keep(t3, ord, stale, k32);
@@ -135,7 +135,7 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
 
     // a zero kills the window that named its slot, even for a keep that names the slot's new generation
     ok = window(3);
-    const uint64_t t4 = win_ticket;
+    const uint64_t t4 = chain(0).ticket;
     std::string ze;
     ok = ok && zero_slot(ord[1], ze);
     const uint32_t now[2] = {gens[0], ver.fold_gen(ord[1])};
@@ -145,7 +145,7 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
     // a session that missed the zero, on a new window of the zeroed slot: its old generation is refused
     pos[1] = 0;
     ok = window(3);
-    r = !keep(win_ticket, ord, gens, k32);
+    r = !keep(chain(0).ticket, ord, gens, k32);
     refusal("a keep by a session that missed its slot's zero is refused", ok, r, e,
             "slot " + std::to_string(ord[1]) + " changed hands since its window");
     rebind(1);
@@ -176,7 +176,7 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
 
     // the window's pool failed after the verifier confirmed it: its keep is refused, its slots held until a zero
     ok = window(3);
-    const uint64_t t5 = win_ticket;
+    const uint64_t t5 = chain(0).ticket;
     ver.fold_revoke_window();
     r = !keep(t5, ord, gens, k32);
     refusal("a revoked window's keep is refused", ok, r, e, "the window to keep is not the last confirmed one");
@@ -198,7 +198,7 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
     // The other slot runs (1) windows alone, (2) a prompt read from position 0 (a zero and the prompt path), (3) solo
     // windows; then (4) the kept slot's conversation leaves
     const auto pend_both = [&] {
-        if (!window(3) || !keep(win_ticket, ord, gens, k32)) return false;
+        if (!window(3) || !keep(chain(0).ticket, ord, gens, k32)) return false;
         pos[0] += 3;
         pos[1] += 2;
         return ver.fold_pending(ord[1]) > 0;
@@ -230,7 +230,7 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
         e.clear();
         const int nk1[1] = {2};
         ok = slot_windows(pair, &r1, 1, e);
-        const basalt::core::Verifier::FoldKeep k1{win_ticket, ord, gens, 1};
+        const basalt::core::Verifier::FoldKeep k1{chain(0).ticket, ord, gens, 1};
         ok = ok && ver.commit_slots(nk1, e, &k1);
         if (ok) pos[0] += 2;
     }
@@ -361,7 +361,7 @@ int Engine::fold_selftest(const std::vector<Session*>& ss) {
     ok = true;
     for (int w = 0; w < 6 && ok; ++w) {
         const int nk[2] = {1 + w % 4, 4 - w % 4};
-        ok = window(4) && keep(win_ticket, ord, gens, nk);
+        ok = window(4) && keep(chain(0).ticket, ord, gens, nk);
         if (ok) { pos[0] += nk[0]; pos[1] += nk[1]; }
     }
     ok = ok && gdn_current(ord[0], "selftest", false, e) && gdn_current(ord[1], "selftest", false, e);

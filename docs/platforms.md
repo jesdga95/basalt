@@ -119,13 +119,15 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is
   re-recorded or retuned from one machine. `gqa_attn_parity`'s frozen hashes have a set for each library's draws and take the MSVC
   one on this machine, so its difference is not the draws: the runs that read the int8 cache answer the recorded bits and the ones
-  that read the fp16 cache do not. The failure of the engine itself is `dense_tc_parity`'s check of the shared expert's
-  swiglu-down at 1024 columns, where every narrow-window comparison differs from the same rows of the 32-wide window, fused
-  (T=1,2,3) and unfused (T=1,3,4,8) alike, while at 512 columns they are all bitwise equal. Up to three columns the int8-row form
-  runs `native_i8row_mmvq`'s own gemv kernel and beyond that `launch_q8p_chain`, whose tile is picked by how its blocks fill the
-  card. The wide run is the wrong side of it: at 1024 columns its 32-wide window leaves the output at zeros, with no error from
-  either launch, where the same rows at 1, 3, 4 and 8 columns come out as they do at every other shape. The tile the SM count picks
-  for the wide run here is one a card with more than 64 of them never takes, and it is the one that answers nothing.
+  that read the fp16 cache do not. What looked like an engine failure is the check's own: `dense_tc_parity`'s swiglu-down uploads
+  its weights and its gate and up with `cudaMemcpy`, which is the legacy stream, and then launches on the non-blocking stream the
+  file uses everywhere else, where its other two launch sites put a device synchronize first for exactly that reason. A pageable
+  copy inside the driver's staging window can still be in flight when the launch runs, and the reductions that fail are the ones
+  whose gate and up vectors land in that window (of 512, 768, 1024, 1536, 2048, 2560 and 4096, the middle three; their vectors are
+  64, 96, 128, 192, 256, 320 and 512 KiB), which is why the 32-wide window there answered zeros and the narrow windows, launched
+  after a stream synchronize, answered values. Queueing the same three copies on the launch's own stream leaves every comparison
+  bitwise equal, and the reference buffer filled with `0xff` beforehand comes back holding none of it either way, so nothing was
+  unwritten: the wide launch multiplied what had not landed yet. No engine path is implicated.
 
 ## Building on Windows
 
