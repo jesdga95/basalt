@@ -94,7 +94,8 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeMXFP4 = 39;
 constexpr int kStqFusedRows = 24;       ///< experts with <= this many rows run fused exl3_expert_grouped (no FP16 materialization)
 constexpr int kStqChunkRows = 256;      ///< FP16 GEMM sub-chunk width for dequantized STQ prompt experts
-constexpr int kStqMaxBuckets = 24;      ///< max distinct PAIR1/EXL3 rate buckets per decode window
+constexpr int kStqMaxBuckets = 32;      ///< max distinct PAIR1/EXL3 rate buckets per decode window (21 PAIR1 + 7 EXL3)
+static_assert(kLaunchRows >= kStqChunkRows, "STQ prompt sub-chunk fits stage.tok and big.gu");
 
 // A decode layer's host plan for the grouped expert kernel and every routed row's output pointer (the card's own
 // expert rows or the mapped host rows), put into a fixed device buffer with one put_words launch between the two
@@ -2617,6 +2618,10 @@ private:
         const float one = 1.0f, zero = 0.0f;
         uint16_t* const x_f16 = (uint16_t*) big_.xq1;
         uint16_t* const h_f16 = (uint16_t*) big_.xq2;
+        if (cublasSetStream(cublas_, st) != CUBLAS_STATUS_SUCCESS) {
+            err = "ernie55: cuBLAS stream failed in STQ prompt";
+            return false;
+        }
 
         // Batch experts so each stage[slot].tok upload stays <= kLaunchRows.
         // Single hot experts with ne > kLaunchRows (e.g. pp8192/pp16384) run solo and upload tok per kStqChunkRows slice.
@@ -2710,10 +2715,6 @@ private:
                 cudaEventRecord(big_.stq_dq_done[d], big_.stq_dq_stream);
                 if (staged) cudaEventRecord(staged->done, big_.stq_dq_stream);
                 cudaStreamWaitEvent(st, big_.stq_dq_done[d], 0);
-                if (cublasSetStream(cublas_, st) != CUBLAS_STATUS_SUCCESS) {
-                    err = "ernie55: cuBLAS stream failed in STQ prompt";
-                    return false;
-                }
                 for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
                     const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
                     const int32_t* chunk_tok = BT.tok + local_off + r0;

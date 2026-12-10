@@ -116,7 +116,8 @@ bool is_exl3_or_pair1(int t) noexcept {
 
 bool valid_expert_pair(int gu, int d) noexcept {
     if (gu == GGML_TYPE_MXFP4 && d == GGML_TYPE_MXFP4) return true;
-    return is_exl3_or_pair1(gu) && is_exl3_or_pair1(d);
+    return (kernels::cpu::exl3_supported(gu) && kernels::cpu::exl3_supported(d)) ||
+           (kernels::cpu::stq_pair_supported(gu) && kernels::cpu::stq_pair_supported(d));
 }
 
 }  // namespace
@@ -214,14 +215,16 @@ bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t s
         std::vector<uint8_t> seen_e((size_t) g.n_expert, 0);
         uint64_t max_seen = 0;
         const bool layer_stq = is_exl3_or_pair1(el.gu_type);
+        const bool layer_pair1 = kernels::cpu::stq_pair_supported(el.gu_type);
         for (const ELine& x : elines) {
             if (x.layer != l) continue;
             if (seen_e[(size_t) x.expert]) {
                 err = "experts.layout: duplicate expert " + std::to_string(x.expert) + " in layer " + std::to_string(l);
                 return false;
             }
-            if (is_exl3_or_pair1(x.gu) != layer_stq) {
-                err = "experts.layout: mixed MXFP4 and STQ formats in layer " + std::to_string(l);
+            if (is_exl3_or_pair1(x.gu) != layer_stq ||
+                (layer_stq && kernels::cpu::stq_pair_supported(x.gu) != layer_pair1)) {
+                err = "experts.layout: mixed expert formats in layer " + std::to_string(l);
                 return false;
             }
             if (x.blob > el.blob_bytes) {

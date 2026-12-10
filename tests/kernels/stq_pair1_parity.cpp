@@ -578,6 +578,81 @@ int clamp_checks() {
     return failures;
 }
 
+// Softcapped SiTU-GLU on PAIR1 (ERNIE-5.5 uses gate_softcap=4.0, up_softcap=25.0; also exercises native_gu_rows)
+int softcap_checks() {
+    const int t40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
+    const int t32 = cpu::kStqPairTypeBase + (32 - 24) / 2;
+    constexpr float kGateCap = 4.0f;
+    constexpr float kUpCap = 25.0f;
+    cpu::NativeFmt f_cap, f_plain;
+    std::string err;
+    if (!cpu::native_fmt(t40, t32, H, FF, f_cap, err, 0.f) || !cpu::native_fmt(t40, t32, H, FF, f_plain, err, 0.f)) {
+        std::printf("softcap_checks: native_fmt failed: %s\n", err.c_str());
+        return 1;
+    }
+    f_cap.gate_softcap = kGateCap;
+    f_cap.up_softcap = kUpCap;
+
+    int failures = 0;
+    std::mt19937 rng(1234);
+    std::vector<uint8_t> blob(f_cap.bytes);
+    random_blob(f_cap, blob.data(), rng);
+    std::vector<float> x;
+    inputs(x, 2, rng);
+    for (float& v : x) v *= 6.0f;   // push gate/up past softcap bounds so SiTU-GLU differs markedly from plain SwiGLU
+
+    std::vector<float> g((size_t) H * FF), u((size_t) H * FF), d((size_t) H * FF);
+    cpu::stq_dequant_inner(f_cap.gu_type, blob.data(), H, FF, g.data());
+    cpu::stq_dequant_inner(f_cap.gu_type, blob.data() + f_cap.up_off, H, FF, u.data());
+    cpu::stq_dequant_inner(f_cap.d_type, blob.data() + f_cap.down_off, FF, H, d.data());
+    const uint8_t* v = blob.data() + f_cap.bytes - f_cap.tail;
+    std::vector<double> want((size_t) 2 * H);
+    for (int t = 0; t < 2; ++t) {
+        std::vector<double> xd(x.begin() + (size_t) t * H, x.begin() + (size_t) (t + 1) * H), gg((size_t) FF),
+            uu((size_t) FF), hh((size_t) FF);
+        matrix_d(g, v, v + 2 * H, H, FF, xd.data(), gg.data());
+        matrix_d(u, v + 2 * (H + FF), v + 2 * (2 * H + FF), H, FF, xd.data(), uu.data());
+        for (int r = 0; r < FF; ++r) {
+            const double gv = gg[(size_t) r], uv = uu[(size_t) r];
+            const double sg = ((double) kGateCap * std::tanh(gv / (double) kGateCap)) / (1.0 + std::exp(-gv));
+            const double su = (double) kUpCap * std::tanh(uv / (double) kUpCap);
+            hh[(size_t) r] = sg * su;
+        }
+        matrix_d(d, v + 4 * (H + FF), v + 4 * (H + FF) + 2 * FF, FF, H, hh.data(), want.data() + (size_t) t * H);
+    }
+
+    std::vector<float> sc, plain, got;
+    cpu_expert(f_cap, cpu::Exl3Isa::scalar, blob.data(), x.data(), 2, 1, sc);
+    cpu_expert(f_plain, cpu::Exl3Isa::scalar, blob.data(), x.data(), 2, 1, plain);
+    if (std::memcmp(sc.data(), plain.data(), sc.size() * sizeof(float)) == 0) {
+        std::printf("  softcap_checks: SiTU-GLU output matched plain SwiGLU\n");
+        ++failures;
+    }
+    for (const cpu::Exl3Isa isa : kIsas) {
+        if (!cpu::exl3_isa_ok(isa)) continue;
+        cpu_expert(f_cap, isa, blob.data(), x.data(), 2, 1, got);
+        const Err e = err_of(got, want);
+        const bool exact = std::memcmp(got.data(), sc.data(), got.size() * sizeof(float)) == 0;
+        const bool ok = e.rel < kRelTol && e.row < kRowTol && exact;
+        std::printf("SiTU-GLU PAIR1 n40/n32 %-6s (%.0f/%.0f): rel %.3e worst %.3e vs-scalar %s %s\n",
+                    cpu::exl3_isa_name(isa), kGateCap, kUpCap, e.rel, e.row, exact ? "BIT-EXACT" : "DIFFER",
+                    ok ? "ok" : "FAIL");
+        failures += !ok;
+    }
+    // Also exercise native_gu_rows / native_down_rows directly (single-threaded fallback path)
+    std::vector<float> ff0((size_t) FF), ff1((size_t) FF), nat((size_t) 2 * H);
+    const void* act[2] = {x.data(), x.data() + H};
+    float* ffp[2] = {ff0.data(), ff1.data()};
+    const void* hp[2] = {ff0.data(), ff1.data()};
+    float* op[2] = {nat.data(), nat.data() + H};
+    cpu::native_gu_rows(f_cap, blob.data(), act, 2, ffp, 0, FF);
+    cpu::native_down_rows(f_cap, blob.data(), hp, 2, op, 0, H);
+    const bool nat_exact = std::memcmp(nat.data(), sc.data(), nat.size() * sizeof(float)) == 0;
+    std::printf("SiTU-GLU PAIR1 native_gu_rows/native_down_rows vs scalar: %s\n", nat_exact ? "BIT-EXACT ok" : "FAIL");
+    failures += !nat_exact;
+    return failures;
+}
+
 int vnni_bit_exact_check() {
     if (!cpu::cpu_avxvnni_ok()) return 0;
     std::mt19937 rng(42);
@@ -702,8 +777,8 @@ int main(int argc, char** argv) {
                     }
         return 0;
     }
-    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + vnni_bit_exact_check() +
-                   codebook_bound_check();
+    int failures = fixture_checks() + dequant_checks() + fmt_checks() + clamp_checks() + softcap_checks() +
+                   vnni_bit_exact_check() + codebook_bound_check();
     for (const Rate& r : kPairRates) failures += parity(r.n);
     std::printf("stq_pair1_parity: %d failures\n", failures);
     return failures ? 1 : 0;

@@ -375,9 +375,9 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
-        // no loader sets a softcap or limit on an EXL3 layer; the kernels have none, so this guards a caller bug
-        if (f.gate_softcap > 0.f || f.up_softcap > 0.f || f.swiglu_limit > 0.f || f.gelu) {
-            basalt::log::error("basalt", "native_gu_rows: the EXL3 types take no GELU gate, SwiGLU softcap or limit");
+        // stq_gu_rows and exl3_gu_rows apply SwiGlu (plain, clamped, or softcapped); only GELU is unsupported here
+        if (f.gelu) {
+            basalt::log::error("basalt", "native_gu_rows: the EXL3 types take no GELU gate");
             std::abort();
         }
         if (stq_pair_supported(f.gu_type)) stq_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
