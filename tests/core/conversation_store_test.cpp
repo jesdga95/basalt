@@ -1531,11 +1531,17 @@ int main() {
             ConversationStore st;
             st.set_row_cells(4);
             CHECK(st.open(d2, id, 1ull << 30, err));
+            // A live-prefix hit alone does not cover a previously unsaved branch point.
+            const SavedConversation sparse = chat(a, {{1000, R}, {9500, P}});
+            CHECK(st.write(source(sparse), err));
+            CHECK(st.holds_checkpoints(sparse.checkpoints, sparse.cvec));
+            CHECK(!st.holds_checkpoints(sa.checkpoints, sa.cvec));
             SavedConversation copy = sa;
             CHECK(st.put(std::move(copy), 1ull << 30));
             st.flush();
-            CHECK(st.stats().written == 1);
-            CHECK(state_files(d2) == sa.checkpoints.size());
+            CHECK(st.stats().written == 2 && st.holds_checkpoints(sa.checkpoints, sa.cvec));
+            CHECK(!st.holds_checkpoints(sa.checkpoints, !sa.cvec));
+            CHECK(state_files(d2) == sa.checkpoints.size() + sparse.checkpoints.size());
             // the older turn is the last checkpoint before the prompt diverges
             std::vector<int32_t> p(a.begin(), a.begin() + 6500);
             p.push_back(-5);
@@ -1564,9 +1570,6 @@ int main() {
             CHECK(st.best(p.data(), p.size(), {}, true).tokens == 9500);
 
             // A streamed save can have the same live end but fewer checkpoints than the queued save.
-            const SavedConversation sparse = chat(a, {{1000, R}, {9500, P}});
-            CHECK(st.write(source(sparse), err));
-            CHECK(st.stats().files == 2);
             CHECK(st.write(source(sparse), err));
             CHECK(st.stats().files == 2);
 

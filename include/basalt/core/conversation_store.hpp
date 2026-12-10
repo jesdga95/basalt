@@ -142,6 +142,9 @@ public:
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
+    /// Whether each checkpoint can already be restored from a stored or queued conversation.
+    bool holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const;
+
     /// Waits until every queued image is written and its RAM given back; `waiting` is called about once a second
     /// meanwhile.
     void flush(const std::function<void()>& waiting = {});

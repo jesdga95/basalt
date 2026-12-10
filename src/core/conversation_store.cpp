@@ -800,6 +800,23 @@ bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector
     return false;
 }
 
+bool ConversationStore::holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& c : checks) {
+        const int64_t len = (int64_t) c.ids.size();
+        const auto covers = [&](const auto& e) {
+            if (!e->mine || e->cvec != cvec || e->ids.size() < c.ids.size()) return false;
+            if (e->ids.size() != c.ids.size() && std::find(e->checks.begin(), e->checks.end(), len) == e->checks.end())
+                return false;
+            return std::equal(c.ids.begin(), c.ids.end(), e->ids.begin()) &&
+                   count_imgs_below(e->imgs, len) == c.imgs.size() &&
+                   std::equal(c.imgs.begin(), c.imgs.end(), e->imgs.begin());
+        };
+        if (std::none_of(entries_.begin(), entries_.end(), covers)) return false;
+    }
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------ loading
 
 namespace {
