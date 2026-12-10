@@ -15,3 +15,7 @@ machine) on Linux and Windows. A model runs on one Blackwell GPU, optionally wit
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
+
+## Fork-specific archives
+
+- `fork_docs/upstream-pr-1820-kv-ssd-tier.md` archives upstream PR #1820 (`qwen4exp` opt-in 3-tier NVMe SSD KV cache). Its source fork and author account were deleted; the code is preserved on branch `kv-ssd-3tier`, kept merged with upstream `main`. The code is **unvetted**: do not build or run it without review.
