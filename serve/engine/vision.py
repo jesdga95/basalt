@@ -37,6 +37,98 @@ PILLOW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP", "TIFF", "AVIF", "HEIF", "
 _decodes = threading.Semaphore(4)               # reads run outside the request turn: this bounds Pillow's memory
 
 
+# -------------------------------------------------------------------------------------- what an image is, for a log line
+class ImageInfo(NamedTuple):
+    """One image's figures for the debug line: the encoder's token count, grid and time, and whether it encoded it now."""
+    tokens: int
+    nx: int
+    ny: int
+    ms: float
+    hit: bool
+
+
+class Encoded(NamedTuple):
+    """An `OK <n> <nx> <ny> <ms> [k=v ...]` reply: its token count, grid, time and any named fields after them."""
+    tokens: int
+    nx: int
+    ny: int
+    ms: float
+    fields: dict
+
+
+_FORMATS = ((b"\xff\xd8\xff", "JPEG"), (b"\x89PNG\r\n\x1a\n", "PNG"), (b"GIF87a", "GIF"), (b"GIF89a", "GIF"),
+            (b"BM", "BMP"), (b"II*\x00", "TIFF"), (b"MM\x00*", "TIFF"), (b"qoif", "QOI"))
+
+
+def image_format(data: bytes) -> str:
+    """The format of an image's bytes, from its first bytes: JPEG, PNG, GIF, BMP, WEBP, TIFF, AVIF, HEIF, QOI or PPM.
+    "other" for anything else. For a log line, not a decoder."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "WEBP"
+    for magic, name in _FORMATS:
+        if data.startswith(magic):
+            return name
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        if data[8:12] in (b"avif", b"avis"):
+            return "AVIF"
+        if data[8:12] in (b"heic", b"heix", b"mif1", b"msf1", b"hevc", b"hevx"):
+            return "HEIF"
+    if data[:2] == b"P6":
+        return "PPM"
+    return "other"
+
+
+def stored_size(data: bytes) -> tuple[int, int] | None:
+    """The width and height an image's own header states, for PNG, GIF, BMP and JPEG (the format as stored, before any
+    EXIF turn); None for another format, or a header this cannot read."""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR" and len(data) >= 24:
+            return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+        if data[:2] == b"BM" and len(data) >= 26:
+            return (abs(int.from_bytes(data[18:22], "little", signed=True)),
+                    abs(int.from_bytes(data[22:26], "little", signed=True)))
+        if data[:3] == b"\xff\xd8\xff":          # a JPEG's frame header, past its other segments
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = data[i + 1]
+                if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+                    i += 2
+                    continue
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+                seg = int.from_bytes(data[i + 2:i + 4], "big")
+                if seg < 2:
+                    return None
+                i += 2 + seg
+    except (IndexError, ValueError):
+        return None
+    return None
+
+
+def parse_ok(line: str) -> Encoded | None:
+    """One ENC reply as Encoded; None for a line that is not one (an `ERR ...`, or a reply this cannot read)."""
+    w = line.split()
+    if len(w) < 5 or w[0] != "OK":
+        return None
+    try:
+        return Encoded(int(w[1]), int(w[2]), int(w[3]), float(w[4]),
+                       dict((x.split("=", 1) for x in w[5:] if "=" in x)))
+    except ValueError:
+        return None
+
+
+def _sve_grid(blob: bytes) -> tuple[int, int] | None:
+    """An embeddings file's grid (nx, ny) from its own header: the cache's answer names no grid of its own."""
+    if len(blob) < 20 or blob[:4] != b"SVE1":
+        return None
+    return int.from_bytes(blob[8:12], "little"), int.from_bytes(blob[12:16], "little")
+
+
 def _unlink_quietly(path: Path) -> None:
     """Drop a scratch file; on Windows the encoder can still hold it open, and a request must not fail for that."""
     try:
@@ -227,6 +319,7 @@ class Vision:
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
         self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
+        self.local = threading.local()                  # this thread's report: one ImageInfo per image it encoded
         if start:
             try:
                 self._start()
@@ -426,8 +519,34 @@ class Vision:
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
 
+    def _report_start(self) -> None:
+        """Begin this thread's report: a request encodes on its own thread, so each request's images are its own."""
+        local = getattr(self, "local", None)
+        if local is None:
+            local = self.local = threading.local()
+        local.report = []
+
+    def _note(self, info: ImageInfo) -> None:
+        local = getattr(self, "local", None)
+        if local is None:
+            local = self.local = threading.local()
+        if not hasattr(local, "report"):
+            local.report = []
+        local.report.append(info)
+
+    def _note_line(self, line: str) -> None:
+        """Note an encoder's reply for the debug line: its token count, grid and time."""
+        ok = parse_ok(line)
+        self._note(ImageInfo(ok.tokens, ok.nx, ok.ny, ok.ms, False) if ok else ImageInfo(0, 0, 0, 0.0, False))
+
+    def report(self) -> list:
+        """The images of the encode this thread just ran, in prompt order, each an ImageInfo; [] before one."""
+        local = getattr(self, "local", None)
+        return list(getattr(local, "report", [])) if local is not None else []
+
     def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""
+        self._report_start()
         pins = []
         try:
             encoded = self._encode_pinned(images, pins)
@@ -443,6 +562,7 @@ class Vision:
     def encode_media(self, jobs: list) -> tuple[Path, list]:
         """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
         file; return it and per item an image's token count or a video's VideoRows."""
+        self._report_start()
         pins = []
         try:
             images = self._encode_pinned([data for kind, data, _ in jobs if kind == "image"], pins)
@@ -558,7 +678,7 @@ class Vision:
                 blob = self._read_verified(nkey)
                 if blob is not None:
                     self._pin(nkey, pins)
-                    return blob, self.cache[nkey][1]
+                    return self._note_hit(nkey, blob)
         if nkey is not None:
             data = self.normalize(data)
             key = hashlib.sha256(data).hexdigest()[:32]
@@ -568,7 +688,7 @@ class Vision:
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None:
-                return blob, self.cache[key][1]
+                return self._note_hit(key, blob)
             # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
             # while it reads it, so a second attempt at the same image must not write under that open handle
             tag = uuid.uuid4().hex[:8]
@@ -583,7 +703,14 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             os.replace(part, out)                                      # published whole: a reader never sees half of it
+            self._note_line(line)
             return self._remember(key, out, int(line.split()[1]))
+
+    def _note_hit(self, key: str, blob: bytes) -> tuple[bytes, int]:
+        """A cached image's answer, noted as a hit: its grid comes from the file's own header, and it cost no time now."""
+        grid = _sve_grid(blob)
+        self._note(ImageInfo(self.cache[key][1], grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True))
+        return blob, self.cache[key][1]
 
     def _enc(self, img: Path, out: Path) -> str:
         """One ENC round trip with the sidecar: its `OK <n> ...` or `ERR ...` line."""
@@ -715,6 +842,7 @@ class EngineVision(Vision):
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
         self.raw_keys: dict[str, str] = {}
+        self.local = threading.local()
 
     def attach(self, engine) -> None:
         with self.lock:
@@ -781,6 +909,7 @@ class EngineVision(Vision):
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
             tag = uuid.uuid4().hex[:8]
             jobs = [(self.dir / f"{k}-{tag}.img", self.dir / f"{k}-{tag}.part") for k in todo]
+            replies: dict[str, str] = {}
             try:
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
@@ -792,6 +921,7 @@ class EngineVision(Vision):
                         out = self.dir / f"{k}.sve"
                         os.replace(part, out)                 # published whole: a reader never sees half of it
                         results[k] = self._remember(k, out, n)
+                        replies[k] = line
                         handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
                         if register and handle:
                             self._media_handles[k] = handle
@@ -799,6 +929,14 @@ class EngineVision(Vision):
                 for img, part in jobs:
                     _unlink_quietly(img)
                     _unlink_quietly(part)
+            for k in keys:                                    # the request's order, not the engine's
+                blob, n = results[k]
+                if k in replies:
+                    ok = parse_ok(replies[k])
+                    self._note(ImageInfo(n, ok.nx if ok else 0, ok.ny if ok else 0, ok.ms if ok else 0.0, False))
+                else:
+                    grid = _sve_grid(blob)
+                    self._note(ImageInfo(n, grid[0] if grid else 0, grid[1] if grid else 0, 0.0, True))
             return [results[k] for k in keys]
 
 

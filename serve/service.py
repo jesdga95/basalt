@@ -25,8 +25,9 @@ from serve.util.lazy import Lazy
 from serve.models import Dialect, dialect_for
 from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
-from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
-from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
+from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources, source_kind
+from serve.engine.vision import (IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision, image_format,
+                                 stored_size)
 from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
@@ -1567,7 +1568,27 @@ class Service:
         tokens = sum(r for r in results if isinstance(r, int))
         print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
               f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
+        if DEBUG:
+            self._debug_images(media, datas)
         return results
+
+    def _debug_images(self, media, datas) -> None:
+        """--debug: one line per image of the request: what the encoder was given, and what it cost. The source's own
+        path or URL stays out of it, as it stays out of every line."""
+        said = getattr(self.vision, "report", None)
+        infos = said() if callable(said) else []
+        k = 0
+        for item, data in zip(media, datas):
+            if item["type"] != "image":
+                continue
+            info = infos[k] if k < len(infos) else None
+            k += 1
+            size = stored_size(data)
+            canvas = f"{info.nx * 32}x{info.ny * 32}" if info and info.nx and info.ny else "?"
+            print(f"[server] image {k} src={source_kind(item['source'])} bytes={len(data)} "
+                  f"format={image_format(data)} size={f'{size[0]}x{size[1]}' if size else '?'} canvas={canvas} "
+                  f"tokens={info.tokens if info else '?'} cache={'hit' if info and info.hit else 'new'} "
+                  f"ms={info.ms if info else 0.0:.1f}", flush=True)
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
         """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""

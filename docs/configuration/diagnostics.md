@@ -47,6 +47,28 @@ promotions from peers) and evictions back to RAM, not refills of the peer cache.
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
 
+## Image input
+
+Every request with media prints one line with its totals:
+
+```
+[server] images=2 videos=0 image_tokens=864 vision_mode=gpu0 media_ms=214.6
+```
+
+`basalt serve --debug` adds one line per image. The line never names the source's path or URL:
+
+```
+[server] image 1 src=data bytes=48213 format=JPEG size=4032x3024 canvas=768x576 tokens=432 cache=new ms=118.4
+[server] image 2 src=url bytes=30122 format=PNG size=800x600 canvas=800x600 tokens=475 cache=hit ms=0.0
+```
+
+`src` is `data`, `url`, `file` (a `file:` URL) or `path`. `bytes` is the picture as the encoder read it, after the server
+converted a format it does not read itself to PNG. `format` and `size` come from those bytes' own header (`size=?` for a
+format whose header carries no size). `canvas` is the picture after it was fitted to the encoder's token budget, 32 pixels
+per token side, so it differs from `size` when the picture was scaled. `tokens` is the image tokens the prompt gets.
+`cache=new` means this request encoded the picture and `cache=hit` that an earlier one did. `ms` is the encoder's own time
+for that picture, `0.0` on a hit.
+
 ## Dumps and speculation tests
 
 | Flag | Binary | What it does |

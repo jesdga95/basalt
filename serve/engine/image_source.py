@@ -98,6 +98,21 @@ def shown(text) -> str:
     return ascii(str(text)[:200])
 
 
+def source_kind(source) -> str:
+    """Where a request's image came from, for a log line: "data", "url", "file" (a file: URL) or "path". Never the
+    source's own text: a remote request's path or URL must not reach the log."""
+    if not isinstance(source, str):
+        return "other"
+    text = source.strip().lower()
+    if text.startswith("data:"):
+        return "data"
+    if text.startswith("file:"):
+        return "file"
+    if text.startswith(("http://", "https://")):
+        return "url"
+    return "path"
+
+
 def parse_url_host(text: str) -> tuple[str, int | None]:
     """A --image-url-host entry, HOST or HOST:PORT ([ADDR] for IPv6), as (host, port). No wildcards. ValueError."""
     m = _ENTRY.fullmatch(text.strip().lower())
