@@ -1,11 +1,11 @@
 "use strict";
 /* The top bar, one copy for the Console and the Requests page: wordmark, the model control, Console / Requests with the count
-   of running requests, Share and the "..." menu. Both menus are one popover style (.pp).
+   of running requests, Share (a menu: Best this session, Bench) and the "..." menu. Both menus are one popover style (.pp).
    The bar reads the same state object the console streams from api/state/stream (the Console hands it to BTBar.update, the
    Requests page opens the same stream). The model picker loads through POST v1/load, the menu unloads through POST v1/unload,
-   the language list is BTI18N's switcher, and Share draws the card (share.js) from the state's best decode and best prefill. */
+   the language list is BTI18N's switcher, and Share opens the best-since-start card or Bench (bench.js, the rig fixtures) over share.js's card. */
 
-/* ---- helpers the console and the share card both read ---- */
+/* ---- helpers the console and the bench card both read ---- */
 const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
 const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d+-Core Processor$/i, "")
   .replace(/\s+CPU\s+@.*$/i, "").replace(/\s+Processor$/i, "").replace(/\s+/g, " ").trim();
@@ -139,20 +139,28 @@ const BTBar = (function () {
     return { name: none ? "" : name, word, s, tip, models, live, busy, none, off: false, count: ((live.slots || {}).active) || 0 };
   }
 
-  /* what the Share card shows: the state's best decode and best prefill, the model, the cards and the host */
+  /* what the Bench panel and card show: the loaded model, the cards, the host and the engine build */
   // the engine build for the card: v0.7.2 · 4503d9a78a (the commit only when the engine knows it)
   const buildOf = e => [e.version ? (/^v/.test(String(e.version)) ? String(e.version) : `v${e.version}`) : "",
                         e.commit && e.commit !== "unknown" ? String(e.commit) : ""].filter(Boolean).join(" \u00b7 ");
+  // the Share card's figures: the state's best decode and best prefill since the server started
   function shareData() {
     if (!M || !M.live) return null;
     const best = M.best || {}, dec = best.decode, pre = bestRead(best, M.requests || []);
     if (!(dec && isNum(dec.tok_s)) && !(pre && isNum(pre.tok_s))) return null;
-    const st = M.hardware_static || {}, hw = M.hardware || {};
+    const r = rig();
+    return { model: (M.engine || {}).model || lastName, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
+             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu: r.gpu, cpu: r.cpu, build: r.build };
+  }
+  // ready: a model loaded and awake to run against; busy: a request reading, generating or waiting
+  function rig() {
+    const st = (M && M.hardware_static) || {}, hw = (M && M.hardware) || {}, live = (M && M.live) || {}, eng = (M && M.engine) || {};
     const gpu = (st.gpus || []).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
     const ram = isNum(hw.ram_total) && hw.ram_total > 0 ? `${Math.round(hw.ram_total / 1024 ** 3)} GB RAM` : "";
     const cpu = [shortCpu(st.cpu_name), ram].filter(Boolean).join("  /  ");
-    return { model: (M.engine || {}).model || lastName, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
-             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu, cpu, build: buildOf(M.engine || {}) };
+    const m = M && (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
+    const busy = live.state === "reading" || live.state === "generating" || live.state === "loading" || live.queued > 0 || (((live.slots || {}).active) || 0) > 0;
+    return { model: m ? m.id : "", ready: !!m && live.state !== "asleep", busy, gpu, cpu, build: buildOf(eng) };
   }
 
   /* ---- markup ---- */
@@ -183,9 +191,14 @@ const BTBar = (function () {
       + `<button type="button" data-k="copy" data-act="copy" class="${copied ? "ok" : ""}" aria-label="${esc(t("topbar.copyAddress"))}" title="${esc(t("topbar.copyAddress"))}">${copied ? ICO.check : ICO.copy}</button></div>`
       + `<div class="hr"></div><div class="lab">${ICO.globe}<span>${esc(t("topbar.language"))}</span></div><div style="height:6px"></div>${langs}${un}`, t("topbar.menu"));
   }
+  function sharePop(v) {
+    const can = !v.off && !v.none && !!shareData();
+    return pp(" r sm", `<button type="button" class="mi" data-k="s:best" data-act="best"${can ? "" : ` disabled title="${esc(t("topbar.shareNeeds"))}"`}><span class="tx">${esc(t("topbar.bestSession"))}</span></button>`
+      + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
+  }
   function markup() {
     if (locked && !M) return `<a class="brand" href="./" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
-    const v = view(), data = shareData(), can = !v.off && !v.none && !!data;
+    const v = view();
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");
     const name = nm ? `<span class="mn${v.off ? " off" : ""}">${esc(nm)}</span>` : v.off ? "" : `<span class="mn off">${esc(t("topbar.selectModel"))}</span>`;
@@ -197,7 +210,7 @@ const BTBar = (function () {
       + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
       + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
       + `<button type="button" class="chatnav" data-act="chat" aria-expanded="${typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen()}" aria-controls="chat">${esc(t("topbar.chat"))}</button></nav>`
-      + `<span class="sep"></span><button type="button" class="btn" data-k="share" data-act="share"${can ? "" : ` aria-disabled="true" title="${esc(t("topbar.shareNeeds"))}"`}>${esc(t("topbar.share"))}</button>`
+      + `<span class="sep"></span><div class="dd"${open === "share" ? " data-open" : ""}><button type="button" class="btn" data-k="share" data-dd="share" aria-haspopup="menu" aria-expanded="${open === "share"}">${esc(t("topbar.share"))}</button>${open === "share" ? sharePop(v) : ""}</div>`
       + `<div class="dd"${open === "more" ? " data-open" : ""}><button type="button" class="t dots btn q" data-k="more" data-dd="more" aria-haspopup="menu" aria-expanded="${open === "more"}" aria-label="${esc(t("topbar.menu"))}">${ICO.dots}</button>${open === "more" ? morePop(v) : ""}</div>`;
   }
 
@@ -241,7 +254,8 @@ const BTBar = (function () {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
     }
     else if (a === "chat") { open = null; render(); BTChat.toggle(); }
-    else if (a === "share") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
+    else if (a === "best") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
+    else if (a === "bench") { open = null; render(); BTBench.open(rig); }
   }
   function onKey(e) {
     if (e.key === "Escape") { if (open || confirm) { const k = open; closeAll(); const b = top.querySelector(`[data-dd="${k}"]`); if (b) b.focus(); } return; }
@@ -279,5 +293,5 @@ const BTBar = (function () {
     const m = (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
     return m ? m.id : (M.engine || {}).model || "";
   }
-  return { init, update, follow, control, model, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed }) };
+  return { init, update, rig, follow, control, model, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed }) };
 })();

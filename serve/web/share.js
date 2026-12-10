@@ -1,8 +1,8 @@
 "use strict";
-/* The Share card: a 1200x630 canvas (contour terrain, mark, model, best decode and prefill, hardware, date, engine build) in a
+/* The Share card, two kinds: "Best this session" (best decode and prefill) and "Bench" (the four fixtures). A 1200x630 canvas (contour terrain, mark, model, figures, hardware, date, engine build) in a
    dialog over a dimmed, blurred page. The close, Copy image and Download controls are DOM over the canvas, so the exported PNG is
    clean. The card is always English: it is an image to post, and the canvas fonts are Geist's Latin subset.
-   BTShare.open({ model, dec, pre, gpu, cpu, build }) takes the figures from topbar.js (the state's best record). */
+   BTShare.open({ model, dec, pre, gpu, cpu, build }) draws the best card from topbar.js; with bench (bench.js's result) it draws the Bench card, and again adds a Run again button. */
 function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
 function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P.push(r());
  const g=(x,y)=>P[((y&255)<<8)|(x&255)],sm=t=>t*t*(3-2*t);
@@ -59,14 +59,36 @@ function lockTerrain(c){
  const W=c.clientWidth,H=c.clientHeight;
  drawTerrain(c,W,H,2,{ridge:[.82,.08,.70,.14],fade:(px,py)=>(.15+.85*smooth(.55,1.25,Math.hypot((px-W/2)/(W*.30),(py-H*.46)/(H*.30))))*.5});
 }
-function drawCard(c,d){
+function drawBench(c,d){
+ const W=1200,H=630,x=c.getContext("2d");
+ cardTerrain(c);
+ const L=72;
+ if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
+ x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
+ x.font='700 66px Geist';x.fillText("Basalt",L+92,118);
+ x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
+ x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
+ const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
+ const rows=[["conv","Conversation"],["struct","Structured JSON"],["prose","Prose"],["prefill","Prefill"]];
+ rows.forEach(([id,label],i)=>{
+  const r=d.bench.rows[id],y=318+i*56;if(!r)return;
+  // one size per row: label, the number right-aligned in one column, the unit
+  x.font='500 24px Geist';x.fillStyle="#A7B0B8";x.fillText(label,L,y);
+  x.font='500 24px "Geist Mono"';x.fillStyle="#E9ECEE";x.textAlign="right";x.fillText(n(r.tps,id==="prefill"?0:1),L+390,y);x.textAlign="left";
+  x.font='400 24px "Geist Mono"';x.fillStyle="#7E8993";x.fillText("tok/s",L+404,y);});
+ x.fillStyle="rgba(46,56,66,.9)";x.fillRect(L,560,W-2*L,1);
+ x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
+ x.textAlign="right";x.fillText("basalt.jgulfo.com",W-L,592);x.textAlign="left";
+}
+
+function drawBest(c,d){
  const W=1200,H=630,x=c.getContext("2d");
  cardTerrain(c);
  // text (left zone)
  const L=72;
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);
+ x.font='700 66px Geist';x.fillText("Basalt",L+92,118);x.fillStyle="#E9ECEE";
  x.font='500 40px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,214);
  const stat=(sx,label,val)=>{x.font='500 13px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(label.toUpperCase().split("").join(String.fromCharCode(8202)),sx,318);
   x.font='500 84px "Geist Mono"';x.fillStyle="#E9ECEE";x.fillText(val,sx,398);
@@ -79,6 +101,8 @@ function drawCard(c,d){
  x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
  x.textAlign="right";x.fillText("basalt.jgulfo.com",W-L,592);x.textAlign="left";
 }
+
+const drawCard=(c,d)=>d.bench?drawBench(c,d):drawBest(c,d);
 
 const BTShare = (function () {
   const t = (k, p) => BTI18N.t(k, p);
@@ -129,14 +153,16 @@ const BTShare = (function () {
     returnTo = document.activeElement;
     host = document.createElement("div");
     host.className = "scrim";
-    host.innerHTML = `<div class="shr" role="dialog" aria-modal="true" aria-label="${esc(t("topbar.share"))}"><div class="cv"><canvas id="sh-card" width="1200" height="630"></canvas><div class="sc1"></div><div class="sc2"></div>`
+    host.innerHTML = `<div class="shr" role="dialog" aria-modal="true" aria-label="${esc(d.bench ? t("topbar.bench") : t("topbar.bestSession"))}"><div class="cv"><canvas id="sh-card" width="1200" height="630"></canvas><div class="sc1"></div><div class="sc2"></div>`
       + `<button type="button" class="xb" id="sh-close" aria-label="${esc(t("topbar.close"))}">${ICON.close}</button>`
-      + `<div class="bs"><button type="button" class="btn" id="sh-copy">${ICON.copy}<span>${esc(t("topbar.copyImage"))}</span></button>`
+      + `<div class="bs">${d.again?`<button type="button" class="btn q" id="sh-again">${esc(t("bench.again"))}</button>`:""}<button type="button" class="btn" id="sh-copy">${ICON.copy}<span>${esc(t("topbar.copyImage"))}</span></button>`
       + `<a class="btn q" id="sh-dl" download="basalt-card.png" href="#">${ICON.down}<span>${esc(t("topbar.download"))}</span></a></div></div><p class="note" id="sh-note" role="status"></p></div>`;
     document.body.append(host);
     host.addEventListener("mousedown", e => { if (e.target === host) close(); });
     host.querySelector("#sh-close").onclick = close;
     host.querySelector("#sh-copy").onclick = copyImage;
+    const again = host.querySelector("#sh-again");
+    if (again) again.onclick = () => { close(); d.again(); };
     document.addEventListener("keydown", onKey, true);
     const dlg = host.querySelector(".shr"); dlg.tabIndex = -1; dlg.focus();
     const mine = host;
@@ -144,8 +170,7 @@ const BTShare = (function () {
     const markImg = await markImage().catch(() => null);
     if (host !== mine) return;
     const canvas = host.querySelector("#sh-card");
-    const date = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-    drawCard(canvas, { model: d.model, dec: d.dec, pre: d.pre, gpu: d.gpu, cpu: d.cpu, build: d.build, date, markImg });
+    drawCard(canvas, { bench: d.bench, dec: d.dec, pre: d.pre, model: d.model, gpu: d.gpu, cpu: d.cpu, build: d.build, date: new Date((d.bench && d.bench.at) || Date.now()).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }), markImg });
     canvas.toBlob(b => {
       if (host !== mine || !b) return;
       blob = b;
