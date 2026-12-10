@@ -40,7 +40,7 @@ build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 
 `q4_0` fuses K/V post-processing (norm, RoPE, the Hadamard rotation and the Q4_0 pack) and uses the same decode
 attention launches as `int8`. Attention copies packed rows directly into shared memory, then unpacks in registers
 for the FP32 dot products and value accumulation. It reads 576 bytes per selected cell across both KV heads,
-compared with 1,056 for `int8`. A streamed cache (`--kv-resident`) uses the per-token path and also writes the host copy.
+compared with 1,056 for `int8`. A streamed cache (`--kv-resident`) also writes the host copy.
 
 Random Q4_0 attention outputs match the GPU reference bit for bit, with a maximum absolute error of 1.8e-8 against the
 double-precision CPU reference (`q4_attn_bench`). The fused Q4_0 prelude rotates Q, K and V with warp shuffles and exchanges K and

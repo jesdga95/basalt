@@ -73,8 +73,7 @@ Slots come from the elastic KV: one request runs at a time unless `--max-running
 ([running](../running.md#concurrent-requests)), and the batch windows are sized for N slots, so more slots leave a smaller
 expert cache. With `--kv-resident`, `--kv-ram-pool-mib` makes them from a pool of pinned RAM instead
 ([which to use](../configuration/kv-memory.md)). A start whose KV is not elastic (`--kv-resident` alone, `--vram-elastic`, a context the elastic base
-covers) gives each of its N slots the whole context. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5` (resident or streamed) and resident
-`nvfp4` run the slots' rows in shared windows, `q4_0` and `k8v4` have no shared-window attention kernel and streamed `nvfp4` no segment stream resolve, so their
+covers) gives each of its N slots the whole context. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5`, `q4_0` and `nvfp4` (resident or streamed) run the slots' rows in shared windows, and `k8v4` and streamed `fp16` have no shared-window attention kernel, so their
 slots take turns on the single-stream
 window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
 holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when
