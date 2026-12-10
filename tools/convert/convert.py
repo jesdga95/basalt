@@ -877,7 +877,8 @@ def source_tensors(model: S.SourceModel, own_sections=()):
         a, n = g.data_start + t.offset, t.expected_bytes()
         tensors.append((name, p, a, n, t))
     order = {p: i for i, p in enumerate(model.paths)}
-    tensors.sort(key=lambda x: (order[x[1]], x[2]))      # sequential reads per shard
+    # sequential reads per shard; a side file an arch wrote (qwen4exp's re-rounded tensors) sorts after the shards
+    tensors.sort(key=lambda x: (order.get(x[1], len(order)), str(x[1]), x[2]))
     return kv, tensors
 
 
