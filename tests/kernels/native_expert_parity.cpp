@@ -22,6 +22,7 @@
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
+#include "basalt/kernels/cpu/mxfp4_neon.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -682,7 +683,7 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
         for (auto& v : h) v = 0.05f * nd(rng);
         ggml_quantize_chunk(GGML_TYPE_Q8_0, x.data(), xq.data(), 0, 1, H);
         ggml_quantize_chunk(GGML_TYPE_Q8_0, h.data(), hq.data(), 0, 1, FF);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < (basalt::platform::kArm64 ? 1 : 2); ++i) {
             if (isa[i] == nullptr) {
                 if (i == 0 || basalt::platform::kX86) std::printf("          nvfp4 %s dot: not on this CPU\n", name[i]);
                 continue;
@@ -1534,12 +1535,6 @@ int check_q8k_quant() {
 //      3e-2 with the raw x and h (every format's activation rounding) and 1e-5 for the down rows against the
 //      double expert on the CPU's own Q8_0-rounded h.
 int check_mxfp4(int gu, int seed) {
-    if constexpr (basalt::platform::kArm64) {   // the CPU MXFP4 dot is the x86 ggml one; the NEON file has none
-        (void) gu;
-        (void) seed;
-        std::printf("mxfp4: no CPU MXFP4 dot on Arm64, nothing to check\n");
-        return 0;
-    }
     constexpr int64_t HD = 5120, FD = 2304;
     int failures = 0;
     cpu::NativeFmt f;
@@ -1581,16 +1576,17 @@ int check_mxfp4(int gu, int seed) {
                     "definition  %s\n", differ, want.size(), differ ? "FAIL" : "bitwise ok");
         if (differ) ++failures;
     }
-    // (2) the dot itself: several block counts x several rows, both ISA builds, ggml's scalar fallback and a
+    // (2) the dot itself: several block counts x several rows, each ISA build, ggml's scalar fallback and a
     // double reference on the dequantized weights and the dequantized Q8_0 activation
     {
-        const ggml_type_traits_cpu* isa[2] = {x86_table(true, GGML_TYPE_MXFP4),
-                                              cpu::cpu_avx512_ok() ? x86_table(false, GGML_TYPE_MXFP4) : nullptr};
-        const char* isan[2] = {"avx2", "avx512"};
+        const ggml_type_traits_cpu* isa[2] = {
+            basalt::platform::kArm64 ? ggml_get_type_traits_cpu(GGML_TYPE_MXFP4) : x86_table(true, GGML_TYPE_MXFP4),
+            (!basalt::platform::kArm64 && cpu::cpu_avx512_ok()) ? x86_table(false, GGML_TYPE_MXFP4) : nullptr};
+        const char* isan[2] = {basalt::platform::kArm64 ? "neon" : "avx2", "avx512"};
         std::mt19937 rng(500 + seed);
         std::normal_distribution<float> nd(0.f, 1.f);
         constexpr int kRows = 8;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < (basalt::platform::kArm64 ? 1 : 2); ++i) {
             if (isa[i] == nullptr) { std::printf("mxfp4 %-6s dot: not on this CPU\n", isan[i]); continue; }
             double worst_dbl = 0.0, worst_dbl_abs = 0.0;
             std::vector<float> gots, refs_v;
@@ -1713,9 +1709,11 @@ int check_mxfp4(int gu, int seed) {
         // one thread, 50 calls of the whole product: ggml's scalar fallback timed once, each SIMD build of the dot
         // against that one number.
         {
-            const ggml_vec_dot_t simd[2] = {cpu::cpu_avx2_ok() ? x86_table(true, GGML_TYPE_MXFP4)->vec_dot : nullptr,
-                                            cpu::cpu_avx512_ok() ? x86_table(false, GGML_TYPE_MXFP4)->vec_dot : nullptr};
-            const char* simd_n[2] = {"avx2", "avx512"};
+            const ggml_vec_dot_t simd[2] = {
+                basalt::platform::kArm64 ? ggml_get_type_traits_cpu(GGML_TYPE_MXFP4)->vec_dot
+                                         : (cpu::cpu_avx2_ok() ? x86_table(true, GGML_TYPE_MXFP4)->vec_dot : nullptr),
+                (!basalt::platform::kArm64 && cpu::cpu_avx512_ok()) ? x86_table(false, GGML_TYPE_MXFP4)->vec_dot : nullptr};
+            const char* simd_n[2] = {basalt::platform::kArm64 ? "neon" : "avx2", "avx512"};
             const double dbytes = (double) (f.bytes - f.down_off);
             float sink = 0.0f;
             const int it = 50;
@@ -1727,7 +1725,7 @@ int check_mxfp4(int gu, int seed) {
                 }
             const auto g1 = std::chrono::steady_clock::now();
             const double usg = std::chrono::duration<double, std::micro>(g1 - g0).count() / it;
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < (basalt::platform::kArm64 ? 1 : 2); ++i) {
                 if (simd[i] == nullptr) continue;
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int t = 0; t < it; ++t)
@@ -1821,8 +1819,8 @@ int check_mxfp4(int gu, int seed) {
                         ok ? "ok" : "FAIL");
             if (!ok) ++failures;
 
-            // Bitwise multi-token parity: mxfp4_256_{gu,down}_rows_{base,vnni} at nt = 1..8 vs single-token ggml dot
-            if (basalt::kernels::cpu::cpu_avx2_ok()) {
+            // Bitwise multi-token parity: mxfp4_{256,neon}_{gu,down}_rows at nt = 1..8 vs single-token ggml dot
+            if (basalt::platform::kArm64 || basalt::kernels::cpu::cpu_avx2_ok()) {
                 const int max_t = 8;
                 std::vector<uint8_t> acts((size_t) max_t * fe.act_bytes);
                 const void* ap[max_t];
@@ -1860,29 +1858,40 @@ int check_mxfp4(int gu, int seed) {
                         gp[t] = g_base.data() + (size_t) t * FE;
                         dp[t] = d_base.data() + (size_t) t * HE;
                     }
-                    basalt::kernels::cpu::mxfp4_256_gu_rows_base(blob.data(), fe.gu_row, fe.up_off, (int) HE, glu, ap, nt,
+                    if constexpr (basalt::platform::kArm64) {
+                        basalt::kernels::cpu::mxfp4_neon_gu_rows(blob.data(), fe.gu_row, fe.up_off, (int) HE, glu, ap, nt,
                                                                  gp, 0, (int) FE);
-                    basalt::kernels::cpu::mxfp4_256_down_rows_base(blob.data() + fe.down_off, fe.d_row, (int) FE, ap, nt,
+                        basalt::kernels::cpu::mxfp4_neon_down_rows(blob.data() + fe.down_off, fe.d_row, (int) FE, ap, nt,
                                                                    dp, 0, (int) HE);
-                    const bool b_ok = std::memcmp(g_base.data(), ref_gu.data(), (size_t) nt * FE * 4) == 0 &&
-                                      std::memcmp(d_base.data(), ref_dn.data(), (size_t) nt * HE * 4) == 0;
-                    bool v_ok = true;
-                    if (basalt::kernels::cpu::cpu_avxvnni_ok()) {
-                        std::vector<float> g_vnni((size_t) nt * FE), d_vnni((size_t) nt * HE);
-                        for (int t = 0; t < nt; ++t) {
-                            gp[t] = g_vnni.data() + (size_t) t * FE;
-                            dp[t] = d_vnni.data() + (size_t) t * HE;
-                        }
-                        basalt::kernels::cpu::mxfp4_256_gu_rows_vnni(blob.data(), fe.gu_row, fe.up_off, (int) HE, glu, ap,
+                        const bool n_ok = std::memcmp(g_base.data(), ref_gu.data(), (size_t) nt * FE * 4) == 0 &&
+                                          std::memcmp(d_base.data(), ref_dn.data(), (size_t) nt * HE * 4) == 0;
+                        std::printf("mxfp4_neon multi-token nt=%d: %s (bitwise vs ggml)\n", nt, n_ok ? "ok" : "FAIL");
+                        if (!n_ok) ++failures;
+                    } else {
+                        basalt::kernels::cpu::mxfp4_256_gu_rows_base(blob.data(), fe.gu_row, fe.up_off, (int) HE, glu, ap,
                                                                      nt, gp, 0, (int) FE);
-                        basalt::kernels::cpu::mxfp4_256_down_rows_vnni(blob.data() + fe.down_off, fe.d_row, (int) FE, ap,
+                        basalt::kernels::cpu::mxfp4_256_down_rows_base(blob.data() + fe.down_off, fe.d_row, (int) FE, ap,
                                                                        nt, dp, 0, (int) HE);
-                        v_ok = std::memcmp(g_vnni.data(), ref_gu.data(), (size_t) nt * FE * 4) == 0 &&
-                               std::memcmp(d_vnni.data(), ref_dn.data(), (size_t) nt * HE * 4) == 0;
+                        const bool b_ok = std::memcmp(g_base.data(), ref_gu.data(), (size_t) nt * FE * 4) == 0 &&
+                                          std::memcmp(d_base.data(), ref_dn.data(), (size_t) nt * HE * 4) == 0;
+                        bool v_ok = true;
+                        if (basalt::kernels::cpu::cpu_avxvnni_ok()) {
+                            std::vector<float> g_vnni((size_t) nt * FE), d_vnni((size_t) nt * HE);
+                            for (int t = 0; t < nt; ++t) {
+                                gp[t] = g_vnni.data() + (size_t) t * FE;
+                                dp[t] = d_vnni.data() + (size_t) t * HE;
+                            }
+                            basalt::kernels::cpu::mxfp4_256_gu_rows_vnni(blob.data(), fe.gu_row, fe.up_off, (int) HE, glu,
+                                                                         ap, nt, gp, 0, (int) FE);
+                            basalt::kernels::cpu::mxfp4_256_down_rows_vnni(blob.data() + fe.down_off, fe.d_row, (int) FE,
+                                                                           ap, nt, dp, 0, (int) HE);
+                            v_ok = std::memcmp(g_vnni.data(), ref_gu.data(), (size_t) nt * FE * 4) == 0 &&
+                                   std::memcmp(d_vnni.data(), ref_dn.data(), (size_t) nt * HE * 4) == 0;
+                        }
+                        std::printf("mxfp4_256 multi-token nt=%d: base=%s vnni=%s (bitwise vs ggml)\n",
+                                    nt, b_ok ? "ok" : "FAIL", v_ok ? "ok" : "FAIL");
+                        if (!b_ok || !v_ok) ++failures;
                     }
-                    std::printf("mxfp4_256 multi-token nt=%d: base=%s vnni=%s (bitwise vs ggml)\n",
-                                nt, b_ok ? "ok" : "FAIL", v_ok ? "ok" : "FAIL");
-                    if (!b_ok || !v_ok) ++failures;
                 }
             }
         }
