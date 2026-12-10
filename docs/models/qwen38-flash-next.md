@@ -47,7 +47,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   cache reaches the slots a prompt chunk needs, past which a request is refused. The cells come from the VRAM free above the
   reserve (with slots, above the window graphs' room too), then from the expert cache's tail. The server's `kv` line states
   the same ceiling in GiB and tokens ([the console log](../running.md#the-console-log)), and `/v1/status` gives its current value as
-  `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
+  `context.elastic_kv_ceiling` (null without elastic KV or a KV pool in RAM), so a client can compact a conversation first.
 
 ## Long prompts
 
@@ -71,7 +71,8 @@ and prose least.
 
 Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64
 ([running](../running.md#concurrent-requests)), and the batch windows are sized for N slots, so more slots leave a smaller
-expert cache. A start whose KV is not elastic (`--kv-resident`, `--vram-elastic`, a context the elastic base
+expert cache. With `--kv-resident`, `--kv-ram-pool-mib` makes them from a pool of pinned RAM instead
+([which to use](../configuration/kv-memory.md)). A start whose KV is not elastic (`--kv-resident` alone, `--vram-elastic`, a context the elastic base
 covers) gives each of its N slots the whole context. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5` (resident or streamed) and resident
 `nvfp4` run the slots' rows in shared windows, `q4_0` and `k8v4` have no shared-window attention kernel and streamed `nvfp4` no segment stream resolve, so their
 slots take turns on the single-stream

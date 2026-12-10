@@ -84,7 +84,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv int8` (recommended) or fp16.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
-  and are admitted as the pool has room.
+  and are admitted as the pool has room. The pool is VRAM, or pinned RAM with `--kv-resident` and `--kv-ram-pool-mib`
+  ([which to use](../configuration/kv-memory.md)).
 - **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
   (up to 8) take the same flags as there; neither is measured on this model. With several cards the MTP drafts: the DFlash 2
   drafter does not run with a layer split, and `--drafter dflash2` asks for it in the modes that allow it. The server's
