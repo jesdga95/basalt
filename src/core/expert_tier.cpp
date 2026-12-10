@@ -1322,15 +1322,23 @@ int64_t ExpertTier::gpu_slots() const {
     return n;
 }
 
-void ExpertTier::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
     if (!map_.is_open()) map_.open(n_layers_, n_expert_);
-    total = map_.total();
-    homes.clear();
-    for (const int32_t p : map_.pairs()) {
-        const Source s = locate(p / n_expert_, p % n_expert_);
-        homes.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
-    }
-    map_.take(routed);
+    pair_home.clear();
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) {
+            const Source s = locate(l, e);
+            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
+        }
+    map_.take(lookups);
+}
+
+void ExpertTier::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    std::vector<uint8_t> pair_home;
+    std::vector<uint32_t> lookups;
+    expert_pairs(pair_home, lookups);
+    total = (int64_t) pair_home.size();
+    core::expert_map_build(pair_home, lookups, homes, routed);
 }
 
 ExpertTier::Source ExpertTier::locate(int layer, int e) const {

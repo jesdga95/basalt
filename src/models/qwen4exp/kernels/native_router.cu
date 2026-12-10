@@ -119,7 +119,7 @@ __global__ void route_plan(const float* __restrict__ logits, int32_t* __restrict
                                  threadIdx.x);
     __syncthreads();   // the ids the block wrote, read back by other threads of the block
     resident_plan_block((int) (threadIdx.y * blockDim.x + threadIdx.x), ids, n_tok * KT, KT, p.res, p.n_expert,
-                        p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err);
+                        p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err, p.tally);
 }
 // One token: route_plan's output for n_tok == 1 from one warp. The picks are distinct experts, so every expert has one entry
 // and one group: entry j is group j (pointer of its slot, start j), dst j, token 0; the same bits as resident_plan_block's
@@ -135,6 +135,7 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
     const int lane = (int) threadIdx.x;
     const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
     const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
+    if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[expert], 1u);   // the expert map's routed counts
     if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
@@ -180,6 +181,7 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
     const int n = n_tok * KT;
     const int x = lane < n ? ids[lane] : -1;
     const int32_t slot = lane < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
+    if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[x], 1u);   // the expert map's routed counts
     if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;

@@ -783,21 +783,20 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         std::string e;
         bool any = false;
-        total = 0;
-        homes.clear();
-        routed.clear();
+        std::vector<uint8_t> pair_home;
+        std::vector<uint32_t> lookups;
         for (int c = 0; c < nc_; ++c) {
             core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) continue;
-            int64_t c_total = 0;
-            std::vector<uint8_t> c_homes;
-            std::vector<uint32_t> c_routed;
-            t->expert_map(c_total, c_homes, c_routed);
-            total += c_total;
-            homes.insert(homes.end(), c_homes.begin(), c_homes.end());
-            routed.insert(routed.end(), c_routed.begin(), c_routed.end());
+            std::vector<uint8_t> c_home;
+            std::vector<uint32_t> c_look;
+            t->expert_pairs(c_home, c_look);
+            pair_home.insert(pair_home.end(), c_home.begin(), c_home.end());
+            lookups.insert(lookups.end(), c_look.begin(), c_look.end());
             any = true;
         }
+        total = (int64_t) pair_home.size();
+        core::expert_map_build(pair_home, lookups, homes, routed);   // one map over the tiers' pairs in layer order
         return any;
     }
 

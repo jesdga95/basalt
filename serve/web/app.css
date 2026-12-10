@@ -23,7 +23,7 @@
   --warn: var(--sulfur);
   --err: var(--garnet);
   --ok: var(--olivine);
-  --t-vram: #C2CAD0; --t-peer: var(--glass); --t-cpu: #5E6A75;   /* expert tiers */
+  --t-vram: #C2CAD0; --t-peer: #9A86E0; --t-cpu: #5E6A75;   /* expert tiers */
   --gut: 40px; --head: 64px; --foot: 36px;
   color-scheme: dark;
 }
@@ -161,14 +161,16 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .exp .leg { margin-top: 0; }
 .map { position: relative; flex: 1; min-height: 160px; margin-top: 16px; }
 .map svg { position: absolute; inset: 0; display: block; }
+.map canvas.act { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
 .map polygon { fill-opacity: .3; stroke: transparent; stroke-width: 1.2; }
 .map.eased polygon { transition: fill .6s ease, fill-opacity .9s ease, stroke .4s ease; }
 .map polygon.flat { fill-opacity: .85; }
 .map polygon.t0 { fill: var(--t-vram); }
 .map polygon.t1 { fill: var(--t-peer); }
 .map polygon.t2 { fill: var(--t-cpu); }
+.map polygon.t2:not(.flat), .map polygon.t3:not(.flat) { fill: #1E252B; stroke: #56616C; stroke-width: 1; }
 .map polygon.t3 { fill: var(--warn); }
-.map polygon.miss { stroke: var(--accent); }
+.map polygon.miss { stroke: #8FA0AE; }
 .map polygon.off { fill: none; stroke: var(--raised); stroke-width: .8; }
 .key { display: flex; justify-content: space-between; gap: 12px; margin-top: 12px; font: 400 11px/1.3 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
 .key i { font-style: normal; color: var(--accent); }
@@ -184,6 +186,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .leg > div { display: flex; flex-direction: column; gap: 7px; }
 .leg span { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--fg-2); white-space: nowrap; }
 .leg span::before { content: ""; width: 9px; height: 10px; background: var(--c); clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }
+.leg .ram span::before { background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 10'%3E%3Cpolygon points='4.5,.6 8.4,2.8 8.4,7.2 4.5,9.4 .6,7.2 .6,2.8' fill='%231E252B' stroke='%23A4AEB8' stroke-width='1.1'/%3E%3C/svg%3E"); clip-path: none; }
 .leg b { font: 500 17px/1 var(--font-mono); font-variant-numeric: tabular-nums; }
 .leg .dim { font-size: 13px; }
 

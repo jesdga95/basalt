@@ -115,20 +115,25 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     return o;
 }
 
+// The pack's weight bytes of each layer (its blk.N tensors), the one figure the split's plan and the server's weight map share.
+std::vector<uint64_t> layer_weights(const GgufFile& gg, int n_layers) {
+    std::vector<uint64_t> layer((size_t) n_layers, 0);
+    for (const TensorInfo& t : gg.tensors()) {
+        if (!t.name.starts_with("blk.")) continue;
+        const int il = std::atoi(t.name.c_str() + 4);
+        if (il >= 0 && il < n_layers) layer[(size_t) il] += weight_bytes(t);
+    }
+    return layer;
+}
+
 // What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: what that device has
 // free now, less the reserve on the main card and a margin on every card.
 model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd,
                            const std::vector<int>& devices, int reserve_mib) {
-    std::vector<uint64_t> layer((size_t) g.n_layers, 0);
+    const std::vector<uint64_t> layer = layer_weights(gg, g.n_layers);
     uint64_t main_weights = 0;
-    for (const TensorInfo& t : gg.tensors()) {
-        if (t.name.starts_with("blk.")) {
-            const int il = std::atoi(t.name.c_str() + 4);
-            if (il >= 0 && il < g.n_layers) layer[(size_t) il] += weight_bytes(t);
-        } else if (on_card(t.name, o, 0, 0)) {
-            main_weights += weight_bytes(t);
-        }
-    }
+    for (const TensorInfo& t : gg.tensors())
+        if (!t.name.starts_with("blk.") && on_card(t.name, o, 0, 0)) main_weights += weight_bytes(t);
     constexpr uint64_t kMargin = 512ull << 20;
     const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
     model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) devices.size());
@@ -391,6 +396,7 @@ private:
         o.host_embedding_bytes = embd_ ? embd_bytes : 0;
         o.gpu_weight_bytes = dev_bytes_ + peer_bytes_ + (embd_dev_ ? embd_bytes : 0);
         o.layer_end = split_at_;
+        o.layer_bytes = layer_weights(gg, g.n_layers);
         if (o.vision) {
             core::ModelFile file;
             core::ModelSources srcs;
