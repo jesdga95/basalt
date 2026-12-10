@@ -174,7 +174,8 @@ int main(int argc, char** argv) {
     if (idle.active.load() != 0) ++overlaps;
 
     // the warm-up's shape: W jobs that never wait, the last of them sets `ready`, then W jobs that wait for it.  However
-    // many workers take part, `ready` must come before any stop.
+    // many workers take part, `ready` must come before any stop.  A one-worker pool runs no idle work (idle_start
+    // returns at once), so there the shape is not run.
     struct Warm {
         std::atomic<int> arrive{0}, ready{0};
     } warm;
@@ -187,7 +188,8 @@ int main(int argc, char** argv) {
         while (d.ready.load() == 0 && !stop.load()) {}
     };
     long long warm_missed = 0;
-    for (int it = 0; it < 2000; ++it) {
+    const int warm_runs = pool.workers() > 1 ? 2000 : 0;
+    for (int it = 0; it < warm_runs; ++it) {
         if (it % 50 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(21));   // the workers asleep
         pool.set_active_workers(1 + (int) (rng() % (uint32_t) pool.workers()));
         warm.arrive.store(0);
@@ -200,7 +202,7 @@ int main(int argc, char** argv) {
         beat.fetch_add(1);
     }
     pool.set_active_workers(pool.workers());
-    std::printf("pool_stress: %lld of 2000 warm-up batches never reached their ready point\n", warm_missed);
+    std::printf("pool_stress: %lld of %d warm-up batches never reached their ready point\n", warm_missed, warm_runs);
     overlaps += warm_missed;
     finished.store(true);
     dog.join();
