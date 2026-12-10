@@ -23,7 +23,7 @@ from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
-                                 ModelUnavailable, ServerStarting)
+                                 ModelUnavailable, NotLoaded, ServerStarting)
 from serve.engine.process import WakeEvent
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
@@ -94,6 +94,8 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
 # expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body.
 HTTP_BODY_S = 60.0
+# The generation routes on which the model `loaded` means the one already loaded.
+LOADED_ROUTES = ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages")
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
@@ -164,6 +166,7 @@ def make_handler(target: Service | Router):
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
         live = None                                         # this request's entry in router.live (answer now)
+        loaded_only = False                                 # the request named `loaded`: no load, wake or swap for it
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -349,7 +352,7 @@ def make_handler(target: Service | Router):
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, loaded_only=self.loaded_only)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, TURN_POLL_S):
@@ -834,8 +837,14 @@ def make_handler(target: Service | Router):
                 raw_model_optional = requested is None and path in (
                     "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
                     "/api/extra/generate/stream", "/api/extra/tokencount")
-                router.await_model(requested)                # a model still being registered is waited for, bounded
-                self.svc = router.shown() if raw_model_optional else router.service_for(requested)
+                self.loaded_only = path in LOADED_ROUTES and router.means_loaded(requested)
+                if self.loaded_only:
+                    self.svc = router.loaded_now()
+                    if self.svc is None:
+                        raise NotLoaded()
+                else:
+                    router.await_model(requested)            # a model still being registered is waited for, bounded
+                    self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
                     # One model loaded: the name cannot route anywhere else, so an unknown one is still served by it,
                     # as Strata and llama.cpp's single-model servers do (#456). The reply names the served model, never
@@ -844,6 +853,7 @@ def make_handler(target: Service | Router):
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                self.svc.request_ctx.loaded_only = self.loaded_only   # read by ensure_loaded on this thread
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
                 self.svc.request_ctx.path = path
@@ -916,6 +926,8 @@ def make_handler(target: Service | Router):
         def _end_request(self) -> None:
             if getattr(self, "svc", None) is not None:
                 self.svc.monitor.finish()
+                self.svc.request_ctx.loaded_only = False
+            self.loaded_only = False
             if self.turn is not None:
                 router.leave(self.turn)
                 self.turn = None

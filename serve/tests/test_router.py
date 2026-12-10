@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve.engine.errors import EngineDied, EngineStartError
+from serve.engine.errors import EngineDied, EngineStartError, ModelUnavailable
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
@@ -974,6 +974,122 @@ class Names(unittest.TestCase):
                              self.service(tok, "qwen3.8-27b-vision", path=one)])
         with self.assertRaisesRegex(server.ModelError, "names two models"):
             server.check_models([self.service(tok, "same", path=one), self.service(tok, "same", path=one)])
+
+
+class LoadedModel(Base):
+    """`loaded` is the model already loaded: it answers on every generation route, and with none loaded and awake the
+    request is a 503 that starts, wakes and swaps nothing."""
+    LOADED_ROUTES = {**ROUTES, "/v1/completions": {"prompt": "hi", "max_tokens": 64}}
+
+    def ask(self, path, name="loaded"):
+        return self.post(path, {**self.LOADED_ROUTES[path], "model": name})
+
+    def assert_refused(self):
+        before = self.order()
+        for path in self.LOADED_ROUTES:
+            with self.subTest(path=path):
+                status, body = self.ask(path)
+                self.assertEqual(status, 503, body)
+                self.assertIn('"loaded"', json.loads(body)["error"]["message"])
+        self.assertEqual(self.order(), before)
+
+    def test_nothing_loaded_is_a_503(self):
+        self.assert_refused()
+        self.assertEqual(self.order(), [])
+
+    def test_the_loaded_model_answers_on_every_route(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        for path in self.LOADED_ROUTES:
+            with self.subTest(path=path):
+                status, body = self.ask(path)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)["model"], "A")    # the reply names the model that served it
+        self.assertEqual(self.order(), [("start", "A")])
+
+    def test_another_model_swapped_in_is_the_loaded_one(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.chat("B")[0], 200)
+        status, body = self.ask("/v1/chat/completions")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["model"], "B")
+        self.assertEqual(self.order(), [("start", "A"), ("end", "A"), ("start", "B")])
+
+    def test_an_unloaded_model_stays_unloaded(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
+        self.assert_refused()
+
+    def test_a_sleeping_model_is_not_woken(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].asleep = True
+        self.assertIsNone(self.router.loaded_now())             # refused before it takes a turn
+        self.assert_refused()
+        self.assertTrue(self.engines["A"].asleep)
+
+    def test_a_swap_under_way_is_a_503_and_keeps_its_course(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["B"].hold_start = True
+        out = {}
+        waiting = self.chat_later("B", out)
+        self.wait_until(lambda: ("start", "B") in self.events)
+        self.assert_refused()
+        self.engines["B"].gate.set()
+        waiting.join(10)
+        self.assertEqual(out["B"][0], 200)
+        self.assertEqual(self.order(), [("start", "A"), ("end", "A"), ("start", "B")])
+
+    def test_a_request_behind_a_queued_swap_is_a_503(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].release.clear()
+        out = {}
+        running = self.chat_later("A", out, "running")
+        self.wait_until(lambda: self.engines["A"].generating == 1)
+        queued = self.chat_later("B", out, "queued")
+        self.wait_until(lambda: self.queued() == ["B"])
+        status, body = self.ask("/v1/chat/completions")
+        self.assertEqual(status, 503, body)                    # it would wait behind B and then swap A back
+        self.engines["A"].release.set()
+        running.join(10)
+        queued.join(10)
+        self.assertEqual([out[k][0] for k in ("running", "queued")], [200, 200])
+        self.assertEqual(self.order(), [("start", "A"), ("end", "A"), ("start", "B")])
+
+    def test_a_model_gone_after_the_check_is_not_loaded_again(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        svc = self.svcs["A"]
+        self.engines["A"].unload()
+        svc.request_ctx.loaded_only = True
+        try:
+            with svc.fifo, self.assertRaises(ModelUnavailable):
+                svc.ensure_loaded()
+        finally:
+            svc.request_ctx.loaded_only = False
+        self.assertEqual(self.order(), [("start", "A"), ("end", "A")])
+
+
+class LoadedModelAlone(Base):
+    """With one model, `loaded` still loads nothing; a model really called `loaded` keeps its name."""
+    NAMES = ("A",)
+
+    test_nothing_loaded_is_a_503 = LoadedModel.test_nothing_loaded_is_a_503
+    assert_refused = LoadedModel.assert_refused
+    ask = LoadedModel.ask
+    LOADED_ROUTES = LoadedModel.LOADED_ROUTES
+
+    def test_a_named_request_still_loads_and_then_loaded_answers(self):
+        self.assertEqual(self.chat("A")[0], 200)
+        status, body = self.ask("/v1/messages")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.order(), [("start", "A")])
+
+
+class ModelNamedLoaded(Base):
+    NAMES = ("loaded", "B")
+
+    def test_a_configured_name_wins(self):
+        status, body = self.chat("loaded")
+        self.assertEqual(status, 200, body)                    # an ordinary request: it loads its model
+        self.assertEqual(self.order(), [("start", "loaded")])
 
 
 if __name__ == "__main__":
