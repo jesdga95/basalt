@@ -183,7 +183,8 @@ public:
 
 /// Queues in `reads` the copies of the pairs' blobs into the cache's slots (`slots[i]` for `pairs[i]`) on `device`: a
 /// blob the source holds in the file is read with the pass, one held in RAM is copied from there after the pass's reads.
-/// The cache counts the slots as filled.
+/// Either way the blob's bytes count as placed on `device`: the complement's reads of the GPU cache's experts count
+/// nothing, so a card's copies of them are counted here.  The cache counts the slots as filled.
 bool plan_cache_slots(LoadPlan& reads, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
                       const int32_t* slots, int64_t n, std::string& err);
 

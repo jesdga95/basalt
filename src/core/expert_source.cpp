@@ -451,9 +451,8 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
         if (src.file_extent(layer, expert, fd, off)) {
             it.file = plan.file_fd(fd);
             it.off = off;
-        } else {   // held in RAM already: copied to the card, counted where it was read
+        } else {   // held in RAM already: copied to the card after the pass's reads, counted on the card it lands on
             it.from = src.blob(layer, expert);
-            it.count = 0;
             if (it.from == nullptr) {
                 err = "expert blob " + std::to_string(layer) + "/" + std::to_string(expert) + " is not readable";
                 return false;
