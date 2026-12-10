@@ -1699,7 +1699,7 @@ class Service:
         return now
 
     def _finish_request(self, st, path, ids, n, finish, cancel, last, before, reused0, prompt_ms0,
-                        arrived: float | None = None):
+                        arrived: float):
         """Settle a finished request before the next one sets its status. Call with status_lock held."""
         if reused0 is not None and last.get("reused") is not None:
             last["reused"] = reused0
@@ -1724,14 +1724,13 @@ class Service:
         ft = st.get("first_token")
         ttft = ft - st["started"] if ft and st.get("started") else None
         now_done = time.time()
-        if arrived is not None:
-            account.prom.record(
-                finish=finish,
-                ttft_s=(ft - arrived) if ft else None,
-                duration_s=now_done - arrived,
-                decode_ms=last.get("decode_ms"), output_tokens=n,
-                drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
-            )
+        account.prom.record(
+            finish=finish,
+            ttft_s=(ft - arrived) if ft else None,
+            duration_s=now_done - arrived,
+            decode_ms=last.get("decode_ms"), output_tokens=n,
+            drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
+        )
         windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
         dl = window_tokens / windows if windows else None
         self.history.append({
@@ -2445,6 +2444,7 @@ class Service:
         counted_last = engine_last0
         path = getattr(self.request_ctx, "path", None) or "/v1/completions"
         emb = getattr(self.embeddings, "path", None)
+        arrived = getattr(self.request_ctx, "arrived", None) or time.time()
         with self.status_lock:
             self.status["queued"] += 1
             if not par:
@@ -2609,7 +2609,7 @@ class Service:
                             last = dict(getattr(self.engine, "last", {}) or {}) \
                                 if getattr(self.engine, "last", None) is not engine_last0 else {}
                             timings = self._finish_request(st, path, ids, n, finish, cancel, last, before, reused0,
-                                                           prompt_ms0)
+                                                           prompt_ms0, arrived)
                         st["busy"] = False
                         st.pop("tail", None)
                         if par:

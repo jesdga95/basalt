@@ -245,6 +245,44 @@ class SingleModelMetrics(unittest.TestCase):
                 self.assertIn('basalt_request_duration_seconds_count{model_name="TestModel"} 1', text)
                 self.assertIn('basalt_max_context_tokens{model_name="TestModel"} 4096', text)
 
+    def test_raw_completions_record_request_metrics(self):
+        generate = self.engine.generate
+
+        def generate_with_timings(*args, **kwargs):
+            try:
+                yield from generate(*args, **kwargs)
+            finally:  # the service closes the generator on the end token
+                self.engine.last = {"generated": 12, "prompt_ms": 5.0, "decode_ms": 120.0, "finish": "stop",
+                                    "drafts_offered": 8, "drafts_accepted": 5}
+
+        self.engine.generate = generate_with_timings
+        model = '{model_name="TestModel"}'
+        for count, (path, options, stream) in enumerate((
+            ("/v1/completions", {"max_tokens": 16}, False),
+            ("/v1/completions", {"max_tokens": 16, "stream": True}, True),
+            ("/api/v1/generate", {"max_length": 16}, False),
+            ("/api/extra/generate/stream", {"max_length": 16}, True),
+        ), 1):
+            with self.subTest(path=path, stream=stream):
+                status, ct, _ = self.request("POST", path, {"prompt": "hi", **options})
+                self.assertEqual(status, 200)
+                self.assertIn("text/event-stream" if stream else "application/json", ct)
+
+                status, ct, text = self.request("GET", "/metrics?format=prometheus")
+                self.assertEqual(status, 200)
+                self.assertEqual(ct, CONTENT_TYPE)
+                fams = assert_valid_prometheus(self, text)
+                self.assertEqual(fams.get("basalt_requests_finished_total"), [
+                    f'basalt_requests_finished_total{{model_name="TestModel",finished_reason="stop"}} {count}'])
+                for family in ("basalt_time_to_first_token_seconds", "basalt_request_duration_seconds",
+                               "basalt_time_per_output_token_seconds"):
+                    self.assertIn(f"{family}_count{model} {count}", fams[family])
+                self.assertIn(f"basalt_time_per_output_token_seconds_sum{model} {0.01 * count:g}",
+                              fams["basalt_time_per_output_token_seconds"])
+                self.assertEqual(fams["basalt_draft_tokens_total"], [f"basalt_draft_tokens_total{model} {8 * count}"])
+                self.assertEqual(fams["basalt_draft_tokens_accepted_total"],
+                                 [f"basalt_draft_tokens_accepted_total{model} {5 * count}"])
+
 
 class MultiModelAndAuthMetrics(unittest.TestCase):
     def setUp(self):
