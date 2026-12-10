@@ -543,12 +543,14 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
             v[p][e] = v[p][e] * rs * ww[e];
             amax = fmaxf(amax, fabsf(v[p][e]));
         }
+        if (wi != nullptr) {
 #pragma unroll
-        for (int j = 0; j < HC; ++j) {
-            const uint4 u = *reinterpret_cast<const uint4*>(wi + j * D + k);
-            const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
+            for (int j = 0; j < HC; ++j) {
+                const uint4 u = *reinterpret_cast<const uint4*>(wi + j * D + k);
+                const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-            for (int e = 0; e < 8; ++e) dot[j] = fmaf(v[p][e], bfv((uint16_t) (uw[e >> 1] >> ((e & 1) * 16))), dot[j]);
+                for (int e = 0; e < 8; ++e) dot[j] = fmaf(v[p][e], bfv((uint16_t) (uw[e >> 1] >> ((e & 1) * 16))), dot[j]);
+            }
         }
         if (xn16) {
             uint32_t o[4] = {0u, 0u, 0u, 0u};
@@ -559,13 +561,15 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     }
     amax = warp_max(amax);
     if (lane == 0) sh_m[wg] = amax;
+    if (wi != nullptr) {
 #pragma unroll
-    for (int j = 0; j < HC; ++j) {
-        const float d = warp_sum(dot[j]);
-        if (lane == 0) sh_d[j][wg] = d;
+        for (int j = 0; j < HC; ++j) {
+            const float d = warp_sum(dot[j]);
+            if (lane == 0) sh_d[j][wg] = d;
+        }
     }
     __syncthreads();
-    if (wg < HC) {
+    if (wi != nullptr && inj != nullptr && wg < HC) {
         const float d = warp_sum(sh_d[wg][lane]);
         if (lane == 0) inj[t * HC + wg] = d;
     }

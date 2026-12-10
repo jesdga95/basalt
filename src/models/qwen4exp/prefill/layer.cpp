@@ -32,6 +32,135 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
     return true;
 }
 
+namespace detail {
+
+bool run_output_hc_tap(const OutputHcTapArgs& a, std::string& err) {
+    if (a.nt <= 0 || !a.hn || !a.hd || !a.hu) return true;
+    if (!a.gemm || !a.rb || !a.grs || !a.mixed) {
+        err = "prefill: output_hc tap has null scratch buffers";
+        return false;
+    }
+    if (!a.hn->data || ((uintptr_t) a.hn->data & 15) != 0) {
+        err = "prefill: output_hc_norm.weight is not a resident, aligned FP32 tensor";
+        return false;
+    }
+    const bool f8 = a.hd->fp8_scales != nullptr;
+    const bool bf = !f8 && a.hd->i8 == nullptr;
+    if (f8 != (a.hu->fp8_scales != nullptr) || (!f8 && bf != (a.hu->i8 == nullptr))) {
+        err = "prefill: output_hc_down.weight and output_hc_up.weight are not both FP8 rows (hc_fp8), both int8 copies "
+              "(dense_i8) or both BF16";
+        return false;
+    }
+    if (bf) {
+        if (a.hu->kind != core::WeightKind::Bf16InF32 || !a.hu->data || a.hu->ne1 != D || a.hu->ne0 != LR) {
+            err = "prefill: output_hc_up.weight is not a resident BF16 tensor of the hc shape";
+            return false;
+        }
+        if (a.xn16 != nullptr && a.lo16 != nullptr && a.gated != nullptr && a.lo != nullptr) {
+            hc_read(a.rb, nullptr, nullptr, (const float*) a.hn->data, nullptr, EPS, a.grs, a.xn16, nullptr, nullptr,
+                    a.nt, a.stream);
+            if (!bf16_proj(*a.gemm, a.hd, a.xn16, a.lo, a.nt, "output_hc_down.weight", err)) return false;
+            gr_silu(a.lo, a.lo16, a.nt, a.stream);
+            up_mix(*a.gemm, (const uint16_t*) a.hu->data, a.lo16, a.gated, (const uint16_t*) a.rb, a.grs,
+                   (const float*) a.hn->data, a.mixed, a.mixed_bf, a.mixed_h, a.nt, a.stream);
+        } else {
+            // dense_i8 packs without hc_fp8 set g.hc_bf16 = false (so m.xn16/m.lo16/m.gated are null) while keeping
+            // output_hc_{down,up} as BF16/hc8: carve temporary buffers from the idle scratch region.
+            if (a.region == nullptr || a.region_bytes == 0) {
+                err = "prefill: output_hc tap has no scratch region for BF16 matrices";
+                return false;
+            }
+            auto bf_need = [](int64_t rows) -> uint64_t {
+                Alloc sc;
+                sc.count_only = true;
+                bool ok = true;
+                sc.take<float>((size_t) rows * LR, ok);
+                sc.take<uint16_t>((size_t) rows * LR, ok);
+                sc.take<float>((size_t) rows * D, ok);   // xn16 (2 B/elem) then gated (4 B/elem)
+                return sc.used;
+            };
+            int64_t step = a.nt;
+            if (bf_need(step) > a.region_bytes) {
+                int64_t lo = 1, hi = a.nt - 1;
+                step = 0;
+                while (lo <= hi) {
+                    const int64_t mid = lo + (hi - lo) / 2;
+                    if (bf_need(mid) <= a.region_bytes) {
+                        step = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if (step <= 0) {
+                    err = "prefill: output_hc tap scratch does not fit the region";
+                    return false;
+                }
+            }
+            for (int64_t r0 = 0; r0 < a.nt; r0 += step) {
+                const int64_t nr = std::min(step, a.nt - r0);
+                Alloc sc;
+                sc.base = a.region;
+                sc.cap = a.region_bytes;
+                bool ok = true;
+                float* lo_b = sc.take<float>((size_t) nr * LR, ok);
+                uint16_t* lo16_b = sc.take<uint16_t>((size_t) nr * LR, ok);
+                float* work_b = sc.take<float>((size_t) nr * D, ok);
+                if (!ok) {
+                    err = "prefill: output_hc tap scratch does not fit the region";
+                    return false;
+                }
+                uint16_t* xn16_b = reinterpret_cast<uint16_t*>(work_b);
+                uint16_t* rb_r = a.rb + r0 * D;
+                hc_read(rb_r, nullptr, nullptr, (const float*) a.hn->data, nullptr, EPS, a.grs, xn16_b, nullptr, nullptr,
+                        nr, a.stream);
+                if (!bf16_proj(*a.gemm, a.hd, xn16_b, lo_b, nr, "output_hc_down.weight", err)) return false;
+                gr_silu(lo_b, lo16_b, nr, a.stream);
+                up_mix(*a.gemm, (const uint16_t*) a.hu->data, lo16_b, work_b, (const uint16_t*) rb_r, a.grs,
+                       (const float*) a.hn->data, a.mixed + r0 * N, a.mixed_bf ? a.mixed_bf + r0 * N : nullptr,
+                       a.mixed_h ? a.mixed_h + r0 * N : nullptr, nr, a.stream);
+            }
+        }
+    } else if (!a.lo) {
+        err = "prefill: output_hc tap has null bottleneck buffer";
+        return false;
+    } else if (f8) {
+        hc_read_f8(a.rb, nullptr, nullptr, (const float*) a.hn->data, nullptr, EPS, a.grs,
+                   (uint8_t*) a.gemm->i8_plane(), i8::plane_scales(a.gemm->i8_plane(), a.nt, D), a.nt, a.stream);
+        basalt::kernels::Fp8A8Gemm fg;
+        fg.x = (const uint8_t*) a.gemm->i8_plane();
+        fg.x_scales = i8::plane_scales(a.gemm->i8_plane(), a.nt, D);
+        fg.w = (const uint8_t*) a.hd->data;
+        fg.w_scales = (const uint16_t*) a.hd->fp8_scales;
+        fg.rows = (int) LR;
+        fg.k = (int) D;
+        fg.tokens = (int) a.nt;
+        basalt::kernels::fp8_a8_gemm_f32(fg, a.lo, a.stream);
+        gr_up_mix_f8(a.lo, (uint8_t*) a.gemm->i8_plane(), i8::plane_scales(a.gemm->i8_plane(), a.nt, LR),
+                     (const uint8_t*) a.hu->data, (const uint16_t*) a.hu->fp8_scales, a.rb, a.grs,
+                     (const float*) a.hn->data, a.mixed, a.mixed_bf, a.mixed_h, a.nt, a.stream);
+    } else {
+        hc_read(a.rb, nullptr, nullptr, (const float*) a.hn->data, nullptr, EPS, a.grs, nullptr,
+                (int8_t*) a.gemm->i8_plane(), i8::plane_scales(a.gemm->i8_plane(), a.nt, D), a.nt, a.stream);
+        const Gemm::I8Out o{a.hd->i8, a.hd->i8_scales, LR, a.lo, 0};
+        a.gemm->i8_multi(nullptr, 2, a.nt, D, &o, 1);
+        gr_up_mix_q(a.lo, (int8_t*) a.gemm->i8_plane(), i8::plane_scales(a.gemm->i8_plane(), a.nt, LR),
+                    (const int8_t*) a.hu->i8, (const float*) a.hu->i8_scales, a.rb, a.grs,
+                    (const float*) a.hn->data, a.mixed, a.mixed_bf, a.mixed_h, a.nt, a.stream);
+    }
+    if (a.df_tap_col != nullptr) {
+        if (cudaMemcpy2DAsync(a.df_tap_col, (size_t) a.df_ld * sizeof(float), a.mixed,
+                              (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) a.nt,
+                              cudaMemcpyDeviceToDevice, (cudaStream_t) a.stream) != cudaSuccess) {
+            err = "prefill: output_hc tap copy failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace detail
+
 bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
@@ -176,65 +305,35 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions
-    if (l + 1 == LE && owner.df_taps_ != nullptr)
-        for (size_t k = 0; k < owner.df_layers_.size(); ++k)
-            if (owner.df_layers_[k] + 1 == LE) {
-                const int64_t nt = owner.dflash2_tap_rows(T);
-                const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
-                                      *hu = m.wt->find("output_hc_up.weight");
-                if (nt > 0 && hn && hd && hu) {
-                    const int64_t off = (T - nt) * D;
-                    uint16_t* rb = m.Rb + off;
-                    const bool f8 = hd->fp8_scales != nullptr;
-                    const bool bf = !f8 && hd->i8 == nullptr;
-                    // output_hc has no inject matrix; pass m.mixed_bf as a valid device dummy for w_inj (m.inj is dead)
-                    if (f8)
-                        hc_read_f8(rb, nullptr, m.inj, (const float*) hn->data, m.mixed_bf, EPS, m.grs,
-                                   (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, D), nt, m.cs);
-                    else if (bf)
-                        hc_read(rb, nullptr, m.inj, (const float*) hn->data, m.mixed_bf, EPS, m.grs, m.xn16,
-                                nullptr, nullptr, nt, m.cs);
-                    else
-                        hc_read(rb, nullptr, m.inj, (const float*) hn->data, m.mixed_bf, EPS, m.grs, nullptr,
-                                (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, D), nt, m.cs);
-                    bool down_ok = true;
-                    if (f8) {
-                        basalt::kernels::Fp8A8Gemm fg;
-                        fg.x = (const uint8_t*) m.gemm.i8_plane();
-                        fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), nt, D);
-                        fg.w = (const uint8_t*) hd->data;
-                        fg.w_scales = (const uint16_t*) hd->fp8_scales;
-                        fg.rows = (int) LR;
-                        fg.k = (int) D;
-                        fg.tokens = (int) nt;
-                        basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
-                    } else if (bf) {
-                        down_ok = bf16_proj(m.gemm, hd, m.xn16, m.lo, nt, "output_hc_down.weight", err);
-                        if (down_ok) gr_silu(m.lo, m.lo16, nt, m.cs);
-                    } else {
-                        const Gemm::I8Out o{hd->i8, hd->i8_scales, LR, m.lo, 0};
-                        m.gemm.i8_multi(nullptr, 2, nt, D, &o, 1);
-                    }
-                    if (down_ok) {
-                        float* mx = m.mixed + (T - nt) * N;
-                        if (bf)
-                            up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, (const uint16_t*) rb, m.grs,
-                                   (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        else if (f8)
-                            gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
-                                         (const uint8_t*) hu->data, (const uint16_t*) hu->fp8_scales, rb, m.grs,
-                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        else
-                            gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
-                                        (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
-                                        (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        cudaMemcpy2DAsync(owner.df_taps_ + (size_t) k * N, (size_t) owner.df_ld_ * sizeof(float), mx,
-                                          (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) nt,
-                                          cudaMemcpyDeviceToDevice, m.cs);
-                    }
-                }
-                break;
+    if (owner.df_taps_ != nullptr) {
+        const int k = last_layer_tap_slot(l, g.n_layers, owner.df_layers_);
+        if (k >= 0) {
+            const int64_t nt = owner.dflash2_tap_rows(T);
+            if (nt > 0) {
+                OutputHcTapArgs a;
+                a.gemm = &m.gemm;
+                a.hn = m.wt->find("output_hc_norm.weight");
+                a.hd = m.wt->find("output_hc_down.weight");
+                a.hu = m.wt->find("output_hc_up.weight");
+                a.rb = m.Rb + (T - nt) * D;
+                a.grs = m.grs;
+                a.lo = m.lo;
+                a.xn16 = m.xn16;
+                a.lo16 = m.lo16;
+                a.gated = m.gated;
+                a.region = m.region;
+                a.region_bytes = m.region_bytes;
+                a.mixed = m.mixed + (T - nt) * N;
+                a.mixed_bf = m.mixed_bf + (T - nt) * N;
+                a.mixed_h = m.mixed_h + (T - nt) * N;
+                a.df_tap_col = owner.df_taps_ + (size_t) k * N;
+                a.df_ld = owner.df_ld_;
+                a.nt = nt;
+                a.stream = m.cs;
+                if (!run_output_hc_tap(a, err)) return false;
             }
+        }
+    }
     return true;
 }
 

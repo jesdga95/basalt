@@ -174,8 +174,8 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
 constexpr int64_t kThinMaxN = 256;
 // the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
 bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
-    return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
-           (beta == 0.0f || beta == 1.0f);
+    return X != nullptr && W != nullptr && N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 &&
+           ((uintptr_t) W & 15) == 0 && (beta == 0.0f || beta == 1.0f);
 }
 void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K, float beta, cudaStream_t s);
 void thin(bool f16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,

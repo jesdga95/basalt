@@ -96,5 +96,31 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
                 prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
+/// Drafter tap slot for the model's last layer (after layer `l` finishes): returns the matching index in `df_layers`
+/// only when `l` is the model's final layer (`l + 1 == n_layers`) and a drafter targets it; otherwise -1.
+inline int last_layer_tap_slot(int64_t l, int64_t n_layers, const std::vector<int>& df_layers) {
+    if (l + 1 != n_layers) return -1;
+    for (size_t k = 0; k < df_layers.size(); ++k)
+        if (df_layers[k] + 1 == n_layers) return (int) k;
+    return -1;
+}
+struct OutputHcTapArgs {
+    Gemm* gemm = nullptr;
+    const core::WeightRef *hn = nullptr, *hd = nullptr, *hu = nullptr;
+    uint16_t* rb = nullptr;
+    float* grs = nullptr;
+    float* lo = nullptr;
+    uint16_t *xn16 = nullptr, *lo16 = nullptr;
+    float* gated = nullptr;
+    uint8_t* region = nullptr;
+    uint64_t region_bytes = 0;
+    float* mixed = nullptr;
+    uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
+    float* df_tap_col = nullptr;
+    int64_t df_ld = 0;
+    int64_t nt = 0;
+    void* stream = nullptr;
+};
+bool run_output_hc_tap(const OutputHcTapArgs& a, std::string& err);
 extern double g_pinned_share;
 }  // namespace basalt::prefill::detail
