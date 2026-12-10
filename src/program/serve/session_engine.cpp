@@ -174,9 +174,11 @@ public:
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s engine=" BASALT_VERSION "\n",
+        const std::string resident = o.resident_budget_given
+            ? " resident_budget_requested_bytes=" + std::to_string(o.resident_budget) : std::string();
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
-                    slots.c_str());
+                    slots.c_str(), resident.c_str());
     }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
