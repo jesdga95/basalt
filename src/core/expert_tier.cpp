@@ -695,16 +695,24 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    // the second cards copy experts in and out of the tier over their own links: mapped for them too where they all can
+    std::string allowance;
+    const bool every_card = !peers_.empty() && core::every_card_maps(ram_total, allowance);
+    bool reached = true;
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, /*every_card=*/!peers_.empty())) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, every_card)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        reached = reached && ram_allocations_[(size_t) l].reaches_every_card();
     }
+    if (!peers_.empty() && !reached)
+        basalt::log::warn(s_.area.c_str(), "RAM expert tier: %.2f GiB mapped for the main card alone, the second cards keep the "
+                          "experts they start with (%s)", (double) ram_total / 1073741824.0, allowance.c_str());
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
@@ -1508,6 +1516,9 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 
 bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (homes_.peer == 0 || spare_[(size_t) layer] < 0) return false;
+    // The driver finishes a copy between a card and memory that is not pinned for it before the call returns. A move's copies
+    // start behind the main card's work, and that work can wait for what the calling thread does next.
+    if (!ram_allocations_[(size_t) layer].reaches_every_card()) return false;
     const size_t base = (size_t) layer * n_expert_;
     int32_t slot = -1;
     uint64_t oldest = ~0ull;

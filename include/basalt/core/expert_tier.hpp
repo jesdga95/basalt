@@ -487,7 +487,7 @@ private:
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
-    /// lookups before the main card's oldest.
+    /// lookups before the main card's oldest.  Never when that card does not map the layer's RAM.
     bool move_to_peer(int layer, int e, const uint8_t* src);
 
     const ExpertTierSpec s_;
