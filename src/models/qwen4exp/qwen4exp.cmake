@@ -38,7 +38,6 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/fused_gr.cu
   src/models/qwen4exp/kernels/cvec.cu
   src/models/qwen4exp/kernels/qsa_decode_attn.cu
-  src/models/qwen4exp/kernels/qsa_dec_attn.cu
   src/models/qwen4exp/kernels/qsa_dec_fused.cu
   src/models/qwen4exp/kernels/q5k_head.cu
   src/models/qwen4exp/kernels/q6k_head.cu
@@ -62,11 +61,12 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
 )
-# the v3 prompt attention builds in its own small static library for the arch-specific target, so its NVFP4 codes
+# the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
 # links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;
 # src is added to its includes for the shared fp4_cvt.cuh.
-add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn.cu)
+add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn.cu
+            src/models/qwen4exp/kernels/qsa_dec_attn.cu)
 set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu)

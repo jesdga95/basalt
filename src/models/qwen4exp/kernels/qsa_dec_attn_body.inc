@@ -765,6 +765,35 @@ constexpr int VTPS = VSPAN / VT;     // tiles per span
 constexpr int VROW = HD + 8;         // fp16 tile row in halves (528 B): eight ldmatrix rows land in distinct banks
 int v_spans(int64_t cap) { return (int) ((cap + VSPAN - 1) / VSPAN); }
 
+constexpr int NV4_ROWB = (HD / QK4_0) * (int) sizeof(block_q4_0);   // one NVFP4 row: 8 blocks of 18 bytes
+
+// NVFP4: dims [0, 32) of a staged raw block (`blk`: its 9 halfwords, two E4M3 scales then 16 code bytes, byte j = dim j in
+// its low nibble and dim 16 + j in its high one) decoded once to FP16 at `out`: E2M1 value x its group's E4M3 scale
+__device__ __forceinline__ void nv4_expand_block(const unsigned short* blk, __half* out) {
+    const __half2 sp = nv4_scale_pair((uint32_t) blk[0]);   // {s_2b, s_2b + 1}
+    const __half2 sc[2] = {__low2half2(sp), __high2half2(sp)};
+    unsigned o[2][8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        uint32_t d[4];
+        e2m1x8_f16x2((uint32_t) blk[1 + 2 * k] | ((uint32_t) blk[2 + 2 * k] << 16), d);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {   // h = 0: the low nibbles (dims 4 k ..), 1: the high ones (dims 16 + 4 k ..)
+            const uint32_t sel = h == 0 ? 0x5410u : 0x7632u;
+            const uint32_t p0 = __byte_perm(d[0], d[1], sel), p1 = __byte_perm(d[2], d[3], sel);
+            const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&p0), sc[h]);
+            const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&p1), sc[h]);
+            o[h][2 * k] = *reinterpret_cast<const unsigned*>(&v0);
+            o[h][2 * k + 1] = *reinterpret_cast<const unsigned*>(&v1);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int c = 0; c < 2; ++c)
+            *reinterpret_cast<uint4*>(out + h * 16 + c * 8) = make_uint4(o[h][4 * c], o[h][4 * c + 1], o[h][4 * c + 2], o[h][4 * c + 3]);
+}
+
 // STG tiles' INT8 codes in flight, one fp16 tile (K, then V)
 template <int STG> struct VSmem {
     alignas(16) int8_t kc[STG][VT][HD];
@@ -826,7 +855,9 @@ template <int RP> struct VCombine {
 };
 
 // RP rows a block, NW warps (two a row, the rest only stage and expand), STG tiles staged ahead
-template <int RP, int NW, int STG, bool SEG>
+// FP4: the pools are NVFP4 rows (rotated K/V, q arrives rotated): the raw 144-byte rows are staged into the int8 slots
+// and each 32-value block is decoded once to the fp16 tile (E2M1 value x E4M3 scale per 16, exact in fp16)
+template <int RP, int NW, int STG, bool SEG, bool FP4 = false>
 __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
     if constexpr (G == 8) {
         static_assert(NW >= 2 * RP && sizeof(VCombine<RP>) <= sizeof(VSmem<STG>) && STG <= 4, "verify_attn: shape");
@@ -898,6 +929,17 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             const int* rr = sm.row + i * VT;
             int8_t(*dst)[HD] = key ? sm.kc[i % STG] : sm.vc[i % STG];
             uint16_t(*dsc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
+            if constexpr (FP4) {
+                const uint8_t* src4 = key ? pools.k_q4 : pools.v_q4;
+                constexpr int PIECES = NV4_ROWB / 16;
+                for (int j = t; j < VT * PIECES; j += NT) {
+                    const int c = j / PIECES, o = j % PIECES;
+                    const long long r = rr[c];
+                    if (r >= 0) cp_async16(&dst[c][o * 16], src4 + r * NV4_ROWB + o * 16);
+                    else *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
+                }
+                return;
+            }
             const int8_t* src = key ? pools.k_q : pools.v_q;
             const uint16_t* ssc = key ? pools.k_scale : pools.v_scale;
             for (int j = t; j < VT * (HD / 16); j += NT) {
@@ -914,6 +956,13 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         };
         auto expand = [&](int i, bool key) {
             const int8_t(*src)[HD] = key ? sm.kc[i % STG] : sm.vc[i % STG];
+            if constexpr (FP4) {
+                for (int j = t; j < VT * (HD / 32); j += NT) {
+                    const int c = j / (HD / 32), b = j % (HD / 32);
+                    nv4_expand_block(reinterpret_cast<const unsigned short*>(&src[c][b * 18]), &sm.tile[c][b * 32]);
+                }
+                return;
+            }
             const uint16_t(*sc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
             for (int j = t; j < VT * (HD / 8); j += NT) {
                 const int c = j / (HD / 8), o = j % (HD / 8);
@@ -1120,7 +1169,18 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
         acc = fmaf(pa[(size_t) c * cs], w, acc);
     }
     const int n_head = a.n_kv_heads * G;
-    const float o = L > 0.0f ? acc / L : 0.0f;
+    float o = L > 0.0f ? acc / L : 0.0f;
+    if (a.rot) {   // rotated pools: the merged head is in the rotated domain, turned back as attn_merge_dev does
+        __shared__ float xs[HD];
+        xs[d] = o;
+        __syncthreads();
+        const int lane = d & 31;
+        float reg[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) reg[j] = xs[j * 32 + lane];
+        basalt::kernels::fwht256_regs(reg, lane, 0.0625f);
+        o = reg[d >> 5];
+    }
     a.attn[((size_t) qi * n_head + h) * HD + d] = o;
     if (a.attn_gated != nullptr) {
         const float raw = a.q_full[((size_t) qi * n_head + h) * 2 * HD + HD + d];
@@ -1170,18 +1230,18 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
 // the tiles), one tile staged ahead.
 constexpr int VNW_ONE = 8, VSTG_ONE = 4;
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
-template <bool SEG> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
+template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
     if (n_rows == 1) {
-        constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG>;
+        constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG, FP4>;
         constexpr size_t bytes = sizeof(VSmem<VSTG_ONE>);
-        opt_in_merge<4 + SEG>(k, bytes);
+        opt_in_merge<(FP4 ? 8 : 4) + SEG>(k, bytes);
         launch_pdl(k, grid, dim3(32 * VNW_ONE), bytes, st, a);
     } else {
-        constexpr auto k = verify_attn<VRP_WIDE, VNW_WIDE, VSTG_WIDE, SEG>;
+        constexpr auto k = verify_attn<VRP_WIDE, VNW_WIDE, VSTG_WIDE, SEG, FP4>;
         constexpr size_t bytes = sizeof(VSmem<VSTG_WIDE>);
-        opt_in_merge<6 + SEG>(k, bytes);
+        opt_in_merge<(FP4 ? 10 : 6) + SEG>(k, bytes);
         launch_pdl(k, grid, dim3(32 * VNW_WIDE), bytes, st, a);
     }
     if (merge_after != nullptr) cudaStreamWaitEvent(st, (cudaEvent_t) merge_after, 0);
@@ -1218,7 +1278,16 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.rot = rotate_out;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (mode == 6) {   // NVFP4 stores rotated keys; the merge un-turns when the caller asks (rotate_out)
+    if (mode == 6 && G == 8) {   // NVFP4 stores rotated keys, q arrives rotated; the merge un-turns when asked (rotate_out)
+        a.n_rows = (int) n_q;
+        verify_attn_launch<false, true>(a, (int) n_q, st, merge_after);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "qsa_dec_attn: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+    } else if (mode == 6) {
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<6>(attn_chunk_v2<6, false>, bytes);
         launch_pdl(attn_chunk_v2<6, false>, grid, dim3(THREADS), bytes, st, a);
@@ -1308,8 +1377,9 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.rot = rotate_out;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (mode == 1 && G == 8) {
-        verify_attn_launch<true>(a, (int) n_q, st, nullptr);
+    if ((mode == 1 || mode == 6) && G == 8) {
+        if (mode == 6) verify_attn_launch<true, true>(a, (int) n_q, st, nullptr);
+        else verify_attn_launch<true>(a, (int) n_q, st, nullptr);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
             basalt::log::error("basalt", "qsa_dec_attn_seg: %s", cudaGetErrorString(e));
