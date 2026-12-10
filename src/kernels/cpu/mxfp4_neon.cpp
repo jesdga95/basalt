@@ -5,22 +5,14 @@
 // same vpaddq_s32 fold, same d_y * e8m0_half scale, same vfmaq_f32 accumulator and vaddvq_f32 reduction, and the
 // same scalar-block tail when nb % 4 != 0.
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "basalt/ggml/ggml_common.h"
 
-#include <arm_neon.h>
-
 #include <bit>
 #include <cstring>
-
-#if !defined(__aarch64__) && !defined(_M_ARM64)
-#error "mxfp4_neon.cpp is an Arm64 source"
-#endif
-#if defined(__GNUC__) && !defined(__ARM_FEATURE_DOTPROD)
-#error "mxfp4_neon.cpp needs the dot product (-march=armv8.2-a+dotprod)"
-#endif
 
 namespace basalt::kernels::cpu {
 namespace {

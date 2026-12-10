@@ -1,4 +1,4 @@
-// tests/kernels/cpu/mxfp4_cpu_rows_test.cpp - MXFP4 multi-token CPU expert rows on AVX2, AVX-VNNI and AVX-512
+// tests/kernels/cpu/mxfp4_cpu_rows_test.cpp - MXFP4 multi-token CPU expert rows on AVX2, AVX-VNNI, AVX-512 and NEON
 // against ggml's single-token MXFP4 dot (bitwise equal) and a double-precision reference.
 //
 //     build/mxfp4_cpu_rows_test [--bench]

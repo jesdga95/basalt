@@ -1820,7 +1820,8 @@ int check_mxfp4(int gu, int seed) {
             if (!ok) ++failures;
 
             // Bitwise multi-token parity: mxfp4_{256,neon}_{gu,down}_rows at nt = 1..8 vs single-token ggml dot
-            if (basalt::platform::kArm64 || basalt::kernels::cpu::cpu_avx2_ok()) {
+            if ((basalt::platform::kArm64 && basalt::kernels::cpu::cpu_neon_ok()) ||
+                basalt::kernels::cpu::cpu_avx2_ok()) {
                 const int max_t = 8;
                 std::vector<uint8_t> acts((size_t) max_t * fe.act_bytes);
                 const void* ap[max_t];

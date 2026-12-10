@@ -46,7 +46,7 @@ itself. Serve it with an Arm64 Python.
 ## What an Arm64 build changes
 
 - **CPU kernels are NEON.** The dot products and activation quantizers of every format a pack uses are generated from llama.cpp's
-  Arm code (`tools/port/extract_ggml_neon.py`), NVFP4, MXFP8 and Q2_0 rows are Basalt's own, and the vision encoder's CPU product folds its
+  Arm code (`tools/port/extract_ggml_neon.py`), NVFP4, MXFP4, MXFP8 and Q2_0 rows are Basalt's own, and the vision encoder's CPU product folds its
   lanes in the AVX2 file's order. They need the Armv8.2 dot product: GCC and Clang are passed `-march=armv8.2-a+dotprod`, MSVC has
   no such switch, so its gate is the run-time probe (`cpu_has_arm_dotprod`) the dispatch already consults.
 - **No fused multiply-add the source did not ask for.** The build sets `-ffp-contract=off`, so a scalar reference rounds as it does
@@ -105,4 +105,3 @@ experts are not bit-identical to an x86 build.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.
 - No NEON EXL3 kernels: an EXL3 pack is refused on Arm64.
-- No NEON MXFP4 dot: a pack with MXFP4 experts (DeepSeek UD-Q2_K_XL) needs them on the GPU on Arm64.
