@@ -481,11 +481,12 @@ private:
     /// Plans a multi-class VRAM slot split for a v8 mixed-rate layer with `N` slots; falls back to uniform {{max_b, N}}.
     void plan_layer_classes(int layer, int64_t N, std::vector<SlotClass>& out) const;
     /// Total 256B-aligned VRAM bytes of a multi-class base arena with `per_layer` average slots per layer.
-    uint64_t tiered_base_bytes(int64_t per_layer) const;
+    uint64_t tiered_base_bytes(int64_t per_layer, bool allow_weighted = true) const;
     /// True iff any layer in this tier has per-expert v8 sizes.
     bool any_per_expert() const;
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
-    int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap,
+                             bool allow_weighted = true) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);

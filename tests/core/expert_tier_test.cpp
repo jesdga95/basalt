@@ -823,6 +823,134 @@ int main() {
                         std::printf("expert_tier_test: v8 3-class VRAM cache ok (vram=%llu < 2class=%llu < uniform=%llu)\n",
                                     (unsigned long long) actual_3, (unsigned long long) two_class_3, (unsigned long long) uniform_3);
                     }
+                    // v8 3-class main-card homes (homes_.main > 0): capacity-matched placement, VRAM savings vs uniform
+                    // max_b, and capacity-safe home swaps when experts spill to the file (spare_ >= 0).
+                    {
+                        core::ExpertTierSpec s4;
+                        s4.area = "basalt test";
+                        s4.name = "test-v8-homes-tiered";
+                        s4.n_layers = k3Layers;
+                        s4.n_expert = kExperts;
+                        s4.top_k = 4;
+                        s4.n_embd = kDim;
+                        s4.n_ff = kDim;
+                        s4.layers = v3_layers;
+                        s4.path = v3_path;
+                        s4.fd = v3_fd;
+                        s4.range = core::FileRange(v3_path, 0, v3_data.size());
+                        s4.diag_tier_vram = 24;
+                        s4.diag_tier_ram = 12;
+                        s4.keep_homes = true;   // homes_.main = 24, homes_.ram = 12, homes_.file = 12
+                        s4.victim_half_life = 64;
+                        core::ExpertTier tier4(s4);
+                        core::LoadPlan plan4;
+                        core::ExpertTier::Reserve res4;
+                        bool ok4 = tier4.open(res4, h_rows, plan4, err);
+                        if (ok4) {
+                            core::Loader loader4;
+                            ok4 = loader4.run(plan4, err) && tier4.attach(err);
+                        }
+                        if (!ok4) std::fprintf(stderr, "v8 tiered homes: %s\n", err.c_str());
+                        CHECK(ok4);
+                        if (ok4) {
+                            const uint64_t uniform_h = (uint64_t) k3Layers * 24ull * a_xl;
+                            const uint64_t actual_h = tier4.slots_by_card()[0].bytes;
+                            CHECK(actual_h < uniform_h);
+                            auto check_homes_bytes = [&]() {
+                                std::vector<uint8_t> buf(L_xl.bytes);
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    const auto& ly = v3_layers[(size_t) l];
+                                    for (int e = 0; e < kExperts; ++e) {
+                                        const core::ExpertTier::Source src = tier4.locate(l, e);
+                                        const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                        const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                        if (src.dev) {
+                                            CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                            CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                        } else if (src.pinned) {
+                                            CHECK(std::memcmp(src.pinned, want, sz) == 0);
+                                        }
+                                    }
+                                }
+                            };
+                            check_homes_bytes();
+                            Lcg r4{13579};
+                            for (int t = 0; t < 100; ++t) {
+                                tier4.begin_token(1);
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    int32_t ids[4];
+                                    int n = 0;
+                                    while (n < 4) {
+                                        const int32_t e = (int32_t) (r4.next() % kExperts);
+                                        bool dup = false;
+                                        for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                                        if (!dup) ids[n++] = e;
+                                    }
+                                    core::ExpertTier::Lookup lk;
+                                    CHECK(tier4.lookup(l, ids, 4, lk, err));
+                                    CHECK(tier4.await_reads(err));
+                                    tier4.promote(l, lk);
+                                    tier4.mark_gap(nullptr);
+                                    tier4.pump(l, 4);
+                                }
+                            }
+                            tier4.settle();
+                            check_homes_bytes();
+                            std::printf("expert_tier_test: v8 3-class main homes ok (vram=%llu < uniform=%llu)\n",
+                                        (unsigned long long) actual_h, (unsigned long long) uniform_h);
+                        }
+                    }
+                    // v8 3-class full-resident main homes (homes_.main == kExperts): exact zero-slack multi-class sizing
+                    {
+                        core::ExpertTierSpec s5;
+                        s5.area = "basalt test";
+                        s5.name = "test-v8-homes-all";
+                        s5.n_layers = k3Layers;
+                        s5.n_expert = kExperts;
+                        s5.top_k = 4;
+                        s5.n_embd = kDim;
+                        s5.n_ff = kDim;
+                        s5.layers = v3_layers;
+                        s5.path = v3_path;
+                        s5.fd = v3_fd;
+                        s5.range = core::FileRange(v3_path, 0, v3_data.size());
+                        s5.diag_tier_vram = kExperts;
+                        s5.diag_tier_ram = 0;
+                        s5.keep_homes = true;   // homes_.main = kExperts, homes_.ram = 0, homes_.file = 0
+                        core::ExpertTier tier5(s5);
+                        core::LoadPlan plan5;
+                        core::ExpertTier::Reserve res5;
+                        bool ok5 = tier5.open(res5, h_rows, plan5, err);
+                        if (ok5) {
+                            core::Loader loader5;
+                            ok5 = loader5.run(plan5, err) && tier5.attach(err);
+                        }
+                        if (!ok5) std::fprintf(stderr, "v8 tiered all-homes: %s\n", err.c_str());
+                        CHECK(ok5);
+                        if (ok5) {
+                            const uint64_t exact_all = (uint64_t) k3Layers * (6ull * a_xl + 10ull * a_md + 32ull * a_sm);
+                            const uint64_t uniform_all = (uint64_t) k3Layers * (uint64_t) kExperts * a_xl;
+                            const uint64_t actual_all = tier5.slots_by_card()[0].bytes;
+                            CHECK(actual_all == exact_all && actual_all < uniform_all);
+                            std::vector<uint8_t> buf(L_xl.bytes);
+                            for (int l = 0; l < k3Layers; ++l) {
+                                const auto& ly = v3_layers[(size_t) l];
+                                for (int e = 0; e < kExperts; ++e) {
+                                    const core::ExpertTier::Source src = tier5.locate(l, e);
+                                    CHECK(src.dev != nullptr);
+                                    if (src.dev) {
+                                        const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                        const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                        CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                        CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                    }
+                                }
+                            }
+                            std::printf("expert_tier_test: v8 full-resident main homes ok (vram=%llu == exact=%llu < uniform=%llu)\n",
+                                        (unsigned long long) actual_all, (unsigned long long) exact_all,
+                                        (unsigned long long) uniform_all);
+                        }
+                    }
                     platform::close_fd(v3_fd);
                 }
             }

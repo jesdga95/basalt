@@ -110,6 +110,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (any_per_expert)
         copies = (int) std::max<int64_t>(copies, fit_tiered_slots(free_b, reserve.copies, asked_free, n_expert_));
     int main_homes = slots_in(free_b, reserve.homes + asked_free);
+    if (any_per_expert)
+        main_homes = (int) std::max<int64_t>(
+            main_homes, fit_tiered_slots(free_b, reserve.homes, asked_free, n_expert_, /*allow_weighted=*/false));
     start_floor_ = free_floor_ = asked_free;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
@@ -635,7 +638,28 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             const size_t idx = (size_t) l * n_expert_ + e;
             switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
-                    const int32_t slot = (int32_t) (base_lo_[(size_t) l] + n_main++);
+                    int32_t slot = -1;
+                    if (base_cap_.empty()) {
+                        slot = (int32_t) (base_lo_[(size_t) l] + n_main++);
+                    } else {
+                        const uint64_t need = blob_bytes_at(l, e);
+                        uint64_t best_cap = ~0ull;
+                        const int64_t lo = base_lo_[(size_t) l], hi = lo + base_n(l);
+                        for (int64_t s = lo; s < hi; ++s) {
+                            if (owner_[(size_t) s] >= 0) continue;
+                            const uint64_t cap = slot_cap(l, (int32_t) s);
+                            if (cap >= need && cap < best_cap) {
+                                best_cap = cap;
+                                slot = (int32_t) s;
+                            }
+                        }
+                        if (slot < 0) {
+                            err = s_.name + ": no main-card slot fits expert " + std::to_string(e) + " in layer " +
+                                  std::to_string(l);
+                            return false;
+                        }
+                        ++n_main;
+                    }
                     res_[idx] = slot;
                     owner_[(size_t) slot] = e;
                     device_home[idx] = slot;
@@ -1018,23 +1042,24 @@ bool ExpertTier::any_per_expert() const {
     return false;
 }
 
-int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const {
+int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap,
+                                     bool allow_weighted) const {
     if (cap <= 0 || free_b <= room_reserve + floor_b) return 0;
     const uint64_t kVmmHeadroom = 4ull << 20;
     const uint64_t room = free_b - (room_reserve + floor_b);
     const uint64_t avail_b = room > kVmmHeadroom ? room - kVmmHeadroom : 0;
-    if (cap >= n_expert_ && tiered_base_bytes(n_expert_) <= avail_b) return n_expert_;
+    if (cap >= n_expert_ && tiered_base_bytes(n_expert_, allow_weighted) <= avail_b) return n_expert_;
     int64_t lo = 0, hi = std::min<int64_t>(cap, n_expert_ - 1);
     while (lo < hi) {
         const int64_t mid = lo + (hi - lo + 1) / 2;
-        if (tiered_base_bytes(mid) <= avail_b) lo = mid;
+        if (tiered_base_bytes(mid, allow_weighted) <= avail_b) lo = mid;
         else hi = mid - 1;
     }
     return lo;
 }
 
-uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer) const {
-    const std::vector<int64_t> counts = base_counts_for(per_layer, /*allow_weighted=*/true);
+uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer, bool allow_weighted) const {
+    const std::vector<int64_t> counts = base_counts_for(per_layer, allow_weighted);
     std::vector<SlotClass> cls;
     uint64_t total = 0;
     for (int l = 0; l < n_layers_; ++l) {
@@ -2019,7 +2044,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     live_.clear();
     base_cap_.clear();
     bool any_tiered = false;
-    if (homes_.main == 0 && nb > 0) {
+    if (nb > 0) {
         std::vector<uint64_t> caps((size_t) nb, 0);
         std::vector<SlotClass> cls;
         struct SlotTag {
