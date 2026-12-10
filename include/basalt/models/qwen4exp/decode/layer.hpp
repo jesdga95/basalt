@@ -111,7 +111,7 @@ struct MoEBuffers {
     uint8_t* x_q8k = nullptr;     ///< n_embd, block_q8_K - and Q8_K on the K-quant ones
     float* dense_gate = nullptr;  ///< n_ff: a dense feed-forward's gate and up projections
     float* dense_up = nullptr;    ///< n_ff
-    uint8_t* dense_q8_1 = nullptr;///< native_q8_1_bytes(n_embd): its activation, block_q8_1
+    uint8_t* dense_q8_1 = nullptr;///< native_q8_1_bytes(max(n_embd, n_ff)): its activation, then the down input, block_q8_1
 };
 
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k);
