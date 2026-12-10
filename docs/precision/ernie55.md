@@ -158,14 +158,15 @@ calibrated on a clean-room permissive chat/code corpus (`CC0-1.0` / `MIT` / `Apa
 ## Reference and verification
 
 - **Kernel & CPU parity (`-DWERROR=ON`):**
-  - `ernie55_kernels_parity`: HCA Q-RMSNorm, GQA HCA, parallel `hca_compress`, 64-head fast128 & BF16 Tensor-Core
+  - `ernie55_kernels_parity`: **0 failures** (HCA Q-RMSNorm, GQA HCA, parallel `hca_compress`, 64-head fast128 & BF16 Tensor-Core
     Lightning Indexer, deterministic radix top-K, MLA-DSA & FP8/FP16 pre-absorbed MLA, prompt SGEMM vs. decode BF16 router, mHC,
-    SiTU-GLU, STQ prompt helpers (`gather_f32_to_f16` / `situ_glu_interleaved_f16`), PDL fused decode kernels, and bitonic router.
-  - `ernie55_dspark_parity`: **5/5 PASS**.
+    SiTU-GLU, STQ prompt helpers `gather_f32_to_f16` (`err=0.0`) / `situ_glu_interleaved_f16` (`2.18e-4`), PDL fused decode kernels,
+    and bitonic router).
+  - `ernie55_dspark_parity`: **7/7 PASS**.
   - `ernie55_pack_test` & `ernie55_pretok_test`: **0 failures** (strict required-key validation, hard-coded kernel dim checks,
     shared `cache_layout.hpp` strides, exact-BF16 router check, v8 per-expert STQ `PAIR1` parsing and codebook isolation).
-  - `stq_pair1_parity` (CPU) & `exl3_gpu_parity` (GPU): PAIR1 + SiTU-GLU `4.0 / 25.0` parity (`native_gu_rows` and
-    `exl3_expert_grouped` / `exl3_expert_grouped_v8`).
+  - `stq_pair1_parity` (CPU) & `exl3_gpu_parity` (GPU): **0 failures** (PAIR1 + SiTU-GLU `4.0 / 25.0` bit-exact `native_gu_rows`
+    and `exl3_expert_grouped` / `exl3_expert_grouped_v8` parity, `rel 5.73e-7`).
   - `native_expert_parity --mxfp4`: **0 failures** (bitwise `memcmp == 0` across `nt = 1..8`, AVX2 & AVX-VNNI).
   - `prompt_cache_resume_drift_test.py`: **PASS** (cached resume vs. full recompute across short and long suffixes).
   - `conversation_store_test` & `conversation_cache_test`: **PASS** (hybrid HCA `ratio=128` + DSA multi-block roundtrip; 15,307 checks).

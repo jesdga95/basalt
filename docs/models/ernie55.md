@@ -175,15 +175,15 @@ The model runs one slot and takes no slot flag (`--max-running`).
 
 ### STQ-Trellis `2.500 bpw` (`--kv fp8`, `--gpu 0,1 --gpu-mode split`, lossless routing)
 
-Measured on the same 2× RTX 5070 Ti (`16 GB` each, `300 W`) + 192 GB DDR5-6200 machine:
+Measured on the same 2× RTX 5070 Ti (`16 GB` each, `300 W`) + 192 GB DDR5-6200 machine (same build, `--max-context 32768 --seed 42`):
 
 | Metric | MXFP4 (`155.27 GiB`, `peer`) | STQ `2.500 bpw` (`100.64 GiB`, `split`) | Delta |
 |---|---:|---:|---:|
 | Routed experts | `133.88 GiB` | `79.24 GiB` | `-40.8%` (`-54.64 GiB`) |
 | VRAM expert slots | `672` (GPU 0) | `4,916` (GPU 0 + GPU 1) | `7.3×` |
-| Load time (weights / READY) | `~68 s` | `23 s / 27 s` | `-60%` |
-| `pp8192` | `~840 t/s` | **`1,215 t/s`** | `+45%` |
-| `pp16384` | `751 t/s` | **`1,348 t/s`** | `+79%` |
-| `tg conv` | `37–40 t/s` | **`55.4 t/s`** | `+40%–50%` |
-| `tg struct` | `88 t/s` | **`148.0 t/s`** | `+68%` |
-| `tg prose` | `45–46 t/s` | **`71.1 t/s`** | `+55%–58%` |
+| Load time (weights / READY) | `50–68 s / 54–73 s` | `24 s / 29 s` | `-52%` to `-65%` |
+| `pp8192` | `1,217 t/s` | **`1,193 t/s`** | `-2.0%` |
+| `pp16384` | `751 t/s` | **`1,335 t/s`** | `+78%` |
+| `tg conv` | `40.9 t/s` | **`59.2 t/s`** | `+45%` |
+| `tg struct` | `80.9 t/s` | **`147.9 t/s`** | `+83%` |
+| `tg prose` | `45.4 t/s` | **`70.1 t/s`** | `+54%` |
