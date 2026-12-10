@@ -64,6 +64,7 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        src.set_split_readers(!stages.empty());
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;

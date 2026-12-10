@@ -48,18 +48,25 @@ public:
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
     /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
-    /// ordinary memory with transparent huge pages (see pin_reaches_cma).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true);
+    /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `every_card`: an allocation-backed span is mapped
+    /// for the other cards too (vmm::alloc_host).
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool every_card = false);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
+    /// Whether the span is pinned for every card: an ordinary one is registered for all of them.
+    bool reaches_every_card() const { return !allocation_pinned_ || every_card_; }
 private:
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0, capacity_ = 0;
-    bool allocation_pinned_ = false;
+    bool allocation_pinned_ = false, every_card_ = false;
 };
+
+/// Whether allocation-backed spans of `bytes` in all can be mapped for every card in use, which takes them from the
+/// allowance once per card; `why` gets the figures.
+bool every_card_maps(uint64_t bytes, std::string& why);
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device = nullptr);
