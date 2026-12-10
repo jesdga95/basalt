@@ -683,7 +683,7 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
         for (auto& v : h) v = 0.05f * nd(rng);
         ggml_quantize_chunk(GGML_TYPE_Q8_0, x.data(), xq.data(), 0, 1, H);
         ggml_quantize_chunk(GGML_TYPE_Q8_0, h.data(), hq.data(), 0, 1, FF);
-        for (int i = 0; i < (basalt::platform::kArm64 ? 1 : 2); ++i) {
+        for (int i = 0; i < 2; ++i) {
             if (isa[i] == nullptr) {
                 if (i == 0 || basalt::platform::kX86) std::printf("          nvfp4 %s dot: not on this CPU\n", name[i]);
                 continue;
