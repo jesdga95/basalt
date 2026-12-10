@@ -164,7 +164,7 @@ window.BASALT_LOCALES.tr = {
   "monitor.response": "Yanıt",
   "monitor.serverNeedsApiKey": "Bu sunucu bir API anahtarı istiyor",
   "monitor.index.noRequestMatches": "Eşleşen istek yok.",
-  "monitor.index.noRequestsYet": "Henüz istek yok. API'ye yapılan çağrılar oldukça burada görünür.",
+  "monitor.index.noRequestsYet": "Henüz istek yok. API'ye yapılan çağrılar gerçekleştiği anda burada görünür.",
   "monitor.read.toolCall": "Araç çağrısı",
   "monitor.read.toolResult": "Araç sonucu",
   "roles.user": "Kullanıcı",
