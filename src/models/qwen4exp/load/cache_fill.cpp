@@ -87,7 +87,7 @@ int cache_fill(Context& context) {
                                       ? (int64_t) profile.size()
                                       : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
                 for (int64_t i = 0; i < n; ++i)
-                    cache_bytes_now += basalt::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+                    cache_bytes_now += basalt::kernels::cpu::expert_layout().blob_size(profile[(size_t) i].first, profile[(size_t) i].second);
             }
             cache_bytes_now = std::min(cache_bytes_now, expert_total_bytes);
             const uint64_t vram = cuda0_fixed_bytes + cache_bytes_now;
@@ -123,7 +123,7 @@ int cache_fill(Context& context) {
         uint64_t fill_bytes = 0;
         uint64_t fill_total = 0;
         for (int64_t i = 0; i < want; ++i)
-            fill_total += basalt::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+            fill_total += basalt::kernels::cpu::expert_layout().blob_size(profile[(size_t) i].first, profile[(size_t) i].second);
         cache_fill_bytes = fill_total;
         // the slots are handed out in profile order, then the blobs are read and copied together
         std::vector<std::pair<int32_t, int32_t>> fill_pairs;
@@ -136,7 +136,7 @@ int cache_fill(Context& context) {
             }
             fill_pairs.push_back(profile[(size_t) i]);
             fill_slots.push_back(slot);
-            fill_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
+            fill_bytes += basalt::kernels::cpu::expert_layout().blob_size(profile[(size_t) i].first, profile[(size_t) i].second);
         }
         if (!basalt::core::plan_cache_slots(*context.reads, *srcp, xcache, 0, fill_pairs.data(), fill_slots.data(),
                                             (int64_t) fill_pairs.size(), err)) {
@@ -152,7 +152,7 @@ int cache_fill(Context& context) {
                 const basalt::core::OnDevice on(0);
                 return xcache.verify_slot(xcache.slot_of(profile[0].first, profile[0].second),
                                           srcp->blob(profile[0].first, profile[0].second), e,
-                                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(profile[0].first));
+                                          (int64_t) basalt::kernels::cpu::expert_layout().blob_size(profile[0].first, profile[0].second));
             });
         basalt::log::info("basalt generate", "pre-filled %lld of %lld slots from the profile (%.0f MB, read in the start's "
                              "pass; slot 0 verified after it)",
@@ -164,7 +164,7 @@ int cache_fill(Context& context) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
         // to hold back is the windows - and `free_b` has already lost the drafter.
-        const int64_t room = stage_room(st.dev, true, 0);
+        int64_t room = stage_room(st.dev, true, 0);
         const basalt::core::OnDevice on(st.dev);
         {
             size_t fb = 0, tb = 0;
@@ -172,13 +172,24 @@ int cache_fill(Context& context) {
             basalt::log::info("basalt generate", "layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB",
                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
         }
-        std::vector<int64_t> sized;
-        int64_t used = 0;
-        for (const auto& pr : st.profile) {
-            const int64_t b = ((int64_t) lay.blob_bytes(pr.first) + 255) / 256 * 256;
-            if (used + b > room) break;
-            used += b;
-            sized.push_back((int64_t) lay.blob_bytes(pr.first));
+        auto sized_in = [&](int64_t r) {
+            std::vector<int64_t> out;
+            int64_t used = 0;
+            for (const auto& pr : st.profile) {
+                const int64_t bs = (int64_t) lay.blob_size(pr.first, pr.second);
+                const int64_t b = (bs + 255) / 256 * 256;
+                if (used + b > r) break;
+                used += b;
+                out.push_back(bs);
+            }
+            return out;
+        };
+        std::vector<int64_t> sized = sized_in(room);
+        // chain B needs every expert of this stage's layers to have a slot; without them it goes off and its reserve goes back
+        if (*context.pipe_batch_want && sized.size() < (size_t) (st.le - st.lb) * (size_t) g.n_expert) {
+            chain_b_off(context, st.dev);
+            room = stage_room(st.dev, true, 0);
+            sized = sized_in(room);
         }
         // as CUDA0 (cache_size.cpp): the elastic KV's tail of this stage's sessions (--vram-elastic stays off under a split)
         const int64_t kv_floor = *context.kv_floor;
@@ -228,7 +239,7 @@ int cache_fill(Context& context) {
             const basalt::core::OnDevice on(st.dev);
             if (st.cache.verify_slot(st.cache.slot_of(st.profile[0].first, st.profile[0].second),
                                      srcp->blob(st.profile[0].first, st.profile[0].second), e,
-                                     (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(st.profile[0].first)))
+                                     (int64_t) basalt::kernels::cpu::expert_layout().blob_size(st.profile[0].first, st.profile[0].second)))
                 return true;
             e = "layer split, CUDA" + std::to_string(st.dev) + " expert cache: " + e;
             return false;
@@ -244,7 +255,7 @@ int cache_fill(Context& context) {
     for (const auto& stp : stages)
         for (const auto& pr : stp->profile)
             if (stp->cache.slot_of(pr.first, pr.second) >= 0)
-                cache_fill_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(pr.first);
+                cache_fill_bytes += basalt::kernels::cpu::expert_layout().blob_size(pr.first, pr.second);
 
     context.cache_fill_bytes = &cache_fill_bytes;
     context.peer_split_bytes = peer_split_bytes;

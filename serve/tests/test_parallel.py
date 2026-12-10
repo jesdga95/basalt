@@ -771,6 +771,26 @@ class ParallelService(unittest.TestCase):
         self.assertIn("exited (code 1)", note)
         self.assertIn("verify batch: layer 34 never rang (graph finished)", note)
 
+    def test_closing_inside_a_window_keeps_the_childs_prefix(self):
+        self.start(2, continuous=True, slot_cache=True, multi=8)
+        e = self.engine
+        prompt = list(b"first turn")
+        reply = e.generate(prompt, 32, {}, threading.Event(), session="a")
+        try:
+            self.assertEqual([next(reply), next(reply)], list(b"ok"))
+        finally:
+            reply.close()
+        slot = next(b for b, owner in e.slot_owner.items() if owner == "a")
+        host = e.slot_held[slot]  # PMATCH also refreshes the host's idle-slot counts.
+        handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
+        try:
+            with e.ctl:
+                match = e._meet(handle, e.gen)
+        finally:
+            e._send(f"PFREE {handle}")
+        self.assertEqual(match[slot], len(prompt) + len(b"ok, done."))
+        self.assertEqual(host, match[slot])
+
     def test_stop_strings_in_a_batch_slot(self):
         """A stop string cuts the answer with slots too, and the slot is freed for the next request."""
         self.start(2)
@@ -1575,7 +1595,7 @@ class RestartRaces(unittest.TestCase):
         t = threading.Thread(target=send_bdone)
         t.start()
         cancel = threading.Event()
-        f = e._release_slot_when_done(0, stream=42, wait_s=0.02, cancel=cancel)
+        f = e._release_slot_when_done(0, prompt_size=32, wait_s=0.02, cancel=cancel)
         t.join(5)
         self.assertIsNotNone(f)
         self.assertFalse(e.slot_busy[0])

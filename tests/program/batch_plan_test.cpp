@@ -286,6 +286,14 @@ int run_batch_plan_test() {
     check(full_window_rows(12, 5) == 3 && batch_fair_shares({3, 3, 3, 3, 3}, 12) == Rows{3, 3, 2, 2, 2},
           "12 rows over 5 slots: 3, 3, 2, 2, 2");
     check(full_window_rows(0, 3) == 1 && full_window_rows(8, 0) == 8, "no rows or no slots: one row at least");
+    using basalt::program::serve::pipeline_job_cap;
+    using basalt::program::serve::pipeline_share_slots;
+    check(pipeline_job_cap(8, 2, 4, true) == 8 && pipeline_job_cap(8, 1, 2, true) == 8,
+          "a full draft job takes the whole batch's rows, whatever the round's slots");
+    check(pipeline_job_cap(64, 2, 4, false) == 32 && pipeline_job_cap(64, 1, 3, false) == 22,
+          "a job of other models takes its share of the rows over the round's slots");
+    check(pipeline_share_slots(2, 4, true) == 2 && pipeline_share_slots(2, 4, false) == 4,
+          "a full draft job shares its rows over its own slots, others over the round's");
     check(batch_fair_shares({1, 8, 2, 8}, 8) == Rows{1, 3, 2, 2}, "small windows in full, the rest split what is left");
     bool filled = true, fair = true;
     for (int n = 1; n <= 16; ++n) {

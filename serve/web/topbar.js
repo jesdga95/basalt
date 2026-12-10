@@ -1,0 +1,274 @@
+"use strict";
+/* The top bar, one copy for the Console and the Requests page: wordmark, the model control, Console / Requests with the count
+   of running requests, Share and the "..." menu. Both menus are one popover style (.pp).
+   The bar reads the same state object the console streams from api/state/stream (the Console hands it to BTBar.update, the
+   Requests page opens the same stream). The model picker loads through POST v1/load, the menu unloads through POST v1/unload,
+   the language list is BTI18N's switcher, and Share draws the card (share.js) from the state's best decode and best prefill. */
+
+/* ---- helpers the console and the share card both read ---- */
+const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
+const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d+-Core Processor$/i, "")
+  .replace(/\s+CPU\s+@.*$/i, "").replace(/\s+Processor$/i, "").replace(/\s+/g, " ").trim();
+
+/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
+   its fallback all use that rule ---- */
+const MIN_READ = 512;
+const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
+const realRead = x => x.prompt_ms > 0 && readOf(x) >= MIN_READ;
+const readRate = x => readOf(x) / (x.prompt_ms / 1000);
+// the server's best prefill; without one, the fastest real read among the listed requests
+function bestRead(best, reqs) {
+  if (best.prefill) return best.prefill;
+  const top = reqs.filter(realRead).sort((a, b) => readRate(b) - readRate(a))[0];
+  return top ? { tok_s: readRate(top), id: top.id, read_tokens: readOf(top), time: top.time, recent: true } : null;
+}
+
+/* ---- a streamed endpoint (server-sent state or logs): one connection, retried every 2 s, key in the headers, never in the URL ---- */
+function stream(path, receive, status, getKey) {
+  let controller = null, retry = null, stopped = false;
+  function cancel() {
+    clearTimeout(retry); retry = null;
+    controller?.abort(); controller = null;
+  }
+  async function connect() {
+    cancel();
+    if (stopped) return;
+    const own = controller = new AbortController(), key = getKey();
+    let reader;
+    try {
+      status("connecting");
+      const r = await fetch(path(), { signal: own.signal, cache: "no-store", headers: key ? { Authorization: `Bearer ${key}` } : {} });
+      if (own.signal.aborted) return;
+      if (r.status === 401) { status("locked"); return; }
+      if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+      reader = r.body.getReader();
+      const decoder = new TextDecoder(), parse = createLogParser(data => { receive(data); status("live"); });
+      while (!own.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("Connection closed");
+        if (!own.signal.aborted) parse(decoder.decode(value, { stream: true }));
+      }
+    } catch (e) {
+      if (own.signal.aborted) return;
+      status("offline"); retry = setTimeout(connect, 2000);
+    } finally {
+      if (reader) { try { await reader.cancel(); } catch (_) {} reader.releaseLock(); }
+    }
+  }
+  window.addEventListener("pagehide", () => { stopped = true; cancel(); });
+  window.addEventListener("pageshow", () => { if (stopped) { stopped = false; connect(); } });
+  return connect;
+}
+
+const BTBar = (function () {
+  const t = (k, p) => BTI18N.t(k, p);
+  const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ESC[c]);
+  const isNum = v => typeof v === "number" && Number.isFinite(v);
+  const key = () => { try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
+  const ICO = {
+    copy: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 5.5V4.5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1"/><rect x="5.5" y="5.5" width="8" height="8" rx="2"/></svg>`,
+    check: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`,
+    eject: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 10.5L8 3.5l4.5 7z"/><path d="M3.5 13.5h9"/></svg>`,
+    globe: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h12"/><path d="M8 2c1.9 1.8 2.6 3.8 2.6 6S9.9 12.2 8 14c-1.9-1.8-2.6-3.8-2.6-6S6.1 3.8 8 2z"/></svg>`,
+    dots: `<svg width="16" height="4" viewBox="0 0 16 4" aria-hidden="true"><circle cx="2" cy="2" r="1.5" fill="currentColor"/><circle cx="8" cy="2" r="1.5" fill="currentColor"/><circle cx="14" cy="2" r="1.5" fill="currentColor"/></svg>`,
+  };
+
+  let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "";
+  let open = null, confirm = false, copied = false, confirmTimer = 0, copyTimer = 0;
+  // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
+  // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
+  let pending = null, failed = null;
+  const ACT = { "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")] };
+
+  function control(path, id) {
+    if (pending) return;
+    const p = pending = { path, id, ok: false };
+    render();
+    fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...(key() ? { Authorization: `Bearer ${key()}` } : {}) },
+                  body: JSON.stringify({ model: id }) })
+      .then(async r => {
+        if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
+        p.ok = true;           // the next reading of the models list settles it
+      })
+      .catch(e => { if (pending === p) pending = null; failed = { text: `${ACT[path][1]}: ${e.message}`, until: Date.now() + 8000 }; render(); });
+  }
+  // whether the models list shows the pending action took; a post that answered ok settles at the next reading anyway
+  function settle(models) {
+    if (!pending) return;
+    const m = models.find(x => x.id === pending.id), v = m ? m.status.value : null;
+    if ((pending.path === "v1/unload" ? v !== "loaded" : v === "loading" || (v === "loaded" && !m.asleep)) || pending.ok) pending = null;
+  }
+
+  const WORD = () => ({ loaded: t("ui.loaded"), unloaded: t("ui.load"), loading: t("ui.loading"), failed: t("ui.failed"), starting: t("ui.checking") });
+  const rowWord = m => m.asleep && m.status.value === "loaded" ? t("ui.asleep") : WORD()[m.status.value] || m.status.value;
+  const kt = n => n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n);   // a context length: 32768 reads 32k, 1048576 1M
+
+  // the loaded model's Unload: off while a request runs or waits, when the server would refuse it
+  function unloadView(models, live) {
+    if (live.state === "loading") return { hidden: true };
+    const m = models.find(x => x.status.value === "loaded" && !x.asleep)
+      || models.find(x => x.status.value === "loaded" && x.parked_mib == null);
+    if (!m) return { hidden: true };
+    if (pending) return { hidden: false, id: m.id, disabled: true, label: pending.path === "v1/unload" ? ACT["v1/unload"][0] : t("topbar.unloadModel"), title: "" };
+    const busy = live.state === "reading" || live.state === "generating" || live.queued > 0;
+    return { hidden: false, id: m.id, disabled: busy, label: t("topbar.unloadModel"), title: busy ? t("models.requestRunningOrQueued") : t("models.unloadTitle", { id: m.id }) };
+  }
+
+  /* what the control shows: the model's name and a status word in the same line, in every state */
+  function view() {
+    if (!M) return { name: lastName, word: locked ? t("ui.locked") : seen ? t("ui.offline") : t("ui.connecting"), s: locked || seen ? "offline" : "idle", off: true, models: [] };
+    const live = M.live || {}, eng = M.engine || {}, models = M.models || [];
+    const ld = live.state === "loading" ? live.load || {} : null, weights = ld && ld.kind !== "wake";
+    const up = M.startup && M.startup.state === "starting" ? M.startup : null;
+    const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
+    const busy = models.some(m => m.status.value === "loading" || m.status.value === "starting") || !!pending;
+    const name = (models.find(m => m.status.value === "loading") || {}).id || eng.model || "";
+    if (failed && Date.now() > failed.until) failed = null;
+    let word = "", s = "", tip = "";
+    if (failed) { word = failed.text.split(":")[0]; s = "offline"; tip = failed.text; }
+    else if (pending && pending.path === "v1/load") { word = t("ui.loading"); s = "loading"; }
+    else if (up) { word = t("ui.checking"); s = "loading"; tip = t("ui.checkingModelsLine", { checked: up.checked, total: up.total }); }
+    else if (weights) { word = isNum(ld.percent) ? `${ld.percent}%` : t("ui.loading"); s = "loading"; }
+    else if (ld) { word = t("ui.wakingUp"); s = "loading"; }
+    else if (none) { if (models.some(m => m.status.value === "failed")) { word = t("ui.loadFailed"); s = "offline"; } }
+    else if (live.state === "asleep") { word = t("ui.asleep"); s = "idle"; }
+    else { word = t("topbar.ready"); s = "online"; }
+    const refused = (M.startup && M.startup.failed) || [];
+    if (refused.length) tip = refused.map(f => `${f.model}: ${f.error}`).join("\n");
+    return { name: none ? "" : name, word, s, tip, models, live, busy, none, off: false, count: ((live.slots || {}).active) || 0 };
+  }
+
+  /* what the Share card shows: the state's best decode and best prefill, the model, the cards and the host */
+  // the engine build for the card: v0.7.2 · 4503d9a78a (the commit only when the engine knows it)
+  const buildOf = e => [e.version ? (/^v/.test(String(e.version)) ? String(e.version) : `v${e.version}`) : "",
+                        e.commit && e.commit !== "unknown" ? String(e.commit) : ""].filter(Boolean).join(" \u00b7 ");
+  function shareData() {
+    if (!M || !M.live) return null;
+    const best = M.best || {}, dec = best.decode, pre = bestRead(best, M.requests || []);
+    if (!(dec && isNum(dec.tok_s)) && !(pre && isNum(pre.tok_s))) return null;
+    const st = M.hardware_static || {}, hw = M.hardware || {};
+    const gpu = (st.gpus || []).map(g => shortGpu(g.name)).filter(Boolean).join(" + ");
+    const ram = isNum(hw.ram_total) && hw.ram_total > 0 ? `${Math.round(hw.ram_total / 1024 ** 3)} GB RAM` : "";
+    const cpu = [shortCpu(st.cpu_name), ram].filter(Boolean).join("  /  ");
+    return { model: (M.engine || {}).model || lastName, dec: dec && isNum(dec.tok_s) ? Math.round(dec.tok_s) : null,
+             pre: pre && isNum(pre.tok_s) ? Math.round(pre.tok_s) : null, gpu, cpu, build: buildOf(M.engine || {}) };
+  }
+
+  /* ---- markup ---- */
+  const pp = (cls, body, label) => `<div class="pp${cls}" role="menu" aria-label="${esc(label)}">${body}</div>`;
+  function modelPop(v) {
+    if (!v.models.length) return "";
+    const rows = v.models.map(m => {
+      const st = m.status.value, go = st === "unloaded" || (st === "failed" && !m.status.error) || (st === "loaded" && !!m.asleep);
+      const on = m.id === v.name && st === "loaded" && !m.asleep, ctx = m.context_length ? t("topbar.ctx", { n: kt(m.context_length) }) : "";
+      return `<button type="button" class="mi two${on ? " ld" : ""}" role="menuitemradio" aria-checked="${on}" data-k="m:${esc(m.id)}" data-model="${esc(m.id)}"`
+        + `${go && !v.busy ? "" : " disabled"}${m.status.error ? ` title="${esc(m.status.error)}"` : ""}><span class="tx"><span>${esc(m.id)}</span>`
+        + `<small>${esc([ctx, rowWord(m)].filter(Boolean).join(" · "))}</small></span>${on ? ICO.check : ""}</button>`;
+    }).join("");
+    return pp("", rows, t("topbar.models"));
+  }
+  function morePop(v) {
+    const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lg" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
+      + `<span class="tx">${esc(BTI18N.names[c])}</span>${c === BTI18N.lang ? ICO.check : ""}</button>`).join("");
+    const u = v.off ? { hidden: true } : unloadView(v.models, v.live);
+    let un = "";
+    if (!u.hidden) {
+      un = confirm && !u.disabled
+        ? `<div class="mi un cf1">${ICO.eject}<span class="tx">${esc(t("topbar.unloadAsk"))}</span><button type="button" class="ckb" data-k="u:ok" data-act="unload" aria-label="${esc(t("topbar.unloadConfirm"))}" title="${esc(t("topbar.unloadConfirm"))}">${ICO.check}</button></div>`
+        : `<button type="button" class="mi un" data-k="u:ask" data-act="ask"${u.disabled ? " disabled" : ""} title="${esc(u.title)}">${ICO.eject}<span class="tx">${esc(u.label)}</span></button>`;
+      un = `<div class="hr"></div>${un}`;
+    }
+    return pp(" r", `<div class="lab">${esc(t("topbar.address"))}</div><div class="fld"><span>${esc(location.host)}</span>`
+      + `<button type="button" data-k="copy" data-act="copy" class="${copied ? "ok" : ""}" aria-label="${esc(t("topbar.copyAddress"))}" title="${esc(t("topbar.copyAddress"))}">${copied ? ICO.check : ICO.copy}</button></div>`
+      + `<div class="hr"></div><div class="lab">${ICO.globe}<span>${esc(t("topbar.language"))}</span></div><div style="height:6px"></div>${langs}${un}`, t("topbar.menu"));
+  }
+  function markup() {
+    const v = view(), data = shareData(), can = !v.off && !v.none && !!data;
+    if (v.name) lastName = v.name;
+    const nm = v.name || (v.off ? lastName : "");
+    const name = nm ? `<span class="mn${v.off ? " off" : ""}">${esc(nm)}</span>` : v.off ? "" : `<span class="mn off">${esc(t("topbar.selectModel"))}</span>`;
+    const word = v.word ? `<span class="stx" data-s="${v.s}">${nm || !v.off ? "· " : ""}${esc(v.word)}</span>` : "";
+    const modelBtn = `<button type="button" class="t caret" data-k="model" data-dd="model" aria-haspopup="menu" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""}${v.tip ? ` title="${esc(v.tip)}"` : ""}>${name}${word}</button>`;
+    const n = !v.off && v.count > 0 ? `<span class="cnt">${v.count}</span>` : "";
+    const cur = p => p === page ? ' aria-current="page"' : "";
+    return `<a class="brand" href="./" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span>`
+      + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
+      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a></nav>`
+      + `<span class="sep"></span><button type="button" class="btn" data-k="share" data-act="share"${can ? "" : ` aria-disabled="true" title="${esc(t("topbar.shareNeeds"))}"`}>${esc(t("topbar.share"))}</button>`
+      + `<div class="dd"${open === "more" ? " data-open" : ""}><button type="button" class="t dots btn q" data-k="more" data-dd="more" aria-haspopup="menu" aria-expanded="${open === "more"}" aria-label="${esc(t("topbar.menu"))}">${ICO.dots}</button>${open === "more" ? morePop(v) : ""}</div>`;
+  }
+
+  function render() {
+    if (!top) return;
+    const h = markup();
+    if (h === last) return;
+    last = h;
+    const was = document.activeElement && top.contains(document.activeElement) ? document.activeElement.dataset.k : null;
+    top.innerHTML = h;
+    if (was) { const el = top.querySelector(`[data-k="${CSS.escape(was)}"]`); if (el && !el.disabled) el.focus(); }
+  }
+  function closeAll() { if (open || confirm) { open = null; confirm = false; clearTimeout(confirmTimer); render(); } }
+
+  function copyText(text) {
+    return (async () => {
+      try { if (navigator.clipboard && isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch (_) { /* below */ }
+      const ta = document.createElement("textarea"); ta.value = text; ta.style.cssText = "position:fixed;opacity:0"; document.body.append(ta); ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+      ta.remove();
+      return ok;
+    })();
+  }
+
+  function onClick(e) {
+    const el = e.target.closest("[data-dd],[data-model],[data-lang],[data-act]");
+    if (!el) { if (!e.target.closest(".pp")) closeAll(); return; }
+    if (el.getAttribute("aria-disabled") === "true" || el.disabled) return;
+    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; confirm = false; clearTimeout(confirmTimer); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp .mi:not(:disabled)"); if (f) f.focus(); } return; }
+    if (el.dataset.model) { open = null; render(); control("v1/load", el.dataset.model); return; }
+    if (el.dataset.lang) { BTI18N.setLang(el.dataset.lang); return; }
+    const a = el.dataset.act;
+    if (a === "ask") { confirm = true; clearTimeout(confirmTimer); confirmTimer = setTimeout(() => { confirm = false; render(); }, 3000); render(); const f = top.querySelector('[data-k="u:ok"]'); if (f) f.focus(); }
+    else if (a === "unload") {
+      const u = M ? unloadView(M.models || [], M.live || {}) : { hidden: true };
+      confirm = false; clearTimeout(confirmTimer); open = null; render();
+      if (!u.hidden && !u.disabled) control("v1/unload", u.id);
+    }
+    else if (a === "copy") {
+      copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
+    }
+    else if (a === "share") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
+  }
+  function onKey(e) {
+    if (e.key === "Escape") { if (open || confirm) { const k = open; closeAll(); const b = top.querySelector(`[data-dd="${k}"]`); if (b) b.focus(); } return; }
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && open) {
+      const items = [...top.querySelectorAll(".pp .mi:not(:disabled)")], i = items.indexOf(document.activeElement);
+      if (!items.length) return;
+      e.preventDefault();
+      items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length].focus();
+    }
+  }
+
+  function init(el, which) {
+    top = el; page = which;
+    el.addEventListener("click", onClick);
+  // the path was taken at dispatch: a click on a row the bar then redrew still counts as inside
+    document.addEventListener("click", e => { if (!e.composedPath().includes(top)) closeAll(); });
+    document.addEventListener("keydown", onKey);
+    render();
+  }
+  // the state object, as streamed; null when the server is offline or locked
+  function update(state, isLocked) {
+    M = state; locked = !!isLocked; seen = true;
+    if (M) settle(M.models || []);
+    render();
+  }
+  // the Requests page has no state of its own: it opens the console's stream
+  function follow() {
+    const connect = stream(() => "api/state/stream", data => update(data), s => { if (s === "locked" || s === "offline") update(null, s === "locked"); }, key);
+    connect();
+    return connect;
+  }
+  return { init, update, follow, control, settle, unloadView, state: () => ({ pending, failed }) };
+})();

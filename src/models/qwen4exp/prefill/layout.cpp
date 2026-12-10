@@ -165,6 +165,10 @@ const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
         const auto& lay = basalt::kernels::cpu::expert_layout();
+        // Prefill::peer_bytes calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
+        const auto& sh = basalt::models::qwen4exp::active_shape();
+        const int64_t plan_n = sh.embd;
+        const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;
         const bool on = mmq::built();
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
@@ -174,8 +178,8 @@ const MmqPlan& mmq_plan() {
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
-            if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == N &&
-                lay.fmt[(size_t) l].n_ff == FF) {
+            if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == plan_n &&
+                lay.fmt[(size_t) l].n_ff == plan_ff) {
                 if (p.mx8.empty()) p.mx8.assign(p.layer.size(), 0);
                 p.mx8[(size_t) l] = 1;
                 p.mx8_any = true;
@@ -185,7 +189,7 @@ const MmqPlan& mmq_plan() {
                 p.fallback = true;
                 continue;
             }
-            if (!mmq::fits(gt, ut == gt ? 2 * FF : FF) || !mmq::fits(ut, FF) || !mmq::fits(dt, N)) {
+            if (!mmq::fits(gt, ut == gt ? 2 * plan_ff : plan_ff) || !mmq::fits(ut, plan_ff) || !mmq::fits(dt, plan_n)) {
                 // Q6_K experts never take the FP16 path: a build without their MMQ instance refuses the pack
                 if (gt == 14 || dt == 14) {
                     basalt::log::error("basalt", "prefill: layer %lld has Q6_K experts and no MMQ kernel takes them", (long long) l);
@@ -196,8 +200,8 @@ const MmqPlan& mmq_plan() {
             }
             p.layer[(size_t) l] = 1;
             p.any = true;
-            p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, FF, N));
-            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, FF));
+            p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, plan_ff, plan_n));
+            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, plan_n, plan_ff));
         }
         return p;
     }();
