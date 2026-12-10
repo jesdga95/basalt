@@ -1,5 +1,6 @@
 window.BASALT_LOCALES = window.BASALT_LOCALES || {};
 window.BASALT_LOCALES.es = {
+  name: "Español",
   strings: {
   "state.thinking": "Pensando",
   "state.answering": "Respondiendo",

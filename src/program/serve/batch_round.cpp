@@ -549,6 +549,7 @@ struct SplitPipeJob {
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
+    int share = 0;   // the slots that share the job's rows (pipeline_share_slots): its drafts' cap, not n_act
     bool confident = false;
     basalt::model::Result res{};
 };
@@ -689,7 +690,7 @@ bool Runtime::drain_split_pipeline() {
         if (job->confident && job->wins[k].want > 0) job->wins[k].want = kSpecMax;
         else
             job->wins[k].want =
-                std::min(job->wins[k].want, std::min(job->per_slot_cap - 1, std::max(0, (job->spec_cap + job->n_act - 1) / job->n_act - 1)));
+                std::min(job->wins[k].want, std::min(job->per_slot_cap - 1, std::max(0, (job->spec_cap + job->share - 1) / job->share - 1)));
         if (job->wins[k].want > 0) {
             const BSlot& sl = bs[(size_t) b];
             dp.ds.push_back(&slot_session(b));
@@ -749,7 +750,7 @@ bool Runtime::batch_round() {
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
-                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident) {
+                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
@@ -777,7 +778,7 @@ bool Runtime::batch_round() {
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
-            per_slot_cap = full_window_rows(cap, total_act);
+            per_slot_cap = full_window_rows(cap, share_slots);
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
@@ -830,6 +831,7 @@ bool Runtime::batch_round() {
         job->spec_cap = spec_cap;
         job->per_slot_cap = per_slot_cap;
         job->n_act = n_act;
+        job->share = n_act;
         job->confident = confident;
         job->slots.reserve(group.size());
         job->wins.reserve(group.size());
@@ -860,7 +862,7 @@ bool Runtime::batch_round() {
             if (job.confident && job.wins[k].want > 0) job.wins[k].want = kSpecMax;
             else
                 job.wins[k].want =
-                    std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.n_act - 1) / job.n_act - 1)));
+                    std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.share - 1) / job.share - 1)));
             if (job.wins[k].want > 0) {
                 const BSlot& sl = bs[(size_t) b];
                 dp.ds.push_back(&slot_session(b));
@@ -944,11 +946,14 @@ bool Runtime::batch_round() {
             std::vector<int> rows;
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
-            const int micro_cap = std::max((int) avail.size(), (cap * (int) avail.size() + total_act - 1) / total_act);
-            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident);
+            const bool full = slot_session(avail[0]).full_draft_windows();
+            const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
+            const int share = pipeline_share_slots((int) avail.size(), total_act, full);
+            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share);
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
+                next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
                 const basalt::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), (int) next_job->ss.size());
@@ -1086,7 +1091,7 @@ bool Runtime::batch_round() {
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {

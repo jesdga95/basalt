@@ -105,7 +105,7 @@ ctx.BTI18N = {
   tag: "en-US", lang: "en",
 };
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
-vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "picker.js"), "utf8") + "\nvar BTPicker = window.BTPicker;\n" + fs.readFileSync(process.argv[2], "utf8") + `
   globalThis.out = {
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
@@ -203,7 +203,7 @@ ctx.fetch = (path, opts) => {           // the page's polls never answer; each p
   if (!opts || opts.method !== "POST") return new Promise(() => {});
   posts.push(path); return new Promise(res => { answer = res; });
 };
-vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "picker.js"), "utf8") + "\nvar BTPicker = window.BTPicker;\n" + fs.readFileSync(process.argv[2], "utf8") + `
   const models = (a, b) => [{ id: "A", status: { value: a } }, { id: "B", status: { value: b } }];
   const idle = { state: "idle", queued: 0 };
   const settleAll = async () => { for (let i = 0; i < 20; i++) await null; };     // let the post's answer run through
@@ -337,7 +337,7 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "picker.js"), "utf8") + "\nvar BTPicker = window.BTPicker;\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
     { id: "A", status: { value: "loaded" }, asleep: true, parked_mib: 3000 },
@@ -519,7 +519,7 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "picker.js"), "utf8") + "\nvar BTPicker = window.BTPicker;\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const flush = async () => { for (let i = 0; i < 20; i++) await null; };
   globalThis.run = async () => {
     const out = {};
@@ -644,7 +644,7 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "picker.js"), "utf8") + "\nvar BTPicker = window.BTPicker;\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   setTab("hw");
   $("#auth").onsubmit({ preventDefault() {} });
   const GiB = 1024 ** 3;

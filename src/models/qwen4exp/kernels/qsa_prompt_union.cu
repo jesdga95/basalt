@@ -28,7 +28,7 @@ constexpr int UQ = 8;                 // queries per tile
 constexpr int UHEADS = 8;             // query heads per KV head (the MMA's N)
 constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
-constexpr int ULIMIT = 1280;          // the default cap: a wider union walks mostly masked keys (split-D instead)
+constexpr int ULIMIT = 2048;          // the default cap: a wider union walks mostly masked keys (split-D instead)
 constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
 constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
 

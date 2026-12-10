@@ -1,5 +1,6 @@
 window.BASALT_LOCALES = window.BASALT_LOCALES || {};
 window.BASALT_LOCALES.ru = {
+  name: "Русский",
   strings: {
   "state.thinking": "Думает",
   "state.answering": "Отвечает",

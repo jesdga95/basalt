@@ -151,7 +151,6 @@ Engine::~Engine() {
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
-        if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
@@ -174,6 +173,8 @@ Engine::~Engine() {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);
         d_hist = nullptr;
+        if (d_hist_b != nullptr) cudaFree(d_hist_b);
+        d_hist_b = nullptr;
     }
     for (auto& [d, p] : fixed_res_d) {
         if (p == nullptr) continue;
