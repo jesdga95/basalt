@@ -348,10 +348,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
             }
-            if ((o.peer_device >= 1 || split_mode) && f.gu_type == 46) {   // the tiles and the prompt products are CUDA0's
+            if (split_mode && f.gu_type == 46) {   // peer mode covers decode; layer split still requires one GPU
                 char msg[224];
-                std::snprintf(msg, sizeof msg, "layer %lld's experts are MXFP8: they run on one GPU only (not with peer or "
-                                               "split)", (long long) l);
+                std::snprintf(msg, sizeof msg, "layer %lld's experts are MXFP8: layer split runs on one GPU only "
+                                               "(use --gpu-mode peer instead of split)", (long long) l);
                 return fatal_start_error(msg);
             }
             // Q6_K experts run on the fast kernels only (decode-once grouped / device-planned tail, MMQ prefill, CPU
