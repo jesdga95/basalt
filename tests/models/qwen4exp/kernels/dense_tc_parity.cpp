@@ -588,9 +588,9 @@ bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
     cudaMalloc(&dg, gate.size() * 4);
     cudaMalloc(&du, up.size() * 4);
     cudaMalloc(&y, (std::size_t) TM * n_embd * 4);
-    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(du, up.data(), up.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpyAsync(dw, w.data(), w.size(), cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(du, up.data(), up.size() * 4, cudaMemcpyHostToDevice, s);
     std::vector<float> ref((std::size_t) TM * n_embd), got((std::size_t) 3 * n_embd);
     long long diff = 0;
     for (const int T : {32, 1, 3, 4, 8}) {   // the unfused window, the widest first

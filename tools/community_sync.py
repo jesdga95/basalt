@@ -8,11 +8,17 @@ ordered by date and then id, and writes it as one object (SNAPSHOT_KEY in the R2
 landing Worker serves. It is rebuilt from the files on every run, so there is no drift and no diff logic. An object put
 replaces the old one whole, so a reader gets one snapshot or the other, and R2 objects have no practical size limit.
 
-It reads two settings from the environment and fails without them: CLOUDFLARE_R2_TOKEN (an R2 token with Object Read &
-Write on the SNAPSHOT_BUCKET bucket) and CLOUDFLARE_ACCOUNT_ID. Nothing it prints holds the token.
+It writes through R2's S3-compatible API, the one a bucket-scoped R2 token works with, signing the request itself (AWS
+Signature Version 4). It reads three settings from the environment and fails without them: R2_ACCESS_KEY_ID and
+R2_SECRET_ACCESS_KEY (the S3 credentials of an R2 token with Object Read & Write on the SNAPSHOT_BUCKET bucket) and
+CLOUDFLARE_ACCOUNT_ID. Nothing it prints holds the secret.
 """
+import datetime
+import hashlib
+import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -23,10 +29,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_benchmarks as cb  # noqa: E402
 
-R2_API = "https://api.cloudflare.com/client/v4/accounts/{account}/r2/buckets/{bucket}/objects/{key}"
+R2_HOST = "{account}.r2.cloudflarestorage.com"
 SNAPSHOT_BUCKET = "basalt-community"          # the landing Worker's R2 binding points at this bucket and key
 SNAPSHOT_KEY = "runs.json"
-ENV = ("CLOUDFLARE_R2_TOKEN", "CLOUDFLARE_ACCOUNT_ID")
+ENV = ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "CLOUDFLARE_ACCOUNT_ID")
 RETRIES = 4
 
 
@@ -50,47 +56,73 @@ def snapshot(preset, rows):
     return ('{"preset":' + json.dumps(preset, ensure_ascii=False) + ',"runs":[' + ",".join(r[2] for r in ordered) + "]}").encode("utf-8")
 
 
-class R2:
-    """Object writes through the R2 REST API, retried on 429, 5xx and network errors."""
+def _hmac(key, msg):
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
 
-    def __init__(self, account, token, opener=None, sleep=time.sleep):
-        self.account, self.token = account, token
+
+def sigv4_headers(method, host, path, headers, body, access_key, secret_key, now, region="auto", service="s3"):
+    """The request's headers with x-amz-date, x-amz-content-sha256 and the AWS Signature Version 4 Authorization added.
+    `path` is already URI-encoded; there is no query string. Every header given is signed."""
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    day = amz_date[:8]
+    out = {**headers, "host": host, "x-amz-date": amz_date, "x-amz-content-sha256": hashlib.sha256(body).hexdigest()}
+    canon = {k.lower(): " ".join(str(v).split()) for k, v in out.items()}
+    names = sorted(canon)
+    signed = ";".join(names)
+    request = "\n".join([method, path, "", "".join(f"{k}:{canon[k]}\n" for k in names), signed, canon["x-amz-content-sha256"]])
+    scope = f"{day}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(request.encode("utf-8")).hexdigest()])
+    key = _hmac(_hmac(_hmac(_hmac(("AWS4" + secret_key).encode("utf-8"), day), region), service), "aws4_request")
+    signature = hmac.new(key, to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    out["Authorization"] = f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed}, Signature={signature}"
+    del out["host"]   # urllib sends it from the URL; it is signed all the same
+    return out
+
+
+class R2:
+    """Object writes through R2's S3 API, retried on 429, 5xx and network errors."""
+
+    def __init__(self, account, access_key, secret_key, opener=None, sleep=time.sleep, clock=None):
+        self.host = R2_HOST.format(account=account)
+        self.access_key, self.secret_key = access_key, secret_key
         self.opener, self.sleep = opener or urllib.request.urlopen, sleep
+        self.clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
 
     def put(self, bucket, key, body, content_type="application/json; charset=utf-8"):
-        """Anything but success raises RuntimeError with Cloudflare's own error messages (never the request's headers)."""
-        url = R2_API.format(account=self.account, bucket=bucket, key=urllib.parse.quote(key, safe=""))
+        """Anything but success raises RuntimeError with R2's own error code and message (never the request's headers)."""
+        path = "/" + urllib.parse.quote(bucket, safe="") + "/" + urllib.parse.quote(key, safe="/")
         for attempt in range(RETRIES + 1):
-            req = urllib.request.Request(url, data=body, method="PUT",
-                                         headers={"Authorization": "Bearer " + self.token, "Content-Type": content_type})
+            headers = sigv4_headers("PUT", self.host, path, {"content-type": content_type}, body, self.access_key, self.secret_key,
+                                    self.clock())
+            req = urllib.request.Request(f"https://{self.host}{path}", data=body, method="PUT", headers=headers)
             try:
                 with self.opener(req, timeout=60) as resp:
-                    answer = json.load(resp)
+                    resp.read()
+                return
             except urllib.error.HTTPError as e:
                 try:
-                    answer = json.load(e)
-                except ValueError:
-                    answer = {}
+                    detail = self.errors(e.read())
+                except (OSError, ValueError):
+                    detail = "no error message"
                 finally:
                     e.close()
                 if e.code in (429, 500, 502, 503, 504) and attempt < RETRIES:
                     self.sleep(2 ** attempt)
                     continue
-                raise RuntimeError(f"R2 answered HTTP {e.code}: {self.errors(answer)}") from None
+                raise RuntimeError(f"R2 answered HTTP {e.code}: {detail}") from None
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 if attempt < RETRIES:
                     self.sleep(2 ** attempt)
                     continue
                 raise RuntimeError(f"R2 request failed: {getattr(e, 'reason', e)}") from None
-            if not answer.get("success"):
-                raise RuntimeError(f"R2 refused the request: {self.errors(answer)}")
-            return
         raise RuntimeError("R2 request failed")
 
     @staticmethod
-    def errors(answer):
-        msgs = [str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in answer.get("errors") or []]
-        return "; ".join(msgs) or "no error message"
+    def errors(body):
+        """The Code and Message of an S3 XML error body."""
+        text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+        parts = [m.group(1).strip() for tag in ("Code", "Message") for m in [re.search(f"<{tag}>(.*?)</{tag}>", text, re.S)] if m]
+        return ": ".join(parts) or "no error message"
 
 
 def sync(r2, preset, rows, log=print):
@@ -113,7 +145,7 @@ def main(argv):
         print("the run files are not valid; nothing was synced")
         return 1
     preset = cb.loads_strict(cb.read_text(os.path.join(root, cb.PRESET_FILE)))["preset"]
-    r2 = R2(os.environ["CLOUDFLARE_ACCOUNT_ID"], os.environ["CLOUDFLARE_R2_TOKEN"])
+    r2 = R2(os.environ["CLOUDFLARE_ACCOUNT_ID"], os.environ["R2_ACCESS_KEY_ID"], os.environ["R2_SECRET_ACCESS_KEY"])
     try:
         sync(r2, preset, run_rows(runs))
     except RuntimeError as e:
