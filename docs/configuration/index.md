@@ -74,6 +74,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `grammar` | entry | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
 | `script-filter` | engine | `off`, `auto`, `ban-cjk` | off | Suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai, Arabic, Hebrew, Devanagari) in `--serve` without touching the unhit hot path (hits incur one masked redraw): `auto` applies a `-10` logit penalty on scripts absent from the system/last user turn with adaptive unlock; `ban-cjk` hard-bans (`-inf`) CJK/Hangul even on Chinese/Korean prompts. Overridable per request via `script_filter`. |
 | `max-payload-mib` | server | MiB | `256` | Largest request body the server reads; a bigger one gets a 413. |
+| `health-loading` | server | `200` or `503` | `200` | The answer of `GET /health` while a model loads (the start-up load, a swap, a wake): `200` answers 200 with `"loaded": false` and the load's percent; `503` answers 503 with the same fields plus `progress` (0..1) and `message`, for a proxy in front that takes any 200 as ready. |
 | `debug` | server | switch | off | One log line per request, and the raw model text. |
 | `request-lines` | server | switch | off | Echo the per-request summary on stdout. |
 | `gbnf-grammar` | server | `on`, `off` | off | `on`: a request on any generation API may hold its text to its own `grammar` (GBNF) or `grammar_schema` (a JSON schema); off: such a request gets a 400. The grammar of tools and response formats is `grammar`'s either way. [sampling](sampling.md#the-optional-samplers-and-raw-grammars) |
@@ -191,7 +192,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `prompt-cache-root` | engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | engine | token id | 248045 | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |
-| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below). |
+| `conversation-cache-mib` | engine | MiB | 0 (off) | RAM budget for parked conversations, not counting the idle slots' own (below), held page-locked while they stay parked. |
 | `conversation-cache-prefault-mib` | engine | MiB | 0 (off) | Optional background preparation of host buffers for Qwen4 conversation parking. The ready and in-flight buffers share the RAM cache budget when enabled. |
 | `conversation-cache-slots` | engine | integer | 4 | Most parked conversations, not counting the idle slots' own. |
 | `conversation-cache-min-free-mib` | engine | MiB | 2560 | Physical RAM kept free when parking. |

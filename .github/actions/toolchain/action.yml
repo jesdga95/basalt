@@ -134,11 +134,46 @@ runs:
       if: runner.os == 'Windows'
       uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       with:
-        # an Arm64 runner builds for its own architecture; the x64 runner crosses with its x64 tools
+        # each runner builds for its own architecture: an Arm64 runner takes the Arm64 tools and an x64
+        # runner the x64 ones, so no Windows leg of ci or release cross-compiles the other's binary
         arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+
+    - name: Install ccache without Git Bash unzip (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (Get-Command ccache -CommandType Application -ErrorAction SilentlyContinue) { return }
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        $version = '4.13.6'
+        switch ($env:RUNNER_ARCH) {
+          'X64' {
+            $arch = 'x86_64'
+            $sha256 = '3d7cebb05850ad704e197b3f1d3f0f924ab6c9fdfc561578e146184fe9d89380'
+          }
+          'ARM64' {
+            $arch = 'aarch64'
+            $sha256 = 'bec01846b06d6d87bf35eda50544d7c8bf9b9a4859f218417a7081aa45d7fd47'
+          }
+          default { throw "No ccache package for $env:RUNNER_ARCH" }
+        }
+        $package = "ccache-$version-windows-$arch"
+        $zip = Join-Path $env:RUNNER_TEMP "$package.zip"
+        Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v$version/$package.zip" -OutFile $zip
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $sha256) {
+          throw "SHA-256 mismatch for $package"
+        }
+        Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP -Force
+        Remove-Item -LiteralPath $zip
+        $bin = Join-Path $env:RUNNER_TEMP $package
+        if (-not (Test-Path -LiteralPath (Join-Path $bin 'ccache.exe') -PathType Leaf)) {
+          throw "ccache.exe is missing from $package"
+        }
+        $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
     - uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
       with:
+        install: ${{ runner.os == 'Windows' && 'no' || 'detect' }}
         # One key a job. The action saves under <key>-<timestamp> and restores the newest cache whose name starts with
         # <key>-, so a build starts from the last saved build's objects whatever has changed since. The key ends in
         # the architecture so that no job's key is the start of another's (ubuntu-24.04, ubuntu-24.04-arm).

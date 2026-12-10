@@ -15,6 +15,12 @@ Flow Request::read_prompt() {
 
     req_sp.greedy = req_temperature <= 0.0f;
     req_sp.temperature = req_temperature;
+    // Per-phase sampling: the serve API's thinking_temperature applies until the `</think>` tag, then
+    // `temperature`.  The serve sends the tag's token, or its ordinary spelling, with the temperature.
+    req_sp.think_temperature = req_think_close >= 0 ? req_think_temperature : -1.0f;
+    req_sp.think_close_id = req_think_close;
+    req_sp.think_close_seq_n = req_think_close_seq_n;
+    for (int i = 0; i < 4; ++i) req_sp.think_close_seq[i] = req_think_close_seq[i];
     req_sp.top_p = req_top_p;
     req_sp.top_k = req_top_k;
     req_sp.seed = req_seed_given ? req_seed

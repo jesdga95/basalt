@@ -35,7 +35,7 @@ down on 19 layers).
 | Stage | Format | Arithmetic |
 | --- | --- | --- |
 | Routed experts | NVFP4 | q8_1 activations on the GPU, Q8_0 on the CPU; prompt chunks of 256+ rows with all layer experts on the GPU run two-term FP4 activations on FP4 block-scaled tensor cores (fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10, fp32 accumulation); shorter chunks and partial-GPU layers fall back to MMQ (int8 mma) |
-| Q8_0 projections | Q8_0 | q8_1 activations (decode); MMQ (prompt) |
+| Q8_0 projections | Q8_0 (2D dense projections repacked in-place to `q8_planes`) | decode: `q8_1` activations (`native_q8_planes_mmvq` / paired `native_q8_planes_mmvq_segments`, one fp32 block-chain order across all window widths); prompt: `prefill::q8` int8 tensor cores (fp32 activation block scales, fp16 weight scales transposed into scratch, fp32 accumulation; fused `mul_sigmoid_q8_planes` / `swiglu_q8_planes`); 3D per-head `attn_k_b` / `attn_v_b` stay on Q8_0 MMQ (prompt) and `q8_0_heads_gemv` (decode) |
 | Output head | Q8_0 | q8_1 activations, fp32 logits |
 | Engram rows | E4M3 | decoded to fp32; the per-head norms and everything after in fp32, every norm with FP32's machine epsilon ([below](#the-engram-gates-epsilon)) |
 | Norms, router, hyper-connections | F32 | fp32 |
@@ -77,13 +77,11 @@ A decode row's arithmetic does not depend on how many rows share its window.
 
 ## Prompt path
 
-Prompt chunks run dense projections via MMQ (q8_1 rows, int8 mma, fp32 accumulation) and attention on fp16 tensor cores; NVFP4 routed experts of 256 or more rows (when all layer experts are resident in VRAM or the prompt ring) run on the FP4 block-scaled tensor cores with two FP4 activation terms (`fp4::run(..., two=true)`, fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10), while shorter chunks and partial-GPU layers stay on MMQ. Paired against MMQ over the 100-chunk wikitext KLD gate (25,500 rows, T 1, `hy4flash-bf16-base.kld`, GB10 100% VRAM residency): KLD mean 0.21089 vs 0.20460 (dKLD +0.00629, 95% chunk-bootstrap CI [-0.00030, +0.01293]), top-1 86.17% vs 86.22% (-0.05 pp, CI [-0.40, +0.28]), PPL 17.5391 vs 17.6184 (dNLL -0.00451, CI [-0.01469, +0.00606]); all three 95% intervals include 0. The chunk size moves the rounding too: a 4,500-row prompt read in one chunk against 1,024-row chunks gives last-row KL 0.0032.
+Prompt chunks run 2D dense Q8_0 projections via `prefill::q8` (int8 tensor cores over `q8_planes` weights with fp32 activation block scales, fp16 weight scales transposed on the fly into prompt scratch, fp32 accumulation, segmented multi-matrix launches, and 0-ULP fused `mul_sigmoid_q8_planes` / `swiglu_q8_planes`), 3D per-head `attn_k_b` / `attn_v_b` via Q8_0 MMQ, and attention on fp16 tensor cores; NVFP4 routed experts of 256 or more rows (when all layer experts are resident in VRAM or the prompt ring) run on the FP4 block-scaled tensor cores with two FP4 activation terms (`fp4::run(..., two=true)`, fp16 SwiGLU and down intermediates, clamped SwiGLU limit 10), while shorter chunks and partial-GPU layers stay on MMQ. Paired against the Q8_0 MMQ / `native_q8_0_mmvq` baseline over the 100-chunk wikitext KLD gate (25,500 rows, T 1, `hy4flash-bf16-base.kld`, GB10 100% VRAM residency): `prefill::q8` + `q8_planes` scores KLD mean 0.20792 vs 0.21089 (dKLD -0.00297, 95% 10k chunk-bootstrap CI [-0.01033, +0.00491]), top-1 86.17% vs 86.17% (+0.00 pp, CI [-0.33, +0.34]), PPL 17.4190 vs 17.5391 (dNLL -0.00687, CI [-0.01814, +0.00398]); all three 95% intervals include 0. Earlier, the two-term FP4 routed-expert prompt path paired against MMQ on the same gate scored KLD mean 0.21089 vs 0.20460 (dKLD +0.00629, CI [-0.00030, +0.01293]), top-1 86.17% vs 86.22% (-0.05 pp, CI [-0.40, +0.28]), PPL 17.5391 vs 17.6184 (dNLL -0.00451, CI [-0.01469, +0.00606]). The chunk size moves the rounding too: a 4,500-row prompt read in one chunk against 1,024-row chunks gives last-row KL 0.0032.
 
-- **FP8 prompt attention:** with `--kv fp8`, a chunk's QK and PV products accumulate in fp16 over each 32-dim pair and are
-  flushed into fp32; the softmax statistics and the output stay fp32. Against the fp32-accumulating kernel on the FP32-epsilon
-  base (100 chunks, 25,500 rows, `--kv fp8`, `--expert-cache 4800`, T 1): mean KLD 0.2072 against 0.2041 (paired +0.0030,
-  95% interval -0.0034 to +0.0097), top-1 86.19% against 86.45% (-0.26 points, -0.58 to +0.07), PPL 17.562 against 17.534.
-  Both differences are inside their paired interval.
+- **FP8 prompt attention:** with `--kv fp8`, a chunk of 32-head rows runs a 16-warp kernel with the same arithmetic class as
+  the other chunk kernel (fp16 q and p, fp32 accumulation and softmax statistics); its rows differ from that kernel's in
+  summation order only.
 - **Indexer scores:** the tensor-core scores split each query into an fp16 high part, accumulated in fp32, and its rounding
   residual, accumulated in fp16; the parity test puts them within 3e-7 relative of the fp32 scores. The top-K select on
   given scores is exact, ties included.

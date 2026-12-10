@@ -54,7 +54,6 @@ int sessions(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& split_same = *context.split_same;
     auto& multi_gpu = *context.multi_gpu;
-    auto& pipe_want = *context.pipe_want;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& K = *context.K;
@@ -473,7 +472,7 @@ int sessions(Context& context) {
                          (long long) (mtp_load_u >> 20), (long long) (free_b >> 20));
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
-        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) {
+        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, o.spec, *context.reads, err, o.mtp_window)) {
             basalt::log::error("basalt generate", "%s%s (the draft layer's load needs %lld MiB; a smaller "
                                                  "--expert-cache or a larger --vram-reserve-mib leaves it room)",
                          err.c_str(), vram_free_note().c_str(), (long long) (mtp_load_u >> 20));
@@ -502,8 +501,8 @@ int sessions(Context& context) {
     // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
     basalt::core::DmtpDrafter dmtp;
     if (!o.dmtp.empty() && o.spec >= 2 &&
-        !dmtp.load(srcs.dmtp, model_file.meta(), g, std::max(o.batch, 1), std::min(o.max_context, (int64_t) 262144),
-                   basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
+        !dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
+                   std::min(o.max_context, (int64_t) 262144), basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
     }

@@ -69,6 +69,12 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .ms .opt[aria-checked="true"] { color: var(--fg); }
 .ms .opt[aria-checked="true"] > span { color: var(--ok); }
 .ms .opt:hover:not(:disabled), .ms .opt:focus-visible { background: var(--basalt-800); outline: none; }
+/* the language picker: the same dropdown at the header's right edge, so the pop opens right-aligned and sized to the names */
+.ms.lang { flex: none; }
+.ms.lang > button { margin-left: 0; min-height: 32px; padding: 0 10px; font: 500 13px/1 var(--font-sans); color: var(--fg-2); }
+.ms.lang > button:hover, .ms.lang[data-open] > button { color: var(--fg); }
+.ms.lang .pop { left: auto; right: 0; min-width: 0; }
+.ms.lang .opt { font: 400 13px/1 var(--font-sans); white-space: nowrap; }
 .ms .opt.go > span { color: var(--fg-2); }
 .ms .opt.go:hover > span { color: var(--accent); }
 .ms .opt:disabled { cursor: default; opacity: .5; }
@@ -404,7 +410,8 @@ table.mini td { padding: 4px 8px 4px 0; font-size: 12px; line-height: 16px; bord
 .pane.logs { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
 .lstat { flex: none; padding: 12px 2px 0; font: 400 12px/1 var(--font-mono); color: var(--fg-3); }
 #log { flex: 1; min-height: 0; overflow: auto; padding: 12px 0; -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px); mask-image: linear-gradient(to bottom, transparent 0, #000 14px); font: 400 14px/1.7 var(--font-mono); color: var(--fg-2); }
-#log > div { display: grid; grid-template-columns: 76px 60px minmax(0, 1fr); gap: 10px; padding: 0 4px; border-radius: 3px; }
+/* the source column is as wide as the longest source label in any language (servidor) */
+#log > div { display: grid; grid-template-columns: 76px 8ch minmax(0, 1fr); gap: 10px; padding: 0 4px; border-radius: 3px; }
 #log > div:hover { background: rgba(255, 255, 255, .025); }
 #log i { font-style: normal; color: var(--fg-3); }
 #log u { text-decoration: none; color: var(--fg-3); }
@@ -657,3 +664,4 @@ a.tot { color: inherit; text-decoration: none; }
 .sidle { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
 .sidle b { font: 500 16px/1.2 var(--font-sans); color: var(--fg-2); }
 .sidle span { font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); }
+

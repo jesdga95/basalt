@@ -126,6 +126,8 @@ uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
 uint64_t session_kv_mapped_bytes(const SessionState& s);
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err);
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
+/// The bytes `session_kv_unmap(s, cells)` would release, over the same arenas.
+uint64_t session_kv_unmap_bytes(const SessionState& s, int64_t cells);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);

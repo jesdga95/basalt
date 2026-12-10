@@ -1,5 +1,5 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
-// src/models/qwen4exp/serve/qfn_solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
+// src/models/qwen4exp/serve/solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
 // the window's rows, all behind the same session hooks as a slot.
 #include "basalt/core/diag.hpp"
@@ -7,7 +7,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_session.hpp"
+#include "session.hpp"
 
 #include <utility>
 
@@ -16,7 +16,7 @@ namespace basalt::models::qwen4exp::serve {
 using basalt::model::Result;
 using basalt::model::Status;
 
-bool QfnEngine::solo_enter(int b, int64_t pos) {
+bool Engine::solo_enter(int b, int64_t pos) {
     (void) pos;
     if (solo_off_ || bslot_ss.empty() || !stages.empty() || ((slots_running_ > 1 || read_others_) && !turns)) return false;
     std::string e;
@@ -63,7 +63,7 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
 
 // The first slot's solo windows' graphs captured at the start, the first conversation's room for them made
 // then, so no prompt's first window waits on them: the same graphs the first window would capture.
-void QfnEngine::warm_solo_graphs() {
+void Engine::warm_solo_graphs() {
     if (!solo_enter(0, 0)) return;
     std::string e;
     solo_leave(e);
@@ -80,7 +80,7 @@ void QfnEngine::warm_solo_graphs() {
 // (session 0, position 0, the taps zeroed at load) takes the module load before any window exists; the first
 // window's commit of the same position overwrites the row before any draft reads it.  Lane 1's commit returns once
 // its kernels ran, so the warm is over before serving starts.  A skip logs a warning and serving goes on as before.
-void QfnEngine::warm_dflash2_commit() {
+void Engine::warm_dflash2_commit() {
     if (!df_on) return;
     std::string e;
     if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e)) {
@@ -90,7 +90,7 @@ void QfnEngine::warm_dflash2_commit() {
 }
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
-void QfnEngine::solo_leave(std::string& e) {
+void Engine::solo_leave(std::string& e) {
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
         return;
@@ -109,13 +109,14 @@ void QfnEngine::solo_leave(std::string& e) {
     solo_drawn_n_ = 0;
 }
 
-Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
+Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+    if (df_on && r.sampling == nullptr) dflash2.note_prompt(r.tokens, r.n_tokens);   // folded prompt read: rare words for the draft list
     const bool rounded = std::exchange(round_ran_, false);
     if (bslot_ss.empty()) {   // a start without slots has no batch round to run these: a window no round came before runs its own
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
@@ -153,7 +154,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
-        (!ver.reserve_wide_sampler(e) || (pipe_on && !ver_b.reserve_wide_sampler(e))))
+        !ver.reserve_wide_sampler(e))
         return {Status::Error, e};
     // the penalty histories: one row of hist_n per window row, -1 in front
     const int hn = r.history != nullptr ? r.history_len : 0;
@@ -178,7 +179,6 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         // main sequence, which takes the same rows
         const int32_t ro = vis_rope_offset(b);
         ver.set_solo_rope_offset(ro);
-        if (pipe_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
     drive.d.layers = 0;
@@ -217,7 +217,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 
 // the rows the request keeps: the draft length rule learns from them, then they commit: the commit graph goes out once the
 // drafts' kernels are launched (solo_draft), or before whatever needs it first, so the draft runs ahead of it
-Result QfnEngine::solo_kept(int keep) {
+Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
@@ -235,7 +235,7 @@ Result QfnEngine::solo_kept(int keep) {
 }
 
 // the draft layer takes the window's rows and drafts on from the last row kept
-Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
+Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
@@ -295,7 +295,7 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
 }
 
 // the block drafter: the window's kept rows join its context, then one block from the anchor
-Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
+Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     std::string e, ce;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
@@ -330,7 +330,7 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
 // the DMTP drafter: the MTP round goes out fire-and-forget (the host no longer waits for T1), then the block's
 // draft graph on the verifier's stream behind the MTP's event; the round's proposals [T1, d1..d6] and their chances
 // arrive with the one read at its end
-Result QfnEngine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
+Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     std::string e, ce;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
@@ -371,14 +371,14 @@ Result QfnEngine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     return {};
 }
 
-Result QfnEngine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
+Result Engine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     n = std::min(solo_n_, max_n);
     std::copy(solo_draft_, solo_draft_ + n, ids);
     std::copy(solo_conf_, solo_conf_ + n, conf);
     return {};
 }
 
-Result QfnEngine::slot_bias(int b, const float* bias) {
+Result Engine::slot_bias(int b, const float* bias) {
     if ((size_t) b >= slot_bias_.size()) slot_bias_.resize((size_t) b + 1);
     std::vector<float>& v = slot_bias_[(size_t) b];
     v.clear();
@@ -394,7 +394,7 @@ Result QfnEngine::slot_bias(int b, const float* bias) {
     return {};
 }
 
-Result QfnEngine::solo_bias(const float* bias) {
+Result Engine::solo_bias(const float* bias) {
     std::string e;
     std::vector<float> b;
     if (bias != nullptr) {

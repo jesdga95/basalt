@@ -627,18 +627,9 @@ __global__ void __launch_bounds__(256) attend_mma_kernel(const float* __restrict
     }
 }
 
-__device__ __forceinline__ void mma16816_hacc(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-        : "+r"(c[0]), "+r"(c[1])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-// High-occupancy 16-warp (512-thread) tensor-core attention for FP8 KV cache and 32 heads/block (G = 2):
-// - 16 threads per cell (half-warp) issue coalesced 128-bit uint4 loads with a single shared scale load + warp shuffle.
-// - 16 warps/block doubles SM warp occupancy and halves per-warp accumulator registers (32 vs 64).
-// - Uses 2x-rate FP16-accumulate MMA for per-tile QK^T pairs and PV tile deltas while keeping running softmax
-//   statistics and cross-tile O accumulation in FP32.
+// 16-warp (512-thread) tensor-core attention for the FP8 cache, 32 heads a block (G = 2): a half-warp loads a cell's row
+// as 128-bit words and shares its scales by shuffle; QK and PV run on fp16 inputs with fp32 accumulation, as
+// attend_mma_kernel does, and each warp holds half the accumulators.
 __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache,
                                                                     const int32_t* __restrict__ firsts, const int32_t* __restrict__ counts,
                                                                     const int32_t* __restrict__ cells, int cells_stride,
@@ -746,12 +737,8 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
                 ldsm4(b, ks + (cp * 8 + r8) * kLd + kb + id * 8);
                 ldsm4(ah0, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + (id >> 1) * 8);
                 ldsm4(ah1, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + 16 + (id >> 1) * 8);
-                uint32_t ch[2] = {0u, 0u};
-                mma16816_hacc(ch, ah0, b[0], b[1]);
-                mma16816_hacc(ch, ah1, b[2], b[3]);
-                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&ch[0]));
-                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&ch[1]));
-                cf[0] += f0.x; cf[1] += f0.y; cf[2] += f1.x; cf[3] += f1.y;
+                mma16816h(cf, ah0, b[0], b[1]);
+                mma16816h(cf, ah1, b[2], b[3]);
             }
             const int row = rg * 16 + (lane >> 2);
             const int col = cp * 8 + (lane & 3) * 2;
@@ -793,9 +780,6 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
                 acc[j][0] *= a0; acc[j][1] *= a0;
                 acc[j][2] *= a1; acc[j][3] *= a1;
             }
-            uint32_t d[8][2];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) d[j][0] = d[j][1] = 0u;
 #pragma unroll
             for (int s2 = 0; s2 < 2; ++s2) {
                 uint32_t ah[4];
@@ -804,16 +788,9 @@ __global__ void __launch_bounds__(512, 1) attend_mma_512_fp8_kernel(const float*
                 for (int jj = 0; jj < 4; ++jj) {
                     uint32_t b[4];
                     ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kLd + dq * 64 + jj * 16 + (id >> 1) * 8);
-                    mma16816_hacc(d[2 * jj], ah, b[0], b[1]);
-                    mma16816_hacc(d[2 * jj + 1], ah, b[2], b[3]);
+                    mma16816h(acc[2 * jj], ah, b[0], b[1]);
+                    mma16816h(acc[2 * jj + 1], ah, b[2], b[3]);
                 }
-            }
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d[j][0]));
-                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d[j][1]));
-                acc[j][0] += f0.x; acc[j][1] += f0.y;
-                acc[j][2] += f1.x; acc[j][3] += f1.y;
             }
         }
     }

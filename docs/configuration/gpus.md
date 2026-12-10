@@ -141,10 +141,14 @@ shares, before any weight is placed; every card holds only the dense weights of 
 model's experts or caches.
 
 - **Flash-Next:** the experts no card holds are read from one pinned RAM copy that all stages share, and each card's adaptive swaps stay
-  within its own layers. With two cards, a server and the drafter, one conversation at a time, the split overlaps consecutive windows:
-  the first card starts window K+1 on the guess that K is accepted whole while the second card verifies K; a guess that fails puts the
-  first card's state back and runs the window again, so the text is the same either way (`pipelined windows: N launched, M held` per
-  request).
+  within its own layers.
+- **Flash-Next and Qwen4-35B-A3B:** with a layer split on two cards and two or more chats decoding, the engine runs two chains of windows. One
+  chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
+  starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
+  `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
+  In reproducible mode the second chain is not built, and the pipeline is off. The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
+  through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
+  Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
 - **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
   including with several slots. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
   per-layer expert VRAM residency and can beat `peer` on decode; on strongly asymmetric pairs (such as a 32 GB main card with a 16 GB

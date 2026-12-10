@@ -73,6 +73,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
     __shared__ float part[S / 32];
     const int t = blockIdx.y;
     const SegRow r = rows[t];
+    if (r.slot < 0) return;
     const float* hist = r.gdn + hist_off;
     const int c = blockIdx.x * S + threadIdx.x;
     float win[3];
@@ -506,11 +507,18 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
 }
 
-// the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)
-__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
-    const SegRow r = s.rows[blockIdx.y];
-    const int n = min(r.n_keep, kVerifySegMaxT);
-    if (r.j != 0 || n <= 0) return;
+// The commit over a segmented window, from gridDim.x persistent blocks: the items (state columns and conv histories,
+// layer by layer) of every segment's first row are dealt out in one sequence, so the blocks stay few however many segments
+// the window has and leave the rest of the device to the work that runs beside the commit.  A block takes every
+// gridDim.x-th item of that sequence and loads its next item while the current one runs.
+struct SegCommitItem {
+    int r = 0, i = 0, n = 0;
+    bool state = false;
+    GdnCommitLayers a;
+    CommitPre<kVerifySegMaxT> p;
+};
+
+__device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s, const SegRow& r) {
     GdnCommitLayers a;
     a.state = r.gdn + s.state_off;
     a.h = s.h + (size_t) r.row0 * s.C; a.qkv = s.qkv + (size_t) r.row0 * s.C;
@@ -518,7 +526,52 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
     a.conv_only = s.single_in_place != 0 && r.n == 1;
-    commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
+    return a;
+}
+
+// Moves (r, i) on to the next item at or after it that a row commits: rows that keep nothing or are not a segment's first
+// row have none, and a one-row window that wrote its state in place has only its conv items.
+__device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per_state, int per_layer, int per_row, int& r,
+                                                  int& i) {
+    while (r < s.n_rows) {
+        if (i >= per_row) { i -= per_row; ++r; continue; }
+        const SegRow row = s.rows[r];
+        if (row.j != 0 || row.n_keep <= 0) { ++r; continue; }
+        if (s.single_in_place != 0 && row.n == 1 && i % per_layer < per_state) { i += (int) gridDim.x; continue; }
+        return;
+    }
+}
+
+__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem& it) {
+    const SegRow row = s.rows[it.r];
+    it.a = seg_commit_args(s, row);
+    it.n = min(row.n_keep, kVerifySegMaxT);
+    it.state = it.i % per_layer < per_state;
+    if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p);
+}
+
+__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
+    const int per_state = s.h_v * (S / 32), per_layer = per_state + conv_blocks, per_row = per_layer * s.n_layers;
+    SegCommitItem cur, nxt;
+    cur.r = 0;
+    cur.i = (int) blockIdx.x;
+    seg_commit_settle(s, per_state, per_layer, per_row, cur.r, cur.i);
+    if (cur.r < s.n_rows) seg_commit_load(s, per_layer, per_state, cur);
+    while (cur.r < s.n_rows) {
+        nxt.r = cur.r;
+        nxt.i = cur.i + (int) gridDim.x;
+        seg_commit_settle(s, per_state, per_layer, per_row, nxt.r, nxt.i);
+        if (nxt.r < s.n_rows) seg_commit_load(s, per_layer, per_state, nxt);
+        if (cur.state) {
+            commit_pre_run(cur.a, per_layer, cur.n, cur.i, cur.p);
+        } else {
+            const int l = cur.i / per_layer, j = cur.i - l * per_layer;
+            gdn_conv_commit_n(cur.a.state + (size_t) l * cur.a.state_stride + (size_t) S * cur.a.h_v * S,
+                              cur.a.qkv + (size_t) l * cur.a.h_stride, cur.a.C, cur.n,
+                              (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
+        }
+        cur = nxt;
+    }
 }
 
 // n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)
@@ -666,6 +719,7 @@ __global__ void ple_hist_seg_kernel(float* __restrict__ work, float* const* __re
                                     const SegRow* __restrict__ rows, int64_t n, int dir) {
     const int t = blockIdx.y;
     const SegRow r = rows[t];
+    if (r.slot < 0) return;
     float* slot = slots[r.slot];
     const float* src = nullptr;
     float* dst = nullptr;
@@ -1016,8 +1070,7 @@ void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks) {
     if (a.n_layers <= 0 || a.n_rows <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    gdn_commit_layers_seg_kernel<<<dim3((unsigned) (blocks > 0 ? blocks : 1), (unsigned) a.n_rows), dim3(32, RG), 0,
-                                   (cudaStream_t) stream>>>(a, conv_blocks);
+    gdn_commit_layers_seg_kernel<<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(a, conv_blocks);
     check("gdn_commit_layers_seg");
 }
 
