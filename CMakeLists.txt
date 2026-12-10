@@ -2473,7 +2473,7 @@ if(BUILD_TESTING)
     tests/program/batch_plan_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
-  target_link_libraries(program_header_tests PRIVATE warnings)
+  target_link_libraries(program_header_tests PRIVATE warnings platform)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
   # header-only kernel bit/rule tests (CPU)
   add_executable(kernels_header_tests
