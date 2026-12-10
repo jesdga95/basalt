@@ -424,8 +424,8 @@ int main(int argc, char** argv) {
             else
                 std::printf("q80p_vhead K %2d ncols %d: %s (top-K entries differing %ld, entries below the exact logit %ld, "
                             "inexact entries reaching the K-th %ld, column differs from one column %d; exact entries per "
-                            "column %.0f)\n", K, nc, bad ? "FAIL" : "ok", top_bad, below, above_kth, (int) width_bad,
-                            rescored[(size_t) ki * (kMaxT + 1) + nc]);
+                            "column %.0f%s)\n", K, nc, bad ? "FAIL" : "ok", top_bad, below, above_kth, (int) width_bad,
+                            rescored[(size_t) ki * (kMaxT + 1) + nc], no_prune ? " [NO PRUNING]" : "");
             if (bad) fail = 1;
         }
         if (K == 0) continue;

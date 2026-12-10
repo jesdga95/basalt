@@ -20,7 +20,7 @@ namespace {
 
 constexpr int QK = 256, Q8K = 32, WARP = 32;
 constexpr int VT = 4;                // virtual threads per lane: native_mmvq's four warps of one row
-constexpr int VHIST = 1024;          // bins per column of the block-maximum histogram
+constexpr int VHIST = 1024;          // bins per column of the disjoint-chunk maximum histogram
 constexpr float VBIN = 8.0f;         // bins per logit unit, centred on zero
 constexpr int VRESCORE = 512;        // threads of a rescoring block
 constexpr int VLIST = 8 * VRESCORE;  // its list: two scan steps of 4 rows per thread
