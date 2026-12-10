@@ -27,9 +27,10 @@ using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
 using models::qwen4exp::kA3b;
 using models::qwen4exp::kA3bShape;
+using models::qwen4exp::k27bShape;
 using models::qwen4exp::kShapeCount;
 using models::qwen4exp::shape_index;
-static_assert(kShapeCount == 3, "each shape has its own copy of this file's code below and a case in each entry point");
+static_assert(kShapeCount == 4, "each shape has its own copy of this file's code below (Qwen4-27B none) and a case in each entry point");
 
 // the code once for each shape: Flash-Next's copy is the code it always had, the others have their own widths
 #define Q4_NS q4_flash
@@ -80,11 +81,17 @@ static void a3b_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, v
     for (int t = 0; t < n_tok; ++t) a3b_fp8_read(a[t], stream);
 }
 
-// the entry points, to the active shape's copy
+// the entry points, to the active shape's copy.  Qwen4-27B's widths have no fused read (its residual streams and rank
+// exceed the body's shared-memory tiles): fused_gr_supported says so and the callers write and read the residual apart.
+[[noreturn]] static void no_fused_read() {
+    basalt::log::error("basalt", "fused_gr_read: this shape has no fused hyper-connection read");
+    std::exit(1);
+}
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf, int stamp_i0) {
     switch (shape_index()) {
         case kMoeShape: q4_moe::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0); break;
         case kA3bShape: a3b_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0); break;
+        case k27bShape: no_fused_read(); break;
         default: q4_flash::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
     }
 }
@@ -92,6 +99,7 @@ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
     switch (shape_index()) {
         case kMoeShape: return q4_moe::fused_gr_supported(n_embd, hc, hc_lr);
         case kA3bShape: return q4_a3b::fused_gr_supported(n_embd, hc, hc_lr);
+        case k27bShape: return false;
         default: return q4_flash::fused_gr_supported(n_embd, hc, hc_lr);
     }
 }
@@ -99,6 +107,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     switch (shape_index()) {
         case kMoeShape: q4_moe::fused_gr_read(a, stream); break;
         case kA3bShape: a3b_read(a, stream); break;
+        case k27bShape: no_fused_read(); break;
         default: q4_flash::fused_gr_read(a, stream);
     }
 }
@@ -106,6 +115,7 @@ int fused_gr_variant() {
     switch (shape_index()) {
         case kMoeShape: return q4_moe::fused_gr_variant();
         case kA3bShape: return q4_a3b::fused_gr_variant();
+        case k27bShape: return 0;
         default: return q4_flash::fused_gr_variant();
     }
 }
@@ -113,6 +123,7 @@ void fused_gr_check() {
     switch (shape_index()) {
         case kMoeShape: q4_moe::fused_gr_check(); break;
         case kA3bShape: q4_a3b::fused_gr_check(); break;
+        case k27bShape: break;
         default: q4_flash::fused_gr_check();
     }
 }

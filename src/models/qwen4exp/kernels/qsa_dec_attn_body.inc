@@ -4,7 +4,7 @@ namespace Q4_NS {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = Q4_SHAPE.heads / 2;            // query heads per KV head
+constexpr int G = Q4_SHAPE.group();      // query heads per KV head
 constexpr int CHUNK = 64;        // cells per block (the reference's chunk: the partial sums depend on it)
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;

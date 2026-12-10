@@ -4,7 +4,7 @@ namespace Q4_NS {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = Q4_SHAPE.heads / 2;             // query heads per KV head
+constexpr int G = Q4_SHAPE.group();      // query heads per KV head
 #ifndef D1_CH
 #define D1_CH 32
 #endif

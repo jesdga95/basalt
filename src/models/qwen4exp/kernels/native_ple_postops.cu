@@ -49,7 +49,8 @@ namespace basalt::kernels {
 // the entry points, to the copy of the active shape's hidden size (Qwen4-MoE's and Qwen4-35B-A3B's are 2048)
 constexpr bool ple_widths_built() {
     for (const models::qwen4exp::Shape& s : models::qwen4exp::kShapes)
-        if (s.embd != 2560 && s.embd != 2048) return false;
+        if (!(s == models::qwen4exp::k27b) &&   // dense Qwen4 has no per-layer embeddings
+            s.embd != 2560 && s.embd != 2048) return false;
     return true;
 }
 static_assert(ple_widths_built(), "each shape's hidden size has a copy below");

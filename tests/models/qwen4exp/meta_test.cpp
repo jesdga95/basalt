@@ -159,6 +159,26 @@ int main() {
     dense_wide.u("qwen4exp.embedding_length", 5120);
     check(!geometry_from_meta(dense_wide, g).empty(), "a dense pack at other widths is refused");
 
+    // Qwen4-27B's predicted widths: dense, 24 query and 4 KV heads, 48 GDN value heads, 4 indexer heads of 128, rank 640
+    Meta q27 = dense;
+    q27.u("qwen4exp.embedding_length", 5120).u("qwen4exp.attention.head_count", 24).u("qwen4exp.attention.head_count_kv", 4)
+        .u("qwen4exp.ssm.time_step_rank", 48).u("qwen4exp.attention.indexer.head_count", 4)
+        .u("qwen4exp.attention.indexer.key_length", 128).u("qwen4exp.hyper_connection.low_rank", 640)
+        .u("qwen4exp.feed_forward_length", 17408).u("qwen4exp.block_count", 64);
+    r = geometry_from_meta(q27, g);
+    check(r.empty() && g.dense() && shape_of(g) == k27bShape && g.n_head_kv == 4 && g.idx_q_heads == 4 && g.n_ff == 17408,
+          "Qwen4-27B's widths are the 27b shape");
+    Meta q27_kv2 = q27;
+    q27_kv2.u("qwen4exp.attention.head_count_kv", 2);
+    r = geometry_from_meta(q27_kv2, g);
+    check(!r.empty() && r.find("none of the built shapes") != std::string::npos, "the 27b widths with 2 KV heads are refused");
+    Meta q27_idx16 = q27;
+    q27_idx16.u("qwen4exp.attention.indexer.head_count", 16);
+    check(!geometry_from_meta(q27_idx16, g).empty(), "the 27b widths with 16 indexer heads are refused (no such shape)");
+    Meta flash_kv4 = flash();
+    flash_kv4.u("qwen4exp.attention.head_count_kv", 4);
+    check(!geometry_from_meta(flash_kv4, g).empty(), "Flash-Next's widths with 4 KV heads are refused");
+
     kernels::PleConsts c;
     check(c.eos == kernels::PLE_EOS_TOKEN_ID, "the PLE end id defaults to Flash-Next's");
     std::printf("%s\n", failures ? "FAILED" : "all passed");
