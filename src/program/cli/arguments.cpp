@@ -202,6 +202,11 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
+        else if (a == "--conversation-cache-page-lock") {
+            const std::string v = next("--conversation-cache-page-lock");
+            if (v != "on" && v != "off") { basalt::log::error("basalt", "--conversation-cache-page-lock: on or off"); return 2; }
+            o.conversation_cache_page_lock = v == "on";
+        }
         else if (a == "--conversation-cache-prefault-mib" || a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
                  a == "--conversation-cache-min-tokens" || a == "--conversation-cache-disk-min-tokens" ||

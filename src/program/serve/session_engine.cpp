@@ -76,7 +76,7 @@ public:
             basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
         // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
         // and every restore is paid for in major faults.
-        conversations->enable_default_lock();
+        if (o.conversation_cache_page_lock) conversations->enable_default_lock();
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
