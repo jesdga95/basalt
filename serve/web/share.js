@@ -4,7 +4,6 @@
    clean. The card is always English: it is an image to post, and the canvas fonts are Geist's Latin subset.
    BTShare.open({ model, dec, pre, gpu, cpu }) takes the figures from topbar.js (the state's best record). */
 function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
-function seedOf(s){let h=2166136261;for(const c of s){h^=c.charCodeAt(0);h=Math.imul(h,16777619)}return h>>>0}
 function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P.push(r());
  const g=(x,y)=>P[((y&255)<<8)|(x&255)],sm=t=>t*t*(3-2*t);
  const v=(x,y)=>{const xi=Math.floor(x),yi=Math.floor(y),fx=sm(x-xi),fy=sm(y-yi);
@@ -18,11 +17,13 @@ const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3
 function drawCard(c,d){
  const W=1200,H=630,x=c.getContext("2d");
  x.fillStyle="#0E1114";x.fillRect(0,0,W,H);
- const nz=makeNoise(seedOf(d.model)),CS=6,gw=W/CS+2,gh=H/CS+2,F=new Float32Array(gw*gh);
+ // a new terrain each time the card opens: the noise and the ridge's place and angle (kept in the right half, clear of the text)
+ const sd=(Math.random()*4294967296)>>>0,rr=mulberry(sd^0x9e3779b9),cx=.79+.09*rr(),cy=.38+.24*rr(),an=(rr()-.5)*.6,ca=Math.cos(.64+an),sa=Math.sin(.64+an);
+ const nz=makeNoise(sd),CS=6,gw=W/CS+2,gh=H/CS+2,F=new Float32Array(gw*gh);
  for(let j=0;j<gh;j++)for(let i=0;i<gw;i++){
   const px=i*CS/W,py=j*CS/H,wx=(nz(px*2.1+9,py*2.1)-.5)*.5,wy=(nz(px*2.1,py*2.1+17)-.5)*.5;
   let h=nz((px+wx)*3.4,(py+wy)*3.4*.6)*.62;
-  const dx=px-.8,dy=(py-.5)*1.35,rot=dx*.8+dy*.6,ort=-dx*.6+dy*.8; // an elongated ridge on the right
+  const dx=px-cx,dy=(py-cy)*1.35,rot=dx*ca+dy*sa,ort=-dx*sa+dy*ca; // an elongated ridge on the right
   h+=.5*Math.exp(-(rot*rot/.09+ort*ort/.022));
   h+=.22*px;F[j*gw+i]=h}
  let mn=1e9,mx=-1e9;for(const v of F){if(v<mn)mn=v;if(v>mx)mx=v}
