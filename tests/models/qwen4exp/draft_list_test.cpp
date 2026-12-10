@@ -66,6 +66,12 @@ int main() {
     FileRange r;
     std::string err;
     check(!draft_list_read("draft_list_test_absent.bin", V, r, err) && !err.empty(), "a missing file: refused");
+    std::vector<int32_t> big((size_t) V, 0);   // the size alone refuses it, before any read
+    const std::string huge = write_file("huge", bytes_of(big));
+    err.clear();
+    check(!draft_list_read(huge, V, r, err) && err.find("bytes: more than") != std::string::npos, "an oversized file: refused by its size");
+    const std::string odd = write_file("odd", std::vector<uint8_t>{1, 2, 3});
+    check(!draft_list_read(odd, V, r, err) && err == "not a file of int32 token ids", "a file not of int32s: refused by its size");
     const std::string bad = write_file("bad", bytes_of({4, 2, 3, 1}));
     check(!draft_list_read(bad, V, r, err) && err == "the ids are not one or two ascending runs", "a malformed file: refused with why");
     const std::vector<int32_t> ids = {2, 6, 30, 1, 4};

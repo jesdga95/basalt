@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -181,6 +182,16 @@ inline std::string draft_list_check(const std::vector<uint8_t>& bytes, int64_t n
 /// which every drafter then reads in place of the pack's section.  False with `err` otherwise.
 inline bool draft_list_read(const std::string& path, int64_t n_vocab, FileRange& out, std::string& err) {
     FileRange file(path);
+    uint64_t sz = 0;
+    if (!platform::file_size(path, sz)) { err = "cannot open " + path; return false; }
+    const uint64_t most = (uint64_t) std::max<int64_t>(n_vocab - Dflash2CtxRows::kRows, 0) * 4;
+    if (sz == 0 || sz % 4 != 0) { err = "not a file of int32 token ids"; return false; }
+    if (sz > most) {
+        err = std::to_string(sz) + " bytes: more than the " + std::to_string(most) + " a list for a vocabulary of " +
+              std::to_string(n_vocab) + " can take";
+        return false;
+    }
+    file.bytes = sz;   // read the size checked, not what the file holds by then
     auto bytes = std::make_shared<std::vector<uint8_t>>();
     if (!read_range(file, *bytes, err)) return false;
     err = draft_list_check(*bytes, n_vocab);
