@@ -536,10 +536,15 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
             if (!layer_stq)
                 for (int t : d_types)
                     if (is_exl3_or_stq(t)) { layer_stq = true; break; }
-            if (layer_stq) p->set_stq_layer(l, std::move(gu_types), std::move(d_types));
+            if (layer_stq && !p->set_stq_layer(l, std::move(gu_types), std::move(d_types), pe)) {
+                ok = false;
+                break;
+            }
         }
-        peers_.push_back(std::move(p));
-        ok = open_share(card - 1, pe);
+        if (ok) {
+            peers_.push_back(std::move(p));
+            ok = open_share(card - 1, pe);
+        }
     }
     if (!ok) err = s_.name + ": a second card cannot open: " + pe;
     return ok;

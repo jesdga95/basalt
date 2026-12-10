@@ -137,6 +137,7 @@ void PeerExperts::close() {
     marks_made_ = 0;
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
+    d_scratch_bytes_ = 0;
     d_q8_ = nullptr;
     stream_ = refill_ = nullptr;
     refill_ev_ = evict_ev_ = nullptr;
@@ -156,6 +157,7 @@ void PeerExperts::close() {
     fplan_experts_.clear();
     stq_gu_types_.clear();
     stq_d_types_.clear();
+    stq_layer_.clear();
     has_stq_layers_ = false;
     loaded_.clear();
     evicting_.clear();
@@ -269,8 +271,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     On on(device);
     device_ = device;
     const size_t row_bytes = (size_t) n_embd * sizeof(float);
-    const size_t scratch = std::max(basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff),
-                                    basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd, n_ff));
+    const size_t scratch = basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
     constexpr int kMarks = 256;   // marks outstanding at once: a few exchanges per layer of two windows
     marks_.assign(kMarks, nullptr);
     bool made = true;
@@ -293,19 +294,38 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         close();
         return false;
     }
+    d_scratch_bytes_ = scratch;
     std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
     return true;
 }
 
-void PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::vector<int> d_types) {
-    if (layer < 0 || layer >= n_layers_) return;
+bool PeerExperts::ensure_stq_scratch(std::string& err) {
+    if (device_ < 0 || n_embd_ <= 0 || n_ff_ <= 0) return true;
+    const size_t need = basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_);
+    if (d_scratch_ != nullptr && d_scratch_bytes_ >= need) return true;
+    On on(device_);
+    if (queued_ && !idle(err)) return false;
+    void* next = nullptr;
+    if (!ck(cudaMalloc(&next, need), "stq scratch", err)) return false;
+    if (d_scratch_) cudaFree(d_scratch_);
+    d_scratch_ = next;
+    d_scratch_bytes_ = need;
+    return true;
+}
+
+bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::vector<int> d_types, std::string& err) {
+    if (layer < 0 || layer >= n_layers_) return true;
+    if (!ensure_stq_scratch(err)) return false;
     if ((int64_t) stq_gu_types_.size() < n_layers_) {
         stq_gu_types_.resize((size_t) n_layers_);
         stq_d_types_.resize((size_t) n_layers_);
+        stq_layer_.assign((size_t) n_layers_, 0);
     }
     stq_gu_types_[(size_t) layer] = std::move(gu_types);
     stq_d_types_[(size_t) layer] = std::move(d_types);
+    stq_layer_[(size_t) layer] = 1;
     has_stq_layers_ = true;
+    return true;
 }
 
 uint64_t PeerExperts::room() const {
@@ -480,6 +500,10 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
                                 std::string& err, float* out_override) {
     if (groups <= 0 || rows <= 0) return true;
+    if (armed_L_.gate_softcap > 0.f || armed_L_.up_softcap > 0.f || armed_L_.gelu) {
+        err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
+        return false;
+    }
     if (groups > kMetaMax || (int) experts.size() != groups) {
         err = "peer experts: STQ group count mismatch";
         return false;
@@ -599,6 +623,11 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     }
     const bool stq = is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_);
     if (stq) {
+        if (L.gate_softcap > 0.f || L.up_softcap > 0.f || L.gelu) {
+            err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
+            return false;
+        }
+        if (!ensure_stq_scratch(err)) return false;
         armed_ = true;
         armed_stq_ = true;
         armed_tok_ = n_tok;
@@ -781,8 +810,9 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     const cudaStream_t s = stream_;
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
-    if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_)) {
+    if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && is_stq_layer(layer))) {
         armed_L_ = L;
+        if (!ensure_stq_scratch(err)) return false;
         if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err))
             return false;
         if (!launch_stq_v8(layer, h_meta_, nullptr, d_meta_, plan_experts_, groups, rows, s, err, direct ? out : nullptr))
