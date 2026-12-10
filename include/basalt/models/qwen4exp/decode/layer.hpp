@@ -276,6 +276,7 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    KvArena* kv_host = nullptr;      ///< the RAM pool (qsa_set_kv_host_pool): `host` in an arena, its first cells() backed
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body.inc`'s
@@ -298,6 +299,9 @@ void qsa_set_kv_resident(int64_t cells);
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
+/// While set, a streamed state reserves addresses for its whole host copy and backs none of it: session_kv_host_map commits
+/// the cells a conversation reaches, so sessions share a RAM budget instead of each pinning its whole context.
+void qsa_set_kv_host_pool(bool enabled);
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the

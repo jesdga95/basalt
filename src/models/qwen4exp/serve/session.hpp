@@ -80,6 +80,7 @@ public:
     bool can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const override;
     basalt::model::Result copy_cells_from(basalt::model::ModelSession& from, int64_t positions) override;
     bool streams_cells() const override;
+    bool cells_in_ram() const override;
     basalt::model::Result cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) override;
     basalt::model::Result restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
                                              basalt::core::ConversationKvRead& kv, int64_t positions) override;

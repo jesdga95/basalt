@@ -196,6 +196,7 @@ public:
     void sched_note();
     int sched_running_ = -1, sched_swapped_ = -1;
     int64_t preempted_total_ = 0;
+    bool swap_short_ = false;   // a preemption was refused for want of RAM, and said so
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     void probe_command(const std::string& line, std::string& e) override {
@@ -1163,14 +1164,15 @@ public:
         }
         if (failed) *failed = beside_failed;
         const bool on_disk = stored || written || to_disk;
+        const char* home = sessions_[0]->cells_in_ram() ? "the pool's RAM" : "VRAM";
         if (yield && keep && !to_ram && !on_disk) {
             set_active(active);
             double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
             const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
             if (noted != since)
-                basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: neither RAM (%zu MiB "
+                basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in %s: neither RAM (%zu MiB "
                                   "above the %llu MiB floor) nor the disk tier keeps it; %s", who.c_str(), (long long) tokens,
-                                  est >> 20, (unsigned long long) (floor >> 20), sessions_[0]->kv_pool_line().c_str());
+                                  home, est >> 20, (unsigned long long) (floor >> 20), sessions_[0]->kv_pool_line().c_str());
             noted = since;
             return false;
         }
@@ -1189,8 +1191,8 @@ public:
         else if (written) std::snprintf(where, sizeof where, "to disk from the session");
         else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
         else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
-        basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
-                          (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+        basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left %s %s in %.0f ms; %s", who.c_str(),
+                          (long long) tokens, home, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                           sessions_[0]->kv_pool_line().c_str());
         if (to_ram || written || to_disk) report_conversations();
         return true;
@@ -1762,6 +1764,21 @@ Flow SessionRuntime::run_request() {
 bool SessionRuntime::swap_out(int b) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    if (s.cells_in_ram()) {
+        const uint64_t copy = s.cells_bytes(sl.p) + s.running_bytes();
+        const uint64_t floor = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+        // parked conversations go only when their RAM would make the room: a slot that stays keeps them too
+        const uint64_t parked = conversations ? conversations->bytes() : 0;
+        const bool possible = basalt::core::conversation_available_memory().value_or(0) + parked >= copy + floor;
+        if (!(possible ? capture_admit_shedding(copy, floor) : capture_admit(copy, floor))) {
+            if (!swap_short_)
+                basalt::log::warn("basalt serve", "KV pool: slot %d is not preempted: RAM has no room for a copy of its cells (%llu MiB)",
+                                  b, (unsigned long long) (copy >> 20));
+            swap_short_ = true;
+            return false;
+        }
+        swap_short_ = false;
+    }
     basalt::core::RunningState rs;
     basalt::model::Result r = s.running_state(sl.p, true, rs);
     if (r.ok()) r = s.save_cells(sl.swap, sl.p);

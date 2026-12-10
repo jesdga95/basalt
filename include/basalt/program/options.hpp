@@ -58,6 +58,9 @@ struct CommonOptions {
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = 0;
+    /// --kv-ram-pool-mib N: with --kv-resident, the slots share N MiB of page-locked RAM for their K/V, committed as their
+    /// conversations grow (0: each slot pins its whole context at the start), for the models that take it
+    int64_t kv_ram_pool_mib = 0;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = "direct";

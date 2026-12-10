@@ -407,6 +407,9 @@ public:
     /// in its files (restore_cells_read): a conversation RAM does not admit whole then goes to and from the disk tier a
     /// buffer at a time.
     virtual bool streams_cells() const { return false; }
+    /// Whether kv_back commits RAM and not VRAM: a copy of the cells in RAM is then admitted before it is made, since the
+    /// cells and the copy are held together until the cells go back.
+    virtual bool cells_in_ram() const { return false; }
     /// What save_cells would copy, as readers of the session's own buffers (no copy now); the session stays as this
     /// leaves it while `kv` is read, on the thread of this call.  A layer whose readers reach a buffer other sessions
     /// write as they decode says so (ConversationKvSource::shared): the others' windows wait for such a read.
@@ -578,8 +581,8 @@ public:
     virtual int max_slots() const = 0;
     /// Whether a served start with these flags backs its slots from the model's KV pool (continuous.md): it then runs every
     /// request in a slot, --max-running of them (vLLM's max_num_seqs, 1 when unset). False: a start whose sessions hold
-    /// their own cells (--kv-pool off, --kv-resident, a layer split), which serves one request at a time in its solo
-    /// session unless --max-running asks for more slots.
+    /// their own cells (--kv-pool off, --kv-resident without --kv-ram-pool-mib, a layer split), which serves one request at
+    /// a time in its solo session unless --max-running asks for more slots.
     virtual bool pooled_slots(const program::CommonOptions& o) const {
         (void) o;
         return false;

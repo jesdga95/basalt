@@ -243,6 +243,31 @@ int sessions(Context& context) {
     // whole base out of the expert cache.
     const int64_t kv_floor = elastic_kv_floor(context);
     basalt::core::qsa_set_kv_elastic(kv_floor);
+    // ---- THE RAM POOL (--kv-ram-pool-mib).  Streamed sessions reserve addresses for their host copies and commit pinned RAM
+    // as their conversations grow, all from one budget.  What the budget has not committed is claimed from here on, so the
+    // experts' RAM copy and the conversation cache are sized beside it.
+    const uint64_t kv_ram_budget = (uint64_t) o.kv_ram_pool_mib << 20;
+    if (kv_ram_budget > 0) {
+        if (multi_gpu || o.peer_device >= 1) {
+            basalt::log::error("basalt generate", "--kv-ram-pool-mib runs on one GPU");
+            return 2;
+        }
+        if (basalt::core::vmm::host_granularity() == 0) {
+            basalt::log::error("basalt generate", "--kv-ram-pool-mib needs a driver that maps pinned RAM piece by piece (host VMM); "
+                                 "without it --kv-resident pins each slot's whole context");
+            return 2;
+        }
+        basalt::platform::HostMemory hm;
+        const uint64_t keep = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+        if (!basalt::platform::host_available_memory(hm) || hm.pinnable < kv_ram_budget + keep) {
+            basalt::log::error("basalt generate", "--kv-ram-pool-mib %lld: %llu MiB of RAM can be pinned and %llu MiB stay free; "
+                                 "lower the pool", (long long) o.kv_ram_pool_mib, (unsigned long long) (hm.pinnable >> 20),
+                                 (unsigned long long) (keep >> 20));
+            return 1;
+        }
+        basalt::platform::set_ram_claim(kv_ram_budget);
+        basalt::core::qsa_set_kv_host_pool(true);
+    }
     struct KvElasticGuard {
         bool active = true;
         void reset() { if (active) { basalt::core::qsa_set_kv_elastic(0); active = false; } }
@@ -264,7 +289,25 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
+        if (kv_ram_budget > 0) {
+            // the solo session's windows run before any request backs a cell (the start's warm passes)
+            if (!basalt::core::session_kv_host_map(ss, std::min<int64_t>(basalt::core::kElasticKvBaseBatch, o.max_context), err)) {
+                basalt::log::error("basalt generate", "KV pool in RAM: %s", err.c_str());
+                return 1;
+            }
+            const uint64_t held = basalt::core::session_kv_host_mapped_bytes(ss);
+            if (held > kv_ram_budget) {
+                basalt::log::error("basalt generate", "--kv-ram-pool-mib %lld: the first %lld cells alone take %llu MiB; raise the pool",
+                                     (long long) o.kv_ram_pool_mib, (long long) basalt::core::session_kv_host_cells(ss),
+                                     (unsigned long long) (held >> 20));
+                return 2;
+            }
+            basalt::platform::set_ram_claim(kv_ram_budget - held);
+            basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in a pool of "
+                                 "%.2f GiB of pinned RAM the slots share",
+                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4), (long long) o.max_context,
+                         (double) kv_ram_budget / 1073741824.0);
+        } else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
