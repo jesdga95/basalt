@@ -1,12 +1,13 @@
 // tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp - qsa_dec_attn against qsa_decode_attn_batch (+ native_qsa_gate_apply), bitwise,
 // on random Q4_0, NVFP4, INT8 and FP16 pools through a permuted page table with masked pages.
-//   qsa_dec_attn_parity [iters]
+//   qsa_dec_attn_parity [iters] [--27b]   (--27b: Qwen4-27B's 24 query heads over 4 KV heads instead of Flash-Next's 2)
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "nvfp4_oracle.hpp"
 
 #include <cuda_fp16.h>
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = basalt::kernels;
@@ -49,8 +51,18 @@ struct Pools {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
-    const k::QsaShapes s = k::qsa_real_shapes();
+    int iters = 200;
+    bool q27 = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--27b") q27 = true;
+        else iters = std::atoi(argv[i]);
+    }
+    k::QsaShapes s = k::qsa_real_shapes();
+    if (q27) {
+        namespace q4 = basalt::models::qwen4exp;
+        q4::active_shape_index_ref() = q4::k27bShape;
+        s.n_head = q4::k27b.heads; s.n_head_kv = q4::k27b.kv;
+    }
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, NH = (int) s.n_head, P = (int) s.page_size;
     const int max_cells = 40000, pages = max_cells / P, MAXQ = 8;
     std::mt19937 rng(7);
@@ -359,7 +371,7 @@ int main(int argc, char** argv) {
                 // CPU double reference
                 double max_ref = 0, e_old = 0, e_new = 0, e_vs_old = 0;
                 for (int h = 0; h < NH; ++h) {
-                    const int kvh = h / 12;
+                    const int kvh = h / (NH / H);
                     std::vector<double> sc;
                     std::vector<int> rowv;
                     for (int c = 0; c < w; ++c) {
