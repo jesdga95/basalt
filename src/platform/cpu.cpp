@@ -69,6 +69,50 @@ std::string arm_cpu_name(const std::string& cpuinfo) {
     return out;
 }
 
+namespace detail {
+
+std::vector<int> core_owners(const std::vector<CpuIdentity>& cpus) {
+    std::vector<int> owners;
+    // Each owner stands for the CPUs of its core: the sibling list where there is one, otherwise itself. A later
+    // processor of that core is therefore taken by membership even when its own list is unreadable, and owners
+    // matched on (package, core) deduplicate only among themselves, since one pair can name distinct cores.
+    std::vector<std::vector<char>> covered;
+    std::vector<std::pair<long, long>> pairs;
+    const auto covers = [](const std::vector<char>& c, int cpu) {
+        return cpu >= 0 && (size_t) cpu < c.size() && c[(size_t) cpu] != 0;
+    };
+    for (const auto& c : cpus) {
+        bool taken = false;
+        for (const auto& g : covered) {
+            if (covers(g, c.cpu)) { taken = true; break; }
+            // A sibling list names one core exactly, so naming a CPU of an owned core means joining that core,
+            // which is how a CPU whose own list is unreadable is still counted once.
+            for (int s : c.siblings) {
+                if (covers(g, s)) { taken = true; break; }
+            }
+            if (taken) break;
+        }
+        if (!taken && c.siblings.empty() && c.pkg >= 0 && c.core >= 0) {
+            const std::pair<long, long> key{c.pkg, c.core};
+            if (std::find(pairs.begin(), pairs.end(), key) != pairs.end()) taken = true;
+            else pairs.push_back(key);
+        }
+        if (taken) continue;
+        owners.push_back(c.cpu);
+        std::vector<char> g((size_t) c.cpu + 1, 0);
+        g[(size_t) c.cpu] = 1;
+        for (int s : c.siblings) {
+            if (s < 0) continue;
+            if ((size_t) s >= g.size()) g.resize((size_t) s + 1, 0);
+            g[(size_t) s] = 1;
+        }
+        covered.push_back(std::move(g));
+    }
+    return owners;
+}
+
+}  // namespace detail
+
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
 
@@ -295,9 +339,9 @@ bool read_cpu_list(const char* path, std::vector<char>& mark) {
 CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     CpuTopology topo;
     // The logical CPUs this process may run on, ONE PER PHYSICAL CORE: SMT siblings share a core's load/store
-    // bandwidth, so a worker on each would put two workers on one core.  sysfs names each CPU's (package, core); the
-    // first allowed CPU of each pair is kept, so a taskset that leaves out the first sibling still gets its core.
-    // Without sysfs every allowed CPU counts.
+    // bandwidth, so a worker on each would put two workers on one core. sysfs names each core's sibling CPUs, and
+    // its (package, core) pair stands in where it gives no list; the first allowed CPU of a core is kept, so a
+    // taskset that leaves out that CPU still gets its core. Without either every allowed CPU counts.
     auto topo_read = [](int cpu, const char* what) -> long {
         char path[96];
         std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
@@ -333,7 +377,7 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         bool is_sibling = false;
     };
     std::vector<CoreLinux> all_cpus;
-    std::vector<std::pair<long, long>> seen_phys;
+    std::vector<detail::CpuIdentity> identities;
     long max_cap = 0, min_cap = 1000000;
 
     for (int cpu : allowed) {
@@ -346,15 +390,29 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             max_cap = (std::max)(max_cap, cl.cap);
             min_cap = (std::min)(min_cap, cl.cap);
         }
-        if (cl.pkg >= 0 && cl.core >= 0) {
-            const std::pair<long, long> key{cl.pkg, cl.core};
-            if (std::find(seen_phys.begin(), seen_phys.end(), key) != seen_phys.end()) {
-                cl.is_sibling = true;
-            } else {
-                seen_phys.push_back(key);
+        detail::CpuIdentity id;
+        id.cpu = cpu;
+        id.pkg = cl.pkg;
+        id.core = cl.core;
+        std::vector<char> sibs;
+        const std::string sib_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list";
+        if (read_cpu_list(sib_path.c_str(), sibs)) {
+            for (size_t i = 0; i < sibs.size(); ++i) {
+                if (sibs[i]) id.siblings.push_back((int) i);
             }
         }
+        identities.push_back(std::move(id));
         all_cpus.push_back(cl);
+    }
+
+    const std::vector<int> owners = detail::core_owners(identities);
+    std::vector<char> owner_of(allowed.empty() ? 0 : (size_t) allowed.back() + 1, 0);
+    for (int cpu : owners) {
+        if ((size_t) cpu >= owner_of.size()) owner_of.resize((size_t) cpu + 1, 0);
+        owner_of[(size_t) cpu] = 1;
+    }
+    for (auto& cl : all_cpus) {
+        cl.is_sibling = cl.cpu < 0 || (size_t) cl.cpu >= owner_of.size() || !owner_of[(size_t) cl.cpu];
     }
 
     // x86 kernels publish no cpu_capacity (the file comes from the arch_topology driver, which x86 does not build), so
@@ -393,7 +451,7 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
             }
         }
     } else {
-        topo.p_cores = (int) seen_phys.size();
+        topo.p_cores = (int) owners.size();
         topo.p_threads = (int) all_cpus.size();
     }
 

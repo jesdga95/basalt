@@ -64,7 +64,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const auto room_for = [&] {
         if (!refresh_ar(err)) return false;
         const int rb = batch_graph_rows(R);
-        if (!graph_room || (exec_bm_[bkey(rb)] != nullptr && commit_bm_[rb] != nullptr)) return true;
+        if (!graph_room || (exec_bm_[bkey(rb)] != nullptr && commit_bm_[rb] != nullptr && commit_gm_[rb] != nullptr)) return true;
         if (graph_room(kBatchGraphBytes, err)) return true;
         err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
         return evict_batch_graph(rb);
@@ -156,8 +156,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     return true;
 }
 
-bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
-                             PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
+                                 PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     using namespace basalt::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -170,6 +170,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    const Clock::time_point run0 = Clock::now();
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
@@ -252,6 +253,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (tail_sample && !sample_rows(R, err, false)) return false;
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    ms_stage_run += ms_since(run0);
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
@@ -262,12 +264,19 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (!ar_plan_intact(err)) return false;
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
-    for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
-    progress_at("decode");
-    progress_beat();
+    if (le_ >= g.n_layers) {
+        for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
+        progress_at("decode");
+        progress_beat();
+    }
     return true;
+}
+
+bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
+                             PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+    if (!run_slot_segs_one(rows, lens, S, tokens, pos, pool, user, out, err)) return false;
+    return le_ >= g_->n_layers || next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
 }
 
 bool Verifier::commit_slots(const int* n_keep, std::string& err) {
@@ -295,8 +304,18 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     order_after_commit();
+    // the tables, indexer and PLE commits go out on the window's stream, so the drafts behind them wait only for these;
+    // the GDN commit follows on the commit stream and runs beside the drafts (commit_slots_end joins it)
     const cudaError_t le = cudaGraphLaunch(commit_bm_[last_cap_], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess || cudaStreamWaitEvent(cm_, ev_commit_go_, 0) != cudaSuccess) {
+        err = std::string("verify: batch GDN commit fork: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    const cudaError_t ge = cudaGraphLaunch(commit_gm_[last_cap_], cm_);
+    if (ge != cudaSuccess) { err = std::string("verify: batch GDN commit launch: ") + cudaGetErrorString(ge); return false; }
+    if (cudaEventRecord(commit_done_, cm_) != cudaSuccess) { err = "verify: batch GDN commit event failed"; return false; }
+    commit_pending_ = true;
     // (the PLE history the commit leaves is known from the tokens: it advances now, the graph runs beside the caller)
     if (ple_stage())
         for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
@@ -313,6 +332,8 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
 
 bool Verifier::commit_slots_end(std::string& err) {
     const OnDevice on_device(device_);
+    commit_pending_ = false;
+    if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     ms_commit += ms_since(commit_t0_);
