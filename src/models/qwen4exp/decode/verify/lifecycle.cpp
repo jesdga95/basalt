@@ -10,6 +10,8 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -217,6 +219,18 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     ple_win_ = b.take<float>(2 * T * HC * N);
     ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
     ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
+    {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        bool need_v8 = false;
+        for (int64_t l = 0; lay.native && l < lay.n_layers; ++l) {
+            if (lay.has_per_expert(l) && basalt::kernels::cpu::stq_pair_supported(lay.gu_type(l, 0))) {
+                need_v8 = true;
+                break;
+            }
+        }
+        if (need_v8)
+            v8_descs_ = b.take<basalt::kernels::Exl3ExpertDesc>((uint64_t) g.n_layers * (uint64_t) g.n_expert);
+    }
     return b.used;
 }
 
@@ -366,6 +380,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
     carve((uint8_t*) arena_, g, ss, max_t);
+    if (v8_descs_ != nullptr) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        std::vector<basalt::kernels::Exl3ExpertDesc> hd((size_t) g.n_layers * (size_t) g.n_expert);
+        for (int64_t l = 0; lay.native && l < g.n_layers && l < lay.n_layers; ++l) {
+            if (!lay.has_per_expert(l) || !basalt::kernels::cpu::stq_pair_supported(lay.gu_type(l, 0))) continue;
+            const auto& f = lay.fmt[(size_t) l];
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                hd[(size_t) l * (size_t) g.n_expert + (size_t) e] =
+                    basalt::kernels::exl3_expert_desc_pair1(lay.gu_type(l, e), lay.d_type(l, e), f.n_embd, f.n_ff);
+            }
+        }
+        if (cudaMemcpy(v8_descs_, hd.data(), hd.size() * sizeof(basalt::kernels::Exl3ExpertDesc),
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "verify: v8 STQ expert descriptor upload failed";
+            return false;
+        }
+    }
     sink_.staging_cap = kStagingHost;
     int cs_least = 0, cs_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&cs_least, &cs_greatest);

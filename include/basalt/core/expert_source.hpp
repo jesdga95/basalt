@@ -335,8 +335,8 @@ public:
     // Call between verify windows (the pool reads the offsets during one).
     void set_spares(int64_t n) { spares_want_ = n; }
     int64_t spares_free() const { return (int64_t) spare_free_.size(); }
-    /// A free place for `layer`'s blob (its host address; `off` its offset), or nullptr.
-    uint8_t* spare_take(int64_t layer, uint64_t& off);
+    /// A free place for `layer`'s blob (or `expert`'s exact v8 size when `expert >= 0`), or nullptr.
+    uint8_t* spare_take(int64_t layer, uint64_t& off, int64_t expert = -1);
     /// `out` (held by no place) is read from the place at `off` from now on.
     bool spare_land(int64_t layer, int64_t out, uint64_t off);
     /// `in`'s place is free (it is resident on the GPU now).
@@ -495,7 +495,8 @@ private:
     uint64_t xstage_blob_ = 0;
     int64_t exchanges_ = 0;
     int64_t spares_want_ = 0;
-    std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, bytes) of free places
+    std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, capacity bytes) of free places
+    std::unordered_map<uint64_t, uint64_t> spare_cap_;        // offset -> true slot capacity while taken or landed
     std::atomic<int64_t> file_reads_{0};
     int64_t reads_ = 0;
     int fd_ = -1;
