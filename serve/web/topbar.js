@@ -195,7 +195,8 @@ const BTBar = (function () {
     const cur = p => p === page ? ' aria-current="page"' : "";
     return `<a class="brand" href="./" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span>`
       + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
-      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a></nav>`
+      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
+      + `<button type="button" class="chatnav" data-act="chat" aria-expanded="${typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen()}" aria-controls="chat">${esc(t("topbar.chat"))}</button></nav>`
       + `<span class="sep"></span><button type="button" class="btn" data-k="share" data-act="share"${can ? "" : ` aria-disabled="true" title="${esc(t("topbar.shareNeeds"))}"`}>${esc(t("topbar.share"))}</button>`
       + `<div class="dd"${open === "more" ? " data-open" : ""}><button type="button" class="t dots btn q" data-k="more" data-dd="more" aria-haspopup="menu" aria-expanded="${open === "more"}" aria-label="${esc(t("topbar.menu"))}">${ICO.dots}</button>${open === "more" ? morePop(v) : ""}</div>`;
   }
@@ -239,6 +240,7 @@ const BTBar = (function () {
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
     }
+    else if (a === "chat") { open = null; render(); BTChat.toggle(); }
     else if (a === "share") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
   }
   function onKey(e) {
@@ -271,5 +273,11 @@ const BTBar = (function () {
     connect();
     return connect;
   }
-  return { init, update, follow, control, settle, unloadView, state: () => ({ pending, failed }) };
+  // the model the chat talks to: the one loaded and awake, else the engine's current
+  function model() {
+    if (!M) return "";
+    const m = (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
+    return m ? m.id : (M.engine || {}).model || "";
+  }
+  return { init, update, follow, control, model, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed }) };
 })();
