@@ -60,10 +60,15 @@ its own model and KV cache. The slot limit `max-running` applies per replica. Po
 
 Clients use the same model alias for every request. The server sends each request to the replica with the fewest
 outstanding requests when it has no affinity. A session ID keeps the conversation on the last replica that served it.
-Without a session ID, the server prefers the replica with the longest recently seen prompt prefix. Both preferences
-yield when the preferred replica has at least two more outstanding requests than the least busy replica. Each response
-is generated on one GPU, so higher throughput comes from concurrent requests. `/metrics` reports the aggregate generation rate and each replica's
-GPU and state. When the router switches to another configured model, it waits for requests on every replica to finish.
+Without a session ID, the default is to prefer the longest recently seen prompt prefix. Both preferences use a
+less busy replica when the preferred replica is full and the other has room.
+
+With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
+with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
+uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
+
+Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
+state. When the router switches to another configured model, it waits for requests on every replica to finish.
 
 ## Shares
 

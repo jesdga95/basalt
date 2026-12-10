@@ -74,12 +74,14 @@ def load_failure(name: str, e: Exception) -> Exception:
 
 
 class Router:
-    def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None):
+    def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *,
+                 pools=None, pool_spread: bool = False):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
         recently used parked model is ended. With a `registry` the services come later, one `add_service` each, while
         `shared` (the settings every model shares) is all the router has; without one the first service holds them."""
         self.services = list(services)
         self.pools = pools or {}
+        self.pool_spread = pool_spread
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
@@ -511,10 +513,13 @@ class Router:
             elif turn.prefix:
                 def affinity(replica):
                     length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
-                    return length, -self.in_flight[replica]
+                    busy = self.in_flight[replica]
+                    return (-busy, length) if self.pool_spread else (length, -busy)
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
-                if best[0]:
+                if self.pool_spread:
+                    least = candidate
+                elif best[0]:
                     preferred = candidate
             turn.replica = least
             if preferred is not None and self._affinity_takes(preferred, least):
