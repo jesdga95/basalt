@@ -703,6 +703,11 @@ void test_host_memory_namespaced() {
 
 void test_arena_v8_mixed_layout() {
     if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
     using namespace basalt::core;
     using namespace basalt::kernels::cpu;
     constexpr int64_t layers = 2;
