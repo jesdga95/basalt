@@ -166,7 +166,7 @@ runs of each pack in ABBA order on one build, with the same expert placement.
 
 ### STQ packs
 
-Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) keep the published pack's non-expert weights (`dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP) and quantize routed experts per expert directly from BF16 between 2.00 and 4.00 bpw on a single GPU. Measured over the whole [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, same BF16 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2), `--quality-max-context 36864`, `--kv int8`, `--ple-io ram`, single RTX 5070 Ti 16 GB):
+STQ packs are opt-in and cost KLD and top-1 accuracy against the published NVFP4 pack in exchange for a smaller routed-expert VRAM footprint. Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) keep the published pack's non-expert weights (`dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP) and quantize routed experts per expert directly from BF16 in the PAIR1 format (1.50 to 4.00 bpw) on a single GPU. Measured over the whole [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, same BF16 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2), `--quality-max-context 36864`, `--kv int8`, `--ple-io ram`, single RTX 5070 Ti 16 GB at 300 W):
 
 | Pack | Avg bpw | Experts | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|

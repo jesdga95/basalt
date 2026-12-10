@@ -78,7 +78,7 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
 
 Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
 
-STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints and lower KLD at matched size; supported for DeepSeek-V4.1-Flash (single GPU and two-GPU `--gpu-mode split`) and Qwen4-35B-A3B (single GPU), with `--gpu-mode peer` and further models to follow.
+STQ-Trellis (`v8`) packs use mixed-bitrate per-expert trellis quantization (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints; supported for DeepSeek-V4.1-Flash (single GPU and two-GPU `--gpu-mode split`, with lower KLD at matched size) and Qwen4-35B-A3B (single GPU), with `--gpu-mode peer` and further models to follow.
 
 All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
 

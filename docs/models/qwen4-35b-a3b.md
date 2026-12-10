@@ -28,21 +28,15 @@ EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published:
 
 ### Community STQ packs
 
-STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 2.00 and 4.00 bpw directly from BF16 while keeping the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) ([precision](../precision/qwen4-35b-a3b.md#stq-packs)):
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw directly from BF16 while keeping the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) ([precision](../precision/qwen4-35b-a3b.md#stq-packs)):
 
 | Pack | Routed experts avg bpw | Experts VRAM | File size | Target GPU tier |
 |---|---:|---:|---:|---|
-| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.39 GiB | 26.56 GiB | 16 GB VRAM (measured: `97.8%` VRAM @ `256K int8`) |
-| `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.75 | 10.46 GiB | 25.62 GiB | 12 GB VRAM target (`100%` VRAM on 16 GB) |
-| `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.50 | 9.52 GiB | 24.68 GiB | 8 GB VRAM compact (`100%` VRAM on 16 GB) |
+| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.39 GiB | 26.56 GiB | 16 GB |
+| `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.75 | 10.46 GiB | 25.62 GiB | 12 GB |
+| `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.50 | 9.52 GiB | 24.68 GiB | 8 GB |
 
-Hardware scaling and OS / RAM caveats (fixed non-expert VRAM overhead is `~4.5 GiB` with `DFlash 2` or `~4.0 GiB` with `--drafter mtp`, before KV cache):
-
-- **Host RAM (`--ple-io direct` vs `--ple-io ram`):** With `--ple-io direct` (default on NVMe, `0 GiB` PLE RAM), total host RAM is `~11.5–13.6 GiB` (fits comfortably in `32 GB` RAM on both Linux and Windows). Adding `--ple-io ram` locks another `10.73 GiB` (`~22–24.5 GiB` total), which suits `≥48–64 GB` RAM (or clean Linux `32 GB` + `16 GB` GPU) and is tight on Windows `32 GB` alongside desktop apps.
-- **OS VRAM overhead:** Linux exposes nearly full VRAM (`~15.9 / ~11.9 / ~7.9 GiB`), whereas Windows WDDM and desktop apps typically reserve `~0.8–1.2 GiB` VRAM, reducing the expert cache budget accordingly.
-- **16 GB VRAM** *(measured on 1× RTX 5070 Ti 16 GB Linux, `256K int8`, `DFlash 2`):* `3.000bpw-16GB` holds `97.8%` of experts in VRAM (`10,015/10,240` slots, `pp16384` `10,656 tok/s`, decode `333.8 / 740.6 / 262.8 tok/s` `conv/struct/prose`, BF16 Top-1 `91.22%`); `2.750bpw-12GB` (`pp16384` `9,786 tok/s`, decode `327.5 / 772.9 / 267.6 tok/s`) and `2.500bpw-8GB` (`pp16384` `9,746 tok/s`, decode `388.5 / 789.2 / 271.9 tok/s`) load `100%` in VRAM (`1.5` and `2.5 GiB` free before KV growth).
-- **12 GB VRAM** *(target tier; not yet measured on a 12 GB card):* `2.750bpw-12GB` (`10.46 GiB` experts, BF16 Top-1 `90.00%`) leaves roughly `~6.4–7.0 GiB` of VRAM for experts (`~62–67%` resident), with the remainder served from the RAM tier.
-- **8 GB VRAM** *(compact tier; not yet measured on an 8 GB card, heavy RAM-tier / PCIe traffic):* `2.500bpw-8GB` (`9.52 GiB` experts, BF16 Top-1 `88.78%`) with `--drafter mtp` and `--ple-io direct` leaves roughly `~3.5–3.7 GiB` (Linux) or `~2.5–3.0 GiB` (Windows WDDM) for experts in VRAM.
+Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (default on NVMe), host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
 
 EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start):
 
