@@ -9,7 +9,16 @@ const chatEsc = s => String(s ?? "").replace(/[&<>"']/g, c => CHAT_ESC[c]);
 
 /* ---- the renderer: text in, escaped markup out ---- */
 const CHAT_COPY = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 5.5V4.5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1"/><rect x="5.5" y="5.5" width="8" height="8" rx="2"/></svg>`;
-const chatInline = s => chatEsc(s).replace(/`([^`\n]+)`/g, "<code>$1</code>");
+// inline: code spans and links are lifted out first so nothing inside them is formatted, then bold and italic, all on escaped text
+const chatFmt = e => e.replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, "<strong>$1</strong>")
+  .replace(/(?<![*\w])\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*(?![*\w])/g, "<em>$1</em>")
+  .replace(/(?<![\w_])_(?=[^\s_])([^_\n]+?)(?<=[^\s_])_(?![\w_])/g, "<em>$1</em>");
+function chatInline(s) {
+  const keep = [], hold = h => `\u0000${keep.push(h) - 1}\u0000`;
+  let e = chatEsc(s).replace(/`([^`\n]+)`/g, (_, c) => hold(`<code>${c}</code>`));
+  e = e.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s()<>]+)\)/g, (_, t, u) => hold(`<a href="${u}" target="_blank" rel="noopener noreferrer">${chatFmt(t)}</a>`));
+  return chatFmt(e).replace(/\u0000(\d+)\u0000/g, (_, i) => keep[+i]);
+}
 function chatRender(src, copyLabel = "Copy code") {
   const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n"), out = [];
   let para = [], list = null, fence = null;
@@ -23,6 +32,8 @@ function chatRender(src, copyLabel = "Copy code") {
     }
     const open = /^\s*```\s*([\w+#.-]*)/.exec(line);
     if (open) { flushPara(); flushList(); fence = { lang: open[1], lines: [] }; continue; }
+    const hd = /^\s{0,3}#{1,3}\s+(.*?)\s*#*\s*$/.exec(line);
+    if (hd) { flushPara(); flushList(); out.push(`<p class="hd"><strong>${chatInline(hd[1])}</strong></p>`); continue; }
     const li = /^\s*(?:([-*])|(\d+)[.)])\s+(.*)$/.exec(line);
     if (li) {
       flushPara();
