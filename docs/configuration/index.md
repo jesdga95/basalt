@@ -231,3 +231,9 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+
+## Imported Responses history
+
+`/v1/responses` replays explicit `input_text` from an `agent_message` item as assistant history.
+Basalt marks encrypted parts as unavailable without decoding them. An agent message with no readable
+text is skipped. If no readable conversation remains, send the retained history or a new user message.
