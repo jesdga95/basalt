@@ -82,8 +82,6 @@ A video's line gives its records, its rows per record and its token count, the l
 encoder's time in `ms`. A refused request still gets its lines, ending in `status=refused`, with `canvas=?`, `tokens=?`
 and `cache=?` for a picture that was not encoded, so the log says which picture the error is about.
 
-`--dump-image DIR` writes each request's images as the encoder received them, as `image-<n>-<digest>.png` (`.jpg` and so
-on by format), where the digest is the first 8 hex characters of those bytes' SHA-256 (the line's `digest` is the rows'). That is the file to look at when an answer about a picture looks wrong and the input may be the cause.
 `python3 -m serve.checkimage FILE --model PACK` encodes one picture with the sidecar, with no model loaded, and prints
 the same line: it tells an encoder fault from a model fault, and it runs where the pack does not fit the card.
 

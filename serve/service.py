@@ -4,7 +4,6 @@ from __future__ import annotations
 import collections
 import contextlib
 import ctypes
-import hashlib
 import inspect
 import subprocess
 import threading
@@ -27,8 +26,8 @@ from serve.models import Dialect, dialect_for
 from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources, source_kind
-from serve.engine.vision import (IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision, image_format,
-                                 image_line, video_line)
+from serve.engine.vision import (IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision, image_line,
+                                 video_line)
 from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
@@ -83,27 +82,6 @@ BEST_MAX_READ_TOK_S = 200000  # a prompt read faster than this pairs the wrong t
 RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean with the span floored
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
-DUMP_IMAGE = None        # --dump-image DIR: write each request's images as the encoder received them
-IMAGE_EXT = {"PNG": "png", "JPEG": "jpg", "GIF": "gif", "BMP": "bmp", "WEBP": "webp", "HEIF": "heif",
-             "TIFF": "tif"}
-
-
-def dump_images(media, datas) -> None:
-    """--dump-image: write each image's bytes as the encoder received them, under a name that says which one it is.
-    This is the file to look at when the model's answer looks wrong and the input may be the cause."""
-    folder = Path(DUMP_IMAGE)
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        k = 0
-        for item, data in zip(media, datas):
-            if item["type"] != "image":
-                continue
-            k += 1
-            ext = IMAGE_EXT.get(image_format(data), "bin")
-            digest = hashlib.sha256(data).hexdigest()[:8]
-            (folder / f"image-{k}-{digest}.{ext}").write_bytes(data)
-    except OSError as e:
-        print(f"[server] warning: --dump-image could not write to {folder}: {e}", flush=True)
 
 
 class Outcome(str):
@@ -1601,8 +1579,6 @@ class Service:
                 self.images_waiting -= held
         tokens = sum(r for r in results if isinstance(r, int))
         self._count_media(len(images), tokens)
-        if DUMP_IMAGE and datas:
-            dump_images(media, datas)
         print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
               f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
         if DEBUG:

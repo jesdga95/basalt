@@ -5,7 +5,6 @@ import os
 import struct
 import tempfile
 import unittest
-from pathlib import Path
 
 from serve import checkimage, service
 from serve.engine.image_source import source_kind
@@ -171,20 +170,6 @@ class Line(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertTrue(all(line.endswith("status=refused") for line in lines), lines)
         self.assertRegex(lines[0], r"canvas=\? tokens=\? cache=\?")
-
-
-class Dump(unittest.TestCase):
-    def test_dump_writes_the_bytes_the_encoder_got(self):
-        with tempfile.TemporaryDirectory() as d:
-            service.DUMP_IMAGE = d
-            self.addCleanup(setattr, service, "DUMP_IMAGE", None)
-            media = [{"type": "image", "source": "data:image/png;base64,AAAA"},
-                     {"type": "video", "source": "/tmp/clip.mp4"}]
-            service.dump_images(media, [png(10, 10), b"mp4"])
-            files = os.listdir(d)
-            self.assertEqual(len(files), 1)                  # a video is not dumped
-            self.assertTrue(files[0].startswith("image-1-") and files[0].endswith(".png"), files)
-            self.assertEqual((Path(d) / files[0]).read_bytes(), png(10, 10))
 
 
 class Check(unittest.TestCase):

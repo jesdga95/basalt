@@ -536,7 +536,7 @@ def main() -> int:
         fail(f"--config: {e}")
     a = settings[0][0]                                  # the options every model shares read the same in each
     multi = len(settings) > 1
-    service.DEBUG, service.DUMP_IMAGE, engine_process.REQUEST_LINES = a.debug, a.dump_image, a.request_lines
+    service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
     logs = LogBuffer()                                  # this process's and the engine's output
     sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
                               TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
