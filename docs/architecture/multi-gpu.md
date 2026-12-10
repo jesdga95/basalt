@@ -8,7 +8,7 @@ idle without the user having named it. Batching is built the same way (see [batc
 ## The settings
 
 `gpu` says which cards, `gpu-mode` what they do together, `gpu-share` in what proportions. The same three names are used by the
-flags (`--gpu`, `--gpu-mode`, `--gpu-share`) of `basalt`, `basalt-bench` and `basalt-probe`, and by the entry options of the
+flags (`--gpu`, `--gpu-mode`, `--gpu-share`) of `basalt` and `basalt-bench`, and by the entry options of the
 server config (`serve/config.py` `MODEL_OPTIONS`), so each model in a config sets its own.
 
 | Setting | Values | Default | Meaning |

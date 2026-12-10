@@ -18,7 +18,6 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/program/expert_spill.hpp"
-#include "basalt/program/probe_rates.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -379,8 +378,6 @@ public:
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
     /// The server's expert map of this tier alone (core::expert_map_build over expert_pairs).
     void expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
-    /// What `PROBE rates` measures: this tier's pool, RAM blobs, formats and second card.
-    void probe_env(program::ProbeEnv& env);
 
 private:
     bool plan_ext(std::string& err);

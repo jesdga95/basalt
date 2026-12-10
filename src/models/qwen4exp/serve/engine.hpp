@@ -58,8 +58,6 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/ppl_gate.hpp"
-#include "basalt/program/probe_rates.hpp"
-namespace basalt::models::qwen4exp { std::shared_ptr<basalt::program::ProbePeerPath> make_probe_peer_path(); }
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
@@ -344,9 +342,6 @@ private:
     bool xq_word_failed{};
     int S{};
     int S_mtp{};
-    std::vector<int32_t> res_at_start{};
-    std::vector<int32_t> peer_at_start{};
-    std::vector<int32_t> prof_rank_start{};
     int64_t rounds{};
     std::optional<basalt::spec::SuffixDrafter> sfx;
     std::optional<basalt::spec::DraftPolicy> policy;
@@ -730,9 +725,6 @@ private:
     bool round_begin(int running, std::string& e);
     /// The running totals behind a window's time (core/window_parts.hpp), over both verifier chains.
     bool window_parts(basalt::core::WindowParts& p) const;
-    basalt::model::Result probe_env(basalt::program::ProbeEnv& env);
-    basalt::model::Result probe_command(const std::string& line);
-    bool probe_adapt(const std::string& cmd, std::string& e);
     bool sleep_cache(bool down, int64_t& slots, std::string& e);
     bool vram_reserve(int64_t mib, int64_t& slots, std::string& e);
     basalt::program::serve::LookupCounts lookup_counts_now() { return lookup_counts(); }
