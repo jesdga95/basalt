@@ -312,6 +312,8 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
+`--vision-max-pixels N` (config: `"vision-max-pixels"` in a model entry or `engine`; `0` = off, default) scales images larger than `N` pixels down proportionally through Pillow before encoding, while images at or below `N` pass through unchanged. The 64-megapixel pre-decode limit still refuses larger headers before pixels are decoded.
+
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
 then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a

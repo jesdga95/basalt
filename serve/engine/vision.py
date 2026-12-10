@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ from serve.util.console import tagged
 VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
+IMAGE_MIN_PIXELS = 1024                         # one 32x32 merged patch group (--vision-max-pixels lower bound)
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
@@ -222,6 +224,7 @@ class Vision:
         self.cache: dict[str, tuple[Path, int, int, str]] = {}  # LRU cache: file, image tokens, bytes, publish digest
         self.cache_bytes = 0
         self.media_cache = bool(cfg.get("media_cache", False))
+        self.max_pixels: int | None = cfg.get("max_pixels") or None
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}                # image -> requests using it
@@ -370,7 +373,7 @@ class Vision:
                 if hit:
                     data = raw
                 else:
-                    data = self.normalize(raw)
+                    data = self._normalize(raw)
                     if data is not raw and rkey is not None and lock is not None and raw_keys is not None:
                         nkey = hashlib.sha256(data).hexdigest()[:32]
                         with lock:
@@ -383,6 +386,10 @@ class Vision:
                 seen[source] = data
             out.append(seen[source])
         return out
+
+    def _normalize(self, data: bytes) -> bytes:
+        max_pixels = getattr(self, "max_pixels", None)
+        return self.normalize(data, max_pixels) if max_pixels else self.normalize(data)
 
     @staticmethod
     def _exif_rotated(data: bytes) -> bool:
@@ -397,20 +404,67 @@ class Vision:
             return False
 
     @staticmethod
-    def normalize(data: bytes) -> bytes:
-        """Formats the decoder reads pass through; others are converted to PNG. A JPEG with an EXIF Orientation
-        other than 1 is turned upright first (needs Pillow). An image past IMAGE_MAX_PIXELS is refused before its
-        pixels are loaded; the decoder enforces the same budget for the formats it reads itself."""
-        jpeg = data[:3] == b"\xff\xd8\xff"
-        if (jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
-                data[:6] in (b"GIF87a", b"GIF89a"):
-            return data
-        with _decodes:
-            return Vision._converted(data)
+    def _passthrough_format(data: bytes) -> str | None:
+        """The decoder's native format matching `data`'s header, or None."""
+        if data[:3] == b"\xff\xd8\xff":
+            return "JPEG"
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "PNG"
+        if data[:2] == b"BM":
+            return "BMP"
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return "GIF"
+        return None
 
     @staticmethod
-    def _converted(data: bytes) -> bytes:
-        """The image through Pillow, as a PNG."""
+    def _exceeds_pixel_cap(data: bytes, fmt: str, max_pixels: int) -> bool:
+        """Header-only check whether a native-format image exceeds `max_pixels` without decoding pixels.
+        A decompression bomb returns True so _converted refuses it before loading pixels; a corrupt header returns
+        False so the decoder reports its own error."""
+        try:
+            import io
+            from PIL import Image
+        except ImportError:
+            raise ValueError("resizing images (--vision-max-pixels) needs Pillow "
+                             "(python -m pip install pillow)") from None
+        try:
+            with Image.open(io.BytesIO(data), formats=[fmt]) as im:
+                return im.width * im.height > max_pixels
+        except Image.DecompressionBombError:
+            return True
+        except Exception:  # noqa: BLE001 - corrupt native header: leave to the decoder's own error
+            return False
+
+    @staticmethod
+    def _scaled_size(width: int, height: int, max_pixels: int) -> tuple[int, int]:
+        """Aspect-preserving dimensions within `max_pixels` without upscaling."""
+        scale = math.sqrt(max_pixels / (width * height))
+        nw = max(1, min(width, int(width * scale)))
+        nh = max(1, min(height, int(height * scale)))
+        if nw * nh > max_pixels:
+            if nw >= nh:
+                nw = max(1, max_pixels // nh)
+            else:
+                nh = max(1, max_pixels // nw)
+        return nw, nh
+
+    @staticmethod
+    def normalize(data: bytes, max_pixels: int | None = None) -> bytes:
+        """Formats the decoder reads pass through; others are converted to PNG. A JPEG with an EXIF Orientation
+        other than 1 is turned upright first (needs Pillow). When `max_pixels` is set, images above that pixel
+        count are scaled down proportionally through Pillow, while images at or below it stay unchanged. An image
+        past IMAGE_MAX_PIXELS is refused before its pixels are loaded; the decoder enforces the same budget for
+        the formats it reads itself."""
+        fmt = Vision._passthrough_format(data)
+        if fmt is not None and not (fmt == "JPEG" and Vision._exif_rotated(data)):
+            if not max_pixels or not Vision._exceeds_pixel_cap(data, fmt, max_pixels):
+                return data
+        with _decodes:
+            return Vision._converted(data, max_pixels=max_pixels)
+
+    @staticmethod
+    def _converted(data: bytes, max_pixels: int | None = None) -> bytes:
+        """The image through Pillow, as a PNG, optionally scaled down to `max_pixels`."""
         try:
             import io
             from PIL import Image, UnidentifiedImageError
@@ -427,6 +481,8 @@ class Vision:
             im.load()
             from PIL import ImageOps
             im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied
+            if max_pixels and im.width * im.height > max_pixels:
+                im = im.resize(Vision._scaled_size(im.width, im.height, max_pixels), Image.Resampling.LANCZOS)
         except ValueError:
             raise                                        # the pixel budget's own message
         except Image.DecompressionBombError:
@@ -581,7 +637,7 @@ class Vision:
                     self._pin(nkey, pins)
                     return blob, self.cache[nkey][1]
         if nkey is not None:
-            data = self.normalize(data)
+            data = self._normalize(data)
             key = hashlib.sha256(data).hexdigest()[:32]
         else:
             key = rkey
@@ -731,6 +787,7 @@ class EngineVision(Vision):
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
         self.media_cache = bool(cfg.get("media_cache", False))
+        self.max_pixels: int | None = cfg.get("max_pixels") or None
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}
@@ -765,34 +822,40 @@ class EngineVision(Vision):
 
     def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
-        keys, datas = [], {}
+        keys, datas, results, pre_pinned = [], {}, {}, set()
         raw_keys = getattr(self, "raw_keys", {})
         rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
         need_norm = []
         with self.lock:
             for i, (data, rkey) in enumerate(zip(images, rkeys)):
                 nkey = raw_keys.get(rkey)
-                if nkey is not None and nkey in self.cache:
-                    keys.append(nkey)
-                    datas[nkey] = data
-                elif nkey is not None:
-                    keys.append(None)
-                    need_norm.append((i, data, rkey))
+                if nkey is not None:
+                    blob = self._read_verified(nkey)
+                    if blob is not None:
+                        self._pin(nkey, pins)
+                        pre_pinned.add(i)
+                        keys.append(nkey)
+                        results[nkey] = (blob, self.cache[nkey][1])
+                    else:
+                        keys.append(None)
+                        need_norm.append((i, data, rkey))
                 else:
                     keys.append(rkey)
                     datas[rkey] = data
-        normalized = [(i, rkey, self.normalize(data)) for i, data, rkey in need_norm]
+        normalized = [(i, rkey, self._normalize(data)) for i, data, rkey in need_norm]
         with self.lock:
             for i, rkey, data in normalized:
                 key = hashlib.sha256(data).hexdigest()[:32]
                 raw_keys[rkey] = key
                 keys[i] = key
                 datas[key] = data
-            for k in keys:
-                self._pin(k, pins)
-            results = {}                                  # key -> (verified bytes, tokens): the same read the model gets
+            for i, k in enumerate(keys):
+                if i not in pre_pinned:
+                    self._pin(k, pins)
             todo = []
             for k in dict.fromkeys(keys):
+                if k in results:
+                    continue
                 blob = self._read_verified(k)
                 if blob is None:
                     todo.append(k)

@@ -12,7 +12,8 @@ from pathlib import Path
 
 from serve import ROOT
 from serve.engine.image_source import parse_url_host
-from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
+from serve.engine.vision import (IMAGE_MAX_PIXELS, IMAGE_MIN_PIXELS, VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE,
+                                 vision_mode)
 from serve.util.config_json import load_config_json
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
@@ -24,7 +25,7 @@ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the confi
 # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
 ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
-    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+    "gpu", "gpu-mode", "gpu-share", "vision", "vision-exe", "vision-max-pixels", "media-cache", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "thinking-max-codeblocks", "answer-room", "temperature", "top-p", "top-k", "min-p",
     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
@@ -607,6 +608,19 @@ def cost_rate(text: str) -> float:
     return v
 
 
+def vision_max_pixels(text: str) -> int:
+    """argparse type: an image's downscale pixel cap, 0 (off) or IMAGE_MIN_PIXELS..IMAGE_MAX_PIXELS."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected 0 (off) or a whole number from {IMAGE_MIN_PIXELS} to {IMAGE_MAX_PIXELS}, not {text!r}") from None
+    if n != 0 and not IMAGE_MIN_PIXELS <= n <= IMAGE_MAX_PIXELS:
+        raise argparse.ArgumentTypeError(
+            f"expected 0 (off) or a whole number from {IMAGE_MIN_PIXELS} to {IMAGE_MAX_PIXELS}, not {n}")
+    return n
+
+
 def video_tokens(text: str) -> int:
     """argparse type: a video's token budget, a whole number from 64 to 262144."""
     try:
@@ -648,6 +662,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vision-exe", metavar="PATH",
                     help="custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); "
                          "default: basalt-vision beside the engine binary")
+    ap.add_argument("--vision-max-pixels", type=vision_max_pixels, default=0, metavar="N",
+                    help="scale images larger than N pixels down proportionally before encoding (0 = off, default; "
+                         f"or {IMAGE_MIN_PIXELS}..{IMAGE_MAX_PIXELS}); images at or below N pass through unchanged. "
+                         "Needs Pillow; the 64-megapixel pre-decode limit still applies")
     ap.add_argument("--media-cache", action="store_true", default=False,
                     help="reuse in-memory image embeddings with --vision dynamic when the engine supports it")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
