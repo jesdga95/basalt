@@ -1,9 +1,12 @@
 // prefill_ple_warm_race_test - the PLE product warm-up must not run out of band.  1. a warm-up for a new row count
 // blocks its caller until the cuBLAS kernel is loaded (the pre-fix implementation returned at once, leaving the work
-// on an async thread);  2. on Linux the warm-up spawns no thread;  3. warm-ups on a worker thread beside driver
-// traffic on the main thread - the prompt read beside decode - complete without the driver stalling.
+// on an async thread);  2. the warm-up spawns no thread (where the OS lists the process's threads);  3. warm-ups on a
+// worker thread beside driver traffic on the main thread - the prompt read beside decode - complete without the
+// driver stalling.
 // Exit 77 without a CUDA device or with too little free VRAM for the warm-up buffers.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+
+#include <basalt/platform/system.hpp>
 
 #include <cuda_runtime.h>
 
@@ -12,22 +15,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <thread>
-
-#if defined(__linux__)
-#include <dirent.h>
-
-namespace {
-int thread_count() {
-    DIR* d = opendir("/proc/self/task");
-    if (d == nullptr) return -1;
-    int n = 0;
-    while (dirent* e = readdir(d))
-        if (e->d_name[0] != '.') ++n;
-    closedir(d);
-    return n;
-}
-}  // namespace
-#endif
 
 int main() {
     int failures = 0;
@@ -53,9 +40,7 @@ int main() {
 
     // 1. The warm-up blocks its caller.
     const int64_t rows = 17000;
-#if defined(__linux__)
-    const int threads_before = thread_count();
-#endif
+    const int threads_before = basalt::platform::threads_in_disk_wait().threads;  // 0 where the OS has no listing
     const auto t0 = std::chrono::steady_clock::now();
     basalt::prefill::Gemm::warm_ple_products(rows);
     const double warm_ms =
@@ -69,12 +54,14 @@ int main() {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     check("a repeated row count is deduplicated", dedup_ms * 4.0 < warm_ms);
 
-#if defined(__linux__)
-    // 2. No warm-up thread outlives the call.
-    const int threads_after = thread_count();
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    check("no warm-up thread is spawned", threads_after == threads_before && thread_count() == threads_before);
-#endif
+    // 2. No warm-up thread outlives the call (skipped where the OS lists no threads).
+    if (threads_before > 0) {
+        const int threads_after = basalt::platform::threads_in_disk_wait().threads;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        check("no warm-up thread is spawned",
+              threads_after == threads_before &&
+                  basalt::platform::threads_in_disk_wait().threads == threads_before);
+    }
 
     // 3. Warm-ups on one thread beside driver traffic on another.  Each shape is new, so every call is a real
     // warm-up; the main thread keeps submitting work while the worker warms.
