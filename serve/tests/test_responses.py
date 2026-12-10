@@ -538,5 +538,28 @@ class ToolRoundTrip(Server):
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
 
 
+class InterruptedToolCall(Server):
+    script = ("</think>\n\n<tool_call>\n<function=read_forecast>\n"
+              "<parameter=city>\nMon")
+
+    def test_eos_mid_tool_call_is_an_incomplete_response(self):
+        tools = [{"type": "function", "name": "read_forecast", "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
+        }}]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                code, result = self.post({"input": "Get the forecast.", "tools": tools, "stream": stream})
+                self.assertEqual(code, 200, result)
+                if stream:
+                    self.assertEqual(result[-1]["type"], "response.incomplete")
+                    self.assertNotIn("response.completed", [event["type"] for event in result])
+                    result = result[-1]["response"]
+                self.assertEqual(result["status"], "incomplete")
+                self.assertIsNone(result["incomplete_details"])
+                call = next(item for item in result["output"] if item["type"] == "function_call")
+                self.assertEqual(call["status"], "incomplete")
+                self.assertEqual(call["name"], "read_forecast")
+
+
 if __name__ == "__main__":
     unittest.main()
