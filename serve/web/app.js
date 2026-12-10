@@ -16,9 +16,6 @@ const kt = n => n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1
 const lim = n => n >= 10000 ? kt(n) : fmt(n);   // token limit: 8,192, 41.2k, 262k
 const tick = n => n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(Math.round(n));
 const API = { openai: "OpenAI", anthropic: "Anthropic" };
-const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
-const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d+-Core Processor$/i, "")
-  .replace(/\s+CPU\s+@.*$/i, "").replace(/\s+Processor$/i, "").replace(/\s+/g, " ").trim();
 
 const storeGet = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
 const storeSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
@@ -112,22 +109,10 @@ function hoverChart(el, a) {
   paint();
 }
 
-/* ---- top bar ---- */
-function setState(s, label) { $("#state").dataset.s = s; text($("#state"), label); }
-
 /* ---- session figures ---- */
 const big = n => !num(n) ? "-" : n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : kt(n);
 const dur = ms => !num(ms) || ms <= 0 ? "-" : ms < 60000 ? BTI18N.t('ui.seconds', { n: Math.round(ms / 1000) }) : ms < 3600000 ? BTI18N.t('ui.minutes', { n: Math.round(ms / 60000) }) : BTI18N.t('ui.hours', { n: (ms / 3600000).toFixed(1) });
 const uptime = () => M && M.totals && num(M.totals.since) ? dur(Date.now() - M.totals.since * 1000) : "-";
-// the state word, annotated by the phase: exactly one running request (with several, one request's phase would stand for all)
-function stateWord(live, name) {
-  const p = live.phase;
-  if (live.state !== "generating" || (live.slots || {}).active !== 1 || !p) return [name, ""];
-  if (p === "thinking") return [BTI18N.t('state.thinking'), ""];
-  if (p === "answering") return [BTI18N.t('state.answering'), ""];
-  if (p.startsWith("writing a tool call") || p === "tool call complete") return [BTI18N.t('state.toolCall'), p.startsWith("writing a tool call: ") ? BTI18N.t('state.toolCallNamed', { name: p.slice("writing a tool call: ".length) }) : p];
-  return [name, ""];
-}
 // the conversation cache, only when something is cached and a model is up
 const cached = (conv, live) => !["unloaded", "asleep", "loading"].includes(live.state) && conv && num(conv.parked) && conv.parked > 0;
 const usd = v => !num(v) || v === 0 ? "$0" : v < 0.01 ? `$${v.toFixed(4)}` : v < 1 ? `$${v.toFixed(3)}` : v < 100 ? `$${v.toFixed(2)}` : `$${fmt(v, 2)}`;
@@ -154,18 +139,6 @@ function heatAt(t) {
 }
 const heatTop = (best, v) => Math.max(400, Math.ceil((Math.max(best || 0, v || 0) * 1.1) / 100) * 100);
 
-/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
-   its fallback all use that rule ---- */
-const MIN_READ = 512;
-const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
-const realRead = x => x.prompt_ms > 0 && readOf(x) >= MIN_READ;
-const readRate = x => readOf(x) / (x.prompt_ms / 1000);
-// the server's best prefill; without one, the fastest real read among the listed requests
-function bestRead(best, reqs) {
-  if (best.prefill) return best.prefill;
-  const top = reqs.filter(realRead).sort((a, b) => readRate(b) - readRate(a))[0];
-  return top ? { tok_s: readRate(top), id: top.id, read_tokens: readOf(top), time: top.time, recent: true } : null;
-}
 
 /* ---- Speed: each figure is a number and one 60 s chart. Best, the cache, the last prompt and the prefix hit are in the number's
    tooltip and in Requests; the per-slot lines are in Slots ---- */
@@ -321,7 +294,7 @@ function setTab(t) {
 }
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
 document.addEventListener("keydown", e => {
-  if (e.target.closest("input, textarea, .ms") || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.target.closest("input, textarea, .top") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k >= "1" && k <= "4") setTab(TABS[+k - 1]);
   else if (k === "l") setTab("logs");
@@ -678,76 +651,6 @@ function drawHw(hw, st, hist, eng) {
   html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
 }
 
-/* ---- several models: the picker names the model and choosing an unloaded one loads it; Unload beside the name ---- */
-const WORD = { loaded: BTI18N.t('ui.loaded'), unloaded: BTI18N.t('ui.load'), loading: BTI18N.t('ui.loading'), failed: BTI18N.t('ui.failed'), starting: BTI18N.t('ui.checking') };
-const rowWord = m => m.asleep && m.status.value === "loaded" ? BTI18N.t('ui.asleep') : WORD[m.status.value] || m.status.value;
-// a load or unload in flight: one post per click, the button or state word says so until the models list shows it took
-// (the model loading or loaded, or no longer loaded); a failed post restores the controls and shows the error in the header
-let pending = null, failed = null;
-const ACT = { "v1/load": [BTI18N.t('ui.loadingEllipsis'), BTI18N.t('ui.loadFailed')], "v1/unload": [BTI18N.t('ui.unloading'), BTI18N.t('ui.unloadFailed')] };
-function control(path, id) {
-  if (pending) return;
-  const p = pending = { path, id, ok: false };
-  draw();
-  fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-                body: JSON.stringify({ model: id }) })
-    .then(async r => {
-      if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
-      p.ok = true;             // the next reading of the models list settles it
-    })
-    .catch(e => { if (pending === p) pending = null; failed = { text: `${ACT[path][1]}: ${e.message}`, until: Date.now() + 8000 }; draw(); });
-}
-// whether the models list shows the pending action took; a post that answered ok settles at the next reading anyway
-function settle(models, fresh) {
-  if (!pending) return;
-  const m = models.find(x => x.id === pending.id), v = m ? m.status.value : null;
-  if ((pending.path === "v1/unload" ? v !== "loaded" : v === "loading" || (v === "loaded" && !m.asleep)) || (fresh && pending.ok)) pending = null;
-}
-function unloadView(models, live) {
-  if (live.state === "loading") return { hidden: true };
-  const m = models.find(x => x.status.value === "loaded" && !x.asleep)
-    || models.find(x => x.status.value === "loaded" && x.parked_mib == null);
-  if (!m) return { hidden: true };
-  if (pending) return { hidden: false, id: m.id, disabled: true, label: pending.path === "v1/unload" ? ACT["v1/unload"][0] : BTI18N.t('models.unload'), title: "" };
-  const busy = live.state === "reading" || live.state === "generating" || live.queued > 0;
-  return { hidden: false, id: m.id, disabled: busy, label: BTI18N.t('models.unload'), title: busy ? BTI18N.t('models.requestRunningOrQueued') : BTI18N.t('models.unloadTitle', { id: m.id }) };
-}
-function buildPicker(root) {
-  BTPicker.mount(root, { onPick: o => { if (o.classList.contains("go")) control("v1/load", o.dataset.v); } });
-}
-function drawModels(models, shown) {
-  const root = $("#models"), many = models.length > 1;
-  root.hidden = !many; $("#model").hidden = many;
-  if (!many) return;
-  if (!root.firstElementChild) buildPicker(root);
-  const busy = models.some(m => m.status.value === "loading" || m.status.value === "starting") || !!pending;
-  const name = (models.find(m => m.status.value === "loading") || {}).id || shown || "";
-  text(root.firstElementChild.firstElementChild, name);
-  const pop = root.querySelector(".pop"), sig = models.map(m => `${m.id}|${rowWord(m)}`).join() + "|" + name + "|" + busy;
-  if (pop.dataset.sig === sig) return;
-  pop.dataset.sig = sig;
-  const focused = pop.contains(document.activeElement) ? document.activeElement.dataset.v : null;
-  pop.replaceChildren(...models.map(m => {
-    const b = document.createElement("button"); b.type = "button"; b.setAttribute("role", "menuitemradio");
-    const v = m.status.value, go = v === "unloaded" || (v === "failed" && !m.status.error) || (v === "loaded" && !!m.asleep);
-    b.className = go ? "opt go" : "opt"; b.dataset.v = m.id; b.disabled = busy;
-    b.setAttribute("aria-checked", String(m.id === name));
-    const n = document.createElement("b"), w = document.createElement("span");
-    n.textContent = m.id; w.textContent = rowWord(m); if (m.status.error) b.title = m.status.error;
-    b.append(n, w);
-    return b;
-  }));
-  if (focused) [...pop.children].find(b => b.dataset.v === focused && !b.disabled)?.focus();
-}
-// the Unload button: for the loaded model; off while a request runs or waits, when the server would refuse it
-function drawUnload(models, live) {
-  const b = $("#unload"), u = unloadView(models, live);
-  b.hidden = u.hidden;
-  if (u.hidden) return;
-  b.dataset.v = u.id; b.disabled = u.disabled; b.title = u.title; text(b, u.label);
-}
-$("#unload").addEventListener("click", e => control("v1/unload", e.currentTarget.dataset.v));
-
 /* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
    and now and then one column flares ember and cools back to stone over ~9 s. The mark's seven columns sit at the centre, its
    middle one ember. Canvas at 8 frames a second, skipped while the tab is hidden and stopped when a model loads;
@@ -817,25 +720,9 @@ function draw() {
   if (!M) return;
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
   const total = (live.slots || {}).total || 1, slots = M.slots || [];
-  const name = BTI18N.stateLabel(live.state);
-  const ld = live.state === "loading" ? live.load || {} : null, weights = ld && ld.kind !== "wake";
   const models = M.models || [];
-  // the start-up checks run while the page is up: how far they are, and the models they refused
-  const up = M.startup && M.startup.state === "starting" ? M.startup : null, refused = (M.startup && M.startup.failed) || [];
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
-  const [sw, swTip] = stateWord(live, name);
-  $("#state").title = refused.length ? refused.map(f => `${f.model}: ${f.error}`).join("\n") : swTip;
-  if (failed && Date.now() > failed.until) failed = null;
-  if (failed) { setState("error", failed.text); $("#state").title = failed.text; }
-  else if (pending && pending.path === "v1/load") setState("loading", ACT["v1/load"][0]);
-  else if (up) setState("loading", BTI18N.t('ui.checkingModelsLine', { checked: up.checked, total: up.total }));
-  else setState(live.state || BTI18N.t('ui.idleLowercase'), weights ? BTI18N.t('ui.loading') : ld ? BTI18N.t('ui.wakingUp') : live.queued > 0 ? BTI18N.t('ui.stateQueued', { state: name, queued: live.queued }) : none ? models.some(m => m.status.value === "failed") ? BTI18N.t('ui.loadFailed') : BTI18N.t('ui.noModel') : sw);
-  const pct = weights && num(ld.percent) ? ld.percent : null;
-  text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;
-  $("#pbar").hidden = !weights; $("#pbar").firstElementChild.style.width = `${pct || 0}%`;
-  text($("#model"), eng.model || "");
-  drawModels(models, eng.model);
-  drawUnload(models, live);
+  BTBar.update(M);
   drawTotals(M.totals);
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
@@ -899,52 +786,15 @@ function clearLog(note) {
   $("#ticker").dataset.lvl = "";
 }
 
-/* ---- streamed state and logs ---- */
-function stream(path, receive, status) {
-  let controller = null, retry = null, stopped = false;
-  function cancel() {
-    clearTimeout(retry); retry = null;
-    controller?.abort(); controller = null;
-
-  }
-  async function connect() {
-    cancel();
-    if (stopped) return;
-    const own = controller = new AbortController();
-    let reader;
-    try {
-      status("connecting");
-      const r = await fetch(path(), { signal: own.signal, cache: "no-store",
-        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} });
-      if (own.signal.aborted) return;
-      if (r.status === 401) { status("locked"); return; }
-      if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
-      reader = r.body.getReader();
-      const decoder = new TextDecoder(), parse = createLogParser(data => { receive(data); status("live"); });
-      while (!own.signal.aborted) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error("Connection closed");
-        if (!own.signal.aborted) parse(decoder.decode(value, { stream: true }));
-      }
-    } catch (e) {
-      if (own.signal.aborted) return;
-      status("offline"); retry = setTimeout(connect, 2000);
-    } finally {
-      if (reader) { try { await reader.cancel(); } catch (_) {} reader.releaseLock(); }
-    }
-  }
-  window.addEventListener("pagehide", () => { stopped = true; cancel(); });
-  window.addEventListener("pageshow", () => { if (stopped) { stopped = false; connect(); } });
-  return connect;
-}
+/* ---- streamed state and logs (stream() is topbar.js's) ---- */
 const connectState = stream(() => "api/state/stream", data => {
-  M = data; settle(M.models || [], true); $("#auth").hidden = true; draw();
+  M = data; $("#auth").hidden = true; draw();
 }, state => {
   if (state === "locked" || state === "offline") {
     $("#auth").hidden = state !== "locked"; M = null;
-    setState("offline", state === "locked" ? BTI18N.t('ui.locked') : BTI18N.t('ui.offline'));
+    BTBar.update(null, state === "locked");
   }
-});
+}, () => apiKey);
 let lastLog = null, logInstance = null;
 const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   `?after=${lastLog}&instance=${encodeURIComponent(logInstance)}`), data => {
@@ -960,7 +810,7 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   if (!logCount && !reset) clearLog(BTI18N.t('ui.noLogLinesYet'));
   if (reset && !fresh.length && !data.dropped) draw();
 }, state => text($("#log-status"), { connecting: BTI18N.t('ui.connecting'), locked: BTI18N.t('ui.apiKeyRequired'),
-  live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]));
+  live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]), () => apiKey);
 $("#auth").onsubmit = e => {
   e.preventDefault(); apiKey = $("#key").value.trim(); storeSet("basalt.key", apiKey);
   connectState(); connectLogs();
@@ -1055,6 +905,5 @@ async function resetTotals() {
   } catch (e) { priceMsg(e.message, "err"); }
 }
 
-$("#host").textContent = location.host;
-fetch("health").then(r => r.json()).then(h => { $("#keyed").hidden = !h.api_key; }).catch(() => {});
+BTBar.init($("#top"), "console");
 drawPanes(); connectState(); connectLogs();

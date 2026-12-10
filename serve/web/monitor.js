@@ -282,7 +282,7 @@ $("#clear").addEventListener("click", async () => {
 });
 $("#back").addEventListener("click", () => $("#read").classList.remove("open"));
 $("#auth").addEventListener("submit", e => {
-  e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("basalt.key", apiKey); refresh();
+  e.preventDefault(); apiKey = $("#key").value.trim(); sessionStorage.setItem("basalt.key", apiKey); refresh(); reconnect();
 });
 document.addEventListener("keydown", e => {
   if (e.target.matches("input")) { if (e.key === "Escape") e.target.blur(); return; }
@@ -295,6 +295,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Escape") $("#read").classList.remove("open");
 });
 
-$("#host").textContent = location.host;
+BTBar.init($("#top"), "requests");
+const reconnect = BTBar.follow();
 drawDetail();
 refresh();
