@@ -120,8 +120,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     });
   }
   function chrome() {
-    root.querySelector("[data-think]").textContent = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
-    root.querySelector("[data-think]").setAttribute("aria-pressed", String(S.think));
+    const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
+    th.title = tl; th.setAttribute("aria-label", tl);
+    th.setAttribute("aria-pressed", String(S.think));
     root.querySelector("[data-send]").textContent = t(streaming ? "chat.stop" : "chat.send");
     root.querySelector("[data-send]").classList.toggle("q", streaming);
     const model = BTBar.model();
@@ -199,11 +200,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     root = document.createElement("aside");
     root.id = "chat"; root.inert = true; root.setAttribute("aria-label", t("chat.title"));
     root.innerHTML = `<div class="chd"><span class="mdl"></span><span class="grow"></span>`
-      + `<button type="button" class="lnk" data-think aria-pressed="true"></button>`
-      + `<button type="button" class="lnk" data-new>${chatEsc(t("chat.newChat"))}</button>`
+      + `<button type="button" class="x nw" data-new aria-label="${chatEsc(t("chat.newChat"))}" title="${chatEsc(t("chat.newChat"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close aria-label="${chatEsc(t("chat.close"))}" title="${chatEsc(t("chat.close"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
-      + `<div class="cin"><textarea rows="1" aria-label="${chatEsc(t("chat.message"))}" placeholder="${chatEsc(t("chat.placeholder"))}"></textarea><button type="button" class="btn sm" data-send></button></div>`;
+      + `<div class="cin"><div class="cbox"><button type="button" class="bt" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg></button><textarea rows="1" aria-label="${chatEsc(t("chat.message"))}" placeholder="${chatEsc(t("chat.placeholder"))}"></textarea></div><button type="button" class="btn sm" data-send></button></div>`;
     document.body.append(root);
     log = root.querySelector(".clog"); ta = root.querySelector("textarea");
     ta.value = S.draft || "";
