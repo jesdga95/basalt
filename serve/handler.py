@@ -10,6 +10,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 import uuid
 from contextlib import closing
 from dataclasses import replace
@@ -97,6 +98,7 @@ HTTP_BODY_S = 60.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
 # post /v1/v1/messages. These two paths mean the same as the real ones; nothing else is aliased.
 V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
+PRIVATE_MONITOR = "the request monitor is off: the server runs with --private"
 
 
 class BadBody(Exception):
@@ -532,6 +534,8 @@ def make_handler(target: Service | Router):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if path in ("/api-monitor", "/api/monitor") and shared.private:
+                return self._json(404, {"error": {"message": PRIVATE_MONITOR}})
             if path == "/api-monitor":                      # the page is inert without the data, so it needs no key
                 body = (ROOT / "serve" / "web" / "monitor.html").read_bytes()
                 self.send_response(200)
@@ -687,6 +691,8 @@ def make_handler(target: Service | Router):
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
             if path == "/api/monitor/clear":
+                if shared.private:
+                    return self._json(404, {"error": {"message": PRIVATE_MONITOR}})
                 return self._json(200, clear_monitor(router.services))
             if path == "/unload":                            # unload between requests
                 try:
@@ -849,7 +855,8 @@ def make_handler(target: Service | Router):
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
-                with document_sources(self._image_access()):   # a document by URL or path follows the image rules
+                # a document by URL or path follows the image rules
+                with document_sources(self._image_access(), private=shared.private):
                     if path == "/v1/responses":
                         self._responses(req)
                     elif path == "/v1/chat/completions":
@@ -1658,8 +1665,16 @@ class Server(ThreadingHTTPServer):
             self.router.stop_telemetry()           # serve() started the sampler, so closing the server ends it
 
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], ConnectionError):   # a hang-up needs no stack trace
+        exc = sys.exc_info()[1]
+        if isinstance(exc, ConnectionError):            # a hang-up needs no stack trace
+            return
+        if self.router is None or not self.router.shared.private:
             super().handle_error(request, client_address)
+            return
+        # --private: the stack and the exception's type, not its text, which can quote the request
+        stack = "".join(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
+        print(f"{'-' * 40}\nException occurred during processing of request from {client_address}\n"
+              f"Traceback (most recent call last):\n{stack}{type(exc).__name__}\n{'-' * 40}", file=sys.stderr, flush=True)
 
 
 def serve(target: Service | Router, host="127.0.0.1", port=8080) -> ThreadingHTTPServer:

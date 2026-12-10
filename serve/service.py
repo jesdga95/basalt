@@ -252,6 +252,7 @@ class Service:
         # DNS-rebinding guard: extra Host names ("*" = any) and all names answered, set by serve()
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
+        self.private = False                            # --private: no request text in the API's views or the log
         self.status = {"busy": False, "queued": 0}      # what the model is doing now
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
         # parallel mode: each running request's own status and rate window; self.status shows the newest
@@ -709,6 +710,11 @@ class Service:
         else:
             why = f"{e}: {note}" if note else str(e)
         print(f"[server] warning: {why} (the next request restarts it{', log ' + log if log else ''})", flush=True)
+
+    def _say_refused(self, e: ValueError) -> None:
+        """Print the line for a request the engine refused. Its reason can quote the request (a tool or grammar
+        name), so with --private only the client gets it."""
+        print(f"[server] error: {'engine refused the request' if self.private else f'engine reported {e}'}", flush=True)
 
     def require_more_samplers(self, req: dict) -> None:
         """A sampler --more-samplers did not turn on is refused rather than served without it."""
@@ -1634,10 +1640,14 @@ class Service:
                 elif ev.kind == "content":
                     s["phase"] = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
+                    if self.private:                    # the tool's name is the client's text
+                        s["phase"] = "writing a tool call"
+                    else:
+                        s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
-                s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+                if not self.private:
+                    s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
     def _slot_of(self, st) -> int | None:
         """The slot a running request holds, as the slot table shows it (the lowest free one, kept to its end).
@@ -2133,7 +2143,7 @@ class Service:
                             raise
                         except ValueError as e:             # the engine's ERR line
                             finish = "error"
-                            print(f"[server] error: engine reported {e}", flush=True)
+                            self._say_refused(e)
                             raise
                         except GeneratorExit:               # the client went away
                             leaving = True                  # an unacknowledged STOP below must not replace this
@@ -2559,7 +2569,7 @@ class Service:
                             raise
                         except ValueError as e:
                             finish = "error"
-                            print(f"[server] error: engine reported {e}", flush=True)
+                            self._say_refused(e)
                             raise
                         except GeneratorExit:
                             finish = "disconnect"
@@ -2674,7 +2684,9 @@ class Service:
         """The raw path's per-piece status note (run() notes parsed events; there are none here)."""
         now = time.time()
         with self.status_lock:
-            st.update(generated=n, phase="answering", tail=(st.get("tail", "") + piece)[-40:])
+            st.update(generated=n, phase="answering")
+            if not self.private:
+                st["tail"] = (st.get("tail", "") + piece)[-40:]
             if st.get("first_token") is None:
                 st["first_token"] = now
             if par:
