@@ -1113,8 +1113,7 @@ void read_without_buffers(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
-// A read with the K/V left in its files that finds a bad block after its conversation left the index (another write
-// replaced it): the block goes, and so does another conversation that shares it.
+// A read that finds a bad K/V block after eviction: the block goes, and so does another conversation that shares it.
 void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     std::string err;
     std::vector<int32_t> ids;
@@ -1123,8 +1122,12 @@ void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     SavedConversation y = x;
     for (size_t i = 8500; i < y.live.ids.size(); ++i) y.live.ids[i] = -100 - (int32_t) i;
     y.checkpoints.clear();
+    std::vector<int32_t> next = ids;
+    for (int i = 0; i < 5000; ++i) next.push_back(5 + i);
+    SavedConversation later = image(next, {1000, ids.size()});
     Store st;
-    CHECK(st.open(dir, id, 1ull << 30, err));
+    // The budget holds y and the next turn plus their file headers, leaving x to be evicted.
+    CHECK(st.open(dir, id, y.bytes() + later.bytes() + (1ull << 20), err));
     CHECK(st.put(SavedConversation(x), 1ull << 30));
     st.flush();
     std::vector<std::string> blocks = files_of(dir, 'b');
@@ -1139,10 +1142,10 @@ void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     SavedConversation part;
     std::unique_ptr<ConversationKvRead> kv;
     CHECK(m.tokens == (int64_t) ids.size() && st.load(m, part, err, &kv) && kv);
-    // Rewrite x with the same checkpoint set and independent K/V. The reader still holds its old blocks.
-    CHECK(st.put(shaped(kShapes[0], ids), 1ull << 30));
+    st.touch(st.best(q.data(), q.size(), {}, true));
+    CHECK(st.put(std::move(later), 1ull << 30));
     st.flush();
-    CHECK(st.stats().files == 2 && st.best(q.data(), q.size(), {}, true).tokens == (int64_t) y.live.ids.size());
+    CHECK(st.stats().evicted == 1 && st.stats().files == 2 && st.best(q.data(), q.size(), {}, true).tokens == (int64_t) y.live.ids.size());
     std::FILE* f = blocks.empty() ? nullptr : basalt::platform::open_file_utf8(dir + "/" + blocks[0], "r+b");
     CHECK(f != nullptr);
     if (f) {
@@ -1155,10 +1158,10 @@ void bad_block_after_its_reader_left(const std::string& dir, uint64_t id) {
     std::vector<ConversationKv> got;
     CHECK(kv && !read_kv(*kv, part.kv, got, err));
     kv.reset();
-    // Only the replacement for x and its new blocks remain.
+    // Only the next turn and its own blocks remain.
     CHECK(st.stats().files == 1 && st.best(q.data(), q.size(), {}, true).tokens < (int64_t) y.live.ids.size());
     const std::vector<std::string> left = files_of(dir, 'b');
-    CHECK(left.size() == 2);
+    CHECK(left.size() == 3);
     for (const std::string& b : blocks) CHECK(std::find(left.begin(), left.end(), b) == left.end());
     remove_dir(dir);
 }
