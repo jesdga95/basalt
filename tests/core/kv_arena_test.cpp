@@ -3,10 +3,12 @@
 // virtual memory management (exits 77 without one: the arena then allocates whole and gives nothing back).
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -147,6 +149,30 @@ int main() {
             if (!e.unmap(cut, err) || before - e.mapped_bytes() != want) return fail("unmap_bytes matches unmap", err);
         }
         if (e.unmap_bytes(2 * kGrid + 1) != 0) return fail("unmap_bytes after the cuts");
+    }
+    // in pinned RAM: one copy each way runs across mappings, and a trim gives back to the grid and keeps the rest
+    if (basalt::core::vmm::host_granularity() > 0) {
+        constexpr int64_t kGrid = 128 * kPage;
+        basalt::core::KvArena h(true);
+        if (!h.open(page_bytes, kPages, kPage, err)) return fail("open in RAM", err);
+        h.set_extent_cells(kGrid);
+        if (!h.map(kGrid, err) || !h.map(6 * kGrid, err) || h.cells() < 6 * kGrid) return fail("map in RAM", err);
+        const size_t n = (size_t) (6 * kGrid / kPage * page_bytes[0]);
+        for (size_t i = 0; i < n; ++i) h.array(0)[i] = (uint8_t) (i * 31 + (i >> 12));
+        void* dev = nullptr;
+        if (cudaMalloc(&dev, n) != cudaSuccess) return fail("VRAM for the RAM copy");
+        std::vector<uint8_t> got(n);
+        if (cudaMemcpy(dev, h.array(0), n, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(got.data(), dev, n, cudaMemcpyDeviceToHost) != cudaSuccess || std::memcmp(got.data(), h.array(0), n) != 0)
+            return fail("RAM to VRAM across mappings");
+        if (cudaMemcpy(h.array(1), dev, n, cudaMemcpyDeviceToHost) != cudaSuccess || std::memcmp(h.array(1), got.data(), n) != 0)
+            return fail("VRAM to RAM across mappings");
+        cudaFree(dev);
+        const uint64_t held = h.mapped_bytes(), back = h.unmap_bytes(2 * kGrid + 1);
+        if (back == 0 || !h.unmap(2 * kGrid + 1, err) || held - h.mapped_bytes() != back || h.cells() < 2 * kGrid + 1)
+            return fail("trim in RAM", err);
+        if (std::memcmp(h.array(0), got.data(), (size_t) (2 * kGrid / kPage * page_bytes[0])) != 0) return fail("RAM kept below the cut");
+        if (!h.unmap(0, err) || h.mapped_bytes() != 0) return fail("RAM given back", err);
     }
     std::puts("kv arena: whole pages backed and zeroed on demand, given back past the cut, addresses fixed, mappings "
               "on a grid");

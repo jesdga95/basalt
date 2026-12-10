@@ -197,6 +197,32 @@ void free_host(uint8_t* ptr, uint64_t mapped) {
     fns().address_free(p, mapped);
 }
 
+unsigned long long map_host(uint8_t* va, uint64_t bytes) {
+    const Fns& v = fns();
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (va == nullptr || bytes == 0 || !host_prop(prop, g) || bytes % g != 0) return 0;
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    const std::vector<CUmemAccessDesc> access = host_access(prop.location, current_device());
+    CUmemGenericAllocationHandle h = 0;
+    const char* op = "create";
+    CUresult r = v.create(&h, (size_t) bytes, &prop, 0);
+    if (r == CUDA_SUCCESS) {
+        op = "map";
+        r = v.map(p, (size_t) bytes, 0, h, 0);
+        if (r == CUDA_SUCCESS) {
+            op = "access";
+            r = v.set_access(p, (size_t) bytes, access.data(), access.size());
+            if (r == CUDA_SUCCESS) return (unsigned long long) h;
+            v.unmap(p, (size_t) bytes);
+        }
+        v.release(h);
+    }
+    basalt::log::warn("basalt memory", "host VMM %s of %llu MiB failed: %s (%d)", op, (unsigned long long) (bytes >> 20),
+                      error_name(r), (int) r);
+    return 0;
+}
+
 uint8_t* reserve(uint64_t bytes) {
     const Fns& v = fns();
     CUdeviceptr va = 0;
