@@ -16,6 +16,13 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+void chain_b_off(Context& context, int dev) {
+    auto& o = *context.o;
+    *context.pipe_batch_want = false;
+    o.vram_reserve_mib -= *context.kPairMib0;
+    basalt::log::info("basalt generate", "pipe batch: off: experts would leave VRAM (CUDA%d)", dev);
+}
+
 int cache_size(Context& context) {
     auto& o = *context.o;
     auto& multi_gpu = *context.multi_gpu;
@@ -259,9 +266,15 @@ int cache_size(Context& context) {
         }
         o.first_request_bytes = first_b;
         late_b += first_b;
-        const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
+        int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
+        // chain B needs every expert of the card's layers to have a slot; without them it goes off and its reserve goes back
+        if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
+            chain_b_off(context, 0);
+            reserve -= (int64_t) *context.kPairMib0 << 20;
+            slots = ((int64_t) free_b - reserve) / blob;
+        }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
@@ -337,8 +350,13 @@ int cache_size(Context& context) {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
-        const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
+        int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (int64_t) (*context.split_at)[0] * g.n_expert) {
+            chain_b_off(context, 0);   // o.vram_reserve_mib has just lost kPairMib0: the reserve and the fit follow it
+            reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
+            fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
+        }
         if (o.expert_cache > fit) {
             // a WARNING that names the knob: the user asked for this size, and gets fewer slots
             basalt::log::warn("basalt generate", "layer split: --expert-cache %d leaves no room for the "

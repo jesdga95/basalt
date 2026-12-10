@@ -97,12 +97,76 @@ bool Session::batch_forward(const basalt::model::BatchView& v, std::string& err)
 
 void Session::batch_take(const basalt::model::BatchView& v, int i) {
     const basalt::model::DecodeRequest& r = v.reqs[i];
-    if (r.logits != nullptr) e_.ver.copy_logits(r0_ + rows_ - 1, r.logits);
+    if (r.logits != nullptr) e_.chain(chain_).v0->copy_logits(r0_ + rows_ - 1, r.logits);
+}
+
+// The 2-card split-pipeline hooks (batch_driver.hpp), with chain B on (pipe_batch_on) on two cards with the drafter on card 0.
+// Every condition is here and none is in batch_ready() or in a reserve/forward hook: a refused stage 0 is an ERR for the
+// round, and batch_ready() false would put the serial batch in turn mode. No term changes between two stage-0 calls that
+// follow one check: pipe_ok_ is set in round_begin, the job count moves after the driver's own check, and a prompt read
+// (the two last terms) starts from a command, which drains the pipeline first. On a split, a prompt read is one part on
+// the serving thread.
+bool Session::batch_stage0_capable() const {
+    if (!e_.pipe_batch_on || e_.n_stages != 2 || !e_.mtp_on || e_.df_on || e_.dm_on || e_.turns) return false;
+    if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
+    // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
+    return e_.pipe_batch_on && e_.pipe_ok_ && e_.pipe_since_upkeep_ < Engine::kPipeUpkeepJobs && !e_.o.reproducible &&
+           !basalt::model::batch_capture_held().load() && e_.reading_claims.empty();
+}
+// the batch check's overlapped pass needs the two chains in turn (one call's stage 0 beside the other chain's stage 1)
+bool Session::split_pipeline_overlap_check() const {
+    return e_.stage_alt_ && batch_stage0_capable();
+}
+cudaStream_t Session::batch_stream_stage0() const { return e_.chain(chain_).v0->stream(); }
+cudaStream_t Session::batch_stream_stage1() const { return e_.n_stages == 2 ? e_.chain(chain_).v1->stream() : e_.ver.stream(); }
+bool Session::batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) {
+    chain_ = e_.stage_chain();   // the chain this call's stage 0 takes: the driver syncs this session's stream on it
+    e_.chain(chain_).unkept = true;
+    return batch_reserve(r, err);
+}
+bool Session::batch_reserve_stage1(const basalt::model::DecodeRequest&, std::string&) { return true; }
+
+// stage 0 is the card-0 half of a batch window (its segments' state, the rings, the card-0 layers); stage 1 is the rest
+bool Session::batch_forward_stage0(const basalt::model::BatchView& v, std::string& err) {
+    Session* ss[basalt::kernels::kVerifyMaxT] = {};
+    if (v.n > basalt::kernels::kVerifyMaxT) { err = "a batch of more slots than the verifier's window"; return false; }
+    for (int i = 0; i < v.n; ++i) {
+        ss[i] = static_cast<Session*>(v.ss[i]);
+        ss[i]->solo_win_ = false;
+    }
+    // the staged calls alternate the two chains when the engine says so (Engine::stage_chain: call k runs chain k%2);
+    // the serial path is chain 0
+    const int c = e_.stage_chain();
+    ++e_.stage_calls_;
+    Engine::WinArgs& w = e_.split_w_[c];
+    w.piped = true;
+    if (!e_.o.diag_batch_check) {   // a serve job (after the driver's own capable check): the upkeep count and the log line's
+        ++e_.pipe_since_upkeep_;
+        ++e_.bt_pipe;
+        ++e_.bt_chain[c];
+    }
+    const Clock::time_point t0 = Clock::now();
+    const bool ok = e_.slot_windows_s0(ss, v.reqs, v.n, c, w, err);
+    e_.bt_s0 += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    if (ok && e_.pipe_batch_on) e_.pipe_gate_.open();   // its stage 1 closes the gate (batch_forward_stage1)
+    return ok;
+}
+bool Session::batch_forward_stage1(const basalt::model::BatchView&, std::string& err) {
+    e_.pipe_gate_.enter();
+    struct Leave {   // closes the gate on every exit, a failed window too
+        PipeGate& g;
+        ~Leave() { g.close(); }
+    } leave{e_.pipe_gate_};
+    const basalt::core::OnDevice on(e_.stages[0]->dev);   // this may be a worker thread: the tail's card is its current one
+    const Clock::time_point t0 = Clock::now();
+    const bool ok = e_.slot_windows_s1(e_.split_w_[chain_], err);
+    e_.bt_s1 += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    return ok;
 }
 
 // the window's picks are on the host already (the verifier draws every row with the slot's sampling)
 const int32_t* Session::batch_draw(const basalt::model::BatchView& v, int i, std::string&) {
-    return e_.win_out + r0_ + rows_ - v.head[i];
+    return e_.chain(chain_).out + r0_ + rows_ - v.head[i];
 }
 
 Result Session::decode_window(const basalt::model::DecodeRequest& r) {
@@ -115,8 +179,8 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
-    if (r.row_tokens != nullptr) std::copy(e_.win_out, e_.win_out + r.n_tokens, r.row_tokens);
-    if (r.next_token != nullptr) *r.next_token = e_.win_out[r.n_tokens - 1];
+    if (r.row_tokens != nullptr) std::copy(e_.chain(0).out, e_.chain(0).out + r.n_tokens, r.row_tokens);
+    if (r.next_token != nullptr) *r.next_token = e_.chain(0).out[r.n_tokens - 1];
     if (r.logits != nullptr && !e_.ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
     return {};
 }
@@ -126,7 +190,10 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
 Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) {
     if (static_cast<Session*>(sessions[0])->solo_now()) return e_.solo_kept(kept[0]);
     Engine& rt = e_;
-    if (n != rt.win_segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
+    const int kc = static_cast<Session*>(sessions[0])->chain_;   // the window's chain: every session of a call ran on one
+    Engine::Chain& ch = rt.chain(kc);
+    ch.unkept = false;
+    if (n != ch.segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
     int nk[basalt::kernels::kVerifyMaxT] = {};
     for (int i = 0; i < n; ++i) {
         Session& s = *static_cast<Session*>(sessions[i]);
@@ -143,7 +210,7 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
         }
         if (rt.logit_hash)
             for (int e = 0; e < kept[i]; ++e)
-                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
+                basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(kc, s.r0_ + e));
     }
     std::string err;
     if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
@@ -153,7 +220,7 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             const Session& s = *static_cast<Session*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
@@ -162,13 +229,13 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             const Session& s = *static_cast<Session*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+        if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
-        if (!rt.ver.commit_slots_begin(nk, err)) return {Status::Error, err};
-        rt.commit_open = true;
-    } else if (!rt.ver.commit_slots(nk, err)) {
+        if (!ch.v0->commit_slots_begin(nk, err)) return {Status::Error, err};
+        ch.commit_open = true;
+    } else if (!ch.v0->commit_slots(nk, err)) {
         return {Status::Error, err};
     }
     rt.bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
@@ -196,6 +263,8 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         if (pos[i] != ss[i]->pos0_ + ss[i]->kept_)
             return {Status::Error, "qwen4exp: drafts after a window the slot did not keep (slot " + std::to_string(ss[i]->b_) + ", asked " + std::to_string((long long) pos[i]) + ", window " + std::to_string((long long) ss[i]->pos0_) + "+" + std::to_string(ss[i]->kept_) + ", " + std::to_string(i) + " of " + std::to_string(count) + ")"};
     }
+    const int dc = ss[0]->chain_;   // the drafting slots' window chain (one job's slots: one chain)
+    Engine::Chain& ch = rt.chain(dc);
     const Clock::time_point d0 = Clock::now();
     std::string err;
     int ord[MR];
@@ -205,15 +274,15 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     });
     const int nfull = std::min(count, MR - count);
     if (rt.dm_on) {   // the MTP proposes T1 per slot, the DMTP block drafts T2..T7 behind it: proposals [T1, d1..d6]
-        const cudaStream_t st = rt.ver.stream();
-        const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
+        const cudaStream_t st = ch.v0->stream();
+        const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
         if (Rw == nullptr) return {Status::Error, err};
         const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
         for (int ci = 0; ci < count; ++ci) {
             Session& s = *ss[ord[ci]];
             const float* rows = Rw + (size_t) s.r0_ * HCN;
             int32_t picks[MR] = {};
-            for (int r = 0; r < s.rows_; ++r) picks[r] = rt.win_out[s.r0_ + r];
+            for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
             rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
             s.n_dr_ = 0;
@@ -242,7 +311,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         // Order the selected drafting slots canonically by slot id so the batch draft CUDA graph key depends
         // only on the active slot set, not their fluctuating acceptance-rate sort order.
         sort_small(ord, nfull, [&](int x1, int x2) { return ss[x1]->b_ < ss[x2]->b_; });
-        const cudaStream_t st = rt.ver.stream();
+        const cudaStream_t st = ch.v0->stream();
         // every drafting slot's block in one call of the drafter (its passes)
         int sb[MR];
         int32_t an[MR];
@@ -255,7 +324,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             s.take_i_ = -1;
             if (ci < nfull) {
                 sb[nd] = s.b_;
-                an[nd] = anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1];
+                an[nd] = anchors != nullptr ? anchors[ord[ci]] : ch.out[s.r0_ + s.kept_ - 1];
                 ps[nd] = pos[ord[ci]];
                 ++nd;
                 s.since_draft_ = 0;
@@ -319,17 +388,17 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             }
         }
         rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-        if (!deferred && !rt.commit_settle(err)) return {Status::Error, err};   // (deferred: the first draft_end settles it)
+        if (!deferred && !rt.commit_settle(dc, err)) return {Status::Error, err};   // (deferred: the first draft_end settles it)
         return {};
     }
-    const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
+    const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
     for (int ci = 0; ci < count; ++ci) {
         Session& s = *ss[ord[ci]];
         const float* rows = Rw + (size_t) s.r0_ * HCN;
         int32_t picks[MR] = {};
-        for (int r = 0; r < s.rows_; ++r) picks[r] = rt.win_out[s.r0_ + r];
+        for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
         if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;
@@ -348,7 +417,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     rt.mtp.set_ple_session(rt.rsp);
     if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
     rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-    if (!rt.commit_settle(err)) return {Status::Error, err};
+    if (!rt.commit_settle(dc, err)) return {Status::Error, err};
     return {};
 }
 
@@ -356,7 +425,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
 Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (solo_now()) return e_.solo_draft_end(ids, conf, max_n, n);
     if (take_i_ >= 0) {   // the block drafter's pass: the first read waits for the GPU, then the last window's commit lands
-        n_dr_ = e_.dflash2.take_batch(take_i_, e_.ver.stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
+        n_dr_ = e_.dflash2.take_batch(take_i_, e_.chain(chain_).v0->stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
         take_i_ = -1;
         std::string err;
         if (!e_.commit_settle(err)) return {Status::Error, err};
@@ -383,13 +452,13 @@ int Session::own_window(const float* chance, int n) const {
 Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (solo_now()) return e_.ver.row_logprobs(row0, n, picks, top, out) ? Result{} : Result{Status::Error, "logprobs: the head logits read failed"};
     if (row0 < 0 || row0 + n > rows_) return {Status::Error, "qwen4exp: logprobs of rows outside the slot's window"};
-    if (!e_.ver.row_logprobs(r0_ + row0, n, picks, top, out)) return {Status::Error, "logprobs: the head logits read failed"};
+    if (!(*e_.chain(chain_).v0).row_logprobs(r0_ + row0, n, picks, top, out)) return {Status::Error, "logprobs: the head logits read failed"};
     return {};
 }
 
 Result Session::copy_logits(int row, float* out) {
     if (solo_now()) return e_.ver.copy_logits(row, out) ? Result{} : Result{Status::Error, "qwen4exp: the logits read failed"};
-    if (row < 0 || row >= rows_ || !e_.ver.copy_logits(r0_ + row, out)) return {Status::Error, "qwen4exp: the logits read failed"};
+    if (row < 0 || row >= rows_ || !(*e_.chain(chain_).v0).copy_logits(r0_ + row, out)) return {Status::Error, "qwen4exp: the logits read failed"};
     return {};
 }
 
@@ -402,8 +471,8 @@ Result Session::resample_row(int row, const uint32_t* allow_mask, const float* b
     }
     if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
     std::string err;
-    if (!e_.ver.resample_row(r0_ + row, pos0_, allow_mask, n_words, bias, token, err)) return {Status::Error, err};
-    e_.win_out[r0_ + row] = token;
+    if (!(*e_.chain(chain_).v0).resample_row(r0_ + row, pos0_, allow_mask, n_words, bias, token, err)) return {Status::Error, err};
+    e_.chain(chain_).out[r0_ + row] = token;
     return {};
 }
 

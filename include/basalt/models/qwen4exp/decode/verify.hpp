@@ -146,6 +146,9 @@ public:
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
     Verifier() = default;
     ~Verifier();
+    /// Frees the window's device graphs and arenas, so the card's room is back. The window cannot run again after it.
+    /// Each card's memory is freed on that card.
+    void give_back();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).
@@ -213,6 +216,15 @@ public:
                (segmented_rows == 0 || (batch_dm_ && segmented_rows <= dm_rows_));
     }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
+    /// The R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
+    bool batch_rows_held(int R) const {
+        const int rb = batch_graph_rows(R);
+        const auto x = exec_bm_.find(bkey(rb));
+        const auto c = commit_bm_.find(rb);
+        return x != exec_bm_.end() && x->second != nullptr && c != commit_bm_.end() && c->second != nullptr;
+    }
+    /// A slot's QSA K/V is streamed from RAM (batch windows resolve it before they attend).
+    bool batch_streamed() const { return batch_stream_; }
     /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
     bool capture_batch_rows(int R, std::string& err) {
         return refresh_ar(err) && capture_batch(R, err) && capture_commit_batch(R, err);
@@ -384,6 +396,9 @@ public:
     /// not listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_segs(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                        PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// This stage's part of run_slot_segs only: its window, no next stage.  `out` is filled when this is the last stage.
+    bool run_slot_segs_one(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
+                           PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Keep the first n_keep[s] (1..lens[s]) rows of segment s: its slot's state advances by those tokens only and
     /// is exactly what a solo commit of that many leaves.
     bool commit_slots(const int* n_keep, std::string& err);
@@ -449,13 +464,6 @@ public:
     bool link_stamps(std::vector<unsigned long long>& out);
 
     // ---- PIPELINED WINDOWS (a layer split of two stages with two chains of verifiers over the same sessions, A and B).
-    // Window A runs; once its stage 0 is done, stage 0 commits A as if every row were kept (the state it reaches when the
-    // guess below holds) and starts window B, whose first token is the guess for A's next token, while stage 1 still runs
-    // A.  A held (every row accepted, and A's last pick is B's first token): stage 1 commits A and runs B (`pair_hold`).
-    // A missed: B's stage 0 drains and stage 0's state is put back as before that commit (`pair_miss`); the caller then
-    // commits A with its real count as for any window.  The head of each chain calls these.
-    /// Before init, on a chain's first stage: the verifier keeps a snapshot of its state in `snap` (`pair_snapshot_bytes`).
-    void set_pipelined(void* snap) { pair_snap_ = snap; }
     /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
@@ -477,19 +485,12 @@ public:
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
-    static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
-    /// `guess` runs once this window's stage 0 has served its last ring: it writes the next window's tokens to `tokb` and
-    /// returns their count, or 0 for no guess (then this is `run`).  `tb` gets that count.
-    bool run_pair(Verifier& b, int ta, const int32_t* toka, int64_t pa, const std::function<int(int32_t*)>& guess,
-                  int32_t* tokb, int& tb, PoolMultiFn pool, void* usera, void* userb, int32_t* outa, std::string& err);
-    bool pair_hold_commit(int ta, std::string& err);
-    bool pair_hold_begin(Verifier& b, int ta, int64_t pa, int tb, const int32_t* tokb, std::string& err);
-    /// The next window's first stage, served to its end (the card is then free for the drafter), and its last stage.
-    bool pair_hold_finish_first(Verifier& b, PoolMultiFn pool, void* userb, std::string& err);
-    bool pair_hold_finish(Verifier& b, PoolMultiFn pool, void* userb, int32_t* outb, std::string& err);
-    bool pair_miss(Verifier& b, PoolMultiFn pool, void* userb, std::string& err);
 
     Verifier* next_stage() const { return next_; }
+    /// run_slot_segs goes on into next_stage() after this stage's window (not the last stage).
+    bool continues() const { return next_ != nullptr && le_ < g_->n_layers; }
+    /// The user pointer next_stage()'s pool calls get.
+    void* next_user() const { return next_user_; }
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
@@ -500,6 +501,7 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     double ms_launch = 0;   ///< host time inside the window graph's launch
+    double ms_stage_run = 0;   ///< host time from the window graph's launch to the end of its sync (run_slot_segs)
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
@@ -569,20 +571,11 @@ private:
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
-    // the pair's snapshot and optimistic commit
-    void* pair_snap_ = nullptr;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
-    int64_t snap_pos0_ = 0;
-    int32_t snap_ple_[2] = {-1, -1};
-    bool pl_save(std::string& err);
-    bool pl_qsa_copy(bool save, std::string& err);
-    static constexpr int kPairRows = 4;     ///< indexer pooled rows a commit of one window can complete
-    bool pl_restore(std::string& err);
-    bool pl_commit_opt(int n_keep, std::string& err);
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
     bool pdl_off_ = false;                 ///< ... a window failed to capture with it: the later ones go without
     // batch windows (see init_slots)

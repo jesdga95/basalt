@@ -54,6 +54,13 @@ bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void*
 void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
               void* stream);
 
+/// Wide-window Q8_0 projections (dense_sk_q8.cu; past eight tokens on tensor cores): matches dense_tc's layout tree
+/// bit for bit.  w1 null: one matrix.
+bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1,
+                           const void* x) noexcept;
+void dense_sk_q8(DenseTcLayout layout, const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1,
+                 const void* x_q8_1, int n_in, int ncols, void* stream);
+
 /// The W8A8 head: y[t * n_out + r] = row r . column t of the window's int8 plane (w8a8_quantize on `x_q8_1`) against the
 /// pack's row-scaled int8 head (codes, then FP32 row scales).
 /// The window's activation rows (n_in floats each) quantized once to a per-token int8 plane kept for `key` (the q8_1

@@ -50,6 +50,7 @@ public:
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
+    bool split_pipeline_overlap_check() const override;
 
     // the cells and the running state
     basalt::model::Result kv_back(int64_t positions) override;
@@ -119,6 +120,14 @@ protected:
     bool batch_captured() const override { return false; }
     void batch_take(const basalt::model::BatchView& v, int i) override;
     const int32_t* batch_draw(const basalt::model::BatchView& v, int i, std::string& err) override;
+    // the 2-card split-pipeline hooks: the batch check's staged passes, and serve's two-group pipeline (chain B on, pipe_batch_on)
+    bool batch_stage0_capable() const override;
+    cudaStream_t batch_stream_stage0() const override;
+    cudaStream_t batch_stream_stage1() const override;
+    bool batch_reserve_stage0(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage1(const basalt::model::DecodeRequest& r, std::string& err) override;
+    bool batch_forward_stage0(const basalt::model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage1(const basalt::model::BatchView& v, std::string& err) override;
 
 private:
     friend class Engine;
@@ -129,6 +138,7 @@ private:
     int64_t pos0_ = 0;
     bool own_ = false;
     bool reading_win_ = false;   ///< the last batch window was a forced prompt-fold read (not speculative drafts)
+    int chain_ = 0;   ///< the window chain (Engine::chain) its last batch window ran on: every hook after the window reads this one
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
