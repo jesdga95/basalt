@@ -422,7 +422,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         for (int ci = 0; ci < nfull; ++ci) {
             Session& s = *ss[ord[ci]];
             int32_t* picks = pk.data() + (size_t) ci * MR;
-            for (int r = 0; r < s.rows_; ++r) picks[r] = rt.win_out[s.r0_ + r];
+            for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
             basalt::core::MtpDrafter::SlotDraft& d = sd[(size_t) ci];
             d.id = s.b_; d.R_rows = Rw + (size_t) s.r0_ * HCN; d.T = s.rows_; d.tokens = picks; d.p = s.pos0_;
