@@ -47,6 +47,62 @@ promotions from peers) and evictions back to RAM, not refills of the peer cache.
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
 
+## Image input
+
+Every request with media prints one line with its totals:
+
+```
+[server] images=2 videos=0 image_tokens=864 vision_mode=gpu0 media_ms=214.6
+```
+
+`basalt serve --debug` adds one line per image and one per video. A line never names the source's path or URL:
+
+```
+[server] image 1 src=data bytes=48213 format=PNG size=4032x3024 canvas=768x576 tokens=432 cache=new read_ms=12.4 ms=118.4 scaled=4% digest=6f2c1a9b
+[server] warning: image 1 is 4032x3024 and the canvas keeps 4% of its pixels (768x576); fine detail in it may be lost
+[server] image 2 src=url bytes=30122 format=PNG size=800x600 canvas=800x600 tokens=475 cache=hit read_ms=3.1 ms=0.0 digest=c4e1d20f
+[server] video 1 src=data bytes=7412003 groups=12 rows=256 tokens=3072 seconds=0.48 cache=new ms=812.0 digest=8a1b2c3d
+[server] image 3 src=file bytes=? format=? size=? canvas=? tokens=? cache=? ms=0.0 status=refused
+```
+
+`src` is `data`, `url`, `file` (a `file:` URL) or `path`. `bytes` is the picture as the encoder read it, after the server
+converted a format it does not read itself to PNG. `format` and `size` come from those bytes' own header (`size=?` for a
+format whose header carries no size), so a JPEG the server converts shows as `PNG`. `canvas` is the picture after the
+encoder fitted it: 32 pixels per token side for a merged grid, or the size its processor read it at for a model that
+places its rows as a sequence (Gemma 4, DeepSeek-V4: the reply's `fit=WxH`). It differs from `size` when the picture was scaled. `canvas=seq`
+means the model places the picture's tokens as a sequence and its encoder reported no size, and `canvas=?` that no figure
+came back. `tokens` is the image tokens the prompt gets.
+
+`read_ms` is the server's own time to fetch the source and convert it (a hit skips the conversion, so it is the fetch),
+and `ms` the encoder's time for the picture, `0.0` on a hit. `scaled=N%` is the share of the picture's own pixels the
+canvas holds, printed whenever it is not 100: below 100 the picture was made smaller, above 100 it was made larger. A
+warning follows when it is below 50 (detail may be lost) or above 200 (the extra tokens add no detail). The pack does
+not tell the server its image token budget, so the line gives the effect (the canvas and the share held) rather than
+naming the budget. `digest` is the first 8 hex characters of the SHA-256 of the rows the encoder published: a hit and a
+fresh encode of the same picture show the same digest. `cache=new` means this request encoded the picture and
+`cache=hit` that an earlier one did.
+
+A video's line gives its records, its rows per record and its token count, the last group's time in `seconds`, the
+server's read time in `read_ms` and the encoder's time in `ms`.
+
+A request whose picture cannot be read still gets its lines: the picture was never read, so `bytes`, `format` and
+`size` say `?` too, and its line ends in `status=refused` (`data:` URLs that are not base64, a refused URL, a picture
+over 32 MiB or over 64 megapixels). In a request refused while encoding, the picture that got no figure ends in
+`status=refused` with `canvas=?`, `tokens=?` and `cache=?`; a picture with figures was encoded, and its line says what
+it cost, so the log says which picture the error is about.
+
+`python3 -m serve.checkimage FILE --model PACK` encodes one picture with the sidecar, with no model loaded, and prints
+the same line: it tells an encoder fault from a model fault, and it runs where the pack does not fit the card. The pack
+must carry a sidecar encoder: a model whose pictures are encoded inside the engine (Gemma 4, DeepSeek-V4, Inkling 2,
+Hy4-flash) needs `--vision dynamic` on a real server, and the check refuses it.
+
+`/v1/status` carries the totals since start as `media`: `images`, `image_hits`, `image_tokens`, `image_refusals`,
+`last_ms`, `videos` and `video_tokens`. `images` counts every picture a request asked for, so the total does not depend
+on success; `image_refusals` is the part that did not arrive (a request whose sources could not be read counts all of
+its pictures). `GET /metrics` (Prometheus text with `?format=prometheus` or an `Accept` header, `basalt_*` names) adds
+`basalt_images_total`, `basalt_image_cache_hits_total`, `basalt_image_tokens_total`, `basalt_image_refusals_total`,
+`basalt_videos_total`, `basalt_video_tokens_total` and the histogram `basalt_image_encode_seconds`.
+
 ## Dumps and speculation tests
 
 | Flag | Binary | What it does |

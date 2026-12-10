@@ -188,7 +188,7 @@ class VisionCache(unittest.TestCase):
             with mock.patch.object(vision, "VISION_CACHE_BYTES", 10 * len(SVE)):
                 v.encode(blobs(f"i{n}" for n in range(30)))
                 self.assertEqual(len(v.cache), 10)
-                self.assertEqual(sum(path.stat().st_size for path, _, _, _ in v.cache.values()), 10 * len(SVE))
+                self.assertEqual(sum(entry[0].stat().st_size for entry in v.cache.values()), 10 * len(SVE))
                 self.assertEqual(v.cache_bytes, 10 * len(SVE))
                 self.assertEqual(len([p for p in v.dir.glob("*.sve") if not p.name.startswith("req-")]), 10)
 
