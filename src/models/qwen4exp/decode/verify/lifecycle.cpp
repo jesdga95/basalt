@@ -276,6 +276,15 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
     sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
     sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
+    if (g.dense()) {   // the NVFP4 planes MLP's rows and split-K workspace (the arena starts its tickets at 0)
+        const DenseMlpWindowNeed mn = dense_mlp_window_need(g.n_embd, g.n_ff, (int) T);
+        mlp_planes_.act = b.take<uint8_t>(mn.act_bytes);
+        mlp_planes_.h16 = b.take<uint8_t>(mn.h16_bytes);
+        mlp_planes_.ws.partial = b.take<float>(mn.partial_floats);
+        mlp_planes_.ws.tickets = b.take<int32_t>(mn.tickets);
+        mlp_planes_.ws.partial_floats = mn.partial_floats;
+        mlp_planes_.ws.tickets_n = mn.tickets;
+    }
     head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
     if (head_ != nullptr && head_->vproxy() != nullptr) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());

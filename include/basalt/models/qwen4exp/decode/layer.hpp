@@ -30,6 +30,7 @@
 // all five would be a percent-level error on the three that matter (`s_gemv_q8k_parity`, `bf16_gemv_parity`).
 #pragma once
 
+#include "basalt/models/qwen4exp/decode/dense_mlp_planes.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/weights.hpp"
 
@@ -112,6 +113,7 @@ struct MoEBuffers {
     float* dense_gate = nullptr;  ///< n_ff: a dense feed-forward's gate and up projections
     float* dense_up = nullptr;    ///< n_ff
     uint8_t* dense_q8_1 = nullptr;///< native_q8_1_bytes(max(n_embd, n_ff)): its activation, then the down input, block_q8_1
+    DenseMlpWindowBuffers dense_planes;   ///< an NVFP4 planes MLP's rows and split-K workspace (session_init zeroes its tickets)
 };
 
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k);

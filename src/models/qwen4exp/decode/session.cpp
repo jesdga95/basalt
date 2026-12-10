@@ -126,6 +126,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
     moe_buffers_init(g, k, s.moe_arena, s.moe);
+    if (s.moe.dense_planes.ws.tickets_n)   // the window gemm's tickets start at 0 (each product leaves them 0)
+        cudaMemset(s.moe.dense_planes.ws.tickets, 0, s.moe.dense_planes.ws.tickets_n * 4);
     s.block_arena = take(block_buffers_bytes(g));
     block_buffers_init(g, s.block_arena, s.block);
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by

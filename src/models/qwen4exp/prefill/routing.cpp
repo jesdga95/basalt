@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/models/qwen4exp/decode/dense_mlp_planes.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -18,6 +19,18 @@ using namespace detail;
 bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     if (g.dense()) {
         // ======================= a dense model's feed-forward =======================
+        {   // NVFP4 planes: the FP4 products (W4A4), h in sgate's BF16 rows
+            core::DenseMlpPlanes mp;
+            std::string perr;
+            if (core::dense_mlp_planes(v, g.n_embd, g.n_ff, mp, perr)) {
+                core::dense_mlp_chunk(mp, m.mixed32(T, m.cs), T, m.bo, m.mlp_a4, m.mlp_gs, m.sgate, m.mlp_hmax, m.cs);
+                return true;
+            }
+            if (!perr.empty()) {
+                err = perr;
+                return false;
+            }
+        }
         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;

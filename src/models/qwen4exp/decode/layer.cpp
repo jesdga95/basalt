@@ -270,8 +270,9 @@ st_begin(layer, 15, stream);
 // ================================ the MoE block ================================
 namespace {
 // The MoE block's buffers in carving order: moe_buffers_bytes counts them, moe_buffers_init carves them.
-constexpr int kMoeParts = 12;
+constexpr int kMoeParts = 16;
 std::array<uint64_t, kMoeParts> moe_parts(const ModelGeometry& g, int64_t k) {
+    const DenseMlpWindowNeed mn = g.dense() ? dense_mlp_window_need(g.n_embd, g.n_ff, 1) : DenseMlpWindowNeed{};
     return {(uint64_t) g.n_embd * 2,                                         // x_bf16
             (uint64_t) g.n_embd * 2,                                         // x_f16
             (uint64_t) g.n_expert * 4,                                       // logits
@@ -283,7 +284,8 @@ std::array<uint64_t, kMoeParts> moe_parts(const ModelGeometry& g, int64_t k) {
             q8k_bytes(g.n_embd),                                             // x_q8k
             (uint64_t) g.n_ff * 4,                                           // dense_gate
             (uint64_t) g.n_ff * 4,                                           // dense_up
-            basalt::kernels::native_q8_1_bytes((int) std::max(g.n_embd, g.n_ff), 1)};   // dense_q8_1
+            basalt::kernels::native_q8_1_bytes((int) std::max(g.n_embd, g.n_ff), 1),   // dense_q8_1
+            mn.act_bytes, mn.h16_bytes, mn.partial_floats * 4, mn.tickets * 4};      // dense_planes
 }
 }  // namespace
 
@@ -315,6 +317,12 @@ uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuff
     b.dense_gate = (float*) ptr[9];
     b.dense_up = (float*) ptr[10];
     b.dense_q8_1 = (uint8_t*) ptr[11];
+    b.dense_planes.act = ptr[12];
+    b.dense_planes.h16 = ptr[13];
+    b.dense_planes.ws.partial = (float*) ptr[14];
+    b.dense_planes.ws.tickets = (int32_t*) ptr[15];
+    b.dense_planes.ws.partial_floats = parts[14] / 4;
+    b.dense_planes.ws.tickets_n = parts[15] / 4;
     return total;
 }
 bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    if (g.dense()) return true;        using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
@@ -414,6 +422,15 @@ static bool dense_ffn_token(const WeightTable& tables, const ModelGeometry& g, i
                             const float* x, float* out, void* stream, std::string& err) {
     using namespace basalt::kernels;
     const LayerView v(tables, layer);
+    {   // NVFP4 planes: the window gemm's products of one row
+        DenseMlpPlanes mp;
+        std::string perr;
+        if (dense_mlp_planes(v, g.n_embd, g.n_ff, mp, perr)) {
+            dense_mlp_window(mp, x, 1, out, b.dense_planes, stream);
+            return true;
+        }
+        if (!perr.empty()) { err = perr; return false; }
+    }
     const WeightRef *wg = v.get("ffn_gate.weight"), *wu = v.get("ffn_up.weight"), *wd = v.get("ffn_down.weight");
     if (wg == nullptr || wu == nullptr || wd == nullptr) { err = v.name("ffn_gate/up/down.weight") + " is missing"; return false; }
     if (!wg->native_data || !wu->native_data || !wd->native_data) { err = v.name("ffn_gate.weight") + ": the dense feed-forward runs on the source-format weights, which are not loaded"; return false; }
