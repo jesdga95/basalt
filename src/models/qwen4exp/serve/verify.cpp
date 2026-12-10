@@ -220,7 +220,7 @@ int Engine::init_verify() {
     // --exp gdn_fold (1 on, 2 checked against a shadow): batch rounds drafted by the MTP, on one card
     if (const int fold = (int) basalt::core::exp_flag("gdn_fold", 0); fold > 0) {
         const char* need = o.batch < 1 || turns ? "batch rounds"
-                         : n_stages > 1 || pipe_on ? "one card (no layer split, no pipelined windows)"
+                         : n_stages > 1 ? "one card (no layer split)"
                          : !mtp_on || df_on || dm_on ? "MTP drafting"
                          : !mrope_host.empty() ? "text prompts (no --vision)" : nullptr;
         if (need != nullptr) {
