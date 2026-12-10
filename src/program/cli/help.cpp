@@ -49,7 +49,7 @@ void usage() {
                  "                       the rest in pinned RAM, read over the bus by every decoded token (no minimum)\n"
                  "  --kv-ram-pool-mib N  with --kv-resident while serving: the slots share N MiB of pinned RAM for their\n"
                  "                       K/V, taken as conversations grow and given back when they leave. 0 (default):\n"
-                 "                       each slot pins its whole context at the start (Flash-Next, Qwen4-35B-A3B; one GPU)\n"
+                 "                       each slot pins its whole context at the start. One GPU; the model pages say which take it\n"
                  "  --serve              stay resident and take requests on stdin (the server's mode)\n"
                  "  --exp NAME=VALUE[,...]  diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\n"
                  "                       logits on stderr; beside_loan=1 makes a prompt read beside decoding slots\n"
