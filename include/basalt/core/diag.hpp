@@ -20,9 +20,7 @@ struct Diag {
     bool zero_doorbell = false;   ///< --force-zero-doorbell: every window on the zero-doorbell graph (a scheduling test)
     bool main_card_bits = false;   ///< --diag-main-card-bits: a stage on another card computes the main card's bits (its cuBLAS algorithms, the SM count its kernels plan by): the bitwise A/B of a peer or a split against one card
     std::map<std::string, double> exp;   ///< --exp NAME=V: short-lived experiment gates, removed when they resolve
-    std::string exp_ple_service;       ///< --exp ple_service=ADDRESS: n-gram rows from a service-ple agent, the pack's table as the last resort
     std::string exp_ple_file;          ///< --exp ple_file=PATH: the n-gram table from a BF16 safetensors file, not the pack
-    std::string exp_ple_service_lib;   ///< --exp ple_service_lib=FILE: the libserviceple client library (default libserviceple.so)
     std::string exp_case;   ///< --exp <name>=PATH: path argument for an experiment gate
 };
 

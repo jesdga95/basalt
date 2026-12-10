@@ -265,9 +265,6 @@ public:
     bool host_view(PleHostView& v) const;
 
 private:
-    /// The pack's own table (mapping or SSD reader), without asking service-ple: its last resort.
-    bool gather_rows_pack(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
-    void read_row_pack(uint32_t row, float* out160) const;
     struct Impl;
     Impl* impl_ = nullptr;
 };

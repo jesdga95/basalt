@@ -147,9 +147,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
             const std::string k = kv.substr(0, eq);
             if (k == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
-            else if (k == "ple_service") diag.exp_ple_service = kv.substr(eq + 1);
             else if (k == "ple_file") diag.exp_ple_file = kv.substr(eq + 1);
-            else if (k == "ple_service_lib") diag.exp_ple_service_lib = kv.substr(eq + 1);
             else diag.exp[k] = std::atof(kv.c_str() + eq + 1);
         }
         break;
