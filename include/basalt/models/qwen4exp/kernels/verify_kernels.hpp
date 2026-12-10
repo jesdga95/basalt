@@ -31,15 +31,17 @@ inline constexpr int kVerifySegMaxT = 8;
 /// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
 /// more slots runs several windows (the rows of each are bitwise what they are alone).
 inline constexpr int kMaxBatchSlots = 64;
-/// Rows of a window the device-planned MoE tail (dec_moe) holds: its planners take one entry a thread of a block, kDmCap of
-/// them (kDmCap / 10 rows of the model's 10 routed experts); a batch window of more rows plans its experts on the host.
-inline constexpr int kVerifyDmMaxT = 12;
+/// Rows a round fills when no device-planned tail is built (every window then plans its experts on the host: past this a
+/// slot takes one row).
+inline constexpr int kVerifyHostPlanRows = 12;
 /// The rows a round packs into one window while its experts are planned on the host (not every expert resident). The host
 /// dispatch's tables hold kVerifyMaxT rows (expert_dispatch.cpp's kMaxWindowRows): a window packed for the zero-doorbell
 /// graph still runs there when an expert leaves VRAM before it runs.
 inline constexpr int kVerifyHostMaxT = 64;
-/// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
-/// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).
+/// Rows of a window the device-planned MoE tail (dec_moe) holds, on one card and on a peer card alike: its planners take one
+/// entry a thread of a block, kDmCap of them, at the model's routed experts (8 routed experts: kDmCap / 8), at most this
+/// many; a batch window of more rows plans its experts on the host.  A peer's expert groups run in tiles of kDmTileEnt
+/// entries, so its window is as wide as CUDA0's.
 inline constexpr int kVerifyDmMaxRows = 32;
 /// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
 /// rows of a window route to into several groups of one blob.

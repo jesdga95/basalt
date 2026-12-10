@@ -184,8 +184,7 @@ int cache_size(Context& context) {
         {
             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
-            const bool peers = o.peer_device >= 1 || !o.peer_devices.empty();
-            const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, peers,
+            const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu,
                                               (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
             o.window_rows = rows;
             context.window_arena_planned = (uint64_t) arena_b(rows);

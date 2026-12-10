@@ -21,7 +21,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     if (tid < n) {
         const int32_t e = s_ids[tid];
         // an id past the table or repeated within its token goes to the CPU pool: a device group then holds at most
-        // one entry per token (kDmMaxEnt, the persistent kernels' shared rows)
+        // one entry per token (at most the window rows; the persistent kernels run a longer group as tiles)
         bool ok = e >= 0 && e < a.n_expert;
         for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
         s_kind[tid] = ok ? dm_tier(a, e) : -1;
