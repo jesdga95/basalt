@@ -125,6 +125,21 @@ int run_prefix_anchor_test() {
         other[other.size() - 2] = 1;
         check(meet(other, held).held == 0, "other bytes at the end of a long respelled span: as it is");
     }
+    {   // a fork of a chat with a respelled reply: the prompt shares the chat up to an earlier turn end, then asks
+        // something else. The live ids go on past the fork and do not meet; the turn-end checkpoint does, and once
+        // respelled the prompt reaches it by ids (13 is a turn marker, no bytes)
+        const Ids live = {10, 11, 1, 2, 13, 6, 13, 1, 1};
+        basalt::core::ConversationCheckpoint turn;
+        turn.ids = {10, 11, 1, 2, 13, 6};
+        const Ids prompt = {10, 11, 3, 13, 6, 13, 2, 4};
+        check(meet(prompt, live).held == 0, "a fork: the live ids past the fork do not meet");
+        check(basalt::core::conversation_prefix(turn, prompt, {}) == 0, "unrespelled, the fork misses the turn checkpoint");
+        const HeldMeet m = meet(prompt, turn.ids);
+        check(m.held == 6 && m.resume == 5 && m.respelled(), "the turn checkpoint before the fork meets it");
+        Ids out;
+        splice_held(turn.ids.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(basalt::core::conversation_prefix(turn, out, {}) == 6, "respelled, the fork resumes at the turn checkpoint");
+    }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};
         const Ids slot_a = {10, 11, 1, 2}, slot_b = {10, 99, 1, 2};

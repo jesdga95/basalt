@@ -16,11 +16,12 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 
 // ---- a reply the model wrote in other pieces than the tokenizer cuts it into: the client sends it back unchanged,
 // the prompt is tokenized canonically, and the ids stop matching inside the reply. Where a conversation this request
-// can continue (the live one, an idle slot's, or one parked in the RAM cache or on disk) holds ids that spell exactly
-// the bytes of the prompt's next tokens, ending on a prompt token boundary, the held ids stand for those tokens: the
-// request continues them instead of reading the reply again from a checkpoint (and leaving a copy of the conversation
-// behind in another slot).  A parked conversation needs it most: the cache tiers match a prompt by ids, so unrespelled
-// it is reached only through a checkpoint before its first respelled reply - often just the root.
+// can continue (the live one or one of its checkpoints, an idle slot's, or one parked in the RAM cache or on disk)
+// holds ids that spell exactly the bytes of the prompt's next tokens, ending on a prompt token boundary, the held ids
+// stand for those tokens: the request continues them instead of reading the reply again from a checkpoint (and
+// leaving a copy of the conversation behind in another slot).  A parked conversation and a fork need it most: the
+// cache tiers and the checkpoints match a prompt by ids, so unrespelled they are reached only through a checkpoint
+// before the first respelled reply - often just the root.
 // Pictures inside the respelled span cannot be matched; ones after its end stay in the prompt tail.
 void Request::respell_prompt() {
     if (geni || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
@@ -42,6 +43,11 @@ void Request::respell_prompt() {
     };
     if (runtime_.live_ok && runtime_.live_imgs.empty() && runtime_.cvec_cached == want_cvec)
         offer(runtime_.live, slot_name(own_slot));
+    // the live chain's checkpoints: a prompt that leaves the conversation at an earlier turn (a client's fork that
+    // shares its history up to there) meets one of them, not the live end
+    if (runtime_.cvec_cached == want_cvec)
+        for (const ConvCheckpoint& c : runtime_.checks)
+            if (c.imgs.empty()) offer(c.ids, [&] { return "a checkpoint of " + slot_name(own_slot)(); });
     if (!in_slot && runtime_.slots_share_cells())
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
