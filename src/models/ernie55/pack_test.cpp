@@ -3,7 +3,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
-#include "basalt/platform/arch.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/ernie55/context_policy.hpp"
 #include "models/ernie55/pack.hpp"
