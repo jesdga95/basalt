@@ -261,21 +261,23 @@ class PoolRouting(Base):
             self.assertTrue(self.router.wait(turn, 5))
             return turn
 
-        warm = join("same long prefix / original")
+        shared = "A long shared system prompt for several independent conversations. "
+        independent = "A different conversation with its own long prefix."
+        warm = join(shared + "original")
         self.router.leave(warm)
-        turns = [join("same long prefix / followup") for _ in range(4)]
+        turns = [join(shared + "followup") for _ in range(4)]
         self.assertEqual([turn.replica for turn in turns], [primary, replica, primary, replica])
         for turn in turns:
             self.router.leave(turn)
 
-        busy = join("same long prefix / original, continued")
-        seed = join("A different conversation")
+        busy = join(shared + "original, continued")
+        seed = join(independent)
         self.assertIs(seed.replica, replica)
         self.router.leave(busy)
         self.router.leave(seed)
 
         # Both replicas are idle; the longer prefix on the second card wins.
-        warm = join("A different conversation, continued")
+        warm = join(independent + " Continued.")
         self.assertIs(warm.replica, replica)
         named = join(session="existing-session")
         self.assertIs(named.replica, primary)
