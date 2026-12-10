@@ -72,7 +72,7 @@ Shares are normalized to sum to 1 and stay fixed for the run. What a share divid
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
 | split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
-| peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first | free VRAM of the peers |
+| peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first | the peers' measured host links when the model measured every peer, otherwise their free VRAM |
 | peer, prompt layers | the layers of a long prompt's chunk: the main card reads the first part, each card the next by share | memory bandwidth |
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
 

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/load/peers.hpp - Flash-Next's gpu-mode peer (model::PeerHooks, docs/architecture/multi-gpu.md): an expert
 // tier on each card after the main one, holding the ranked experts the main card does not, and a prompt stage on each.
-// The shared driver deals the experts hottest first by the cards' rooms and shares, refuses a peer that would hold
+// The shared driver deals the experts hottest first by the cards' rooms and, unless gpu-share is set, their measured
+// links, refuses a peer that would hold
 // nothing, cuts the prompt stages' layers and writes each card's part of the start line; this fills the tiers it dealt.
 #pragma once
 
@@ -58,6 +59,7 @@ private:
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>& more_;
     Open in_;
     std::vector<std::pair<int32_t, int32_t>> outside_;   ///< the ranked experts the main card does not hold
+    std::vector<double> link_gbps_;                      ///< [card] measured host-to-device GB/s; 0 until that peer is probed
 };
 
 }  // namespace basalt::models::qwen4exp::engine_local
