@@ -26,4 +26,15 @@ Where Nemotron 3 rounds. Guide: [Nemotron 3](../models/nemotron-3.md). Method: t
 
 ## Against the reference
 
-Not measured: `basalt-bench --quality` has no reference stored for this model.
+`basalt-bench --quality` has no reference stored for this model. Against an F32 forward of NVIDIA's NVFP4 checkpoint
+itself (every weight decoded from the release's own format, the release's tokenizer), fed the engine's greedy picks, on
+the NVFP4 pack:
+
+| Prompt | Read as | Picks | Same top-1 | Mean abs. log-prob difference of the pick | Reference mass on the engine's top 20 |
+| --- | --- | --- | --- | --- | --- |
+| 28 tokens, English | windows | 7 | 7 | 0.00001 | 0.999999 |
+| 33 tokens, code | windows | 40 | 40 | 0.0081 | 0.999999 |
+| 29 tokens, Italian | windows | 40 | 40 | 0.0051 | 0.99995 |
+| 1,775 tokens | three 512-token chunks, the rest in windows | 16 | 16 | 0.0028 | 0.99985 |
+
+The prompt's token ids equal the release tokenizer's in every case.
