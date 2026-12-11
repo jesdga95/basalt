@@ -154,8 +154,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
             at = end + 1;
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            if (kv.substr(0, eq) == "dmtp_case") basalt::core::diagnostics().exp_case = kv.substr(eq + 1);   // a path, not a number
-            else basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            const std::string k = kv.substr(0, eq);
+            if (k == "dmtp_case") basalt::core::diagnostics().exp_case = kv.substr(eq + 1);   // a path, not a number
+            else if (k == "df2_section") basalt::core::diagnostics().exp_df2_section = kv.substr(eq + 1);
+            else basalt::core::diagnostics().exp[k] = std::atof(kv.c_str() + eq + 1);
         }
     }
     else return false;
