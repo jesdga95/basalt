@@ -43,6 +43,7 @@ add_library(vision_core STATIC
   ${VISION_ROOT}/src/vision/video.cpp
   ${VISION_ROOT}/src/vision/mrope_positions.cpp
   ${VISION_ROOT}/src/vision/mmproj.cpp
+  ${VISION_ROOT}/src/vision/cpu_pool.cpp
   ${VISION_ROOT}/src/vision/encoder_cpu.cpp
   ${VISION_ROOT}/src/vision/gemm_cpu.cpp
   ${VISION_ROOT}/src/vision/gemm_cpu_avx512.cpp)
