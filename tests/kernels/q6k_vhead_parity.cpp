@@ -1,6 +1,6 @@
 // tests/kernels/q6k_vhead_parity.cpp - the shared two-stage Q6_K verify head (q6k_vhead) against native_mmvq(14) and a
 // CPU reference, for n_in 2560 or 5120, on random Q6_K rows scaled to a head's logit spread and quantized random
-// columns, 1..8 columns:
+// columns, 1..64 columns:
 //   - the copy: a CPU fit of the dequantized rows gives the same levels and scales (a few boundary levels may differ
 //     under fast math);
 //   - the rows near each column's top are exact (the bits of native_mmvq type 14), every other row is the CPU score of
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
     const int bpr = n_in / 256;
     const int xblk = n_in / 32;
     const int vq = bpr * 2;
-    const int MT = 8;
+    const int MT = k::kQ6kVheadMaxCols;
     const size_t wbytes = (size_t) rows * (size_t) bpr * kBlk;
     std::mt19937 rng(11);
     std::vector<uint8_t> hw(wbytes);
@@ -208,9 +208,10 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&flush, 256u << 20), "flush");
     int* d_cf = nullptr;   // the kernel's col_from
     ck(cudaMalloc(&d_cf, sizeof(int)), "col_from");
+    const std::vector<int> widths = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 32, 40, 64};
     auto run_set = [&](const char* set, const float* scale) {
         for (int c = 0; c < MT; ++c)
-            for (int i = 0; i < n_in; ++i) hx[(size_t) c * (size_t) n_in + (size_t) i] = hx0[(size_t) c * (size_t) n_in + (size_t) i] * scale[c];
+            for (int i = 0; i < n_in; ++i) hx[(size_t) c * (size_t) n_in + (size_t) i] = hx0[(size_t) c * (size_t) n_in + (size_t) i] * scale[c & 7];
         ck(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "x set");
         k::native_quantize_q8_1(x, xq, n_in, MT, s);
         ck(cudaStreamSynchronize(s), "quantize");
@@ -242,8 +243,8 @@ int main(int argc, char** argv) {
                     double acc = 0;
                     const int8_t* qc = &hq[(size_t) c * (size_t) n_in];
                     for (int g = 0; g < xblk; ++g) {
-                        long p = 0;
-                        for (int l = 0; l < 32; ++l) p += (long) lv[(size_t) g * 32 + (size_t) l] * qc[g * 32 + l];
+                        int p = 0;
+                        for (int l = 0; l < 32; ++l) p += lv[(size_t) g * 32 + (size_t) l] * qc[g * 32 + l];
                         acc += (double) sc[(size_t) g] * hd[(size_t) c * (size_t) xblk + (size_t) g] *
                                ((double) p - 1.5 * (double) sq[(size_t) c * (size_t) xblk + (size_t) g]);
                     }
@@ -259,7 +260,7 @@ int main(int argc, char** argv) {
             k::q6k_vhead(proxy, w, (const char*) xq + (size_t) c * xcol, y1, n_in, rows, 1, scratch, s);
             ck(cudaMemcpy(&alone[(size_t) c * (size_t) rows], y1, (size_t) rows * 4, cudaMemcpyDeviceToHost), "alone");
         }
-        for (int nc = 1; nc <= MT; ++nc) {
+        for (int nc : widths) {
             k::native_mmvq(14, w, xq, y0, n_in, rows, nc, s);
             k::q6k_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
             ck(cudaStreamSynchronize(s), "sync");
@@ -294,8 +295,9 @@ int main(int argc, char** argv) {
             }
             exact_rows[nc] = (double) n_exact / nc;
             long skip_bad = 0;
-            if (nc == 4 || nc == 8) {
-                const int kk = nc / 2, all = nc;
+            if (nc == 4 || nc == 8 || nc == 9 || nc == 16 || nc == 40 || nc == 64) {
+                const int kk = nc == 9 ? 8 : nc == 16 ? 10 : nc == 40 ? 21 : nc / 2;
+                const int all = nc;
                 ck(cudaMemcpy(d_cf, &kk, sizeof(int), cudaMemcpyHostToDevice), "col_from k");
                 k::q6k_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s, d_cf);
                 ck(cudaStreamSynchronize(s), "skip k");
@@ -319,33 +321,53 @@ int main(int argc, char** argv) {
                 ck(cudaMemcpy(c.data(), y1, c.size() * 4, cudaMemcpyDeviceToHost), "c2");
                 skip_bad += std::memcmp(c.data(), b.data(), c.size() * 4) != 0;
             }
-            float tot[2] = {0, 0};
+            float tot[3] = {0, 0, 0};
             for (int it = 0; it < iters; ++it)
-                for (int v = 0; v < 2; ++v) {
+                for (int v = 0; v < 3; ++v) {
+                    if (v == 2 && nc <= 8) continue;
                     ck(cudaMemsetAsync(flush, it, 256u << 20, s), "flush");
                     cudaEventRecord(e0, s);
                     if (v == 0) k::native_mmvq(14, w, xq, y0, n_in, rows, nc, s);
-                    else k::q6k_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
+                    else if (v == 1) k::q6k_vhead(proxy, w, xq, y1, n_in, rows, nc, scratch, s);
+                    else {
+                        for (int c0 = 0; c0 < nc; c0 += 8) {
+                            const int sc = std::min(8, nc - c0);
+                            k::q6k_vhead(proxy, w, (const char*) xq + (size_t) c0 * xcol, y1 + (size_t) c0 * rows, n_in,
+                                         rows, sc, scratch, s);
+                        }
+                    }
                     cudaEventRecord(e1, s);
                     cudaEventSynchronize(e1);
                     float ms;
                     cudaEventElapsedTime(&ms, e0, e1);
                     tot[v] += ms;
                 }
-            const double u0 = iters > 0 ? 1e3 * tot[0] / iters : 0.0, u1 = iters > 0 ? 1e3 * tot[1] / iters : 0.0;
+            const double u0 = iters > 0 ? 1e3 * tot[0] / iters : 0.0;
+            const double u1 = iters > 0 ? 1e3 * tot[1] / iters : 0.0;
+            const double u2 = iters > 0 && nc > 8 ? 1e3 * tot[2] / iters : 0.0;
             const bool no_prune = std::strcmp(set, "spread") == 0 && rows >= 4096 && exact_rows[nc] >= 0.5 * rows;
             const bool bad = missed || off_cpu || argmax_bad || width_bad || skip_bad || no_prune;
-            std::printf("%s n_in %d ncols %d: %s (near-top rows not exact %ld, approximate rows off the CPU score %ld, max dev "
-                        "%.2e, argmax differs %ld, columns differing from the column alone %ld, discarded-columns errors %ld; exact "
-                        "rows per column %.0f%s) | "
-                        "cold: native_mmvq %6.1f us | vhead %6.1f us | %.2fx\n",
-                        set, n_in, nc, bad ? "FAIL" : "ok", missed, off_cpu, max_dev, argmax_bad, width_bad, skip_bad,
-                        exact_rows[nc], no_prune ? " [NO PRUNING]" : "", u0, u1, u1 > 0.0 ? u0 / u1 : 0.0);
+            if (nc > 8) {
+                std::printf("%s n_in %d ncols %d: %s (near-top rows not exact %ld, approximate rows off the CPU score %ld, max dev "
+                            "%.2e, argmax differs %ld, columns differing from the column alone %ld, discarded-columns errors %ld; exact "
+                            "rows per column %.0f%s) | "
+                            "cold: native_mmvq %6.1f us | vhead-8x %6.1f us | vhead %6.1f us | %.2fx vs mmvq, %.2fx vs 8x\n",
+                            set, n_in, nc, bad ? "FAIL" : "ok", missed, off_cpu, max_dev, argmax_bad, width_bad, skip_bad,
+                            exact_rows[nc], no_prune ? " [NO PRUNING]" : "", u0, u2, u1, u1 > 0.0 ? u0 / u1 : 0.0,
+                            u1 > 0.0 ? u2 / u1 : 0.0);
+            } else {
+                std::printf("%s n_in %d ncols %d: %s (near-top rows not exact %ld, approximate rows off the CPU score %ld, max dev "
+                            "%.2e, argmax differs %ld, columns differing from the column alone %ld, discarded-columns errors %ld; exact "
+                            "rows per column %.0f%s) | "
+                            "cold: native_mmvq %6.1f us | vhead %6.1f us | %.2fx\n",
+                            set, n_in, nc, bad ? "FAIL" : "ok", missed, off_cpu, max_dev, argmax_bad, width_bad, skip_bad,
+                            exact_rows[nc], no_prune ? " [NO PRUNING]" : "", u0, u1, u1 > 0.0 ? u0 / u1 : 0.0);
+            }
             if (bad) fail = 1;
         }
     };
-    const float spread[MT] = {1, 1, 1, 1, 1, 1, 1, 1};
-    const float flat[MT] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1};
+    const float spread[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const float flat[8] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1};
     if (only.empty() || only == "spread") run_set("spread", spread);
     if (only.empty() || only == "flat") run_set("flat", flat);
     std::printf("%s\n", fail ? "q6k_vhead_parity: FAIL" : "q6k_vhead_parity: OK");

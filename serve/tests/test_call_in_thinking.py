@@ -91,6 +91,26 @@ class CallInsideTheThinking(unittest.TestCase):
         self.assertEqual(joined(evs, "reasoning"), "plan\n<tool_cl")       # unfinished: the text it is
         self.assertEqual(calls(evs), [])
 
+    def test_the_quote_state_is_the_line_the_tag_is_on(self):
+        # A quote left open on an earlier line is no state at all: the mention test looks at the tag's own line, so a
+        # call at the start of a later line is a call, and a call inside a quoted string on its own line is text.
+        text = 'a thought with an open quote: " here\nthe next line is clean\n' + CALL
+        for width in WIDTHS:
+            with self.subTest(width=width, case="earlier line opened a quote"):
+                _, evs = parse(text, width)
+                self.assertEqual([c.name for c in calls(evs)], ["bash"])
+        quoted = 'a quoted example: "plan\n' + CALL + '\nend of the quote"\n'
+        for width in WIDTHS:
+            with self.subTest(width=width, case="the call starts a line inside a string"):
+                # the opening quote is on the previous line: the line-local rule reads this as a call
+                _, evs = parse(quoted, width)
+                self.assertEqual([c.name for c in calls(evs)], ["bash"])
+        same_line = 'a quoted example: "plan ' + CALL + ' end"\n'
+        for width in WIDTHS:
+            with self.subTest(width=width, case="the call is mid-line inside the string"):
+                _, evs = parse(same_line, width)
+                self.assertEqual(calls(evs), [])
+
     def test_a_call_after_the_thinking_is_unchanged(self):
         text = "plan\n</think>\n\n" + CALL
         for width in WIDTHS:
