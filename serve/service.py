@@ -83,6 +83,26 @@ RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
+def continued_reply(messages, thinking: bool) -> tuple[list, str]:
+    """(the messages to render, the begun reply): a conversation that ends with the assistant's own text, no calls in it,
+    with thinking off, asks the model to go on writing that reply (llama.cpp's prefill), so the last message is no turn of
+    its own but the start of the reply after its header.  Anything else renders as it is, with no begun reply.  Thinking
+    on is left alone: the reply's header opens the thinking, and a begun answer has no place before it."""
+    if not messages or thinking:
+        return messages, ""
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "assistant" or last.get("tool_calls"):
+        return messages, ""
+    content = last.get("content")
+    if isinstance(content, list):
+        if not all(isinstance(p, dict) and p.get("type") in ("text", "output_text", None) for p in content):
+            return messages, ""
+        content = "".join(str(p.get("text") or "") for p in content)
+    if not isinstance(content, str):
+        return messages, ""
+    return list(messages[:-1]), str(content)
+
+
 class Outcome(str):
     """A refusal's status (still a plain str to compare: "busy", "no ram", ...) with its reason and numbers, which the
     HTTP body carries: `reason` text and `fields` (e.g. ram_free_mib, state_mib, keep_mib)."""
@@ -1348,15 +1368,22 @@ class Service:
         text, and the offsets where tokenizing starts afresh. A template of segments (a model's own encoder) says both:
         its data segments are text, and each segment is tokenized on its own as the model's tokenizer does. Otherwise
         think tags and control-token text inside messages are text, only the template's own are special, and the
-        prompt is tokenized whole."""
+        prompt is tokenized whole.
+        A reply the request has begun (continued_reply) follows the reply's header as plain text, tokenized afresh from
+        its start as the model's own reply would be: the model goes on writing it."""
+        messages, lead = continued_reply(messages, self.thinking_on(kwargs))
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
-            return segmented(messages, tools=tools, **self.template_args(kwargs))
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
-        if not changed:
-            return prompt, [], []
-        return *unmark_think_literals(prompt, self.literals), []
+            prompt, plain, cuts = segmented(messages, tools=tools, **self.template_args(kwargs))
+        else:
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+            prompt = self.render_prompt(marked, marked_tools, kwargs)
+            prompt, plain = unmark_think_literals(prompt, self.literals) if changed else (prompt, [])
+            cuts = []
+        if not lead:
+            return prompt, plain, cuts
+        start = len(prompt)
+        return prompt + lead, list(plain) + [(start, start + len(lead))], list(cuts) + ([start] if start else [])
 
     def thinking_on(self, kwargs: dict) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
