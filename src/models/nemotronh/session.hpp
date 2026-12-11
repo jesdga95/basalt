@@ -43,6 +43,7 @@ public:
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     void end_prompt() override;
+    model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
 
 private:
     struct Scratch;
@@ -88,6 +89,8 @@ private:
     float* d_bias_ = nullptr;
     float* d_resample_bias_ = nullptr;
     uint32_t* d_mask_ = nullptr;
+    float* lp_ = nullptr;            // row_logprobs' scratch, then its rows (allocated at the first request for them)
+    int32_t* lp_pick_ = nullptr;
     std::vector<float> host_bias_;
     bool bias_on_ = false;
     uint64_t draws_ = 0;

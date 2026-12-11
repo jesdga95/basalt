@@ -14,6 +14,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -174,7 +175,7 @@ NemotronSession::~NemotronSession() {
     if (s_)
         for (void* p : s_->blocks) cudaFree(p);
     for (void* p : {(void*) ssm_state_, (void*) conv_hist_, (void*) kv_k_, (void*) kv_v_, dq8_, x_q8_, ex_scr_, plan_dev_[0], plan_dev_[1],
-                    (void*) pick_, (void*) d_bias_, (void*) d_resample_bias_, (void*) d_mask_})
+                    (void*) pick_, (void*) d_bias_, (void*) d_resample_bias_, (void*) d_mask_, (void*) lp_, (void*) lp_pick_})
         if (p) cudaFree(p);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_x_) cudaFreeHost(h_x_);
@@ -611,6 +612,23 @@ model::Result NemotronSession::resample_row(int row, const uint32_t* allow_mask,
         cudaMemcpy(&got, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "nemotronh: the masked draw failed"};
     token = got;
+    return {};
+}
+
+model::Result NemotronSession::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+    if (!ran_ || row0 < 0 || n < 1 || row0 + n > logit_rows_)
+        return {model::Status::Error, "nemotronh: the session keeps the last window's logits only"};
+    const size_t scratch = kernels::row_logprobs_scratch_floats(kMaxWindow, n_vocab_);
+    if (!lp_ && (cudaMalloc(reinterpret_cast<void**>(&lp_), (scratch + (size_t) kMaxWindow * kernels::kLogprobStride) * sizeof(float)) != cudaSuccess ||
+                 cudaMalloc(reinterpret_cast<void**>(&lp_pick_), kMaxWindow * sizeof(int32_t)) != cudaSuccess))
+        return {model::Status::Error, "nemotronh: out of device memory for the log probabilities"};
+    float* d_out = lp_ + scratch;
+    if (cudaMemcpyAsync(lp_pick_, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        return {model::Status::Error, "nemotronh: the log probabilities failed"};
+    kernels::row_logprobs(rows_ + (size_t) row0 * n_vocab_, n, n_vocab_, lp_pick_, top, d_out, lp_, stream_);
+    if (cudaMemcpyAsync(out, d_out, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "nemotronh: the log probabilities failed"};
     return {};
 }
 

@@ -23,6 +23,8 @@ namespace {
 constexpr uint64_t kModuleRoom = 1ull << 28;        // kernel modules still to load when the tier opens
 constexpr int kScratchReserveMib = 512;             // the card the pass's per-window scratch keeps for itself
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
+constexpr int kArenaRetries = 8;          // reopenings of an expert arena that did not map
+constexpr int kArenaRetryStepMib = 512;   // the reserve each reopening adds
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
@@ -188,17 +190,27 @@ bool NemotronModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
         err = "cannot map the pinned expert rows for the card";
         return false;
     }
-    tier_ = std::make_shared<core::ExpertTier>(tier_spec());
     core::ExpertTier::Reserve r;
     r.copies = cache_bytes_ + kModuleRoom;
     r.homes = cache_bytes_ + scratch + kModuleRoom;
     r.beside_homes = scratch;
     r.modules = kModuleRoom;
-    if (!tier_->open(r, h_rows_, reads, err)) {
+    // The free VRAM the driver reports can exceed what the arena's segments then map: an arena that does not map
+    // opens again with a larger reserve.
+    for (int attempt = 0;; ++attempt) {
+        tier_ = std::make_shared<core::ExpertTier>(tier_spec());
+        core::LoadPlan trial = reads;
+        err.clear();
+        if (tier_->open(r, h_rows_, trial, err)) {
+            reads = std::move(trial);
+            return true;
+        }
         tier_.reset();
-        return false;
+        if (attempt >= kArenaRetries || err.find("cudaMalloc failed") == std::string::npos) return false;
+        req_.vram_reserve_mib += kArenaRetryStepMib;
+        basalt::log::warn("basalt nemotronh", "expert arena did not map (%s): reserve raised to %d MiB", err.c_str(),
+                          req_.vram_reserve_mib);
     }
-    return true;
 }
 
 model::Result NemotronModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
