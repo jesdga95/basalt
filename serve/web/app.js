@@ -1,4 +1,7 @@
 "use strict";
+/* The Console view: the dashboard (model, slots, live numbers). It registers with shell.js, which calls start() when the view is shown and
+   stop() when it is hidden; everything that runs on its own (the log stream, the animation frames, the saver) lives between the two. */
+(globalThis.BTViews ??= {}).console = (() => {
 const $ = s => document.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const num = v => typeof v === "number" && Number.isFinite(v);
@@ -12,18 +15,16 @@ const drawn = new WeakMap();
 const html = (el, h) => { if (drawn.get(el) !== h) { el.innerHTML = h; drawn.set(el, h); } };   // skip unchanged redraws
 const text = (el, v) => { if (el.textContent !== v) el.textContent = v; };
 const HIST = 60;
-const kt = n => n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);   // 41.2k, 262k
+const kt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);   // 41.2k, 262k, 1M
 const lim = n => n >= 10000 ? kt(n) : fmt(n);   // token limit: 8,192, 41.2k, 262k
-const tick = n => n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(Math.round(n));
+const tick = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(Math.round(n));
 const API = { openai: "OpenAI", anthropic: "Anthropic" };
-const shortGpu = s => String(s || "").replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, "");
-const shortCpu = s => String(s || "").replace(/\((R|TM)\)/gi, "").replace(/\s+\d+-Core Processor$/i, "")
-  .replace(/\s+CPU\s+@.*$/i, "").replace(/\s+Processor$/i, "").replace(/\s+/g, " ").trim();
 
 const storeGet = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
 const storeSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
-let apiKey = storeGet("basalt.key") || "";
+const apiKey = () => BTLock.key();
 let M = null;          // the last combined state snapshot
+let active = false;    // shown: the only time anything here draws or runs
 
 /* ---- fields the page draws once the server sends them. Each is read only through ahead(); until it arrives, its panel is
    hidden or shows what the server sends now, never a made-up figure. Keyed by where the field lives. ---- */
@@ -112,22 +113,10 @@ function hoverChart(el, a) {
   paint();
 }
 
-/* ---- top bar ---- */
-function setState(s, label) { $("#state").dataset.s = s; text($("#state"), label); }
-
 /* ---- session figures ---- */
 const big = n => !num(n) ? "-" : n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : kt(n);
 const dur = ms => !num(ms) || ms <= 0 ? "-" : ms < 60000 ? BTI18N.t('ui.seconds', { n: Math.round(ms / 1000) }) : ms < 3600000 ? BTI18N.t('ui.minutes', { n: Math.round(ms / 60000) }) : BTI18N.t('ui.hours', { n: (ms / 3600000).toFixed(1) });
 const uptime = () => M && M.totals && num(M.totals.since) ? dur(Date.now() - M.totals.since * 1000) : "-";
-// the state word, annotated by the phase: exactly one running request (with several, one request's phase would stand for all)
-function stateWord(live, name) {
-  const p = live.phase;
-  if (live.state !== "generating" || (live.slots || {}).active !== 1 || !p) return [name, ""];
-  if (p === "thinking") return [BTI18N.t('state.thinking'), ""];
-  if (p === "answering") return [BTI18N.t('state.answering'), ""];
-  if (p.startsWith("writing a tool call") || p === "tool call complete") return [BTI18N.t('state.toolCall'), p.startsWith("writing a tool call: ") ? BTI18N.t('state.toolCallNamed', { name: p.slice("writing a tool call: ".length) }) : p];
-  return [name, ""];
-}
 // the conversation cache, only when something is cached and a model is up
 const cached = (conv, live) => !["unloaded", "asleep", "loading"].includes(live.state) && conv && num(conv.parked) && conv.parked > 0;
 const usd = v => !num(v) || v === 0 ? "$0" : v < 0.01 ? `$${v.toFixed(4)}` : v < 1 ? `$${v.toFixed(3)}` : v < 100 ? `$${v.toFixed(2)}` : `$${fmt(v, 2)}`;
@@ -154,18 +143,6 @@ function heatAt(t) {
 }
 const heatTop = (best, v) => Math.max(400, Math.ceil((Math.max(best || 0, v || 0) * 1.1) / 100) * 100);
 
-/* ---- prompt reads: a request that read at least MIN_READ new tokens has a read rate worth showing; the headline, the best and
-   its fallback all use that rule ---- */
-const MIN_READ = 512;
-const readOf = x => (x.prompt_tokens || 0) - (x.reused || 0);
-const realRead = x => x.prompt_ms > 0 && readOf(x) >= MIN_READ;
-const readRate = x => readOf(x) / (x.prompt_ms / 1000);
-// the server's best prefill; without one, the fastest real read among the listed requests
-function bestRead(best, reqs) {
-  if (best.prefill) return best.prefill;
-  const top = reqs.filter(realRead).sort((a, b) => readRate(b) - readRate(a))[0];
-  return top ? { tok_s: readRate(top), id: top.id, read_tokens: readOf(top), time: top.time, recent: true } : null;
-}
 
 /* ---- Speed: each figure is a number and one 60 s chart. Best, the cache, the last prompt and the prefix hit are in the number's
    tooltip and in Requests; the per-slot lines are in Slots ---- */
@@ -207,12 +184,17 @@ function drawHero(live, hist, reqs, best, slots, total) {
 
 /* ---- the expert map. Its cells fill the column. Without a per-expert map from the server (PENDING) it is the last request's lookup
    split drawn as cells: one cell per 1/N of the lookups, in tier order, static until the next request. A dense model's weights
-   are drawn the same way, by bytes. With a map, each cell is one sampled expert: colour for where it lives, brightness for recent
-   lookups, an ember edge for a lookup off the GPUs in the last second. Cells change only when the data does. ---- */
+   are drawn the same way, by bytes. With a map, each cell is a slice of the model's (layer, expert) pairs, 576 of them: colour for the slowest tier serving over a
+   quarter of its lookups, a light outline for a lookup off the GPUs in the last second; the heat drawn over it is the routing. Cells change only when the data does. ---- */
 const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
 const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
 let mapKey = "";
-function mapLayout(N, W, H, g = 2) {
+const MAP_COLS = 36, MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
+function mapLayout(N, W, H, g = 2, pad = 0) {
+  if (N === MAP_CELLS) {   // the full 36 x 16 block, as large as the panel allows (pad: columns kept free on the left)
+    const r = N / MAP_COLS, wW = W / (MAP_COLS + .5 + pad) - g, wH = ((H - r * g * .87) / (r * .75 + .25)) / 1.1547, w = Math.max(3, Math.min(wW, wH));
+    return { c: MAP_COLS, r, w, h: w * 1.1547 };
+  }
   let best = null;
   for (let c = 8; c <= 90; c++) {
     const w = W / (c + .5) - g, r = Math.ceil(N / c), h = w * 1.1547, need = r * (h * .75 + g * .87) + h * .25;
@@ -220,28 +202,31 @@ function mapLayout(N, W, H, g = 2) {
   }
   return best || { c: 40, r: Math.ceil(N / 40), w: 8, h: 9.2 };
 }
-function buildMap(N) {
+function buildMap(N, pad = 0) {
   const el = $("#exp-map"), W = el.clientWidth, H = el.clientHeight;
   if (!W || !H) return false;
-  const key = `${N}|${W}x${H}`;
+  const key = `${N}|${W}x${H}|${pad}`;
   if (key === mapKey) return true;
   mapKey = key;
-  const { c, r, w, h } = mapLayout(N, W, H), g = 2, sx = w + g, sy = h * .75 + g * .87;
-  const usedW = c * sx + sx / 2 - g, usedH = r * sy + h * .25, ox = (W - usedW) / 2, oy = (H - usedH) / 2;
+  const { c, r, w, h } = mapLayout(N, W, H, 2, pad), g = 2, sx = w + g, sy = h * .75 + g * .87;
+  const usedW = c * sx + sx / 2 - g, usedH = r * sy + h * .25, ox = (W - usedW + pad * sx) / 2, oy = (H - usedH) / 2;
   const pts = (cx, cy) => [0, 1, 2, 3, 4, 5].map(k => { const a = Math.PI / 3 * k - Math.PI / 2; return `${(cx + Math.cos(a) * h / 2).toFixed(1)},${(cy + Math.sin(a) * h / 2).toFixed(1)}`; }).join(" ");
   let p = "";
+  const xs = new Float32Array(N), ys = new Float32Array(N);
   for (let i = 0; i < N; i++) {
     const row = Math.floor(i / c), col = i % c;
-    p += `<polygon points="${pts(ox + w / 2 + col * sx + (row % 2 ? sx / 2 : 0), oy + h / 2 + row * sy)}"/>`;
+    xs[i] = ox + w / 2 + col * sx + (row % 2 ? sx / 2 : 0); ys[i] = oy + h / 2 + row * sy;
+    p += `<polygon points="${pts(xs[i], ys[i])}"/>`;
   }
   el.classList.remove("eased");     // a rebuilt map paints at once; only later changes ease
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${p}</svg>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${p}</svg><canvas class="act" aria-hidden="true"></canvas>`;
+  actGeom(el.lastElementChild, W, H, xs, ys, h / 2, sx);
   requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add("eased")));
   return true;
 }
 // cls[i], op[i]: each cell's class and fill opacity ("" keeps the stylesheet's)
-function paintMap(cls, op) {
-  if (!buildMap(cls.length)) return;
+function paintMap(cls, op, pad = 0) {
+  if (!buildMap(cls.length, pad)) return;
   $("#exp-map").querySelectorAll("polygon").forEach((el, i) => {
     if (el.getAttribute("class") !== cls[i]) el.setAttribute("class", cls[i]);
     if (el.style.fillOpacity !== op[i]) el.style.fillOpacity = op[i];
@@ -262,17 +247,143 @@ function drawSplit(tiers, tip) {
   $("#exp-map").title = tip;
 }
 function drawExpertMap(map) {
-  paintMap(map.tier.map((t, i) => `${TIERS[t] || "t2"}${map.routed[i] > 0 && t >= 2 ? " miss" : ""}`),
-    map.recent.map(v => (.3 + .7 * (1 - Math.exp(-(v || 0) / 8))).toFixed(2)));
-  $("#exp-map").title = BTI18N.t('experts.mapTitle', { cells: fmt(map.tier.length), total: fmt(map.total) });
+  const per = Math.max(1, Math.round(map.total / map.tier.length));
+  // the stone: each cell's tier at a low opacity, lifted by its recent lookups against the typical cell's
+  const med = [...map.recent].sort((a, b) => a - b)[map.recent.length >> 1] || 1;
+  paintMap(map.tier.map(t => TIERS[t] || "t2"), map.recent.map(v => (.14 + .26 * (1 - Math.exp(-(v || 0) / med / 6))).toFixed(2)));
+  XA.sweep = null;
+  actFeed(map.routed);
+  $("#exp-map").title = BTI18N.t('experts.mapTitle', { cells: fmt(map.tier.length), total: fmt(map.total), per: fmt(per) });
+}
+
+/* ---- the experts at work: a canvas over the cells draws the routing in every mode, over the tier colours. Each cell's lookups a second
+   (the server's map, once a second, the sum of its experts') set its heat, which rises fast and cools slowly in the ember scale of the decode
+   number; between frames each cell sparks at its own measured rate (scaled down so the whole map sparks ~90 times a
+   second at most), and the busiest cells send out a hex ripple. Only drawn while there is heat, paused in a hidden tab;
+   prefers-reduced-motion keeps the heat and drops the sparks and ripples, one still frame a second. ---- */
+const XA = { sweep: null, cv: null, W: 0, H: 0, xs: null, ys: null, R: 0, sx: 0, rate: null, base: 0, scale: 1, heat: null, spark: null, rip: [], raf: 0, last: 0, spr: 0 };
+function actGeom(cv, W, H, xs, ys, R, sx) {
+  const dpr = Math.min(2, devicePixelRatio || 1);
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  cv.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
+  const n = xs.length, keep = XA.heat && XA.heat.length === n;
+  Object.assign(XA, { cv, W, H, xs, ys, R, sx, rip: [] });
+  if (!keep) { XA.heat = new Float32Array(n); XA.spark = new Float32Array(n); XA.rate = null; }
+  actKick();
+}
+// rates: each cell's lookups a second, or null when there is no map
+function actFeed(rates) {
+  if (!XA.cv) return;
+  if (!rates || rates.length !== XA.heat.length) { XA.rate = null; XA.rip = []; actKick(); return; }
+  XA.rate = Float32Array.from(rates, v => v > 0 ? v : 0);
+  // the scale: from the quieter cells (the 30th percentile) to the busy end (the 97th), so a cell glows for being busier than
+  // most, not for being looked up at all (a cell sums a cluster of experts: nearly every one is)
+  const all = Array.from(XA.rate).sort((a, b) => a - b), on = all.filter(v => v > 0);
+  XA.base = all.length ? all[Math.floor(all.length * .3)] : 0;
+  XA.scale = Math.max(1, (all.length ? all[Math.min(all.length - 1, Math.floor(all.length * .97))] : 0) - XA.base);
+  XA.spr = on.reduce((a, b) => a + b, 0);
+  if (still()) { for (let i = 0; i < XA.heat.length; i++) XA.heat[i] = actTarget(i); XA.spark.fill(0); actFrame(0); return; }
+  actKick();
+}
+// a cell's heat for its rate: 0 at the quieter cells, 1 at the busy end
+const actTarget = i => XA.rate ? Math.min(1, Math.max(0, XA.rate[i] - XA.base) / XA.scale) : 0;
+function actKick() {
+  if (XA.raf || still()) { if (still() && XA.cv) actFrame(0); return; }
+  XA.last = performance.now();
+  XA.raf = requestAnimationFrame(actLoop);
+}
+function actLoop(now) {
+  XA.raf = 0;
+  if (!active || !XA.cv || !XA.cv.isConnected) return;
+  const dt = Math.min(.1, (now - XA.last) / 1000);
+  if (document.hidden) { XA.last = now; XA.raf = requestAnimationFrame(actLoop); return; }
+  if (dt < .022) { XA.raf = requestAnimationFrame(actLoop); return; }   // ~45 frames a second is plenty
+  XA.last = now;
+  const busy = actFrame(dt);
+  if (busy) XA.raf = requestAnimationFrame(actLoop);
+}
+function actHex(g, x, y, R) {
+  g.beginPath();
+  for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k - Math.PI / 2, px = x + Math.cos(a) * R, py = y + Math.sin(a) * R; k ? g.lineTo(px, py) : g.moveTo(px, py); }
+  g.closePath();
+}
+// one frame, dt seconds after the last (0: a still frame); true while anything is left to draw
+function sweepFrame(dt) {
+  // the forward pass a row at a time: each row a band of layers, top to bottom; the row being read lights whole, the ones
+  // above fade behind it. One pass shown per sweep, quicker as decode is (log scale)
+  const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, sw = XA.sweep, rows = Math.ceil(n / MAP_COLS);
+  g.clearRect(0, 0, XA.W, XA.H);
+  const period = clamp(3.4 - .5 * Math.log2(Math.max(1, sw.tps) / 25), 1.6, 3.4);
+  const row0 = Math.floor(sw.pos) % rows;
+  if (sw.on && dt) { sw.pos += dt * rows / period * (sw.slow[row0] ? .3 : 1); if (sw.pos >= rows) sw.pos -= rows; }
+  const row = Math.floor(sw.pos) % rows, band = sw.prefill ? 3 : 1, down = 1 - Math.exp(-dt / (period / rows * 3.2));   // a trail of a few rows
+  let busy = sw.on;
+  for (let i = 0; i < n; i++) {
+    let d = row - Math.floor(i / MAP_COLS); if (d < 0) d += rows;
+    const t = sw.on && d < band ? 1 : 0;
+    let h = XA.heat[i]; h = t > h ? t : h + (t - h) * down; XA.heat[i] = h;
+    if (h > .01) busy = true;
+    if (h < .04) continue;
+    const col = heatAt(.3 + .5 * h);
+    g.globalAlpha = Math.min(1, h * 1.05); g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
+    if (h > .6) { g.globalAlpha = (h - .6) * .5; g.lineWidth = 1; g.strokeStyle = heatAt(.86); actHex(g, XA.xs[i], XA.ys[i], R * .96); g.stroke(); }
+  }
+  g.globalAlpha = 1;
+  return busy;
+}
+function actFrame(dt) {
+  if (XA.sweep) return sweepFrame(dt);
+  const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, rate = XA.rate;
+  g.clearRect(0, 0, XA.W, XA.H);
+  const up = 1 - Math.exp(-dt / .25), down = 1 - Math.exp(-dt / 1.4), fade = Math.exp(-dt / .28);
+  // sparks: Poisson at each cell's own rate, all of them scaled to ~90 a second at most
+  const k = rate && XA.spr > 0 ? Math.min(1, 70 / XA.spr) : 0;
+  let busy = false;
+  for (let i = 0; i < n; i++) {
+    const t = actTarget(i);
+    let h = XA.heat[i];
+    if (dt) h += (t - h) * (t > h ? up : down);
+    XA.heat[i] = h;
+    let s = XA.spark[i] * (dt ? fade : 1);
+    if (dt && k && rate[i] > 0 && Math.random() < rate[i] * k * dt) {
+      s = 1;
+      if (t > .6 && XA.rip.length < 10 && Math.random() < .12) XA.rip.push({ i, a: 0 });
+    }
+    XA.spark[i] = s;
+    const v = Math.max(h, s * .9);
+    if (v > .01) busy = true;
+    if (v < .04) continue;
+    // the cell: the ember scale by heat, a spark lifts it toward gold
+    const col = heatAt(.3 + .56 * Math.min(1, h + s * .45));
+    g.globalCompositeOperation = "source-over";
+    g.globalAlpha = Math.min(1, v * 1.15);
+    g.fillStyle = col;
+    actHex(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
+    g.globalCompositeOperation = "lighter";
+    if (s > .3) { g.globalAlpha = (s - .3) * .8; g.fillStyle = heatAt(.9); actHex(g, XA.xs[i], XA.ys[i], R * .5); g.fill(); }
+    // the glow: a wider, faint hex around the hot ones
+    if (v > .5) { g.globalAlpha = (v - .5) * .3; g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * 2); g.fill(); }
+  }
+  g.globalCompositeOperation = "lighter";
+  // the ripples: an ember hex outline that widens and fades over ~0.9 s
+  g.lineWidth = 1;
+  XA.rip = XA.rip.filter(r => (r.a += dt / .9) < 1);
+  for (const r of XA.rip) {
+    g.globalAlpha = .28 * (1 - r.a) * (1 - r.a);
+    g.strokeStyle = heatAt(.7 + .16 * (1 - r.a));
+    actHex(g, XA.xs[r.i], XA.ys[r.i], R * (1.1 + r.a * 2.4)); g.stroke();
+  }
+  g.globalAlpha = 1; g.globalCompositeOperation = "source-over";
+  return busy || XA.rip.length > 0 || (rate != null && XA.spr > 0);
 }
 new ResizeObserver(() => { mapKey = ""; if (M) draw(); }).observe($("#exp-map"));
-const legend = tiers => tiers.map(t => `<div style="--c:${t[1]}"><span>${esc(t[0])}</span><b>${t[2] == null ? "-" : `${(t[2] * 100).toFixed(1)}%`}</b></div>`).join("");
+// ram: the CPU · RAM swatch drawn as the map draws a RAM cell (dark with an outline)
+const legend = (tiers, ram) => tiers.map(t => `<div style="--c:${t[1]}"${ram && t[3] !== "t0" && t[3] !== "t1" ? ` class="ram"` : ""}><span>${esc(t[0])}</span><b>${t[2] == null ? "-" : `${(t[2] * 100).toFixed(1)}%`}</b></div>`).join("");
 function drawExperts(eng, r, peers) {
   // a dense model has no experts: the column says where its weights live, and flags any that are off the GPU
-  const dense = num(eng.host_weight_bytes);
+  const wmap = M.experts_map && M.experts_map.kind === "weights" ? M.experts_map : null, dense = wmap || num(eng.host_weight_bytes);
   text($("#exp-h"), dense ? BTI18N.t('experts.weights') : BTI18N.t('experts.experts'));
-  if (dense) return drawWeights(eng);
+  if (dense) { actFeed(null); return drawWeights(eng, wmap); }
   // the tier split of the last request's routed lookups; the peer tier shows only when the engine reports it, the SSD tier and
   // the warning only while experts are read from the SSD. Every expert in VRAM: no lookup ledger exists, and the split is all VRAM
   const resident = !eng.spill && num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 && eng.expert_slots >= eng.expert_total;
@@ -285,18 +396,19 @@ function drawExperts(eng, r, peers) {
   $(".exp").classList.toggle("spill", !!spill);
   const held = num(eng.expert_slots) && num(eng.expert_total) ? BTI18N.t('experts.heldLine', { slots: fmt(eng.expert_slots), total: fmt(eng.expert_total) }) : "";
   $("#exp-leg").title = [spill ? BTI18N.t('experts.ssdInUse') : resident ? BTI18N.t('experts.allInVram') : BTI18N.t('experts.whereLastRequestLookupsServed'), held].filter(Boolean).join("\n");
-  html($("#exp-leg"), legend(tiers));
+  html($("#exp-leg"), legend(tiers, !!M.experts_map));
   const map = M.experts_map;
   const gb = spill ? (spill.bytes / 1024 ** 3).toFixed(1) : "";
   html($("#exp-key"), spill ? `<span class="warn"><b>${esc(BTI18N.t('experts.ssdLine', { n: spill.experts, gib: gb }))}</b></span>`
-    : map ? `<span>${esc(BTI18N.t('experts.shownLine', { shown: fmt(map.tier.length), total: fmt(map.total) }))}</span>`
+    : map ? `<span>${esc(BTI18N.t('experts.shownLine', { shown: fmt(map.tier.length), total: fmt(map.total), per: fmt(Math.max(1, Math.round(map.total / map.tier.length))) }))}</span>`
     : `<span>${held ? esc(BTI18N.t('experts.heldInVramLine', { slots: fmt(eng.expert_slots), total: fmt(eng.expert_total) })) : ""}</span><span>${resident ? esc(BTI18N.t('experts.allInVram')) : hit == null ? (r ? esc(BTI18N.t('experts.noLookupsReported')) : esc(BTI18N.t('experts.noRequestYet'))) : esc(BTI18N.t('experts.lastRequestLookups'))}</span>`);
   if (map) return drawExpertMap(map);
+  actFeed(null);
   drawSplit(tiers, hit == null ? "" : [BTI18N.t('experts.splitTitle', { cells: SPLIT_CELLS }), held].filter(Boolean).join("\n"));
 }
 // the weights of a dense model, drawn like the experts: where they sit (VRAM, RAM, SSD), by bytes. The token embedding and the
 // vision encoder kept in RAM on purpose count in the RAM tier; weights spilled to RAM or the SSD add a warning
-function drawWeights(eng) {
+function drawWeights(eng, wmap) {
   const B = n => num(n) && n > 0 ? n : 0, G = n => `${(n / 1024 ** 3).toFixed(1)}`;
   const spillRam = B(eng.host_weight_bytes), ssd = eng.spill ? B(eng.spill.bytes) : 0, emb = B(eng.host_embedding_bytes), vis = B(eng.host_vision_bytes);
   const gpu = num(eng.gpu_weight_bytes) ? eng.gpu_weight_bytes : null, ram = spillRam + emb + vis, bad = spillRam > 0 || ssd > 0;
@@ -307,7 +419,18 @@ function drawWeights(eng) {
   const warn = ssd > 0 ? BTI18N.t('experts.weightsOnSsd', { gib: G(ssd) }) : BTI18N.t('experts.weightsInRam', { gib: G(spillRam) });
   html($("#exp-leg"), tiers.map(t => `<div style="--c:${t[1]}"><span>${esc(t[0])}</span><b>${t[4] ? "-" : esc(BTI18N.t('ui.gibAmount', { n: G(t[2]) }))}</b></div>`).join(""));
   html($("#exp-key"), bad ? `<span class="warn"><b>${warn}</b> · ${esc(BTI18N.t('experts.slowerDecode'))}</span>` : "");
-  drawSplit(tiers, BTI18N.t('experts.weightsSplitTitle', { cells: SPLIT_CELLS }));
+  if (!wmap) { XA.sweep = null; return drawSplit(tiers, BTI18N.t('experts.weightsSplitTitle', { cells: SPLIT_CELLS })); }
+  // the weights in 576 slices, layer by layer, each where most of its bytes live; a forward pass sweeps them while a slot runs
+  paintMap(wmap.tier.map(t => TIERS[t] || "t2"), wmap.tier.map(() => ".16"));
+  const slots = M.slots || [], on = slots.some(s => s.is_processing), prefill = slots.some(s => s.is_processing && s.state === "prefill");
+  const live = M.live || {}, tps = num(live.tok_s) && live.tok_s > 0 ? live.tok_s : 60;
+  // a row is slow where most of its slices live in RAM or on the SSD
+  const slow = Array.from({ length: Math.ceil(wmap.tier.length / MAP_COLS) }, (_, r) => wmap.tier.slice(r * MAP_COLS, (r + 1) * MAP_COLS).filter(t => t >= 2).length * 2 > MAP_COLS);
+  if (!XA.sweep) XA.sweep = { pos: 0 };
+  Object.assign(XA.sweep, { on, prefill, tps, slow });
+  XA.rate = null; XA.rip = [];
+  actKick();
+  $("#exp-map").title = BTI18N.t('experts.weightsMapTitle');
 }
 
 /* ---- tabs: Requests | Slots | Hardware | Logs (keys 1-4 and L; #tab=req|slots|hw|logs opens one) ---- */
@@ -320,12 +443,12 @@ function setTab(t) {
   draw(); drawPanes();
 }
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
-document.addEventListener("keydown", e => {
-  if (e.target.closest("input, textarea, .ms") || e.metaKey || e.ctrlKey || e.altKey) return;
+const onKey = e => {
+  if (e.target.closest("input, textarea, .top") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k >= "1" && k <= "4") setTab(TABS[+k - 1]);
   else if (k === "l") setTab("logs");
-});
+};
 $("#ticker").addEventListener("click", () => setTab("logs"));
 function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
@@ -624,7 +747,7 @@ function labelledBar(parts, T, px) {
     + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.at.toFixed(2)}%`}"><em>${esc(c[0])}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
 // the expert slots, the KV cache (when the engine says) and the rest in use: weights, workspaces, other processes
-const VP = [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--t-peer)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];
+const VP = [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--glass)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];
 function vramSplit(g, px) {
   const v = g.vram_parts, T = g.mem_total || 1;
   if (!v) return bar(g.mem_used / T);
@@ -677,76 +800,6 @@ function drawHw(hw, st, hist, eng) {
       eng.version ? ["Basalt", `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`] : null]);
   html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
 }
-
-/* ---- several models: the picker names the model and choosing an unloaded one loads it; Unload beside the name ---- */
-const WORD = { loaded: BTI18N.t('ui.loaded'), unloaded: BTI18N.t('ui.load'), loading: BTI18N.t('ui.loading'), failed: BTI18N.t('ui.failed'), starting: BTI18N.t('ui.checking') };
-const rowWord = m => m.asleep && m.status.value === "loaded" ? BTI18N.t('ui.asleep') : WORD[m.status.value] || m.status.value;
-// a load or unload in flight: one post per click, the button or state word says so until the models list shows it took
-// (the model loading or loaded, or no longer loaded); a failed post restores the controls and shows the error in the header
-let pending = null, failed = null;
-const ACT = { "v1/load": [BTI18N.t('ui.loadingEllipsis'), BTI18N.t('ui.loadFailed')], "v1/unload": [BTI18N.t('ui.unloading'), BTI18N.t('ui.unloadFailed')] };
-function control(path, id) {
-  if (pending) return;
-  const p = pending = { path, id, ok: false };
-  draw();
-  fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-                body: JSON.stringify({ model: id }) })
-    .then(async r => {
-      if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
-      p.ok = true;             // the next reading of the models list settles it
-    })
-    .catch(e => { if (pending === p) pending = null; failed = { text: `${ACT[path][1]}: ${e.message}`, until: Date.now() + 8000 }; draw(); });
-}
-// whether the models list shows the pending action took; a post that answered ok settles at the next reading anyway
-function settle(models, fresh) {
-  if (!pending) return;
-  const m = models.find(x => x.id === pending.id), v = m ? m.status.value : null;
-  if ((pending.path === "v1/unload" ? v !== "loaded" : v === "loading" || (v === "loaded" && !m.asleep)) || (fresh && pending.ok)) pending = null;
-}
-function unloadView(models, live) {
-  if (live.state === "loading") return { hidden: true };
-  const m = models.find(x => x.status.value === "loaded" && !x.asleep)
-    || models.find(x => x.status.value === "loaded" && x.parked_mib == null);
-  if (!m) return { hidden: true };
-  if (pending) return { hidden: false, id: m.id, disabled: true, label: pending.path === "v1/unload" ? ACT["v1/unload"][0] : BTI18N.t('models.unload'), title: "" };
-  const busy = live.state === "reading" || live.state === "generating" || live.queued > 0;
-  return { hidden: false, id: m.id, disabled: busy, label: BTI18N.t('models.unload'), title: busy ? BTI18N.t('models.requestRunningOrQueued') : BTI18N.t('models.unloadTitle', { id: m.id }) };
-}
-function buildPicker(root) {
-  BTPicker.mount(root, { onPick: o => { if (o.classList.contains("go")) control("v1/load", o.dataset.v); } });
-}
-function drawModels(models, shown) {
-  const root = $("#models"), many = models.length > 1;
-  root.hidden = !many; $("#model").hidden = many;
-  if (!many) return;
-  if (!root.firstElementChild) buildPicker(root);
-  const busy = models.some(m => m.status.value === "loading" || m.status.value === "starting") || !!pending;
-  const name = (models.find(m => m.status.value === "loading") || {}).id || shown || "";
-  text(root.firstElementChild.firstElementChild, name);
-  const pop = root.querySelector(".pop"), sig = models.map(m => `${m.id}|${rowWord(m)}`).join() + "|" + name + "|" + busy;
-  if (pop.dataset.sig === sig) return;
-  pop.dataset.sig = sig;
-  const focused = pop.contains(document.activeElement) ? document.activeElement.dataset.v : null;
-  pop.replaceChildren(...models.map(m => {
-    const b = document.createElement("button"); b.type = "button"; b.setAttribute("role", "menuitemradio");
-    const v = m.status.value, go = v === "unloaded" || (v === "failed" && !m.status.error) || (v === "loaded" && !!m.asleep);
-    b.className = go ? "opt go" : "opt"; b.dataset.v = m.id; b.disabled = busy;
-    b.setAttribute("aria-checked", String(m.id === name));
-    const n = document.createElement("b"), w = document.createElement("span");
-    n.textContent = m.id; w.textContent = rowWord(m); if (m.status.error) b.title = m.status.error;
-    b.append(n, w);
-    return b;
-  }));
-  if (focused) [...pop.children].find(b => b.dataset.v === focused && !b.disabled)?.focus();
-}
-// the Unload button: for the loaded model; off while a request runs or waits, when the server would refuse it
-function drawUnload(models, live) {
-  const b = $("#unload"), u = unloadView(models, live);
-  b.hidden = u.hidden;
-  if (u.hidden) return;
-  b.dataset.v = u.id; b.disabled = u.disabled; b.title = u.title; text(b, u.label);
-}
-$("#unload").addEventListener("click", e => control("v1/unload", e.currentTarget.dataset.v));
 
 /* ---- the no-model screen saver: a field of basalt column tops seen from above, on its own. A soft band of light crosses it every ~40 s,
    and now and then one column flares ember and cools back to stone over ~9 s. The mark's seven columns sit at the centre, its
@@ -814,28 +867,11 @@ new ResizeObserver(() => { if (SS.on) { saverLayout(); saverFrame(true); } }).ob
 
 /* ---- the whole page ---- */
 function draw() {
-  if (!M) return;
+  if (!M || !active) return;
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
   const total = (live.slots || {}).total || 1, slots = M.slots || [];
-  const name = BTI18N.stateLabel(live.state);
-  const ld = live.state === "loading" ? live.load || {} : null, weights = ld && ld.kind !== "wake";
   const models = M.models || [];
-  // the start-up checks run while the page is up: how far they are, and the models they refused
-  const up = M.startup && M.startup.state === "starting" ? M.startup : null, refused = (M.startup && M.startup.failed) || [];
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
-  const [sw, swTip] = stateWord(live, name);
-  $("#state").title = refused.length ? refused.map(f => `${f.model}: ${f.error}`).join("\n") : swTip;
-  if (failed && Date.now() > failed.until) failed = null;
-  if (failed) { setState("error", failed.text); $("#state").title = failed.text; }
-  else if (pending && pending.path === "v1/load") setState("loading", ACT["v1/load"][0]);
-  else if (up) setState("loading", BTI18N.t('ui.checkingModelsLine', { checked: up.checked, total: up.total }));
-  else setState(live.state || BTI18N.t('ui.idleLowercase'), weights ? BTI18N.t('ui.loading') : ld ? BTI18N.t('ui.wakingUp') : live.queued > 0 ? BTI18N.t('ui.stateQueued', { state: name, queued: live.queued }) : none ? models.some(m => m.status.value === "failed") ? BTI18N.t('ui.loadFailed') : BTI18N.t('ui.noModel') : sw);
-  const pct = weights && num(ld.percent) ? ld.percent : null;
-  text($("#pct"), pct === null ? "" : `${pct}%`); $("#pct").hidden = pct === null;
-  $("#pbar").hidden = !weights; $("#pbar").firstElementChild.style.width = `${pct || 0}%`;
-  text($("#model"), eng.model || "");
-  drawModels(models, eng.model);
-  drawUnload(models, live);
   drawTotals(M.totals);
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
@@ -854,7 +890,7 @@ function draw() {
 /* ---- logs: a level class per line, a warning count, the footer ticker, a filter ---- */
 // the engine's long conversation cache lines, shortened for the panel (the log and the API keep the raw line)
 function shortLog(msg) {
-  const k = n => n >= 1000 ? `${Math.round(n / 1000)}k` : String(n), g = b => BTI18N.t('ui.gibAmount', { n: (b / 1024 ** 3).toFixed(1) });
+  const k = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n), g = b => BTI18N.t('ui.gibAmount', { n: (b / 1024 ** 3).toFixed(1) });
   let m = /conversation cache: parked (\d+) tokens in [\d.]+ ms; parked=(\d+) bytes=(\d+)/.exec(msg);
   if (m) return BTI18N.t('logs.parkedLine', { tokens: k(+m[1]), cached: m[2], gib: g(+m[3]) });
   m = /conversation cache: restored (\d+) tokens \(\w+\) in ([\d.]+) ms/.exec(msg);
@@ -899,52 +935,7 @@ function clearLog(note) {
   $("#ticker").dataset.lvl = "";
 }
 
-/* ---- streamed state and logs ---- */
-function stream(path, receive, status) {
-  let controller = null, retry = null, stopped = false;
-  function cancel() {
-    clearTimeout(retry); retry = null;
-    controller?.abort(); controller = null;
-
-  }
-  async function connect() {
-    cancel();
-    if (stopped) return;
-    const own = controller = new AbortController();
-    let reader;
-    try {
-      status("connecting");
-      const r = await fetch(path(), { signal: own.signal, cache: "no-store",
-        headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} });
-      if (own.signal.aborted) return;
-      if (r.status === 401) { status("locked"); return; }
-      if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
-      reader = r.body.getReader();
-      const decoder = new TextDecoder(), parse = createLogParser(data => { receive(data); status("live"); });
-      while (!own.signal.aborted) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error("Connection closed");
-        if (!own.signal.aborted) parse(decoder.decode(value, { stream: true }));
-      }
-    } catch (e) {
-      if (own.signal.aborted) return;
-      status("offline"); retry = setTimeout(connect, 2000);
-    } finally {
-      if (reader) { try { await reader.cancel(); } catch (_) {} reader.releaseLock(); }
-    }
-  }
-  window.addEventListener("pagehide", () => { stopped = true; cancel(); });
-  window.addEventListener("pageshow", () => { if (stopped) { stopped = false; connect(); } });
-  return connect;
-}
-const connectState = stream(() => "api/state/stream", data => {
-  M = data; settle(M.models || [], true); $("#auth").hidden = true; draw();
-}, state => {
-  if (state === "locked" || state === "offline") {
-    $("#auth").hidden = state !== "locked"; M = null;
-    setState("offline", state === "locked" ? BTI18N.t('ui.locked') : BTI18N.t('ui.offline'));
-  }
-});
+/* ---- streamed logs (stream() is topbar.js's; the state stream is the shell's, handed to state() below) ---- */
 let lastLog = null, logInstance = null;
 const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   `?after=${lastLog}&instance=${encodeURIComponent(logInstance)}`), data => {
@@ -960,11 +951,7 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   if (!logCount && !reset) clearLog(BTI18N.t('ui.noLogLinesYet'));
   if (reset && !fresh.length && !data.dropped) draw();
 }, state => text($("#log-status"), { connecting: BTI18N.t('ui.connecting'), locked: BTI18N.t('ui.apiKeyRequired'),
-  live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]));
-$("#auth").onsubmit = e => {
-  e.preventDefault(); apiKey = $("#key").value.trim(); storeSet("basalt.key", apiKey);
-  connectState(); connectLogs();
-};
+  live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]), apiKey);
 
 /* ---- pricing dialog ---- */
 /* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
@@ -1024,7 +1011,7 @@ function openPricing() {
 const short = v => v >= 1e9 ? `${(v / 1e9).toFixed(2)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(v);
 const priceMeta = t => `<b>${esc(BTI18N.t('pricing.metaRequests', { n: short(t.requests || 0) }))}</b><br><b>${esc(BTI18N.t('pricing.metaPromptOutput', { prompt: short(t.prompt || 0), output: short(t.written || 0) }))}</b>`;
 function priceMsg(text, kind = "") { const m = $("#p-msg"); m.textContent = text; m.className = "price-msg" + (kind ? " " + kind : ""); }
-const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) });
+const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {}) });
 async function savePricing() {
   const body = { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
                  cost_cache_write_per_million: priceVal("#p-cw"), cost_cache_hit_per_million: priceVal("#p-ch") };
@@ -1055,6 +1042,25 @@ async function resetTotals() {
   } catch (e) { priceMsg(e.message, "err"); }
 }
 
-$("#host").textContent = location.host;
-fetch("health").then(r => r.json()).then(h => { $("#keyed").hidden = !h.api_key; }).catch(() => {});
-drawPanes(); connectState(); connectLogs();
+/* ---- the shell's three calls ---- */
+// shown: draw what the bar already holds and open the log stream (it resumes after the last line it took)
+function start() {
+  active = true;
+  document.addEventListener("keydown", onKey);
+  M = BTBar.snapshot();
+  drawPanes(); draw(); connectLogs();
+}
+// hidden: close the stream, stop the frames and the saver; the DOM and the log lines stay as they are
+function stop() {
+  active = false;
+  document.removeEventListener("keydown", onKey);
+  connectLogs.stop();
+  cancelAnimationFrame(XA.raf); XA.raf = 0;
+  saver(false);
+}
+// the shell's state stream, while shown: null when the server is locked or offline
+function state(data) { M = data; if (data) draw(); }
+// the key was accepted: the log stream starts over with it
+function unlocked() { connectLogs(); }
+return { start, stop, state, unlocked };
+})();

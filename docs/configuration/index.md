@@ -7,7 +7,6 @@ Every setting: server options, engine flags, and the sampling fields. Effects on
 - [Context and KV](#context-and-kv-cache) · [Expert cache](#expert-cache-and-memory) · [Prompt](#prompt-processing) · [Drafting](#drafting)
 - [Slots](#slots) · [Conversation cache](#conversation-cache) · [Vision](#vision) · [Control vectors](#control-vectors)
 - Pages: [models and the router](models.md), [sampling](sampling.md), [adaptive tier](adaptive.md), [examples](examples.md), [diagnostics](diagnostics.md) (diagnostic and measurement flags, `basalt-bench`, `basalt-plan`, environment variables)
-- `basalt-probe`: [probe](../probe.md)
 
 ## How settings are given
 
@@ -20,7 +19,8 @@ bin/basalt serve MODEL.basalt [--python PY] [options]
 - **Engine flags** (`bin/basalt --help`): context, KV, expert cache, prefill, speculation. Given like any flag; the server passes them
   on in order and asks the engine which it accepts.
 
-A config file is one JSON object. `models` lists the models; `engine` applies to every model that takes it; `server` is shared:
+A config file is one JSON object. Outside a quoted string, `//` starts a comment that runs to the end of the line.
+`models` lists the models; `engine` applies to every model that takes it; `server` is shared:
 
 ```json
 { "version": 2, "models": [{ "model": "model.basalt", "kv": "int8" }],
@@ -97,13 +97,19 @@ Command line `--name`; the Where column says which config block takes it.
 | `script` | server | string, repeatable | a short greeting | The mock engine's answers, in turn; the last one repeats. |
 | `tokenizer` | server | directory | `pack/full/tokenizer` | The mock engine's tokenizer (a byte tokenizer if absent). |
 
+### Allowed tools in Responses requests
+
+`/v1/responses` accepts `tool_choice` with `type: "allowed_tools"` and `mode: "auto"` or `"required"`.
+List names and types of function or custom tools declared in the same request. For a tool in a
+namespace, supply its `namespace` alongside its `name`. The server offers only these tools to the model.
+
 ## Model and GPUs
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `gpu` | entry, `basalt`, `basalt-bench`, `basalt-probe` | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. [GPUs](gpus.md) |
-| `gpu-mode` | entry, `basalt`, `basalt-bench`, `basalt-probe` | `"peer"`, `"split"`, `"tensor"`, `"pool"` (server only) | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. [GPUs](gpus.md#modes) |
-| `gpu-share` | entry, `basalt`, `basalt-bench`, `basalt-probe` | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. [GPUs](gpus.md#shares) |
+| `gpu` | entry, `basalt`, `basalt-bench` | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. [GPUs](gpus.md) |
+| `gpu-mode` | entry, `basalt`, `basalt-bench` | `"peer"`, `"split"`, `"tensor"`, `"pool"` (server only) | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. [GPUs](gpus.md#modes) |
+| `gpu-share` | entry, `basalt`, `basalt-bench` | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. [GPUs](gpus.md#shares) |
 | `peer-reserve-mib` | engine | MiB | 600 | VRAM the second card keeps free after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
 
 ## Context and KV cache
@@ -111,8 +117,8 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | 8192 | Longest context. Every slot reaches it. The KV cache grows with it. |
-| `kv` | engine | Flash-Next and Qwen4-35B-A3B: `fp16`, `int8`, `nvfp4`, `q4_0`, `k8v4`, `k8v5` (experimental); DeepSeek: `fp8`, `fp16`; Qwen3.8-27B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Qwen3.6-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Hy4-flash: `fp16`, `fp8`; Inkling 2 Mini: `fp16`, `fp8`, `int8`, `nvfp4`; ERNIE-5.5-Flash: `fp8`, `fp16` | Flash-Next `fp16`, Qwen4-35B-A3B `fp16`, DeepSeek `fp8`, Qwen3.8-27B `fp16`, Hy4-flash `fp16`, Inkling 2 Mini `fp16`, ERNIE-5.5-Flash `fp8` | KV storage. Qwen3.8-27B: `int8` takes about half of `fp16`'s memory per position, `nvfp4` about a quarter, on one card and not with `kv-resident` ([guide](../models/qwen38-27b.md#memory)). Flash-Next and Qwen4-35B-A3B: `int8` halves VRAM (recommended for Qwen4-35B-A3B; `fp16`, `int8` and `nvfp4` are the measured values, [guide](../models/qwen4-35b-a3b.md#memory-and-cards)); `nvfp4` is 4-bit after rotation (E2M1 codes with an E4M3 scale per 16 values), about half of `int8`'s memory, and shares windows only fully resident; `q4_0` is 4-bit after rotation; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056); `k8v5` rotates both sides and packs K as Q8_0 and V as Q5_1 (Flash-Next 928 bytes per cell, 45.3% of fp16; Qwen3.8-27B 29 KiB per position against `int8`'s 33; Qwen3.6-35B-A3B 9.1 KiB against 10.3); `k8v4` does not run with `kv-resident`, and `k8v5` keeps every cell on one card. DeepSeek: `fp8` rounds as the model's reference (FP8 window rows, FP4 compressed rows and index keys, 920 bytes per position); `fp16` keeps the unrounded values (3,200 bytes per position). Inkling 2 Mini: `fp8` halves the full-attention caches (E4M3, unit scale), `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (18 KiB per position), and `nvfp4` stores E2M1 codes with an E4M3 scale per 16 channels on the 8 full-attention visits (10 KiB per position; fixed sliding-window rings stay FP8; [guide](../models/inkling2.md#memory)). ERNIE-5.5-Flash: `fp8` stores compressed HCA rows (128:1), FP8 MLA-DSA latent rows and MXFP4 indexer keys (~4.5 KB per position vs. ~8.7 KB in `fp16`; [guide](../models/ernie55.md#memory)). A model refuses the other's values. |
-| `kv-resident` | engine | cells (Flash-Next and Qwen4-35B-A3B: min 20,480) or `0` | 0 | Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged. |
+| `kv` | engine | Flash-Next and Qwen4-35B-A3B: `fp16`, `int8`, `nvfp4`, `q4_0`, `k8v4`, `k8v5` (experimental); DeepSeek: `fp8`, `fp16`; Qwen3.8-27B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Qwen3.6-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Hy4-flash: `fp16`, `fp8`; Inkling 2 Mini: `fp16`, `fp8`, `int8`, `nvfp4`; ERNIE-5.5-Flash: `fp8`, `fp16` | Flash-Next `fp16`, Qwen4-35B-A3B `fp16`, DeepSeek `fp8`, Qwen3.8-27B `fp16`, Hy4-flash `fp16`, Inkling 2 Mini `fp16`, ERNIE-5.5-Flash `fp8` | KV storage. Qwen3.8-27B: `int8` takes about half of `fp16`'s memory per position, `nvfp4` about a quarter, on one card and not with `kv-resident` ([guide](../models/qwen38-27b.md#memory)). Flash-Next and Qwen4-35B-A3B: `int8` halves VRAM (recommended for Qwen4-35B-A3B; `fp16`, `int8` and `nvfp4` are the measured values, [guide](../models/qwen4-35b-a3b.md#memory-and-cards)); `nvfp4` is 4-bit after rotation (E2M1 codes with an E4M3 scale per 16 values), about half of `int8`'s memory, and shares windows resident or streamed; `q4_0` is 4-bit after rotation; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056); `k8v5` rotates both sides and packs K as Q8_0 and V as Q5_1 (Flash-Next 928 bytes per cell, 45.3% of fp16; Qwen3.8-27B 29 KiB per position against `int8`'s 33; Qwen3.6-35B-A3B 9.1 KiB against 10.3); `k8v4` does not run with `kv-resident`, and `k8v5` keeps every cell on one card. DeepSeek: `fp8` rounds as the model's reference (FP8 window rows, FP4 compressed rows and index keys, 920 bytes per position); `fp16` keeps the unrounded values (3,200 bytes per position). Inkling 2 Mini: `fp8` halves the full-attention caches (E4M3, unit scale), `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (18 KiB per position), and `nvfp4` stores E2M1 codes with an E4M3 scale per 16 channels on the 8 full-attention visits (10 KiB per position; fixed sliding-window rings stay FP8; [guide](../models/inkling2.md#memory)). ERNIE-5.5-Flash: `fp8` stores compressed HCA rows (128:1), FP8 MLA-DSA latent rows and MXFP4 indexer keys (~4.5 KB per position vs. ~8.7 KB in `fp16`; [guide](../models/ernie55.md#memory)). A model refuses the other's values. |
+| `kv-resident` | engine | cells (Flash-Next and Qwen4-35B-A3B: min 20,480) or `0` | 0 | Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B. Keep N cells of KV in VRAM and the rest in pinned RAM. Flash-Next and Qwen4-35B-A3B: each slot streams its own K/V this way; `int8`, `k8v5`, `q4_0` and `nvfp4` slots share batch windows, and the output is bitwise the resident cache's. Qwen3.8-27B: each attention layer keeps its first N positions on the card and every decoded token reads the rest over the bus, so decode slows with each one ([guide](../models/qwen38-27b.md#memory)); output is unchanged. |
 | `rope-scaling` | engine | `none`, `linear`, `yarn` | model's, else `none` | Flash-Next and Qwen3.8-27B. Extend past the trained length (Qwen3.8-27B: `--max-context` up to 262,144 x `rope-scale`). Fixed for the run, and it changes every position's rotation, short prompts too ([precision](../precision/qwen38-27b.md#context-past-262144)). |
 | `rope-scale` | engine | number | model's, else 1 | Flash-Next and Qwen3.8-27B. Factor for `linear` and `yarn`. |
 | `rope-freq-base`, `rope-freq-scale` | engine | number | 0 (model's own) | Flash-Next and Qwen3.8-27B. Raw RoPE values. Leave at 0 unless you know them. |

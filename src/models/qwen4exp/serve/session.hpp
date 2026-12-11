@@ -25,6 +25,7 @@ public:
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
     int batch_rows() const override;
+    int batch_capacity() const override;
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;
     bool timed_windows() const override { return false; }
@@ -95,8 +96,6 @@ public:
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) override;
 
     // the engine's facts
-    basalt::model::Result probe_env(basalt::program::ProbeEnv& env) override;
-    basalt::model::Result probe_command(const std::string& line) override { return e_.probe_command(line); }
     basalt::model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     basalt::model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     ExpertCounts expert_counts() const override;

@@ -4,6 +4,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/expert_map.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -1368,6 +1369,21 @@ public:
         if (basalt::core::device_copy(out, st_.logits + (size_t) output_row_[row] * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
             return fail("the logits copy failed");
         return {};
+    }
+
+    // The weights as the server's map: each layer's pack bytes, at home on the card that runs it (the main card's VRAM, or a
+    // later card of the layer split as a peer). The dense stack keeps no layer in RAM (host_weight_bytes=0).
+    bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        const std::vector<uint64_t>& bytes = m_.o.layer_bytes;
+        if (bytes.empty()) return false;
+        std::vector<uint8_t> home(bytes.size(), (uint8_t) core::ExpertHome::Vram);
+        for (size_t il = 0; il < bytes.size(); ++il)
+            for (const Model* card = m_.split_model; card != nullptr; card = card->split_model)
+                if ((int) il >= card->lb && (int) il < card->le) home[il] = (uint8_t) core::ExpertHome::Peer;
+        total = 0;
+        for (const uint64_t b : bytes) total += (int64_t) b;
+        core::weight_map_build(bytes, home, homes, routed);
+        return true;
     }
 
     std::string info_words() const override {

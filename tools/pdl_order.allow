@@ -29,7 +29,7 @@ basalt::kernels::dense_tc_pair_kernel sym,p+16,p+44                             
 basalt::kernels::mmvq_multi_kernel sym
 basalt::kernels::mmvq_iq3s_mma_kernel sym
 basalt::kernels::pk_moe_kernel sym
-basalt::kernels::dm_glue_gu_kernel sym,p+24,p+72,p+80,p+184,p+200,p+264            # the gu2 grid, indexed by thread and n_expert; the plan words (n_expert, ring.n_tok, ring.n_embd, ring.ring, host_seq_m, kinds) index xq_m[token * 0x10] and bleed through the merged chains
+basalt::kernels::dm_glue_gu_kernel sym,p+24,p+72,p+80,p+184,p+200,p+216,p+264,p+280    # p+216: ring.ring and p+280: the ring block's xh flag (kernel arguments, where nvcc schedules them before the wait); the gu2 grid, indexed by thread and n_expert; the plan words (n_expert, ring.n_tok, ring.n_embd, ring.ring, host_seq_m, kinds) index xq_m[token * 0x10] and bleed through the merged chains
 mkmid(_a3b)?::k_mid sym
 
 # the expert plan, written before the chain's plain gate/up launch (native_expert_grouped)
