@@ -55,7 +55,7 @@ class CapturingEng:
 
 def make_sidecar(max_pixels: int | None):
     v = Vision.__new__(Vision)
-    v.dir = EngineVision({}).dir
+    v._init_workdir("basalt-vision")
     v.lock, v.cache, v.cache_bytes, v.pinned, v.videos = threading.Lock(), {}, 0, {}, {}
     v.raw_keys = {}
     v.max_pixels = max_pixels
