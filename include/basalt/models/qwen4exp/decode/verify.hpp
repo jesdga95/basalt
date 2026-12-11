@@ -26,6 +26,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -175,6 +176,14 @@ public:
     void set_route_tail_skip(int rank) { route_tail_skip_ = rank; }
     /// Residency-biased routing: see `kernels::route_prior_top10` (0 = off).
     void set_route_prior(float lambda) { route_prior_ = lambda; }
+    /// Core-anchored window-coherent expert pruning: see `kernels::route_coprune` (k_min == 0: off).
+    void set_route_coprune(const basalt::kernels::CoPruneSpec& spec) { route_coprune_ = spec; }
+    /// Whether layer `l` applies --route-coprune on an `n`-token verify window (multi-token windows, non-protected layers).
+    bool route_coprune_layer(int64_t l, int n) const {
+        return route_coprune_.k_min > 0 && n > 1 && g_ != nullptr && ss_ != nullptr &&
+               route_coprune_.k_min < (int) ss_->k && n * (int) ss_->k <= basalt::kernels::kRouteCoPruneMax &&
+               l >= route_coprune_.protect && l < g_->n_layers - route_coprune_.protect;
+    }
     /// What the routing changes did since the start, one line each; empty when none applied.
     std::vector<std::string> route_report() const;
 
@@ -827,6 +836,8 @@ private:
     GpuPlanSink sink_;
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    basalt::kernels::CoPruneSpec route_coprune_;
+    unsigned long long* coprune_counts_ = nullptr;   // [4] route_coprune stats (entries, dropped, raw/kept distinct)
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
     void set_plan_slot();

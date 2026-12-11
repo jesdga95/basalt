@@ -352,8 +352,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
+    const bool coprune_l = v_.route_coprune_layer(l, n);
     // the zero-doorbell graph's plan written by the router's own launch
-    const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
+    const bool route_planned = !routed && !coprune_l && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
     const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
@@ -392,7 +393,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         mb.logits = v_.logits_ + t * NE; mb.ids = v_.ids_ + t * K; mb.weights = v_.w_ + t * K;
         if (!moe_route(wt, g, l, K, mb, v_.mixed_ + t * N, cs, err, nullptr)) return false;
     }
-    if (dm && (v_.route_prior_ > 0.0f || v_.route_tail_skip_ > 0) && n * (int) K <= kDmCap) {   // opt-in routing changes
+    if (dm && (v_.route_prior_ > 0.0f || v_.route_tail_skip_ > 0 || coprune_l) && n * (int) K <= kDmCap) {   // opt-in routing changes
         ResidentTabs held;
         held.add(v_.dm_->res0 + l * g.n_expert);
         if (v_.dm_->pdev >= 0) held.add(v_.dm_->res1 + l * g.n_expert);
@@ -405,6 +406,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (v_.route_tail_skip_ > 0)   // then drop the tail experts no GPU holds
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
+        if (coprune_l)   // then core-anchored window-coherent expert pruning
+            route_coprune(v_.ids_, v_.w_, n * (int) K, (int) K, v_.route_coprune_.k_min, v_.route_coprune_.w_min,
+                          v_.coprune_counts_, cs);
     }
     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
         DmRouteArgs ra;
@@ -452,10 +456,15 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (!glue_on) dec_moe_route(ra, cs);
     } else if (route_planned) {
     } else if (v_.ar_on()) {
+        if (coprune_l) {
+            PdlScope pc(false);
+            route_coprune(v_.ids_, v_.w_, n * (int) K, (int) K, v_.route_coprune_.k_min, v_.route_coprune_.w_min,
+                          v_.coprune_counts_, cs);
+        }
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
                       v_.plan_, (long long) v_.max_t_ * K, nullptr, 0, cs,
-                      v_.m_plan_err_, v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr);
+                      v_.m_plan_err_, v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr, coprune_l);
     } else {
         if (v_.device_plan_)   // every routed expert resident: this group's plan without the host
             resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,

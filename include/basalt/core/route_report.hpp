@@ -27,4 +27,16 @@ inline std::vector<std::string> route_report(const unsigned long long c[6], int 
     return out;
 }
 
+/// c: [0] entries route_coprune saw, [1] entries dropped, [2] distinct active experts before, [3] distinct after.
+inline std::string coprune_report(const unsigned long long c[4], int k_min, float w_min, int protect) {
+    if (k_min <= 0 || c[0] == 0) return {};
+    char b[240];
+    const double ent_pct = 100.0 * (double) c[1] / (double) c[0];
+    const double exp_cut = c[2] > 0 ? 100.0 * (double) (c[2] - c[3]) / (double) c[2] : 0.0;
+    std::snprintf(b, sizeof b,
+                  "route-coprune %d:%g:%d: %llu of %llu routed entries dropped (%.1f%%); distinct experts %llu -> %llu (-%.1f%%)",
+                  k_min, (double) w_min, protect, c[1], c[0], ent_pct, c[2], c[3], exp_cut);
+    return b;
+}
+
 }  // namespace basalt::core
