@@ -55,6 +55,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
     }
     else if (a == "--vram-elastic") o.vram_elastic = true;
+    else if (a == "--kv-pool-tokens") o.kv_pool_tokens = std::atoll(args.next("--kv-pool-tokens"));
     else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(args.next("--vram-segment-mib"));
     else if (a == "--prefill-until") o.prefill_until = std::atoll(args.next("--prefill-until"));
     else if (a == "--dump-final-r") o.dump_final_r = args.next("--dump-final-r");
@@ -174,6 +175,24 @@ std::optional<int> finish_flags(Options& o) {
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
+    }
+    if (o.kv_pool_tokens != 0) {
+        // the fixed pool backs the elastic KV's arenas from one card's preallocated handles: anything that is not that
+        // (a whole-cells start, a segmented expert cache, a layer split, peers) has no place for it
+        const char* why = o.kv_pool_tokens < 0                ? "a count of tokens"
+                          : !o.kv_pool                        ? "--kv-pool off holds every slot's cells whole"
+                          : o.vram_elastic                    ? "--vram-elastic resizes VRAM while serving"
+                          : o.kv_resident != 0                ? "--kv-resident holds every slot's cells whole"
+                          : o.gpu_mode.find("split") != std::string::npos ||
+                                    o.gpu_mode.find("peer") != std::string::npos
+                                                              ? "one GPU only"
+                          : o.max_context > 0 && o.kv_pool_tokens < o.max_context
+                                                              ? "smaller than one --max-context conversation"
+                                                              : nullptr;
+        if (why != nullptr) {
+            basalt::log::error("basalt", "--kv-pool-tokens %lld: %s", (long long) o.kv_pool_tokens, why);
+            return 2;
+        }
     }
     char effect[128];
     if (o.relaxed_drafting > 0.0f) {

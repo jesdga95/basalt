@@ -2,6 +2,8 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/kv_reservoir.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "context.hpp"
@@ -672,6 +674,56 @@ int sessions(Context& context) {
         return 1;
     }
 
+    // FIXED KV POOL (--kv-pool-tokens T).  Every session on CUDA0 exists now with its base cells mapped, and the expert
+    // cache is sized next from free VRAM: the pool is created here, so the cache is sized around it.
+    //
+    //   per-cell bytes  r = (B(M) - B(1)) / (M - 1)     B = session_kv_bytes_for over every elastic arena of a session
+    //   pool            = (T - cells already mapped) * r + sessions * B(1)     (B(1): each array's granule rounding)
+    //
+    // The base cells mapped above stay the driver's; the pool backs every cell past them, so the K/V of T tokens in all
+    // is held from start to exit and the process's VRAM does not move while serving.
+    if (o.kv_pool_tokens > 0) {
+        const char* off = multi_gpu || !stages.empty() ? "one GPU only"
+                        : !basalt::core::vmm::supported() ? "the driver has no virtual memory management"
+                        : kv_floor <= 0 ? "the K/V is not elastic in this start (a context the base cells cover, or "
+                                          "--kv-resident / --vram-elastic)"
+                                        : nullptr;
+        if (off != nullptr) return fatal_start_error(std::string("--kv-pool-tokens: ") + off);
+        std::vector<basalt::core::SessionState*> on0{&ss};
+        if (!bslot_ss.empty())
+            for (SlotSession& u : bslot_ss[0])
+                if (u.get() != &ss) on0.push_back(u.get());
+        const int64_t M = std::max<int64_t>(2, o.max_context);
+        double rate = 0;
+        uint64_t margin = 0;
+        int64_t mapped = 0;
+        for (basalt::core::SessionState* x : on0) {
+            const int64_t c = basalt::core::session_kv_cells(*x);
+            if (c < 0) continue;   // not elastic: its K/V is whole and outside the pool
+            const uint64_t b1 = basalt::core::session_kv_bytes_for(*x, 1);
+            rate = std::max(rate, (double) (basalt::core::session_kv_bytes_for(*x, M) - b1) / (double) (M - 1));
+            margin += b1;
+            mapped += c;
+        }
+        if (rate <= 0) return fatal_start_error("--kv-pool-tokens: no session on CUDA0 has an elastic K/V");
+        const int64_t grow = std::max<int64_t>(0, o.kv_pool_tokens - mapped);
+        const uint64_t gran = basalt::core::vmm::granularity();
+        const uint64_t want = (uint64_t) ((double) grow * rate) + margin;
+        const int64_t granules = (int64_t) ((want + gran - 1) / gran);
+        // owned for the life of the process: arenas give their handles back to it until they close at exit
+        auto* pool = new basalt::core::KvReservoir();
+        std::string perr;
+        if (!pool->create(granules, perr)) {
+            delete pool;
+            return fatal_start_error("--kv-pool-tokens " + std::to_string(o.kv_pool_tokens) + ": " + perr + vram_free_note());
+        }
+        basalt::core::KvReservoir::set_active(0, pool);
+        basalt::log::info("basalt generate",
+                          "fixed KV pool: %lld tokens (%lld base cells mapped in %zu sessions + %lld pooled), "
+                          "%.0f bytes/token, %.2f GiB held",
+                          (long long) o.kv_pool_tokens, (long long) mapped, on0.size(), (long long) grow, rate,
+                          (double) pool->total_bytes() / (1024.0 * 1024.0 * 1024.0));
+    }
 
     context.stages = &stages;
     context.last_st = &last_st;
