@@ -209,6 +209,36 @@ int main(int argc, char** argv) {
     const auto links = parse_link_rates("noise\npcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 bad\npcie_h2d 0000:03:00.0 27.9\n");
     check(links.size() == 2 && links[0].second == 55.3 && normalize_bus_id(links[1].first) == normalize_bus_id("00000000:03:00.0"),
           "parse_link_rates keeps the good lines, bus ids compare across domain widths");
+    {
+        const std::string mixed =
+            "noise\n"
+            "integrated 0000:0A:00.0\r\n"
+            "pcie_h2d 0000:0A:00.0 59.3\n"
+            "integrated 00000000:0a:00.0\n"
+            "integrated 01:00.0\n"
+            "integrated\n"
+            "integrated   \n"
+            "integrated notabus\n"
+            "integrated 0000\n"
+            "integrated :\n"
+            "integrated ::\n"
+            "integrated 0000:\n"
+            "integrated :00\n"
+            "integrated 0000:02:00.0 extra\n"
+            "integrat 0000:03:00.0\n"
+            "pcie_h2d 0000:04:00.0 27.9\n"
+            "integrated 0000:04:00.0\n";
+        const auto mixed_links = parse_link_rates(mixed);
+        check(mixed_links.size() == 2 && mixed_links[0].second == 59.3 && mixed_links[1].second == 27.9,
+              "parse_link_rates ignores integrated lines");
+        const auto integ = parse_integrated_devices(mixed);
+        check(integ.size() == 3 && integ[0] == normalize_bus_id("0000:0a:00.0") &&
+                  integ[1] == normalize_bus_id("01:00.0") && integ[2] == normalize_bus_id("0000:04:00.0"),
+              "parse_integrated_devices normalizes, deduplicates and skips malformed lines");
+        check(parse_integrated_devices("pcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 27.9\n").empty(),
+              "parse_integrated_devices is empty on discrete-only output");
+        check(parse_integrated_devices("").empty(), "parse_integrated_devices is empty on empty input");
+    }
 
     // the setup rule: a row with no figure of its own matches (an old row lacks cpu), a different system does not
     {
