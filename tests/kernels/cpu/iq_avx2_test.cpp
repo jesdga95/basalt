@@ -868,9 +868,9 @@ int main(int argc, char** argv) {
         for (int c = 0; c < qnf.nchunks; ++c) {
             int32_t s = 0;
             for (int j = 0; j < cpu::QKA; ++j) {
-                const int8_t v = qnf.q[c * cpu::QKA + j];
+                const int v = (int) qnf.q[c * cpu::QKA + j];
                 if (v < -127 || v > 127) {
-                    std::printf("OUT-OF-RANGE act_quant_q8_1_avx2 non-finite chunk %d lane %d: %d\n", c, j, (int) v);
+                    std::printf("OUT-OF-RANGE act_quant_q8_1_avx2 non-finite chunk %d lane %d: %d\n", c, j, v);
                     ++quant_diffs;
                     ++bad;
                 }
