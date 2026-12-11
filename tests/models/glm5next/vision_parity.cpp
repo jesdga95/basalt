@@ -1,0 +1,393 @@
+// tests/models/glm5next/vision_parity.cpp - the glm5next CUDA vision encoder against a double-precision CPU
+// reference, on random weights (no model file).
+//
+//   glm5next_vision_parity
+//
+// Writes a projector GGUF of the glm5next layout (two layers, E = 1024, F = 4096, 16 heads of 64, patch 14,
+// merge 2, projection = context = 1024: the encoder's hard-wired geometry) and compares the embeddings it
+// returns against the same computation in double on the CPU, at three patch grids:
+//   24 x 16  (384 rows: rectangular, one partial attention chunk)
+//   32 x 16  (512 rows: exactly the 512-row attention chunk boundary)
+//   48 x 24  (1152 rows: three chunks, 512 + 512 + 128)
+// The reference rounds to bf16 exactly where the encoder's kernels do, so what is left is accumulation order
+// and the approximate math functions; the gate is the relative L2 of the whole output.
+#include "basalt/core/model_file.hpp"
+#include "basalt/vision/mmproj.hpp"
+#include "models/glm5next/vision.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using basalt::models::glm5next::VisionEncoder;
+using basalt::models::glm5next::VisionPlan;
+
+constexpr int E = 1024, F = 4096, H = 16, D = 64, QKV = 3 * E, PV = 588, PROJ = 1024, LAYERS = 2;
+constexpr float EPS = 1e-6f, THETA = 10000.f;
+
+int g_fail = 0;
+std::mt19937 rng(17);
+
+void verdict(const std::string& what, double got, double gate) {
+    const bool ok = got <= gate;
+    std::printf("%-52s %10.3e (<= %.1e) %s\n", what.c_str(), got, gate, ok ? "ok" : "FAIL");
+    g_fail += !ok;
+}
+
+// ---- a GGUF writer (same layout the other vision parity fixtures use) -------------------------------------
+struct Gguf {
+    std::string kv, infos;
+    std::vector<uint8_t> data;
+    int n_kv = 0, n_t = 0;
+    template <class T> static void put(std::string& s, T v) { s.append((const char*) &v, sizeof v); }
+    static void str(std::string& s, const std::string& v) { put<uint64_t>(s, v.size()); s += v; }
+    void kv_str(const char* k, const char* v) { str(kv, k); put<uint32_t>(kv, 8); str(kv, v); ++n_kv; }
+    void kv_u32(const char* k, uint32_t v) { str(kv, k); put<uint32_t>(kv, 4); put(kv, v); ++n_kv; }
+    void kv_f32(const char* k, float v) { str(kv, k); put<uint32_t>(kv, 6); put(kv, v); ++n_kv; }
+    void kv_f32s(const char* k, std::vector<float> v) {
+        str(kv, k); put<uint32_t>(kv, 9); put<uint32_t>(kv, 6); put<uint64_t>(kv, v.size());
+        for (float x : v) put(kv, x);
+        ++n_kv;
+    }
+    void tensor(const std::string& name, std::vector<uint64_t> ne, uint32_t type, const void* p, size_t bytes) {
+        str(infos, name); put<uint32_t>(infos, (uint32_t) ne.size());
+        for (uint64_t d : ne) put(infos, d);
+        put(infos, type); put<uint64_t>(infos, data.size());
+        data.insert(data.end(), (const uint8_t*) p, (const uint8_t*) p + bytes);
+        data.resize((data.size() + 31) / 32 * 32);
+        ++n_t;
+    }
+    std::string bytes() const {
+        std::string h = "GGUF";
+        put<uint32_t>(h, 3); put<uint64_t>(h, (uint64_t) n_t); put<uint64_t>(h, (uint64_t) n_kv);
+        h += kv; h += infos;
+        h.resize((h.size() + 31) / 32 * 32);
+        return h + std::string((const char*) data.data(), data.size());
+    }
+};
+
+uint16_t bf16(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1)) >> 16);
+}
+float unbf16(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+    float v;
+    std::memcpy(&v, &u, 4);
+    return v;
+}
+// bf16 round-to-nearest, as the encoder's __float2bfloat16 stores do
+double bfr(double v) { return (double) unbf16(bf16((float) v)); }
+
+std::vector<float> randn(size_t n, float sd, float mean = 0.f) {
+    std::normal_distribution<float> nd(mean, sd);
+    std::vector<float> v(n);
+    for (auto& x : v) x = nd(rng);
+    return v;
+}
+
+// the weights as the file keeps them (host copies for the reference too)
+std::map<std::string, std::vector<float>> W;
+
+void add_f32(Gguf& g, const std::string& name, std::vector<uint64_t> ne, std::vector<float> v) {
+    g.tensor(name, ne, 0, v.data(), v.size() * 4);
+    W[name] = std::move(v);
+}
+void add_bf16(Gguf& g, const std::string& name, std::vector<uint64_t> ne, std::vector<float> v) {
+    std::vector<uint16_t> b(v.size());
+    for (size_t i = 0; i < v.size(); ++i) { b[i] = bf16(v[i]); v[i] = unbf16(b[i]); }
+    g.tensor(name, ne, 30, b.data(), b.size() * 2);
+    W[name] = std::move(v);
+}
+
+std::string write_gguf(const char* path) {
+    Gguf g;
+    g.kv_str("general.architecture", "clip");
+    g.kv_str("clip.projector_type", "glm5next");
+    g.kv_u32("clip.vision.image_size", 2048);
+    g.kv_u32("clip.vision.patch_size", 14);
+    g.kv_u32("clip.vision.embedding_length", E);
+    g.kv_u32("clip.vision.feed_forward_length", F);
+    g.kv_u32("clip.vision.block_count", LAYERS);
+    g.kv_u32("clip.vision.attention.head_count", H);
+    g.kv_u32("clip.vision.projection_dim", PROJ);
+    g.kv_u32("clip.vision.spatial_merge_size", 2);
+    g.kv_f32("clip.vision.attention.layer_norm_epsilon", EPS);
+    g.kv_f32("clip.vision.rope.freq_base", THETA);
+    g.kv_f32s("clip.vision.image_mean", {0.5f, 0.5f, 0.5f});
+    g.kv_f32s("clip.vision.image_std", {0.5f, 0.5f, 0.5f});
+    add_f32(g, "v.patch_embd.weight", {PV, E}, randn((size_t) E * PV, 0.03f));
+    add_f32(g, "v.patch_embd.weight.1", {PV, E}, randn((size_t) E * PV, 0.03f));
+    add_f32(g, "v.patch_embd.bias", {E}, randn(E, 0.02f));
+    add_f32(g, "v.post_ln.weight", {E}, randn(E, 0.1f, 1.f));
+    for (int l = 0; l < LAYERS; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        add_f32(g, p + "ln1.weight", {E}, randn(E, 0.1f, 1.f));
+        add_f32(g, p + "ln2.weight", {E}, randn(E, 0.1f, 1.f));
+        add_bf16(g, p + "attn_qkv.weight", {E, QKV}, randn((size_t) QKV * E, 0.02f));
+        add_f32(g, p + "attn_qkv.bias", {QKV}, randn(QKV, 0.02f));
+        add_f32(g, p + "attn_q_norm.weight", {D}, randn(D, 0.1f, 1.f));
+        add_f32(g, p + "attn_k_norm.weight", {D}, randn(D, 0.1f, 1.f));
+        add_bf16(g, p + "attn_out.weight", {E, E}, randn((size_t) E * E, 0.02f));
+        add_f32(g, p + "attn_out.bias", {E}, randn(E, 0.02f));
+        add_bf16(g, p + "ffn_gate.weight", {E, F}, randn((size_t) F * E, 0.02f));
+        add_f32(g, p + "ffn_gate.bias", {F}, randn(F, 0.02f));
+        add_bf16(g, p + "ffn_up.weight", {E, F}, randn((size_t) F * E, 0.02f));
+        add_f32(g, p + "ffn_up.bias", {F}, randn(F, 0.02f));
+        add_bf16(g, p + "ffn_down.weight", {F, E}, randn((size_t) E * F, 0.02f));
+        add_f32(g, p + "ffn_down.bias", {E}, randn(E, 0.02f));
+    }
+    add_f32(g, "mm.patch_merger.weight", {2, 2, E, PROJ}, randn((size_t) PROJ * 4 * E, 0.02f));
+    add_f32(g, "mm.patch_merger.bias", {PROJ}, randn(PROJ, 0.02f));
+    add_bf16(g, "mm.model.fc.weight", {PROJ, PROJ}, randn((size_t) PROJ * PROJ, 0.02f));
+    add_f32(g, "mm.post_norm.weight", {PROJ}, randn(PROJ, 0.1f, 1.f));
+    add_f32(g, "mm.post_norm.bias", {PROJ}, randn(PROJ, 0.05f));
+    add_bf16(g, "mm.gate.weight", {PROJ, E}, randn((size_t) E * PROJ, 0.02f));
+    add_bf16(g, "mm.up.weight", {PROJ, E}, randn((size_t) E * PROJ, 0.02f));
+    add_bf16(g, "mm.down.weight", {E, PROJ}, randn((size_t) PROJ * E, 0.02f));
+    const std::string b = g.bytes();
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f || std::fwrite(b.data(), 1, b.size(), f) != b.size()) { std::printf("cannot write %s\n", path); std::exit(2); }
+    std::fclose(f);
+    return path;
+}
+
+// ---- the double-precision reference -----------------------------------------------------------------------
+using Vec = std::vector<double>;
+
+void gemm(const double* x, const std::vector<float>& w, double* y, int m, int n, int k, bool round_x) {
+    // y[m][n] = x[m][k] @ w[n][k]^T, the encoder's row layout
+    for (int t = 0; t < m; ++t) {
+        const double* xr = x + (size_t) t * k;
+        for (int o = 0; o < n; ++o) {
+            const float* wr = w.data() + (size_t) o * k;
+            double s = 0;
+            for (int i = 0; i < k; ++i) {
+                const double xv = round_x ? bfr(xr[i]) : xr[i];
+                s += xv * (double) wr[i];
+            }
+            y[(size_t) t * n + o] = s;
+        }
+    }
+}
+
+void rmsnorm(const double* x, const std::vector<float>& w, double* y, int n, int cols, bool to_bf16) {
+    for (int t = 0; t < n; ++t) {
+        const double* r = x + (size_t) t * cols;
+        double s = 0;
+        for (int i = 0; i < cols; ++i) s += r[i] * r[i];
+        const double inv = 1.0 / std::sqrt(s / cols + EPS);
+        for (int i = 0; i < cols; ++i) {
+            const double v = r[i] * inv * (double) w[i];
+            y[(size_t) t * cols + i] = to_bf16 ? bfr(v) : v;
+        }
+    }
+}
+
+void swiglu(const double* gate, const std::vector<float>& bg, const double* up, const std::vector<float>& bu,
+            double* y, size_t n, int cols, bool biases) {
+    for (size_t i = 0; i < n; ++i) {
+        const int c = (int) (i % cols);
+        double a = gate[i] + (biases ? (double) bg[c] : 0.0);
+        double u = up[i] + (biases ? (double) bu[c] : 0.0);
+        a = std::min(a, 10.0);
+        u = std::max(-10.0, std::min(u, 10.0));
+        y[i] = bfr(a / (1.0 + std::exp(-a)) * u);
+    }
+}
+
+// rows: n x 588 patch values; out: ng x PROJ embeddings
+Vec reference(const std::vector<float>& rows_f, int gx, int gy) {
+    const int n = gx * gy, ng = n / 4, lw = gx / 2;
+    Vec rows(rows_f.begin(), rows_f.end());
+    Vec x((size_t) n * E);
+    {
+        // patch embedding: the file's two frame weights summed, as the loader sums them
+        std::vector<float> wp((size_t) E * PV);
+        for (size_t i = 0; i < wp.size(); ++i) wp[i] = W["v.patch_embd.weight"][i] + W["v.patch_embd.weight.1"][i];
+        gemm(rows.data(), wp, x.data(), n, E, PV, false);
+        for (int t = 0; t < n; ++t)
+            for (int e = 0; e < E; ++e) x[(size_t) t * E + e] += W["v.patch_embd.bias"][e];
+    }
+    Vec z((size_t) n * E), g((size_t) n * std::max(QKV, F)), g2((size_t) n * F), ao((size_t) n * E);
+    Vec act((size_t) n * F);
+    for (int l = 0; l < LAYERS; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        rmsnorm(x.data(), W[p + "ln1.weight"], z.data(), n, E, true);
+        gemm(z.data(), W[p + "attn_qkv.weight"], g.data(), n, QKV, E, false);
+        // per-head Q/K RMSNorm and the axial 2D RoPE, in (oy, ox, ky, kx) block order
+        Vec q((size_t) n * E), k((size_t) n * E), v((size_t) n * E);
+        for (int t = 0; t < n; ++t) {
+            const int blk = t >> 2, sub = t & 3;
+            const int py = (blk / lw) * 2 + (sub >> 1), px = (blk % lw) * 2 + (sub & 1);
+            for (int h = 0; h < H; ++h) {
+                const size_t base = (size_t) t * QKV + h * D;
+                double sq = 0, sk = 0;
+                for (int j = 0; j < D; ++j) {
+                    const double qv = g[base + j] + W[p + "attn_qkv.bias"][h * D + j];
+                    const double kv = g[base + E + j] + W[p + "attn_qkv.bias"][E + h * D + j];
+                    q[(size_t) t * E + h * D + j] = qv;
+                    k[(size_t) t * E + h * D + j] = kv;
+                    v[(size_t) t * E + h * D + j] = g[base + 2 * E + j] + W[p + "attn_qkv.bias"][2 * E + h * D + j];
+                    sq += qv * qv;
+                    sk += kv * kv;
+                }
+                const double iq = 1.0 / std::sqrt(sq / D + EPS), ik = 1.0 / std::sqrt(sk / D + EPS);
+                double qr[D], kr[D];
+                for (int j = 0; j < D; ++j) {
+                    qr[j] = q[(size_t) t * E + h * D + j] * iq * W[p + "attn_q_norm.weight"][j];
+                    kr[j] = k[(size_t) t * E + h * D + j] * ik * W[p + "attn_k_norm.weight"][j];
+                }
+                for (int j = 0; j < 32; ++j) {
+                    const double pos = j < 16 ? py : px;
+                    const double ang = pos * std::pow((double) THETA, -2.0 * (j & 15) / 32.0);
+                    const double sn = std::sin(ang), cs = std::cos(ang);
+                    q[(size_t) t * E + h * D + j] = qr[j] * cs - qr[j + 32] * sn;
+                    q[(size_t) t * E + h * D + j + 32] = qr[j] * sn + qr[j + 32] * cs;
+                    k[(size_t) t * E + h * D + j] = kr[j] * cs - kr[j + 32] * sn;
+                    k[(size_t) t * E + h * D + j + 32] = kr[j] * sn + kr[j + 32] * cs;
+                }
+            }
+        }
+        // full attention per head, in the encoder's 512-row query chunks
+        std::vector<double> sc(n);
+        for (int q0 = 0; q0 < n; q0 += 512) {
+            const int qb = std::min(512, n - q0);
+            for (int h = 0; h < H; ++h) {
+                for (int t = q0; t < q0 + qb; ++t) {
+                    const double* qr = q.data() + (size_t) t * E + h * D;
+                    double mx = -1e300;
+                    for (int s = 0; s < n; ++s) {
+                        const double* kr = k.data() + (size_t) s * E + h * D;
+                        double d = 0;
+                        for (int j = 0; j < D; ++j) d += qr[j] * kr[j];
+                        sc[s] = d * 0.125;
+                        mx = std::max(mx, sc[s]);
+                    }
+                    double sum = 0;
+                    for (int s = 0; s < n; ++s) { sc[s] = std::exp(sc[s] - mx); sum += sc[s]; }
+                    for (int j = 0; j < D; ++j) {
+                        double a = 0;
+                        for (int s = 0; s < n; ++s) a += sc[s] / sum * v[(size_t) s * E + h * D + j];
+                        ao[(size_t) t * E + h * D + j] = a;
+                    }
+                }
+            }
+        }
+        for (auto& a : ao) a = bfr(a);
+        gemm(ao.data(), W[p + "attn_out.weight"], g.data(), n, E, E, false);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += g[i] + W[p + "attn_out.bias"][i % E];
+        rmsnorm(x.data(), W[p + "ln2.weight"], z.data(), n, E, true);
+        gemm(z.data(), W[p + "ffn_gate.weight"], g.data(), n, F, E, false);
+        gemm(z.data(), W[p + "ffn_up.weight"], g2.data(), n, F, E, false);
+        swiglu(g.data(), W[p + "ffn_gate.bias"], g2.data(), W[p + "ffn_up.bias"], act.data(), (size_t) n * F, F, true);
+        gemm(act.data(), W[p + "ffn_down.weight"], g.data(), n, E, F, false);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += g[i] + W[p + "ffn_down.bias"][i % E];
+    }
+    // post norm (kept in f32), then the merge-order rows are already the downsample's [ng][4E] input
+    Vec y((size_t) n * E);
+    rmsnorm(x.data(), W["v.post_ln.weight"], y.data(), n, E, false);
+    Vec m1((size_t) ng * PROJ), m2((size_t) ng * E);
+    {
+        const std::vector<float>& raw = W["mm.patch_merger.weight"];
+        for (int t = 0; t < ng; ++t)
+            for (int o = 0; o < PROJ; ++o) {
+                double s = 0;
+                for (int c = 0; c < E; ++c)
+                    for (int ky = 0; ky < 2; ++ky)
+                        for (int kx = 0; kx < 2; ++kx)
+                            s += y[(size_t) t * 4 * E + (ky * 2 + kx) * E + c] *
+                                 (double) raw[(((size_t) o * E + c) * 2 + ky) * 2 + kx];
+                m1[(size_t) t * PROJ + o] = s;
+            }
+    }
+    for (int t = 0; t < ng; ++t)
+        for (int o = 0; o < PROJ; ++o)
+            m1[(size_t) t * PROJ + o] = bfr(m1[(size_t) t * PROJ + o] + W["mm.patch_merger.bias"][o]);
+    Vec fc((size_t) ng * PROJ);
+    gemm(m1.data(), W["mm.model.fc.weight"], fc.data(), ng, PROJ, PROJ, false);
+    for (int t = 0; t < ng; ++t) {
+        double* r = fc.data() + (size_t) t * PROJ;
+        double mean = 0;
+        for (int i = 0; i < PROJ; ++i) mean += r[i];
+        mean /= PROJ;
+        double sq = 0;
+        for (int i = 0; i < PROJ; ++i) sq += (r[i] - mean) * (r[i] - mean);
+        const double inv = 1.0 / std::sqrt(sq / PROJ + 1e-5);
+        for (int i = 0; i < PROJ; ++i) {
+            const double vv = (r[i] - mean) * inv * W["mm.post_norm.weight"][i] + W["mm.post_norm.bias"][i];
+            r[i] = bfr(0.5 * vv * (1.0 + std::erf(vv * 0.70710678118654752)));
+        }
+    }
+    Vec mg((size_t) ng * E), mu((size_t) ng * E);
+    gemm(fc.data(), W["mm.gate.weight"], mg.data(), ng, E, PROJ, false);
+    gemm(fc.data(), W["mm.up.weight"], mu.data(), ng, E, PROJ, false);
+    static const std::vector<float> nobias;
+    swiglu(mg.data(), nobias, mu.data(), nobias, m2.data(), (size_t) ng * E, E, false);
+    Vec out((size_t) ng * PROJ);
+    gemm(m2.data(), W["mm.down.weight"], out.data(), ng, PROJ, E, false);
+    return out;
+}
+
+double rel_l2(const float* a, const Vec& ref) {
+    double d = 0, r = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        d += ((double) a[i] - ref[i]) * ((double) a[i] - ref[i]);
+        r += ref[i] * ref[i];
+    }
+    return std::sqrt(d / std::max(r, 1e-300));
+}
+
+void check_grid(VisionEncoder& enc, int gx, int gy) {
+    VisionPlan pl;
+    pl.width = gx * 14;
+    pl.height = gy * 14;
+    pl.gx = gx;
+    pl.gy = gy;
+    pl.lw = gx / 2;
+    pl.lh = gy / 2;
+    const int n = pl.n_patches(), ng = pl.n_tokens();
+    const std::vector<float> rows = randn((size_t) n * PV, 0.7f);
+    std::string err;
+    std::vector<float> got;
+    if (!enc.encode(rows, pl, got, err)) {
+        std::printf("encode %d x %d failed: %s\n", gx, gy, err.c_str());
+        ++g_fail;
+        return;
+    }
+    const Vec ref = reference(rows, gx, gy);
+    const std::string tag = " (" + std::to_string(n) + " rows, " + std::to_string(ng) + " tokens)";
+    verdict("encoder vs double reference" + tag, rel_l2(got.data(), ref), 1e-2);
+}
+
+}  // namespace
+
+int main() {
+    if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
+    const std::string path = "glm5next_vision_parity.gguf";
+    write_gguf(path.c_str());
+    basalt::core::FileRange fr;
+    fr.path = path;
+    basalt::vision::Mmproj mp;
+    std::string err;
+    if (!mp.open(fr, err, "glm5next")) { std::printf("projector: %s\n", err.c_str()); return 1; }
+    basalt::models::glm5next::VisionBlas blas;
+    VisionEncoder enc;
+    if (!enc.init(mp, blas, err)) { std::printf("init: %s\n", err.c_str()); return 1; }
+    check_grid(enc, 24, 16);   // rectangular, one partial chunk
+    check_grid(enc, 32, 16);   // exactly the 512-row chunk boundary
+    check_grid(enc, 48, 24);   // three chunks: 512 + 512 + 128
+    std::remove(path.c_str());
+    std::printf("%s\n", g_fail ? "FAILED" : "GLM5NEXT VISION PARITY: ok");
+    return g_fail ? 1 : 0;
+}
