@@ -333,6 +333,16 @@ int main(int argc, char** argv) {
         bad += check(2048, 37, true, false, m, cpu::SwiGlu{0.f, 4.f, 25.f, false});
         bad += check(2304, 37, false, false, m);
     }
+    if (cpu::mxfp4_256_fits(0, 64) || cpu::mxfp4_256_fits(64, 0) || cpu::mxfp4_256_fits(-64, 64) ||
+        !cpu::mxfp4_256_fits(64, 64))
+        ++bad;
+    for (Mode m : modes) {
+        if (m == Mode::Avx512) continue;
+        run_mode(m, true, nullptr, 0, 0, 256, nullptr, 0, nullptr, 0, 1);
+        run_mode(m, false, nullptr, 0, 0, 256, nullptr, 0, nullptr, 0, 1);
+        run_mode(m, true, nullptr, 0, 0, 256, nullptr, 4, nullptr, 3, 3);
+        run_mode(m, false, nullptr, 0, 0, 256, nullptr, 4, nullptr, 5, 2);
+    }
     if (cpu::cpu_avx512_ok()) {
         cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
