@@ -38,21 +38,26 @@ python3 tools/convert/dspark_ernie55_attach.py \
 - Bundled DSpark drafter (`dspark`, `10.28 GiB`): attached in ~15 s without reconverting the main model (`--undo-dir DIR` keeps
   rollback state for `--roll-back`).
 
-### STQ-Trellis pack
+### Community STQ packs
 
-The per-expert mixed-rate STQ-Trellis `PAIR1` (`# experts v8`) pack `ERNIE-5.5-Flash-Preview-STQ-2.500bpw-FullLDLQ.basalt`
-(`100.64 GiB` / `108.06 GB`, SHA-256 `80a4778d76a66e209b4701000248bd54e0ecddf2109d304010cb02e0e4e7cdc3`) is available on
-[Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-STQ-Basalt):
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each of the 42 × 512 routed experts individually between 1.50 and 4.00 bpw directly from `baidu/ERNIE-5.5-Flash-Preview-BF16`, while keeping the `gguf` dense projections (`11.08 GiB`), bundled DSpark drafter (`10.28 GiB`), and tokenizer (`0.04 GiB`) bit-for-bit identical to the MXFP4 base pack. Published on [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-STQ-Basalt) ([precision](../precision/ernie55.md#stq-trellis-pair1-v8-pack)):
+
+| Pack | Routed experts avg bpw | Disk | Loaded (RAM + VRAM) | System RAM |
+|---|---:|---:|---:|---|
+| `ERNIE-5.5-Flash-Preview-STQ-2.500bpw-FullLDLQ.basalt` | 2.500 | 100.64 GiB | 98.0 GiB | 128 GB |
+
+SHA-256: `80a4778d76a66e209b4701000248bd54e0ecddf2109d304010cb02e0e4e7cdc3` (`79.24 GiB` routed experts, `-40.8%` vs. MXFP4 `133.88 GiB` / `-54.63 GiB` total).
 
 ```sh
 hf download florian862-art/ERNIE-5.5-Flash-Preview-STQ-Basalt ERNIE-5.5-Flash-Preview-STQ-2.500bpw-FullLDLQ.basalt --local-dir models
 ```
 
-- Routed experts (`79.24 GiB`, `-40.8%` vs. MXFP4 `133.88 GiB`): quantized directly from `baidu/ERNIE-5.5-Flash-Preview-BF16` into
-  per-expert mixed-rate STQ-Trellis `PAIR1` (`2.500 bpw` average), shrinking the total pack by `54.63 GiB` (`-35.2%`) and fitting
-  in 128 GB RAM + dual 16 GB GPUs with room to spare.
-- Dense projections (`11.08 GiB`), bundled DSpark drafter (`10.28 GiB`), and tokenizer (`0.04 GiB`): preserved bit-for-bit from the
-  base pack.
+Run on one GPU or two GPUs in `split` mode (`--gpu-mode peer` is currently refused before loading; peer support to follow):
+
+```sh
+bin/basalt serve models/ERNIE-5.5-Flash-Preview-STQ-2.500bpw-FullLDLQ.basalt
+bin/basalt serve models/ERNIE-5.5-Flash-Preview-STQ-2.500bpw-FullLDLQ.basalt --gpu 0,1 --gpu-mode split
+```
 
 ## Architecture
 
@@ -69,9 +74,12 @@ residuals, and hybrid attention:
 
 ## Memory
 
-- **Loaded footprint:** ~`152.6 GiB` total (`~9.1 GiB` GPU 0 dense/KV/DSpark + remaining experts distributed across GPU 0, peer
-  GPUs, and page-locked system RAM). For 16–32 GB GPUs, 192 GB system RAM is recommended (`--ram-reserve-mib` reserves host RAM
-  for the OS and serving guard).
+- **Loaded footprint:**
+  - **MXFP4 (`155.27 GiB`):** ~`152.6 GiB` total (`~9.1 GiB` dense/KV/DSpark + remaining experts distributed across GPUs and
+    page-locked system RAM); 192 GB system RAM is recommended for 16–32 GB GPUs (`--ram-reserve-mib` reserves host RAM for the
+    OS and serving guard).
+  - **STQ `2.500 bpw` (`100.64 GiB`):** ~`98.0 GiB` total (`~9.1 GiB` dense/KV/DSpark + `88.9 GiB` experts across GPUs and
+    page-locked RAM), fitting cleanly in 128 GB system RAM.
 - **Context (`--max-context`):** `1,024` to `1,048,576` (default `8,192`, native YaRN).
 - **KV cache per position (`--kv`):**
   - `fp8` (default): ~`4.5 KB / token` (128:1 compressed HCA + FP8 MLA-DSA + MXFP4 indexer keys) — ~`1.13 GiB` at `262,144`
@@ -102,6 +110,7 @@ residuals, and hybrid attention:
   across both cards. Best for two symmetric smaller cards (such as two 16 GB cards), where splitting dense weights and KV caches
   replaces a small main-card LRU with deep dynamic LRU tiers on both cards; on strongly asymmetric pairs, `peer` remains faster.
 - **`tensor`:** refused.
+- **STQ (`v8`) packs:** supported on a single GPU and two-GPU `split`; `--gpu-mode peer` is currently refused before loading (peer support to follow).
 
 Example `basalt_config.json` for two 16 GB Blackwell cards and 192 GB RAM:
 
