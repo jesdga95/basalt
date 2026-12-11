@@ -32,5 +32,5 @@
   "draft_len_struct": 6.8,
   "draft_len_prose": 1.6,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "UD-Q8_K_XL base pack by lukyjay (Apache-2.0), grafted MTP-1207 drafter head; row measures the engine-default drafter per preset; spec-8 A/B: MTP +10.4 pct conv, +11.6 pct prose vs DFlash2"
+  "notes": "UD-Q8_K_XL base pack by lukyjay (Apache-2.0); the pack also carries a grafted MTP-1207 drafter head, which this row does not use (engine-default drafter per preset)"
 }
