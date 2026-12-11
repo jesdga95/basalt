@@ -25,9 +25,11 @@ void conv_hist_update(float* hist, const float* in, int ld, int T, int C, int K,
 ///   dt = softplus(dt_raw[t][h] + dt_bias[h]),  S = exp(dt A[h]) S + dt x[t][h] B[t][g]^T,
 ///   y[t][h][p] = sum_n S[p][n] C[t][g][n] + D[h] x[t][h][p],  g = h / (H / G).
 /// `xbc` [T][H*P + 2*G*N] is the conv's output (x, then B, then C); `dt_raw` rows are `ld_dt` floats apart; `y` [T][H*P].
-/// N is a multiple of 32 and P * N / 32 at most 1024.
+/// N is a multiple of 32 and P * N / 32 at most 1024. With `snap`, the state after row `snap_row` is also written there
+/// (a drafted window's state after its first row, for a draft the next window does not keep).
 void ssd_scan(const float* xbc, const float* dt_raw, int ld_dt, const float* A, const float* D, const float* dt_bias,
-              float* state, float* y, int T, int H, int P, int G, int N, cudaStream_t stream);
+              float* state, float* y, int T, int H, int P, int G, int N, cudaStream_t stream, float* snap = nullptr,
+              int snap_row = -1);
 
 /// out[t][i] = w[i] * rmsnorm_group(y[t][i] * silu(z[t][i])), the RMS taken over each of `groups` equal runs of `n`.
 /// `z` rows are `ld_z` floats apart.

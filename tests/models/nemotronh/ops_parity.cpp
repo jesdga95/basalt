@@ -128,7 +128,15 @@ void check_scan() {
     const auto a = host(dS, S.size()), b = host(dS1, S.size());
     std::vector<double> bd(b.begin(), b.end());
     report("ssd_scan one token at a time = the window", a, bd, 1e-6);
-    for (float* p : {dx, ddt, dA, dD, ddb, dS, dS1, dy}) cudaFree(p);
+    // a two-row window's state after its first row (a rejected draft's way back) = the first row scanned alone
+    float* dS2 = dev(s0);
+    float* dSnap = dev(std::vector<float>(s0.size()));
+    float* dS3 = dev(s0);
+    ssd_scan(dx, ddt, ld_dt, dA, dD, ddb, dS2, dy, 2, H, P, G, N, nullptr, dSnap, 0);
+    ssd_scan(dx, ddt, ld_dt, dA, dD, ddb, dS3, dy, 1, H, P, G, N, nullptr);
+    const auto sn = host(dSnap, S.size()), one = host(dS3, S.size());
+    report("ssd_scan state after row 0 of 2 = row 0 alone", sn, std::vector<double>(one.begin(), one.end()), 1e-12);
+    for (float* p : {dx, ddt, dA, dD, ddb, dS, dS1, dy, dS2, dSnap, dS3}) cudaFree(p);
 }
 
 void check_norm() {

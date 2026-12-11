@@ -44,7 +44,7 @@ __global__ void k_conv_hist_update(float* __restrict__ hist, const float* __rest
 template<int TPP>
 __global__ void k_ssd_scan(const float* __restrict__ xbc, const float* __restrict__ dt_raw, int ld_dt, const float* __restrict__ A,
                            const float* __restrict__ D, const float* __restrict__ dt_bias, float* __restrict__ state,
-                           float* __restrict__ y, int T, int H, int P, int G, int N) {
+                           float* __restrict__ y, int T, int H, int P, int G, int N, float* __restrict__ snap, int snap_row) {
     extern __shared__ float sh[];
     float* xs = sh;          // [P]
     float* bs = xs + P;      // [N]
@@ -79,6 +79,11 @@ __global__ void k_ssd_scan(const float* __restrict__ xbc, const float* __restric
 #pragma unroll
         for (int o = TPP / 2; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
         if (part == 0) y[(size_t) t * HP + h * P + p] = fmaf(d, xp, acc);
+        if (snap && t == snap_row) {
+            float* sn = snap + ((size_t) h * P + p) * N + part * 32;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) sn[j] = s[j];
+        }
         __syncthreads();
     }
 #pragma unroll
@@ -242,13 +247,13 @@ void conv_hist_update(float* hist, const float* in, int ld, int T, int C, int K,
 }
 
 void ssd_scan(const float* xbc, const float* dt_raw, int ld_dt, const float* A, const float* D, const float* dt_bias, float* state,
-              float* y, int T, int H, int P, int G, int N, cudaStream_t stream) {
+              float* y, int T, int H, int P, int G, int N, cudaStream_t stream, float* snap, int snap_row) {
     if (T <= 0) return;
     const int tpp = N / 32;
     const unsigned threads = (unsigned) (P * tpp);
     const size_t smem = (size_t) (P + 2 * N) * sizeof(float);
     switch (tpp) {
-#define SSD_CASE(K) case K: k_ssd_scan<K><<<(unsigned) H, threads, smem, stream>>>(xbc, dt_raw, ld_dt, A, D, dt_bias, state, y, T, H, P, G, N); break;
+#define SSD_CASE(K) case K: k_ssd_scan<K><<<(unsigned) H, threads, smem, stream>>>(xbc, dt_raw, ld_dt, A, D, dt_bias, state, y, T, H, P, G, N, snap, snap_row); break;
         SSD_CASE(1) SSD_CASE(2) SSD_CASE(4) SSD_CASE(8) SSD_CASE(16) SSD_CASE(32)
 #undef SSD_CASE
         default: break;   // the session checked N at the open

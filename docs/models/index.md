@@ -34,5 +34,5 @@ the engine measured against llama.cpp over the same IQ1_S bytes, and what its ex
 reproducibility of any measurement in this table.
 
 Nemotron 3 (`nemotronh`: Super 120B-A12B, Nano 30B-A3B, and the text model of 3.5 Super VL) is Mamba-2 layers, a few
-attention layers and latent relu^2 experts in the expert tier, on one card and one slot, without drafting; its
+attention layers and latent relu^2 experts in the expert tier, on one card and one slot, with the pack's MTP block drafting under `--spec 2`; its
 [guide](nemotron-3.md) says what it runs and what it does not.

@@ -21,6 +21,7 @@
 #include "models/nemotronh/meta.hpp"
 #include "models/nemotronh/model.hpp"
 
+#include <cstdlib>
 #include <memory>
 
 namespace basalt::models::nemotronh {
@@ -38,7 +39,13 @@ public:
     // One sequence: the Mamba-2 state and conv history are per sequence and the pass has no batch window.
     int max_slots() const override { return 1; }
 
-    bool parse_flag(const std::string&, model::FlagArgs&, program::CommonOptions&, int&) const override { return false; }
+    // --spec 2: the pack's MTP block drafts one token a window
+    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+        if (a != "--spec") return false;
+        o.spec = std::atoi(args.next("--spec"));
+        o.spec_given = true;
+        return true;
+    }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "nemotronh"}; }
 

@@ -54,6 +54,9 @@ public:
     bool has_experts(int layer) const {
         return layer >= 0 && layer < (int) pack_.experts.size() && pack_.experts[(size_t) layer].blob_bytes != 0;
     }
+    /// The MTP block drafts: the start asked for windows of two rows or more (`--spec`) and the pack carries the block
+    /// (attention, then a MoE) after the main stack.
+    bool mtp_on() const { return req_.spec >= 2 && pack_.geo.nextn_kinds == "*E"; }
     uint64_t cache_bytes() const { return cache_bytes_; }
     int64_t context() const { return context_; }
 

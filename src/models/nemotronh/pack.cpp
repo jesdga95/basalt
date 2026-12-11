@@ -111,6 +111,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err.pop_back();
         return false;
     }
+    if (const Json* j = gj->get("nextn_layer_kinds"); j && j->is_string()) g.nextn_kinds = j->s;
+    if (g.nextn_kinds.find_first_not_of("ME*-") != std::string::npos) {
+        err = path + ": meta.geometry.nextn_layer_kinds '" + g.nextn_kinds + "' names a layer kind nemotronh does not run";
+        return false;
+    }
     if (g.n_layers <= 0 || (int) g.kinds.size() != g.n_layers || g.kinds.find_first_not_of("ME*-") != std::string::npos) {
         err = path + ": meta.geometry.layer_kinds '" + g.kinds + "' does not describe " + std::to_string(g.n_layers) + " layers";
         return false;
@@ -156,11 +161,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     if (g.count('E') > 0) {
         p.experts_range = p.file.range("experts");
-        if (!read_expert_layout(p.file, g.n_layers, p.experts, err)) return false;
-        for (int l = 0; l < g.n_layers; ++l) {
+        if (!read_expert_layout(p.file, g.n_all(), p.experts, err)) return false;
+        for (int l = 0; l < g.n_all(); ++l) {
             const bool listed = l < (int) p.experts.size() && p.experts[(size_t) l].blob_bytes != 0;
-            if (listed != (g.kind(l) == 'E')) {
-                err = path + ": layer " + std::to_string(l) + " is '" + std::string(1, g.kind(l)) + "' but the experts.layout " +
+            if (listed != (g.kind_any(l) == 'E')) {
+                err = path + ": layer " + std::to_string(l) + " is '" + std::string(1, g.kind_any(l)) + "' but the experts.layout " +
                       (listed ? "lists" : "does not list") + " it";
                 return false;
             }

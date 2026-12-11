@@ -51,6 +51,9 @@ public:
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     void end_prompt() override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
+    int max_window() const override { return mtp_ ? 2 : 1; }
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
 
 private:
     struct Scratch;
@@ -73,6 +76,14 @@ private:
     bool attention(int layer, int ai, const float* normed, float* out, int T, int64_t pos, std::string& err);
     bool mlp(int layer, const float* normed, float* out, int T, std::string& err);
     bool moe(int layer, const float* normed, float* out, int T, std::string& err);
+    // ---- the MTP block (blk.n_layers: attention behind eh_proj, blk.n_layers + 1: a MoE, then the shared head)
+    /// MTP rows for cells cell0 .. cell0 + Tm - 1: row r reads `hid` row r (the main model's normed hidden state at that
+    /// position) and the embedding of `next[r]` (the token after it); with `logits`, the last row's head into mlogits_.
+    bool mtp_rows(const float* hid, const int32_t* next, int Tm, int64_t cell0, bool logits, std::string& err);
+    /// Rows T0 .. T - 1 of the pass's residual, normed by the final norm, into the ring at positions pos + T0 ...
+    void keep_hidden(int T0, int T, int64_t pos);
+    /// The prompt rows a chunk or window just read, through the MTP block (its cache cells p - 1 .. p + T - 2).
+    bool mtp_prompt(const int32_t* tokens, int T, int64_t pos, std::string& err);
     void reset_states();
     /// The CPU's share of the last decode MoE layer, left running while the host queued what follows: waited for, its
     /// word raised, its misses promoted.
@@ -138,6 +149,28 @@ private:
     uint64_t draws_ = 0;
     kernels::SamplerParams sampling_{};
     bool ran_ = false;
+    // the MTP drafter
+    static constexpr int kRing = 16;
+    bool mtp_ = false;
+    int mtp_attn_ = -1;              // the MTP attention's index among the KV caches
+    float* hring_ = nullptr;         // [kRing][E]: the normed hidden state of the last positions, by position mod kRing
+    float* mh_ = nullptr;            // [rows][E]: an MTP pass's hidden rows
+    float* mx_ = nullptr;            // [rows][E]: its residual
+    float* me_ = nullptr;            // [rows][E]: its normed embeddings, then its normed hidden rows
+    float* mcat_ = nullptr;          // [rows][2E]: eh_proj's input
+    float* mlogits_ = nullptr;       // [n_vocab]: the draft's logits
+    float* ssm_snap_ = nullptr;      // a two-row window's Mamba-2 states after its first row
+    float* conv_snap_ = nullptr;     // and its conv histories
+    bool snap_rows_ = false;         // the pass running now writes the snapshots
+    bool snap_valid_ = false;        // the last decode window wrote them
+    int64_t last_pos0_ = -1;         // the last decode window's first position, rows and tokens
+    int last_T_ = 0;
+    std::vector<int32_t> last_tokens_;
+    int64_t mtp_next_ = 0;           // the first MTP cache cell not yet written
+    bool draft_ready_ = false;
+    int32_t draft_id_ = -1;
+    float draft_conf_ = 0.f;
+    std::vector<float> h_mlogits_;
 };
 
 std::unique_ptr<model::ModelSession> make_session(NemotronModel& model, std::string& err);

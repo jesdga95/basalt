@@ -27,12 +27,18 @@ struct Geometry {
     float rms_eps = 1e-5f;
     int64_t context_length = 0;
     std::string kinds;                              ///< one letter a layer
+    std::string nextn_kinds;                        ///< the MTP block's layers after the main stack ('' without one)
 
     int ssm_head_dim() const { return ssm_heads > 0 ? ssm_inner / ssm_heads : 0; }
     int conv_dim() const { return ssm_inner + 2 * ssm_groups * ssm_state; }
     int in_proj_rows() const { return 2 * ssm_inner + 2 * ssm_groups * ssm_state + ssm_heads; }
     int expert_width() const { return latent > 0 ? latent : n_embd; }
     char kind(int l) const { return l >= 0 && l < (int) kinds.size() ? kinds[(size_t) l] : '?'; }
+    /// A layer of the main stack or of the MTP block after it (layers n_layers ..).
+    char kind_any(int l) const {
+        return l < n_layers ? kind(l) : l - n_layers < (int) nextn_kinds.size() ? nextn_kinds[(size_t) (l - n_layers)] : '?';
+    }
+    int n_all() const { return n_layers + (int) nextn_kinds.size(); }
     int count(char k) const {
         int n = 0;
         for (char c : kinds) n += c == k;

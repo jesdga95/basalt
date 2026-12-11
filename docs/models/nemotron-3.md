@@ -30,8 +30,9 @@ python3 tools/convert/convert.py --checkpoint NVIDIA-Nemotron-3-Super-120B-A12B-
 ```
 
 The routed experts keep the checkpoint's NVFP4 codes and scales bit for bit; the projections are rounded once to
-Q8_0, the embedding is BF16, norms, the Mamba-2 constants and the router F32. The multi-token-prediction layer
-is not converted. A GGUF of `nemotron_h_moe` converts with `--gguf`, its tensors as they are (an IQ4_XS GGUF: IQ4_XS
+Q8_0, the embedding is BF16, norms, the Mamba-2 constants and the router F32. The MTP block (an attention layer behind
+`eh_proj`, then a MoE whose BF16 experts are rounded once to NVFP4) follows the main stack as `blk.88` and `blk.89`
+under llama.cpp's next-n names, with `nextn_layer_kinds` in the geometry; `block_count` stays the main stack's. A GGUF of `nemotron_h_moe` converts with `--gguf`, its tensors as they are (an IQ4_XS GGUF: IQ4_XS
 up and IQ4_NL down experts, IQ4_XS projections, a Q6_K head). The projections must be a type the decode product
 takes (Q8_0, Q6_K, IQ4_NL, IQ4_XS); the load refuses another.
 
@@ -51,7 +52,11 @@ caches and the window scratch stay on the main card.
   is read in windows through the decode products.
 - The default `--vram-reserve-mib` is 3 GiB: the expert arena is sized after the session and the prompt path are on
   the card, and an arena that does not map opens again with 512 MiB more reserve.
-- No drafting.
+- `--spec 2`: the pack's MTP block drafts one token a window. It reads the main model's hidden state after the final
+  norm and the embedding of the token after it (`eh_proj` over the embedding, then the hidden state), keeps an
+  attention cache of its own over the prompt and the reply, and its experts join the expert tier. A two-row window
+  keeps the Mamba-2 states and conv histories after its first row; a dropped draft takes them back there. Off
+  without `--spec`: the block's experts then take no VRAM.
 - The Mamba-2 state only moves forward, so the session keeps no checkpoints: a request that does not continue the
   last one reads its prompt from the start. Parking a conversation and the prompt cache do not apply.
 - Repetition penalties are refused (the session keeps no token history); temperature, top-k, top-p, min-p, logit

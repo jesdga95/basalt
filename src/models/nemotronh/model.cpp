@@ -103,8 +103,8 @@ bool NemotronModel::check_expert_layouts(std::string& err) {
         return false;
     }
     const int W = g.expert_width();
-    elayouts_.assign((size_t) g.n_layers, {});
-    for (int l = 0; l < g.n_layers; ++l) {
+    elayouts_.assign((size_t) g.n_all(), {});
+    for (int l = 0; l < g.n_all(); ++l) {
         const ExpertLayer& e = l < (int) pack_.experts.size() ? pack_.experts[(size_t) l] : kNoExperts;
         if (!e.blob_bytes) continue;
         const std::string types = std::string(ggml_type_name((uint32_t) e.gu_type)) + " up, " + ggml_type_name((uint32_t) e.d_type) + " down";
@@ -132,12 +132,12 @@ core::ExpertTierSpec NemotronModel::tier_spec() const {
     core::ExpertTierSpec s;
     s.area = "basalt nemotronh";
     s.name = "nemotronh";
-    s.n_layers = g.n_layers;
+    s.n_layers = mtp_on() ? g.n_all() : g.n_layers;   // the MTP block's experts only when it drafts
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.expert_width();   // the experts read and write the latent width
     s.n_ff = g.n_ff_exp;
-    for (int l = 0; l < g.n_layers; ++l) {
+    for (int l = 0; l < s.n_layers; ++l) {
         const ExpertLayer& e = l < (int) pack_.experts.size() ? pack_.experts[(size_t) l] : kNoExperts;
         core::ExpertTierSpec::Layer L;
         L.gu_type = e.gu_type;
