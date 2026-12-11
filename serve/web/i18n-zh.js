@@ -4,6 +4,8 @@ window.BASALT_LOCALES.zh = {
   strings: {
   "totals.pricingAndTotals": "定价与总计",
   "hero.decode": "解码",
+  "hero.decodeRecent": "近期",
+  "hero.decodeRecentTitle": "当前生成请求的解码速率之和。每个请求使用最近 2 秒的样本；样本不足时，使用自首个词元起的平均速率。服务器日志始终使用该平均速率。",
   "hero.decodeLastRequest": "上次请求",
   "hero.allSlots": "全部槽",
   "hero.oneSlotBusy": "1 槽 · 忙",

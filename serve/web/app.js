@@ -151,7 +151,11 @@ function drawHero(live, hist, reqs, best, slots, total) {
   // the live rate while generating, else the newest finished request's that has one
   const r = reqs[0], rd = reqs.find(x => num(x.decode_tok_s)), last = rd ? rd.decode_tok_s : null;
   const liveDec = generating && num(live.tok_s), dec = liveDec ? live.tok_s : last;
-  html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : total > 1 && liveDec ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}`);
+  const decodeLabel = liveDec
+    ? [BTI18N.t('hero.decodeRecent'), total > 1 ? BTI18N.t('hero.allSlots') : ""].filter(Boolean).join(" · ")
+    : last != null ? BTI18N.t('hero.decodeLastRequest') : "";
+  html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${decodeLabel ? `<span>${esc(decodeLabel)}</span>` : ""}`);
+  $("#dec-k").title = liveDec ? BTI18N.t('hero.decodeRecentTitle') : "";
   html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
   $("#dec-v").classList.toggle("idle", !liveDec);
   $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
