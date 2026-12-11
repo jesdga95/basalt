@@ -1,6 +1,11 @@
 """The docs/ tree as read-only API for the console chat's tools: a section index, a search over it and a page or
 section read. The directory is ROOT/docs, where a release archive puts it beside serve/; docs/community, docs/img and
-docs/assets are web-only and never listed."""
+docs/assets are web-only and never listed.
+
+Search is forgiving: filler words are dropped, a word matches its plural and -ing/-ed forms, and a section needs only one
+of the words. Sections that match more of the words rank first, then by BM25: a word found in most sections ("basalt")
+weighs little, a rare one a lot, a heading or file-name hit counts extra, and changelog history ranks under current pages."""
+import math
 import re
 import threading
 from pathlib import Path
@@ -14,6 +19,23 @@ SNIPPET = 300                             # characters of each
 READ_CAP = 16000                          # characters of one read
 HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t#]*$")
 FENCE = re.compile(r"^[ \t]*(```|~~~)")
+STOP = frozenset("a an and are as at be can could do does for from how i in is it me my of on or should the this to "
+                 "what whats when where which who why will with you your about tell explain".split())
+
+
+def query_terms(query: str) -> list[str]:
+    """The words of a query, lower-cased and stemmed, filler words dropped (all of them kept if nothing else is left). A
+    flag like gpu-mode stays one word."""
+    words = [w for w in re.split(r"[^\w-]+", (query or "").lower()) if w.strip("-")]
+    kept = [w for w in words if w not in STOP] or words
+    return list(dict.fromkeys(_stem(w) for w in kept))
+
+
+def _stem(w: str) -> str:
+    for suf in ("ing", "ies", "es", "ed", "s"):
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            return w[:-len(suf)]
+    return w
 
 
 class DocsError(Exception):
@@ -81,23 +103,37 @@ class DocsIndex:
                             title = s["heading"]
                         heading = s["heading"] or title
                         sections.append({"path": rel, "heading": heading, "body": s["body"],
-                                         "hay": heading.lower(), "text": s["body"].lower(), "file": rel.lower()})
+                                         "hay": heading.lower(), "text": s["body"].lower(), "file": rel.lower(),
+                                         "words": len(s["body"].split()) + 1})
                 self.sections, self.stamp = sections, stamp
             return self.sections
 
     def search(self, query: str) -> list[dict]:
-        terms = [t for t in re.split(r"\W+", (query or "").lower()) if t]
+        terms = query_terms(query)
         if not terms:
             raise DocsError(400, "q is empty: give words to search for")
         sections = self._load()
+        n = len(sections)
+        avg = sum(s["words"] for s in sections) / max(n, 1)
+        pats = {t: re.compile(r"(?<![\w-])" + re.escape(t)) for t in terms}      # a word matches where a word starts
+        idf = {t: math.log(1 + (n - df + 0.5) / (df + 0.5))
+               for t in terms for df in [sum(bool(pats[t].search(s["hay"]) or pats[t].search(s["text"])
+                                                  or pats[t].search(s["file"])) for s in sections)]}
         scored = []
         for s in sections:
-            hay = f"{s['hay']}\n{s['text']}\n{s['file']}"
-            if not all(t in hay for t in terms):
-                continue
-            score = sum(min(s["text"].count(t), 6) + 8 * (t in s["hay"]) + 6 * (t in s["file"]) for t in terms)
-            scored.append((-score, s["path"], s["heading"], s))
-        scored.sort(key=lambda x: x[:3])
+            score, hits = 0.0, 0
+            for t in terms:
+                p = pats[t]
+                tf = len(p.findall(s["text"])) + 6 * bool(p.search(s["hay"])) + 3 * bool(p.search(s["file"]))
+                if not tf:
+                    continue
+                hits += 1
+                score += idf[t] * tf * 2.2 / (tf + 1.2 * (0.7 + 0.3 * s["words"] / avg))
+            if s["path"].startswith("changelog/"):
+                score *= 0.5                                                  # history ranks under the current pages
+            if hits:
+                scored.append((-hits, -score, s["path"], s["heading"], s))
+        scored.sort(key=lambda x: x[:4])
         return [{"path": s["path"], "heading": s["heading"], "snippet": _snippet(s["body"], terms)}
                 for *_, s in scored[:TOP]]
 

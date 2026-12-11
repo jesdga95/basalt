@@ -10,7 +10,7 @@ from pathlib import Path
 
 from serve import ROOT
 from serve.frontend import ChatTemplate
-from serve.docs_api import READ_CAP, DocsError, DocsIndex, split_sections
+from serve.docs_api import query_terms, READ_CAP, DocsError, DocsIndex, split_sections
 from serve.handler import serve
 from serve.service import Service
 from serve.tests.test_server import CTX, RecordingEngine
@@ -41,15 +41,22 @@ class Index(unittest.TestCase):
         (self.base / "link.md").symlink_to(Path(self.tmp.name) / "secret.md")
         self.idx = DocsIndex(self.base)
 
-    def test_search_all_terms_and_heading_weight(self):
+    def test_search_ranks_by_words_matched_and_heading_weight(self):
         r = self.idx.search("alpha zebra")
-        self.assertEqual([(x["path"], x["heading"]) for x in r], [("a.md", "Alpha")])
+        self.assertEqual((r[0]["path"], r[0]["heading"]), ("a.md", "Alpha"))         # both words beat one
+        self.assertIn(("sub/b.md", "Other"), [(x["path"], x["heading"]) for x in r])  # one word is enough to be listed
         self.assertEqual(self.idx.search("ZEBRA"), self.idx.search("zebra"))
         self.assertNotIn("community/c.md", [x["path"] for x in self.idx.search("zebra")])
         self.assertEqual(self.idx.search("alpha")[0]["heading"], "Alpha")        # a heading hit ranks first
         with self.assertRaises(DocsError) as e:
             self.idx.search("  ")
         self.assertEqual(e.exception.status, 400)
+
+    def test_forgiving_query(self):
+        self.assertEqual(query_terms("What is the zebras overview?"), ["zebra", "overview"])
+        self.assertEqual(query_terms("what is"), ["what", "is"])                     # all filler: keep it all
+        self.assertEqual(query_terms("gpu-mode peer"), ["gpu-mode", "peer"])
+        self.assertEqual(self.idx.search("whats a zebras")[0]["path"], "sub/b.md")
 
     def test_index_follows_mtime(self):
         self.assertEqual(self.idx.search("gamma"), [])
@@ -91,8 +98,11 @@ class RealDocs(unittest.TestCase):
         from serve.docs_api import INDEX
         top = lambda q: [(x["path"], x["heading"]) for x in INDEX.search(q)]
         self.assertIn(("configuration/gpus.md", "Peer mode"), top("peer"))
-        self.assertEqual(top("gpu-mode peer")[0], ("configuration/gpus.md", "Peer mode"))
-        self.assertIn("configuration/index.md", [p for p, _ in top("max-running")])
+        self.assertIn("configuration/gpus.md", [p for p, _ in top("gpu-mode peer")[:3]])
+        self.assertEqual(top("kv cache fp8")[0], ("configuration/index.md", "Context and KV cache"))
+        self.assertEqual(top("max-running")[0], ("configuration/index.md", "Slots"))
+        for q in ("what is Basalt", "whats basalt", "who founded basalt"):
+            self.assertEqual(top(q)[0][0], "about.md", q)
         self.assertTrue(all(len(x["snippet"]) <= 310 for x in INDEX.search("kv")))
         self.assertFalse(any(p.startswith(("community/", "img/", "assets/")) for q in ("peer", "kv", "run") for p, _ in top(q)))
 
