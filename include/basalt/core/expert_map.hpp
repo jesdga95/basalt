@@ -33,7 +33,7 @@ inline int expert_map_cells(int64_t total) { return total <= 0 ? 0 : total < kEx
 /// The first pair of cell c (cell c holds [begin(c), begin(c + 1))); begin(cells) is `total`.
 inline int64_t expert_map_begin(int64_t total, int c) {
     const int cells = expert_map_cells(total);
-    return cells <= 0 ? 0 : (int64_t) ((__int128) c * total / cells);
+    return cells <= 0 ? 0 : (int64_t) c * total / cells;   // c <= 576: fits 64 bits for any model
 }
 
 /// The cell's home from its lookups and its experts per tier: the slowest tier above a quarter of the lookups, with
@@ -85,7 +85,7 @@ inline void weight_map_build(const std::vector<uint64_t>& bytes, const std::vect
     size_t part = 0;
     uint64_t part_end = bytes.empty() ? 0 : bytes[0];   // the end offset of `part`
     for (int c = 0; c < cells; ++c) {
-        const uint64_t lo = (uint64_t) ((__int128) c * B / cells), hi = (uint64_t) ((__int128) (c + 1) * B / cells);
+        const uint64_t lo = (uint64_t) c * B / cells, hi = (uint64_t) (c + 1) * B / cells;   // 576 x the bytes fits 64 bits
         uint64_t n[4] = {0, 0, 0, 0}, at = lo;
         while (at < hi) {
             while (part_end <= at && part + 1 < bytes.size()) part_end += bytes[++part];

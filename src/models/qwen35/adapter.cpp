@@ -5,6 +5,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/qwen35/adapter.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
@@ -539,6 +540,14 @@ private:
     // sized; without room on that card the mode is refused.
     bool plan_stage(const GgufFile& gg, const dense::Geometry& g, const model::GpuCards& gpus, std::string& err) {
         const int dev = gpus.cards[1].device;
+        // the prompt path's kernels are compiled for this build's own architecture only, and the peer's whole job
+        // here is the prompt split: -DPEER_ADA=ON / -DPEER_AMPERE=ON widen the expert kernels, which this model has
+        // none of. An older second card is refused rather than handed layers it has no kernel image for.
+        if (!core::cuda_cc_is_ours(gpus.cards[1].info.cc_major, gpus.cards[1].info.cc_minor)) {
+            err = "gpu-mode peer: " + gpus.cards[1].label + " reads no prompt layers; they run on " +
+                  core::cuda_cc_name() + " only";
+            return false;
+        }
         {
             const core::OnDevice on(dev);
             if (!reserve_block(gg, dense::Options{}, stage_lo_, g.n_layers, err)) {

@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 
+#include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::i8 {
@@ -43,9 +44,9 @@ struct Seg {
     void* dst;            // FP32, or BF16 (StoreBF16)
     int64_t ld;
     int rows, tile0;
-    const int32_t* ids;   // the few-token form's row map, or null
     int part_off;         // split K: the segment's first row in a split's sums
     int wide;             // the tile epilogue stores 16-byte runs (wide_stores)
+    int planes;           // the weights are the int8 head's bit planes (i8p.cuh): each stage decoded before its reads
 };
 struct Args {
     TmaDesc tm[1 + kMaxSegments];   // activations, then each segment's weights
@@ -149,6 +150,25 @@ template <class C> __device__ __forceinline__ void consumers_sync() {
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+
+// A stage's [BR][128] weight tile of the int8 head's bit planes (a 128-value tile of a row keeps its 128 bytes) decoded in
+// place into the int8 codes: four adjacent lanes a row, each its block of 32 values; a row's reads end before its writes.
+template <class C>
+__device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
+    static_assert((C::BR * 4) % (C::NT - 32) == 0, "every lane runs the same rounds");
+    for (int it = tid; it < C::BR * 4; it += C::NT - 32) {
+        const int row = it >> 2, j = it & 3;
+        basalt::kernels::i8p::Block b;
+        b.nib = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
+        b.top = *reinterpret_cast<const uint2*>(ws + sw(row, 64 + 8 * j));
+        b.low = *reinterpret_cast<const uint2*>(ws + sw(row, 96 + 8 * j));
+        uint32_t q[8];
+        basalt::kernels::i8p::codes(b, q);
+        __syncwarp();
+        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
+        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
+    }
+}
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
@@ -267,6 +287,10 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             }
             const unsigned char* as = act + st * C::BT * BK;
             const unsigned char* ws = wt + st * C::BR * BK;
+            if (p.seg[pc.si].planes) {   // every consumer decodes its share of the stage, then all of them read it
+                decode_planes<C>(wt + st * C::BR * BK, tid);
+                consumers_sync<C>();
+            }
             unsigned af[2][C::MT][4], bf[2][C::MR][2];
             auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
 #pragma unroll
@@ -419,8 +443,7 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
     while (si + 1 < p.nseg && row >= p.seg[si].rows) { row -= p.seg[si].rows; ++si; }
     const Seg sg = p.seg[si];
     if (row >= sg.rows) return;
-    const int64_t wrow = sg.ids != nullptr ? (int64_t) max(__ldg(sg.ids + row), 0) : row;
-    const int8_t* wr = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]) + wrow * K;
+    const int8_t* wr = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]) + row * K;
     const int8_t* a = static_cast<const int8_t*>(act);
     int sum[T];
 #pragma unroll
@@ -445,7 +468,7 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
         int s = sum[0];
 #pragma unroll
         for (int t = 1; t < T; ++t) if (lane == t) s = sum[t];
-        const float v = i8_value(s, p.a_scale[lane], sg.scale[wrow]);
+        const float v = i8_value(s, p.a_scale[lane], sg.scale[row]);
         if (p.epi == (int) Epilogue::StoreBF16) {
             static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) lane * sg.ld + row] = __float2bfloat16_rn(v);
         } else {
@@ -612,7 +635,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         const Segment& s = seg[i];
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
-                    tiles, nullptr, p.part_ld, wide_stores(s, epi)};
+                    tiles, p.part_ld, wide_stores(s, epi), s.planes ? 1 : 0};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
@@ -772,11 +795,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                     void* ws, size_t ws_bytes) {
     if (tokens <= 0 || nseg < 1) return;
     if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
-    for (int i = 0; i < nseg; ++i)
-        if (seg[i].row_ids != nullptr) {
-            basalt::log::error("basalt", "i8 gemm: a row map over %lld tokens (the few-token form only)", (long long) tokens);
-            std::exit(1);
-        }
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
@@ -804,12 +822,11 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
         p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;   // the row pointers ride in the unused descriptors
-        if (s.row_ids != nullptr && s.scales == nullptr) {
-            basalt::log::error("basalt", "i8 gemv: a row map takes the weight's own scales");
+        if (s.planes) {
+            basalt::log::error("basalt", "i8 gemv: bit planes take the head's own kernels (i8p_head)");
             std::exit(1);
         }
-        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0,
-                    s.row_ids};
+        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0};
         rows += s.rows;
     }
     p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);

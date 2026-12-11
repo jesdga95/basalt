@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
@@ -31,6 +32,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
     bool dense_pack = false;   // no routed experts: none of the expert tiers, cache, pool or peers exist
+    bool a3b_pack = false;     // Qwen4-35B-A3B's shape: its own default VRAM reserve
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
@@ -50,6 +52,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
+            a3b_pack = shape_of(gm) == kA3bShape;
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -235,9 +238,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     bool multi_gpu = split_mode && !split_same;
     constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
-    {   // the unset value is the model's default spare
-        const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(o.vram_reserve_given, o.vram_reserve_mib,
-                                                                                         basalt::models::kQwen4expReserve.mib, vram_floor_mib());
+    {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
+        // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
+        const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
+        const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(
+            o.vram_reserve_given, o.vram_reserve_mib,
+            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, vram_floor_mib());
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }

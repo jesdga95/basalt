@@ -5,6 +5,7 @@
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/packed_byte.hpp"
+#include "basalt/core/progress.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -237,7 +238,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     }
 #undef DEQUANT_CASE
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dequant launch: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dequant launch: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
 
 }  // namespace

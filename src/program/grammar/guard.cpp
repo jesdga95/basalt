@@ -5,7 +5,6 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
-#include <unordered_map>
 
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/json_scan.hpp"
@@ -20,16 +19,20 @@ using json::put_utf8;
 using json::Scan;
 
 // the byte-level BPE spelling: a printable byte stands for itself, the others for U+0100 upward in byte order
-const std::unordered_map<uint32_t, uint8_t>& char_to_byte() {
-    static const std::unordered_map<uint32_t, uint8_t> table = [] {
-        std::unordered_map<uint32_t, uint8_t> t;
+struct ByteAlphabet {
+    int16_t from_cp[324];
+    ByteAlphabet() {
+        for (auto& v : from_cp) v = -1;
         uint32_t next = 256;
         for (int b = 0; b < 256; ++b) {
             const bool plain = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
-            t[plain ? (uint32_t) b : next++] = (uint8_t) b;
+            from_cp[plain ? (uint32_t) b : next++] = (int16_t) b;
         }
-        return t;
-    }();
+    }
+};
+
+const ByteAlphabet& char_to_byte() {
+    static const ByteAlphabet table;
     return table;
 }
 
@@ -108,8 +111,7 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
             }
             for (size_t i = 0; i < key.size();) {
                 const uint32_t cp = next_cp(key, i);
-                const auto it = to_byte.find(cp);
-                if (it != to_byte.end()) b += (char) it->second;
+                if (cp < 324 && to_byte.from_cp[cp] >= 0) b += (char) to_byte.from_cp[cp];
                 else put_utf8(b, cp);
             }
         } while (sc.eat(','));

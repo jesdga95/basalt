@@ -1,9 +1,13 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "split_budget.hpp"
+#include <chrono>
+#include <thread>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -14,7 +18,6 @@ int cache_fill(Context& context) {
     auto& err = *context.err;
     auto& g = *context.g;
     auto& profile = *context.profile;
-    auto& stage_room = context.stage_room;
     auto& model_bytes = *context.model_bytes;
     auto& expert_total_bytes = *context.expert_total_bytes;
     auto& cuda0_fixed_bytes = *context.cuda0_fixed_bytes;
@@ -159,61 +162,210 @@ int cache_fill(Context& context) {
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), (double) fill_bytes / 1e6);
     }
 
-    for (auto& stp : stages) {
-        GpuStage& st = *stp;
+    for (size_t si = 0; si < stages.size(); ++si) {
+        GpuStage& st = *stages[si];
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        // the drafter and the head are already allocated by now (they load above, before this), so what is left
-        // to hold back is the windows - and `free_b` has already lost the drafter.
-        int64_t room = stage_room(st.dev, true, 0);
         const basalt::core::OnDevice on(st.dev);
-        {
-            size_t fb = 0, tb = 0;
-            basalt::core::gpu_mem_info(&fb, &tb);
-            basalt::log::info("basalt generate", "layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB",
-                         st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
+        // Prepare this stage's cuBLAS handle and verify kernel tables before reading free VRAM, matching CUDA0.
+        if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err))
+            return fatal_start_error("layer split, CUDA" + std::to_string(st.dev) + ": " + err);
+        if (o.serve) basalt::core::Verifier::prepare_device();
+
+        size_t fb = 0, tb = 0;
+        if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::error("basalt generate", "layer split, CUDA%d free memory: %s", st.dev,
+                               cudaGetErrorString(e));
+            return 1;
         }
-        auto sized_in = [&](int64_t r) {
+
+        const int rows = basalt::models::qwen4exp::window_rows(o);
+        const size_t bk = si + 1;   // bslot_ss[0] is CUDA0's slots
+        const bool slot_windows = !context.bslot_ss->empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+        const int stage_batch_slots = (slot_windows && bk < context.bslot_ss->size())
+            ? (int) (*context.bslot_ss)[bk].size() : 0;
+        const bool last = si + 1 == stages.size();
+        const bool pf_borrow = *context.pf_borrow;
+        const int64_t kv_floor = *context.kv_floor;
+
+        std::vector<int64_t> stage_blobs;
+        stage_blobs.reserve(st.profile.size());
+        for (const auto& pr : st.profile) stage_blobs.push_back((int64_t) lay.blob_size(pr.first, pr.second));
+
+        const int64_t min_chunk = o.prefill_auto ? 256 : explicit_loan_floor(o.prefill_chunk);
+        const uint64_t min_pf_bytes = (o.serve && o.prefill_chunk > 0)
+            ? basalt::prefill::Prefill::bytes_needed(g, st.ss, min_chunk) : 0;
+        const MinCache mc = (o.serve && pf_borrow && !stage_blobs.empty())
+            ? min_working_cache(stage_blobs, min_pf_bytes, o.prefill_auto, kMinLendPct)
+            : MinCache{1, stage_blobs.empty() ? 0 : ((uint64_t) stage_blobs[0] + 255ull) / 256ull * 256ull, false};
+
+        auto fill_for = [&](int64_t budget_bytes) {
             std::vector<int64_t> out;
             int64_t used = 0;
-            for (const auto& pr : st.profile) {
-                const int64_t bs = (int64_t) lay.blob_size(pr.first, pr.second);
-                const int64_t b = (bs + 255) / 256 * 256;
-                if (used + b > r) break;
+            for (const int64_t b0 : stage_blobs) {
+                const int64_t b = (b0 + 255) / 256 * 256;
+                if (used + b > budget_bytes) break;
                 used += b;
-                out.push_back(bs);
+                out.push_back(b0);
             }
             return out;
         };
-        std::vector<int64_t> sized = sized_in(room);
+        const uint64_t verify_arena = o.serve ? basalt::core::Verifier::arena_bytes(
+            st.wt, g, st.ss, st.head.loaded() ? &st.head : nullptr, rows) : 0;
+        st.window_arena_planned = verify_arena;
+        // what this stage allocates after its cache, from the sizing functions that allocate it
+        auto post_cache_bytes = [&]() -> uint64_t {
+            StagePostCache spc;
+            if (!o.serve) return 0;
+            spc.verify_arena = verify_arena;
+            spc.verify_copies = (*context.pipe_batch_want && si == 0) ? 2 : 1;   // chain B's own verifier
+            if (stage_batch_slots > 0)
+                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss, stage_batch_slots, rows);
+            spc.start_runtime = serve::kStartRuntimeBytes;
+            if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
+            if (o.prefill_chunk > 0 && (!pf_borrow || mc.holds_all))
+                spc.prompt_own = basalt::prefill::Prefill::bytes_needed(
+                    g, st.ss, o.prefill_auto ? 1024 : o.prefill_chunk);
+            if (!o.no_pool && !profile.empty())
+                spc.residency_table = (uint64_t) (g.n_layers * g.n_expert) * sizeof(int32_t);
+            if (last) {
+                spc.head_hist = serve::kHistSlots * sizeof(int32_t);
+                spc.wide_sampler = basalt::kernels::sampler_wide_bytes((int) n_vocab);
+            }
+            if (o.batch >= 2 && stage_batch_slots > 0 && kv_floor <= 0)
+                spc.batch_graphs = (uint64_t) (basalt::core::Verifier::batch_graph_count(rows) * kBatchGraphReservePerCount);
+            spc.pin_map = context.pin_map_bytes > 0
+                ? context.pin_map_bytes
+                : (o.resident_cpu_experts && o.resident_pin ? basalt::core::pin_mapping_bytes(expert_total_bytes) : 0);
+            return stage_post_cache_bytes(spc);
+        };
+        uint64_t post_b = 0;
+        int64_t reserve_b = 0, room = 0;
+        std::vector<int64_t> sized;
+        auto plan_cache = [&]() {
+            post_b = post_cache_bytes();
+            reserve_b = (int64_t) o.vram_reserve_mib << 20;
+            room = std::max<int64_t>((int64_t) fb - reserve_b - (int64_t) post_b, 0);
+            sized = fill_for(room);
+        };
+        plan_cache();
         // chain B needs every expert of this stage's layers to have a slot; without them it goes off and its reserve goes back
         if (*context.pipe_batch_want && sized.size() < (size_t) (st.le - st.lb) * (size_t) g.n_expert) {
             chain_b_off(context, st.dev);
-            room = stage_room(st.dev, true, 0);
-            sized = sized_in(room);
+            plan_cache();
         }
+
+        basalt::log::info("basalt generate", "layer split, CUDA%d: %.2f GiB free of %.2f, %d MiB reserved "
+                             "(+%lld MiB for what loads after) -> %.2f GiB for experts (%zu slots)",
+                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, o.vram_reserve_mib,
+                          (long long) (post_b >> 20), (double) room / 1073741824.0, sized.size());
+
         // as CUDA0 (cache_size.cpp): the elastic KV's tail of this stage's sessions (--vram-elastic stays off under a split)
-        const int64_t kv_floor = *context.kv_floor;
         if (kv_floor > 0) {
             int64_t tail = 0;
             auto add = [&](const basalt::core::SessionState& s) {
                 tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
             };
             add(st.ss);
-            const size_t bk = (size_t) (&stp - stages.data()) + 1;   // bslot_ss[0] is CUDA0's slots
             if (bk < context.bslot_ss->size())
                 for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
             // as CUDA0's tail (cache_size.cpp): the reserve and the window graphs' headroom come out of it, and the request
             // is rounded up to a granule
-            const bool windows = !context.bslot_ss->empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
             st.cache.set_elastic_tail(basalt::program::kv_tail_bytes(
-                std::max<int64_t>(0, tail), (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
+                std::max<int64_t>(0, tail), (int64_t) o.vram_reserve_mib << 20, slot_windows ? (int64_t) serve::kGraphHeadroom : 0,
                 (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
         }
-        if (sized.empty() ||
-            !st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
-            basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: %s", st.dev,
-                         sized.empty() ? "no room" : err.c_str());
+
+        auto shrink_stage = [&](int64_t keep_bytes) -> bool {
+            sized = fill_for(keep_bytes);
+            return !sized.empty();
+        };
+        auto stage_cache_bytes = [&]() -> int64_t {
+            int64_t b = 0;
+            for (const int64_t s : sized) b += (s + 255) / 256 * 256;
+            return b;
+        };
+
+        if (sized.empty()) {
+            basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: no room (%.2f GiB free, %d MiB "
+                                 "reserved, %lld MiB for runtime buffers; needs at least %lld slots / %lld MiB). "
+                                 "Set --vram-reserve-mib lower, use fewer slots (--max-running), a shorter context "
+                                 "(--max-context), a smaller chunk (--prefill) or --kv q4_0",
+                               st.dev, (double) fb / 1073741824.0, o.vram_reserve_mib, (long long) (post_b >> 20),
+                               (long long) mc.slots, (long long) (mc.bytes >> 20));
             return 1;
+        }
+
+        // Touch the opened cache and verify the reserve plus post-cache workspace remain free, matching CUDA0.
+        const int64_t want_free = reserve_b + (int64_t) post_b;
+        int failed = 0;
+        int zero_reads = 0;
+        for (int attempt = 0;; ++attempt) {
+            if (!st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
+                if (failed < 8 && shrink_stage(stage_cache_bytes() / 4 * 3)) {
+                    ++failed;
+                    basalt::log::warn("basalt generate", "layer split, CUDA%d expert cache: %s; trying %zu slots",
+                                      st.dev, err.c_str(), sized.size());
+                    continue;
+                }
+                basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: %s", st.dev, err.c_str());
+                return 1;
+            }
+            if (attempt - failed >= 6) break;
+            cudaMemset(st.cache.device_slot(0), 0, (size_t) st.cache.bytes());
+            cudaDeviceSynchronize();
+            size_t fb_after = 0, tb_after = 0;
+            basalt::core::gpu_mem_info(&fb_after, &tb_after);
+            for (int settle = 0; settle < 3 && (int64_t) fb_after < want_free - (64ll << 20); ++settle) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                size_t fb2 = 0, tb2 = 0;
+                basalt::core::gpu_mem_info(&fb2, &tb2);
+                if (fb2 > fb_after) fb_after = fb2;
+                else if (settle > 0) break;
+            }
+            const int64_t keep_bytes = stage_cache_shrink_bytes(st.cache.bytes(), (int64_t) fb_after, want_free, zero_reads);
+            if (keep_bytes < 0) break;
+            basalt::log::warn("basalt generate", "layer split, CUDA%d: only %lld MiB free once the slots are written "
+                                 "(need %lld MiB for %d MiB reserve + %lld MiB runtime buffers); shrinking the expert cache",
+                              st.dev, (long long) (fb_after >> 20), (long long) (want_free >> 20),
+                              o.vram_reserve_mib, (long long) (post_b >> 20));
+            st.cache.close();
+            cudaDeviceSynchronize();
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (!shrink_stage(keep_bytes)) {
+                basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: no room after settling "
+                                     "(%lld MiB free, need %lld MiB for %d MiB reserve + %lld MiB runtime buffers). "
+                                     "Set --vram-reserve-mib lower, use fewer slots (--max-running), a shorter context "
+                                     "(--max-context), a smaller chunk (--prefill) or --kv q4_0",
+                                   st.dev, (long long) (fb_after >> 20), (long long) (want_free >> 20),
+                                   o.vram_reserve_mib, (long long) (post_b >> 20));
+                return 1;
+            }
+        }
+
+        // Fail fast before place_start when this stage's cache is too small to lend a minimum prompt chunk and what is
+        // free beside the reserve and the runtime buffers cannot hold the stage's own prompt buffers.
+        if (o.serve && o.prefill_chunk > 0 && pf_borrow && !mc.holds_all && st.cache.slots() < mc.slots) {
+            size_t fb_now = 0, tb_now = 0;
+            if (basalt::core::gpu_mem_info(&fb_now, &tb_now) == cudaSuccess) {
+                const uint64_t own_need = basalt::prefill::Prefill::bytes_needed(g, st.ss, min_chunk);
+                const uint64_t need = (uint64_t) reserve_b + post_b + own_need;
+                if ((uint64_t) fb_now < need) {
+                    basalt::log::error("basalt generate", "layer split, CUDA%d: its %lld expert-cache slots are too few "
+                                         "to lend a %lld-token prompt chunk (needs %lld slots / %lld MiB), and its own "
+                                         "prompt buffers do not fit: %lld MiB free, %lld MiB needed (%d MiB reserve + "
+                                         "%lld MiB runtime buffers + %lld MiB prompt buffers). Set --vram-reserve-mib "
+                                         "lower, use fewer slots (--max-running), a shorter context (--max-context) or "
+                                         "a smaller chunk (--prefill)",
+                                       st.dev, (long long) st.cache.slots(), (long long) min_chunk,
+                                       (long long) mc.slots, (long long) (mc.bytes >> 20),
+                                       (long long) (fb_now >> 20), (long long) (need >> 20), o.vram_reserve_mib,
+                                       (long long) (post_b >> 20), (long long) (own_need >> 20));
+                    return 1;
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
         }
         int64_t filled = 0;
         std::vector<std::pair<int32_t, int32_t>> stage_pairs;

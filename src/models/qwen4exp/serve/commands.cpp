@@ -70,19 +70,6 @@ bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector
     return true;
 }
 
-
-basalt::model::Result Engine::probe_env(basalt::program::ProbeEnv& penv) {
-    ba_join();
-    penv.pool = &pool;
-    penv.ram_blob = [this](int64_t l, int64_t e) { return srcp->resident_blob(l, e); };
-    if (const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout(); lay.native) penv.fmt = lay.fmt;
-    penv.peer_device = peer.valid() ? peer.device() : -1;
-    penv.peer_path = basalt::models::qwen4exp::make_probe_peer_path();
-    penv.n_layers = g.n_layers;
-    penv.n_expert = g.n_expert;
-    return {};
-}
-
 bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // Every peer card's tier goes too.  SLEEP then drops the RAM copy's registration with the driver (a process
     // checkpoint would map the copy into every context again on restore), once every card is idle: nothing queued

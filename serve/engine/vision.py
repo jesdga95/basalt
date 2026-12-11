@@ -213,7 +213,7 @@ class Vision:
             log = open(log, "a", encoding="utf-8")
             self._owns_log = True
         self._log = log
-        self.dir = _vision_dir(cfg["vision_bin"])
+        self._init_workdir(cfg["vision_bin"])
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
         self.ready_s = 0.0                              # last start's time to READY
@@ -235,6 +235,26 @@ class Vision:
                 raise
         else:
             self.stopped = True
+
+    def _init_workdir(self, exe) -> None:
+        self._workdir_lock = threading.Lock()
+        self._workdir_exe = exe
+        self._workdir_closed = False
+        self.dir = _vision_dir(exe)
+
+    def _ensure_workdir(self) -> Path:
+        with self._workdir_lock:
+            if self._workdir_closed:
+                raise ValueError("the vision encoder has shut down")
+            if not self.dir.is_dir():
+                self.dir = _vision_dir(self._workdir_exe)   # keep the encoder's Windows integrity label
+            return self.dir
+
+    def _close_workdir(self) -> None:
+        with self._workdir_lock:
+            self._workdir_closed = True
+        getattr(self, "_verified_blobs", {}).clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def _cleanup_proc(self, proc=None) -> None:
         """Kill, reap, and close the pipes of a sidecar child process."""
@@ -463,13 +483,13 @@ class Vision:
                 self._evict()
 
     def _combine(self, parts):
-        combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
         blobs = [blob for blob, _ in parts]
         handles = []
         if getattr(self, "media_cache", False) and getattr(self, "in_engine", False):
             with self.lock:
                 by_blob = {id(blob): self._media_handles.get(k) for k, blob in self._verified_blobs.items()}
                 handles = [by_blob.get(id(blob)) for blob in blobs]
+        combined = self._ensure_workdir() / f"req-{uuid.uuid4().hex[:12]}.sve"
         try:
             with open(combined, "wb") as f:
                 if handles and all(handles):
@@ -501,7 +521,8 @@ class Vision:
             if blob is not None and key in self.videos:
                 return blob, self.videos[key]
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
-            vid, part, out = self.dir / f"{key}-{tag}.vid", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            directory = self._ensure_workdir()
+            vid, part, out = directory / f"{key}-{tag}.vid", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
             vid.write_bytes(data)
             try:
                 line = self._encv(vid, part, words)
@@ -572,7 +593,8 @@ class Vision:
             # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
             # while it reads it, so a second attempt at the same image must not write under that open handle
             tag = uuid.uuid4().hex[:8]
-            img, part, out = self.dir / f"{key}-{tag}.img", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            directory = self._ensure_workdir()
+            img, part, out = directory / f"{key}-{tag}.img", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
             img.write_bytes(data)
             try:
                 line = self._enc(img, part)
@@ -691,8 +713,7 @@ class Vision:
             except OSError:
                 pass
             self._log = None
-        getattr(self, "_verified_blobs", {}).clear()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        self._close_workdir()
 
 
 class EngineVision(Vision):
@@ -702,7 +723,7 @@ class EngineVision(Vision):
 
     def __init__(self, cfg: dict):
         self.mode = "dynamic"
-        self.dir = _vision_dir(cfg.get("engine_bin"))   # the engine process writes the .part: gate on its image label
+        self._init_workdir(cfg.get("engine_bin"))       # the engine process writes the .part: gate on its image label
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
         self.ready_s = 0.0
@@ -740,8 +761,7 @@ class EngineVision(Vision):
 
     def close(self):
         """Shutdown: the work folder goes with the embeddings cached in it."""
-        getattr(self, "_verified_blobs", {}).clear()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        self._close_workdir()
 
     def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
@@ -778,23 +798,25 @@ class EngineVision(Vision):
                     todo.append(k)
                 else:
                     results[k] = (blob, self.cache[k][1])
+            if not todo:
+                return [results[k] for k in keys]
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
             tag = uuid.uuid4().hex[:8]
-            jobs = [(self.dir / f"{k}-{tag}.img", self.dir / f"{k}-{tag}.part") for k in todo]
+            directory = self._ensure_workdir()
+            jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part") for k in todo]
             try:
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
-                if jobs:
-                    register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
-                    lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
-                    for k, (_, part), line in zip(todo, jobs, lines):
-                        n = int(line.split()[1])              # an ERR line raises here, as it did before
-                        out = self.dir / f"{k}.sve"
-                        os.replace(part, out)                 # published whole: a reader never sees half of it
-                        results[k] = self._remember(k, out, n)
-                        handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
-                        if register and handle:
-                            self._media_handles[k] = handle
+                register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
+                lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                for k, (_, part), line in zip(todo, jobs, lines):
+                    n = int(line.split()[1])              # an ERR line raises here, as it did before
+                    out = directory / f"{k}.sve"
+                    os.replace(part, out)                 # published whole: a reader never sees half of it
+                    results[k] = self._remember(k, out, n)
+                    handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
+                    if register and handle:
+                        self._media_handles[k] = handle
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)
