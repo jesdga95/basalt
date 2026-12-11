@@ -23,13 +23,14 @@ namespace xt = basalt::kernels::xt;
 
 constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
 
-void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
+void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
         std::abort();
     }
 }
+
+void check(const char* what) { check_err(cudaGetLastError(), what); }
 
 // a thread a pair of one 16-value group: values j and j + 8 as one f16 word at the group's word j
 __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
@@ -58,6 +59,7 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
 // entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
 // kWideDown pairs, where most experts have more than 8 entries.
 using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true, 256, 4>;
+using GateUpSmallBulk = xt::TmaCfg<kHidden, 2, 8, 1, false, kHidden, 1>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
 constexpr int kWideGateUp = 256;
 // From kWideGateUp to kMidGateUp pairs the stages carry 512 values of k (288-byte row pieces stream faster than 144-byte
@@ -65,8 +67,11 @@ constexpr int kWideGateUp = 256;
 using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
 constexpr int kMidGateUp = 1024;
 using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
+using DownBulk = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 constexpr int kWideDown = 1024;
+// Integrated GPUs up to this SM count stream full-K weight slices via persistent bulk CTA copies with evict-first L2 hint.
+constexpr int kCompactSmMax = 64;
 
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
 // over three stages (more items: a few experts' rows still fill the card), then 128 rows by 8, 128 rows by 16 over two
@@ -115,11 +120,38 @@ template<class C>
 void set_smem(const void* kern) {
     static thread_local int set_dev = -1;
     int dev = 0;
-    cudaGetDevice(&dev);
+    check_err(cudaGetDevice(&dev), "moe tile device");
     if (set_dev != dev) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        if (C::SMEM > 48 * 1024) {
+            check_err(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM), "moe tile smem");
+        }
         set_dev = dev;
     }
+}
+
+bool compact_sm() {
+    static thread_local int cached_dev = -1;
+    static thread_local bool cached = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cached_dev = -1;
+        cached = false;
+        return false;
+    }
+    if (cached_dev != dev) {
+        int integrated = 0, sms = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess
+            && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
+            cached = integrated != 0 && sms > 0 && sms <= kCompactSmMax;
+            cached_dev = dev;
+        } else {
+            (void) cudaGetLastError();
+            cached_dev = -1;
+            cached = false;
+        }
+    }
+    return cached;
 }
 
 template<class C>
@@ -144,12 +176,14 @@ template<class C>
 int grid_of(const void* kern, int items) {
     static thread_local int set_dev = -1, resident = 0;
     int dev = 0;
-    cudaGetDevice(&dev);
+    check_err(cudaGetDevice(&dev), "moe tile device");
     if (set_dev != dev) {
         int sms = 0, per = 0;
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kern, C::NT, C::SMEM);
+        if (C::SMEM > 48 * 1024) {
+            check_err(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM), "moe tile smem");
+        }
+        check_err(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "moe tile sms");
+        check_err(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kern, C::NT, C::SMEM), "moe tile occ");
         resident = sms * (per > 0 ? per : 1);
         set_dev = dev;
     }
@@ -192,12 +226,14 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
-    if (p.pairs < kWideGateUp) {
+    const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
+    if (p.pairs < kWideGateUp && !small_bulk) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
-        if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
+        if (small_bulk) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
+        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
         else gate_up_one<GateUp>(e, p, xh, h, s);
     }
     check("moe gate_up_tile");
@@ -225,8 +261,13 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
-    if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
-    else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (p.pairs < kWideDown) {
+        if (compact_sm()) down_one<DownBulk>(e, p, h, y, s);
+        else down_one<Down>(e, p, h, y, s);
+    } else {
+        down_one<DownWide>(e, p, h, y, s);
+    }
     check("moe down_tile");
 }
 
