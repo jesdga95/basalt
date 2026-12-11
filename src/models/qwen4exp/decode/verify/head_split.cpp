@@ -20,23 +20,11 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-// The peer link byte rate from a timed host copy on that card (0 when the probe cannot run), cached per card.
-static double hs_link_bytes(int dev) {
-    static double cached[64] = {};
-    if (dev < 0 || dev >= 64) return 0.0;
-    if (cached[dev] <= 0.0) cached[dev] = basalt::core::device_h2d_gbps(dev) * 1e9;
-    return cached[dev];
-}
-
-// The head's rows are split by the time each card takes for its share: CUDA0 streams its rows, the peer streams
-// its rows and its logits cross PCIe twice (to the host, to CUDA0).  A split that leaves CUDA0 most of the rows
-// does not pay for its two hand-offs, so it is taken only when the peer's share is large.
-// CUDA0's rows of the head split by vocabulary (0: no split), from the cards' bandwidths.
 static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1) {
     if (type == 13 ? !basalt::kernels::q5k_head_supported(N, T) : type == 14) return 0;
     const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
     if (bw0 <= 0.0 || bw1 <= 0.0 || rb == 0) return 0;
-    return basalt::models::qwen4exp::head_split_rows((double) rb, bw0, bw1, hs_link_bytes(dev1), T, V);
+    return basalt::models::qwen4exp::head_split_rows((double) rb, bw0, bw1, basalt::core::device_h2d_gbps(dev1) * 1e9, T, V);
 }
 
 // The two-stage head's split on a slower peer: each card screens its rows' top six bits at its own bandwidth, and the
