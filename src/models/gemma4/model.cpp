@@ -863,6 +863,7 @@ uint64_t Gemma4Model::pool_room(int card) const {
 
 // [vision] ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until refill.
 bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
+    core::OnDevice here(device_);   // the encoder and the lent prompt path belong to the first card
     if (prompt_) {
         prompt_->park();
         parked_ = true;
@@ -879,6 +880,7 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
 
 void Gemma4Model::refill() {
     if (!parked_) return;
+    core::OnDevice here(device_);
     parked_ = false;
     std::string err;
     if (prompt_ && !prompt_->unpark(err)) {
