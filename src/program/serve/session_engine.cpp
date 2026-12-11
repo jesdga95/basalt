@@ -792,7 +792,11 @@ public:
         if (!to_disk && disk_wants && !capture_admit(need, floor) && disk.fits(estimate, disk_queue_cap()) &&
             disk.takes(estimate, disk_queue_cap()) && capture_admit(need, guard))
             to_disk = true;
-        if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate)) return true;
+        // The outgoing conversation arrives at a full RAM tier: shed the parked conversations that fit least before
+        // refusing it. Without this the physical-RAM gate closes on every new park while every old one keeps its
+        // space, and the request re-reads its whole prompt on the next turn (#1129, whose shed the shared park path
+        // dropped). The disk tier, where it can take the image, was already preferred above.
+        if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
         basalt::core::SavedConversation image;
         if (!capture(image, live, live_imgs, checks, cvec_cached, err, nullptr, true)) {
             if (!state_refused) return false;
