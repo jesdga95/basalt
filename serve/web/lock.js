@@ -13,7 +13,7 @@ const BTLock = (function () {
   const keep = k => { typed = k; try { sessionStorage.setItem("basalt.key", k); } catch (_) { /* private mode: kept for this page only */ } };
 
   // what the panel holds besides its words: the typed key, whether it shows, and where the focus is
-  function build(keep) {
+  function build(saved) {
     const [pre, post] = t("lock.hint", { flag: "\u0001" }).split("\u0001");
     host.innerHTML = `<div class="lk"><canvas aria-hidden="true"></canvas><form autocomplete="off">`
       + `<div class="k">${LOCK}<span>${esc(t("lock.label"))}</span></div><h1>${esc(t("lock.title"))}</h1>`
@@ -29,7 +29,7 @@ const BTLock = (function () {
       eye.innerHTML = on ? EYE_OFF : EYE; eye.setAttribute("aria-label", t(on ? "lock.hide" : "lock.show")); eye.title = t(on ? "lock.hide" : "lock.show");
     };
     eye.onclick = () => { reveal(input.type === "password"); input.focus(); };
-    if (keep) { input.value = keep.value; reveal(keep.shown); }
+    if (saved) { input.value = saved.value; reveal(saved.shown); }
     input.oninput = () => { host.querySelector(".inp").classList.remove("bad"); host.querySelector(".note").textContent = ""; };
     host.querySelector("form").onsubmit = e => {
       e.preventDefault();
@@ -37,7 +37,7 @@ const BTLock = (function () {
       if (k) { keep(k); if (onKey) onKey(k); }
     };
     lockTerrain(host.querySelector("canvas"));
-    if (!keep || keep.focus) input.focus();
+    if (!saved || saved.focus) input.focus();
   }
 
   function init(handler) {
