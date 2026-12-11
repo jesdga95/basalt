@@ -37,6 +37,43 @@ bool keep_full_speed();
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
 
+/// Holds a host wake request while alive, keeping the system and display awake so display sleep (Modern Standby) does
+/// not move an integrated GPU's memory out to system memory and the page file while serving. On platforms without such
+/// a request, `acquire` is a no-op returning an inactive guard; on Windows, `acquire` returns an active guard on
+/// success and an inactive guard if the OS refused.
+class StayAwake {
+public:
+    StayAwake() = default;
+    StayAwake(StayAwake&& o) noexcept : handle_(o.handle_) { o.handle_ = nullptr; }
+    StayAwake& operator=(StayAwake&& o) noexcept {
+        if (this != &o) {
+            release();
+            handle_ = o.handle_;
+            o.handle_ = nullptr;
+        }
+        return *this;
+    }
+    StayAwake(const StayAwake&) = delete;
+    StayAwake& operator=(const StayAwake&) = delete;
+    ~StayAwake() { release(); }
+
+    /// Whether this platform implements host wake requests.
+    static bool supported() noexcept;
+
+    /// Acquires a system and display wake request with a short diagnostic `reason` (null or empty uses a default).
+    static StayAwake acquire(const char* reason);
+
+    bool active() const noexcept { return handle_ != nullptr; }
+    explicit operator bool() const noexcept { return active(); }
+
+    /// Releases the wake request early; safe when inactive or called more than once.
+    void release() noexcept;
+
+private:
+    explicit StayAwake(void* handle) noexcept : handle_(handle) {}
+    void* handle_ = nullptr;
+};
+
 /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.
