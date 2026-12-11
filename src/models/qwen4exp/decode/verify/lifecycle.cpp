@@ -15,6 +15,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -277,8 +278,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
         head_from_d_ = b.take<int32_t>(4);
     }
-    if (head_ != nullptr && head_->planes_planned()) {
-        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q80p_vhead_scratch_bytes());
+    if (head_ != nullptr && head_->screened()) {
+        vhead_scratch_ = b.take<uint8_t>(head_->i8p() != nullptr ? basalt::kernels::i8p_vhead_scratch_bytes()
+                                                                   : basalt::kernels::q80p_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     }
     hist_snap_ = b.take<float>(T * HS);

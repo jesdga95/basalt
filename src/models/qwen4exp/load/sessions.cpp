@@ -557,7 +557,7 @@ int sessions(Context& context) {
             return native_head.finish(e);
         });
         basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
-                     native_head.i8() != nullptr ? "int8 rows" : basalt::ggml_type_name((uint32_t) native_head.type()),
+                     native_head.i8p() != nullptr ? "int8 rows (bit planes)" : basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }
