@@ -2426,6 +2426,15 @@ basalt_embed_manifest(split_pipe_teardown_order_test)
 basalt_cpu_test(NAME split_pipe_teardown_order_test COMMAND split_pipe_teardown_order_test)
 set_tests_properties(split_pipe_teardown_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
+# A stdlib mirror of the serving core's parked-prompt drain ordering: the deferral's stream is a GPU
+# stream and the checkpoint bytes are page-locked pool memory, so the test re-creates the ownership graph
+# itself. No engine link, no GPU.
+add_executable(park_prompt_drain_order_test tests/concurrency/park_prompt_drain_order_test.cpp)
+target_link_libraries(park_prompt_drain_order_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(park_prompt_drain_order_test)
+basalt_cpu_test(NAME park_prompt_drain_order_test COMMAND park_prompt_drain_order_test)
+set_tests_properties(park_prompt_drain_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
 add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
