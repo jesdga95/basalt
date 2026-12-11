@@ -42,6 +42,11 @@ __device__ __forceinline__ float warp_max(float value) {
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
     return value;
 }
+// a float's bits as an unsigned key in the floats' order
+__device__ __forceinline__ uint32_t ordered_bits(float v) {
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) != 0 ? ~b : (b | 0x80000000u);
+}
 // REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
 // one token's selection by one warp (`lane` its lane)
 template <int REG, int KT, bool NORM>
@@ -76,12 +81,12 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         for (int i = 1; i < REG; ++i) {
             if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
         }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
+        // the warp's largest value, the lowest expert on a tie: two integer reductions on the values' ordered bits (a value
+        // here is a softmax probability, -FLT_MAX or -INFINITY, never a NaN or a denormal, so the bits order as the floats)
+        const uint32_t key = ordered_bits(best);
+        const uint32_t top = __reduce_max_sync(0xffffffffu, key);
+        expert = (int) __reduce_min_sync(0xffffffffu, key == top ? (uint32_t) expert : 0xffffffffu);
+        best = __uint_as_float((top & 0x80000000u) != 0 ? top ^ 0x80000000u : ~top);
         if ((expert & 31) == lane) {
             values[expert / 32] = -INFINITY;
             ids[rank] = expert;
