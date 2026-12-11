@@ -102,7 +102,11 @@ bool NemotronModel::check_expert_layouts(std::string& err) {
               std::to_string(kMaxExpertsPerToken);
         return false;
     }
-    const int W = g.expert_width();
+    const int W = g.expert_io();
+    if (g.latent > 0 && g.latent != W) {
+        err = "nemotronh: a latent width of " + std::to_string(g.latent) + " is not whole 256-value tiles";
+        return false;
+    }
     elayouts_.assign((size_t) g.n_all(), {});
     for (int l = 0; l < g.n_all(); ++l) {
         const ExpertLayer& e = l < (int) pack_.experts.size() ? pack_.experts[(size_t) l] : kNoExperts;
@@ -135,7 +139,7 @@ core::ExpertTierSpec NemotronModel::tier_spec() const {
     s.n_layers = mtp_on() ? g.n_all() : g.n_layers;   // the MTP block's experts only when it drafts
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
-    s.n_embd = g.expert_width();   // the experts read and write the latent width
+    s.n_embd = g.expert_io();   // the experts read and write the latent width, in whole tiles
     s.n_ff = g.n_ff_exp;
     for (int l = 0; l < s.n_layers; ++l) {
         const ExpertLayer& e = l < (int) pack_.experts.size() ? pack_.experts[(size_t) l] : kNoExperts;
@@ -179,7 +183,7 @@ bool NemotronModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
                                                                        models::kNemotronhReserve.mib, kScratchReserveMib);
     program::log_vram_reserve("basalt nemotronh", reserve);
     req_.vram_reserve_mib = reserve.mib;
-    const int W = geo().expert_width();
+    const int W = geo().expert_io();
     constexpr unsigned kPinned = cudaHostAllocMapped | cudaHostAllocPortable;
     if (cudaHostAlloc(reinterpret_cast<void**>(&h_rows_), (size_t) kBlockTokens * geo().n_used * W * sizeof(float), kPinned) != cudaSuccess ||
         cudaHostAlloc(reinterpret_cast<void**>(&h_act_), (size_t) kBlockTokens * W * sizeof(float), kPinned) != cudaSuccess) {

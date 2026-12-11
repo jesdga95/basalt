@@ -42,7 +42,7 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 }
 
 int max_input(const Geometry& g) {
-    return std::max({g.n_embd, g.ssm_inner, g.n_ff_shexp, g.n_ff, g.expert_width(), g.n_head * g.head_dim, 32,
+    return std::max({g.n_embd, g.ssm_inner, g.n_ff_shexp, g.n_ff, g.expert_io(), g.n_head * g.head_dim, 32,
                      g.nextn_kinds.empty() ? 0 : 2 * g.n_embd});   // the MTP block's eh_proj reads two rows of the width
 }
 
@@ -82,10 +82,10 @@ struct NemotronSession::Scratch {
 uint64_t window_scratch_bytes(const Geometry& g, int T) {
     const uint64_t t = (uint64_t) T;
     const uint64_t floats = t * (4ull * g.n_embd + g.in_proj_rows() + g.conv_dim() + 2ull * g.ssm_inner + 2ull * g.n_head * g.head_dim +
-                                 2ull * g.n_head_kv * g.head_dim + std::max(g.n_ff, g.n_ff_shexp) + 2ull * g.expert_width() +
+                                 2ull * g.n_head_kv * g.head_dim + std::max(g.n_ff, g.n_ff_shexp) + 2ull * g.expert_io() +
                                  g.n_expert + g.n_used) +
-                            (uint64_t) kMaxSumRows * g.expert_width();
-    const uint64_t q8 = t * (uint64_t) max_input(g) / 32 * 36 + t * (uint64_t) g.expert_width() / 32 * 36;
+                            (uint64_t) kMaxSumRows * g.expert_io();
+    const uint64_t q8 = t * (uint64_t) max_input(g) / 32 * 36 + t * (uint64_t) g.expert_io() / 32 * 36;
     const uint64_t logits = (uint64_t) kMaxWindow * g.n_vocab * sizeof(float);
     return floats * sizeof(float) + q8 + kernels::native_expert_scratch_bytes(kMaxSumRows, std::max(g.n_ff_exp, 32)) + logits;
 }
@@ -127,7 +127,7 @@ NemotronSession::NemotronSession(NemotronModel& model, std::string& err) : model
         return;
     reset_states();
     s_ = std::make_unique<Scratch>();
-    const int T = kMaxWindow, W = g.expert_width();
+    const int T = kMaxWindow, W = g.expert_io();
     if (!alloc_scratch(*s_, T, err)) return;
     cur_ = s_.get();
     for (float** q : {&ex_rows_, &rows_}) {
@@ -175,7 +175,7 @@ NemotronSession::NemotronSession(NemotronModel& model, std::string& err) : model
 
 bool NemotronSession::alloc_scratch(Scratch& sc, int T, std::string& err) {
     const Geometry& g = g_;
-    const int E = g.n_embd, W = g.expert_width();
+    const int E = g.n_embd, W = g.expert_io();
     auto f = [&](float*& q, size_t n) {
         if (!err.empty()) return;
         void* v = nullptr;
@@ -201,6 +201,8 @@ bool NemotronSession::alloc_scratch(Scratch& sc, int T, std::string& err) {
     f(sc.ao, (size_t) T * g.n_head * g.head_dim);
     f(sc.up, (size_t) T * std::max(g.n_ff, g.n_ff_shexp * std::max(g.n_shared, 1)));
     f(sc.latent, (size_t) T * W);
+    // the experts' input rows past the model's width stay zero: only the first expert_width() columns are written
+    if (err.empty() && cudaMemset(sc.latent, 0, (size_t) T * W * sizeof(float)) != cudaSuccess) err = "nemotronh: clearing the experts' rows failed";
     f(sc.esum, (size_t) T * W);
     f(sc.rlogits, (size_t) T * std::max(g.n_expert, 1));
     f(sc.rweights, (size_t) T * std::max(g.n_used, 1));
@@ -244,12 +246,18 @@ bool NemotronSession::open_prompt_path(std::string& err) {
     }
     if (mtp_) {
         const int L0 = g.n_layers, L1 = g.n_layers + 1;
-        const std::pair<int, std::pair<const char*, int>> more[] = {
+        std::vector<std::pair<int, std::pair<const char*, int>>> more = {
             {L0, {"nextn.eh_proj.weight", g.n_embd}}, {L0, {"attn_q.weight", g.n_head * g.head_dim}},
             {L0, {"attn_k.weight", g.n_head_kv * g.head_dim}}, {L0, {"attn_v.weight", g.n_head_kv * g.head_dim}},
-            {L0, {"attn_output.weight", g.n_embd}}, {L1, {"ffn_latent_down.weight", g.expert_width()}},
-            {L1, {"ffn_latent_up.weight", g.n_embd}}, {L1, {"ffn_up_shexp.weight", g.n_ff_shexp * g.n_shared}},
-            {L1, {"ffn_down_shexp.weight", g.n_embd}}};
+            {L0, {"attn_output.weight", g.n_embd}}};
+        if (g.latent > 0) {
+            more.push_back({L1, {"ffn_latent_down.weight", g.expert_width()}});
+            more.push_back({L1, {"ffn_latent_up.weight", g.n_embd}});
+        }
+        if (g.n_shared > 0) {
+            more.push_back({L1, {"ffn_up_shexp.weight", g.n_ff_shexp * g.n_shared}});
+            more.push_back({L1, {"ffn_down_shexp.weight", g.n_embd}});
+        }
         for (const auto& [l, nr] : more) {
             const DevTensor* t = model_.tensor(l, nr.first);
             if (!t || !mmq::supported(t->type) || !mmq::fits(t->type, nr.second)) {
@@ -271,10 +279,11 @@ bool NemotronSession::open_prompt_path(std::string& err) {
                           cudaHostAllocDefault), "the prompt span's pinned picks", err) ||
         !pmoe_->init(kPromptSpan, err))
         return false;
-    const size_t S = kPromptSpan, E = (size_t) g.n_embd, W = (size_t) g.expert_width(), K = (size_t) std::max(g.n_used, 1);
+    const size_t S = kPromptSpan, E = (size_t) g.n_embd, W = (size_t) g.expert_io(), K = (size_t) std::max(g.n_used, 1);
     if (!ck(cudaMalloc(reinterpret_cast<void**>(&sx_), S * E * sizeof(float)), "the prompt span", err) ||
         (mtp_ && !ck(cudaMalloc(reinterpret_cast<void**>(&sx2_), S * E * sizeof(float)), "the prompt span", err)) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&slat_), S * W * sizeof(float)), "the prompt span", err) ||
+        !ck(cudaMemset(slat_, 0, S * W * sizeof(float)), "the prompt span", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&sesum_), S * W * sizeof(float)), "the prompt span", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&sids_), S * K * sizeof(int32_t)), "the prompt span", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&sw_), S * K * sizeof(float)), "the prompt span", err))
@@ -458,7 +467,7 @@ bool NemotronSession::mlp(int layer, const float* normed, float* out, int T, std
 
 bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std::string& err) {
     const Geometry& g = g_;
-    const int E = g.n_embd, W = g.expert_width(), K = g.n_used;
+    const int E = g.n_embd, W = g.expert_io(), K = g.n_used;
     core::ExpertTier* tier = model_.tier();
     if (!tier || !model_.has_experts(layer)) {
         err = "nemotronh: layer " + std::to_string(layer) + " routes to experts and the model opened no expert tier for them";
@@ -483,11 +492,13 @@ bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std
     ra.weight_scale = g.expert_scale;
     ra.gate = kernels::RouterGate::Sigmoid;
     kernels::router(normed, (const float*) gate->ptr, (const float*) bias->ptr, T, ra, s->rlogits, s->rids, s->rweights, stream_);
-    // the experts' input: the latent projection of the normed row (the row itself without one)
-    const float* lat = normed;
+    // the experts' input: the latent projection of the normed row, or the row itself in whole tiles
+    const float* lat = s->latent;
     if (lat_down) {
         if (!proj(lat_down, normed, s->latent, T, W, E, err)) return false;
-        lat = s->latent;
+    } else if (!ck(cudaMemcpy2DAsync(s->latent, (size_t) W * sizeof(float), normed, (size_t) E * sizeof(float), (size_t) E * sizeof(float), T,
+                                     cudaMemcpyDeviceToDevice, stream_), "the experts' rows", err)) {
+        return false;
     }
     if (!ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "expert ids", err) ||
         !ck(cudaMemcpyAsync(h_x_, lat, (size_t) T * W * sizeof(float), cudaMemcpyDeviceToHost, stream_), "expert activation", err) ||
@@ -604,7 +615,8 @@ bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std
     // the experts' sum back to the model's width, and the shared expert beside it
     if (lat_up) {
         if (!proj(lat_up, s->esum, out, T, E, W, err)) return false;
-    } else if (!ck(cudaMemcpyAsync(out, s->esum, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToDevice, stream_), "the expert sum", err)) {
+    } else if (!ck(cudaMemcpy2DAsync(out, (size_t) E * sizeof(float), s->esum, (size_t) W * sizeof(float), (size_t) E * sizeof(float), T,
+                                     cudaMemcpyDeviceToDevice, stream_), "the expert sum", err)) {
         return false;
     }
     if (sh_up && sh_down) kernels::add_scaled(out, s->aux, nullptr, (int64_t) T * E, stream_);
@@ -690,7 +702,7 @@ bool NemotronSession::span_mixer(int layer, char kind, int index, float* X, int 
 
 bool NemotronSession::span_moe(int layer, float* X, int T, std::string& err) {
     const Geometry& g = g_;
-    const int E = g.n_embd, W = g.expert_width(), K = g.n_used;
+    const int E = g.n_embd, W = g.expert_io(), K = g.n_used;
     const DevTensor *nw = need(layer, "attn_norm.weight", err), *gate = need(layer, "ffn_gate_inp.weight", err),
                     *bias = need(layer, "exp_probs_b.bias", err);
     const DevTensor *sh_up = g.n_shared > 0 ? need(layer, "ffn_up_shexp.weight", err) : nullptr;
@@ -714,8 +726,8 @@ bool NemotronSession::span_moe(int layer, float* X, int T, std::string& err) {
                         sw_ + (size_t) off * K, stream_);
         if (lat_down) {
             if (!wide_proj(lat_down, ws_->normed, slat_ + (size_t) off * W, n, W, E, err)) return false;
-        } else if (!ck(cudaMemcpyAsync(slat_ + (size_t) off * W, ws_->normed, (size_t) n * E * sizeof(float), cudaMemcpyDeviceToDevice,
-                                       stream_), "the experts' rows", err)) {
+        } else if (!ck(cudaMemcpy2DAsync(slat_ + (size_t) off * W, (size_t) W * sizeof(float), ws_->normed, (size_t) E * sizeof(float),
+                                         (size_t) E * sizeof(float), n, cudaMemcpyDeviceToDevice, stream_), "the experts' rows", err)) {
             return false;
         }
         if (sh_up && sh_down) {
@@ -737,7 +749,10 @@ bool NemotronSession::span_moe(int layer, float* X, int T, std::string& err) {
             if (!wide_proj(lat_up, sesum_ + (size_t) off * W, ws_->mix, n, E, W, err)) return false;
             kernels::add_scaled(x, ws_->mix, nullptr, (int64_t) n * E, stream_);
         } else {
-            kernels::add_scaled(x, sesum_ + (size_t) off * W, nullptr, (int64_t) n * E, stream_);
+            if (!ck(cudaMemcpy2DAsync(ws_->mix, (size_t) E * sizeof(float), sesum_ + (size_t) off * W, (size_t) W * sizeof(float),
+                                      (size_t) E * sizeof(float), n, cudaMemcpyDeviceToDevice, stream_), "the expert sum", err))
+                return false;
+            kernels::add_scaled(x, ws_->mix, nullptr, (int64_t) n * E, stream_);
         }
     }
     return true;

@@ -33,6 +33,8 @@ struct Geometry {
     int conv_dim() const { return ssm_inner + 2 * ssm_groups * ssm_state; }
     int in_proj_rows() const { return 2 * ssm_inner + 2 * ssm_groups * ssm_state + ssm_heads; }
     int expert_width() const { return latent > 0 ? latent : n_embd; }
+    /// The width the packed experts read and write: expert_width() in whole 256-value tiles, the grouped kernels' unit.
+    int expert_io() const { return (expert_width() + 255) / 256 * 256; }
     char kind(int l) const { return l >= 0 && l < (int) kinds.size() ? kinds[(size_t) l] : '?'; }
     /// A layer of the main stack or of the MTP block after it (layers n_layers ..).
     char kind_any(int l) const {

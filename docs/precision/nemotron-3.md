@@ -19,6 +19,7 @@ Where Nemotron 3 rounds. Guide: [Nemotron 3](../models/nemotron-3.md). Method: t
 - The Mamba-2 conv, scan and gated norm run in F32; the scan state is F32 and accumulates over the conversation.
 - The attention cache is FP16; scores and the softmax are F32.
 - The expert sum adds the experts' rows in F32 in a fixed order.
+- Experts stored past their width (to whole 256-value tiles) hold zeros there and read zero inputs: no value moves.
 - A prompt span's products (the projections and the experts) run on MMQ: the activations are rounded to q8_1 and
   the products accumulate on int8 tensor cores; the NVFP4 experts' FP32 scales are applied around relu^2
   (relu(s_up u)^2 s_down) before the down product's q8_1 rounding. A span's rows therefore differ from the same

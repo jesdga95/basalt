@@ -30,7 +30,7 @@ size_t read_past(const Pack& p) {
     size_t past = 16;
     for (const ExpertLayer& e : p.experts) {
         if (!e.blob_bytes) continue;
-        past = std::max(past, mmq::read_past_bytes(e.gu_type, p.geo.expert_width()));
+        past = std::max(past, mmq::read_past_bytes(e.gu_type, p.geo.expert_io()));
         past = std::max(past, mmq::read_past_bytes(e.d_type, p.geo.n_ff_exp));
     }
     return past;
@@ -55,7 +55,7 @@ bool prompt_moe_usable(const Pack& p) {
     for (const ExpertLayer& e : p.experts) {
         if (!e.blob_bytes) continue;
         if (!mmq::supported(e.gu_type) || !mmq::supported(e.d_type) || !mmq::fits(e.gu_type, g.n_ff_exp) ||
-            !mmq::fits(e.d_type, g.expert_width()))
+            !mmq::fits(e.d_type, g.expert_io()))
             return false;
         any = true;
     }
@@ -84,7 +84,7 @@ PromptMoe::~PromptMoe() {
 bool PromptMoe::init(int tokens, std::string& err) {
     const Pack& p = m_.pack();
     const Geometry& g = m_.geo();
-    const int64_t T = tokens, P = T * g.n_used, W = g.expert_width(), F = g.n_ff_exp;
+    const int64_t T = tokens, P = T * g.n_used, W = g.expert_io(), F = g.n_ff_exp;
     stride_ = stage_stride(p);
     const size_t past = read_past(p);
     bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
@@ -160,7 +160,7 @@ bool PromptMoe::stage_expert(int layer, int e, Stage& s, int q, std::string& err
 
 void PromptMoe::products(int layer, int T, const Stage& s, int nb, int64_t pos, int64_t rows, int64_t max_rows) {
     const Geometry& g = m_.geo();
-    const int64_t W = g.expert_width(), F = g.n_ff_exp;
+    const int64_t W = g.expert_io(), F = g.n_ff_exp;
     const ExpertLayer& el = m_.pack().experts[(size_t) layer];
     mmq::gather_q8(xq_tok_, T, tok_ + pos, xq1_, rows, W, stream_);
     mmq::Product u;
@@ -200,7 +200,7 @@ void PromptMoe::products(int layer, int T, const Stage& s, int nb, int64_t pos, 
 bool PromptMoe::routed(int layer, int T, const float* x, const int32_t* ids, const float* w, float* out, std::string& err) {
     const Geometry& g = m_.geo();
     const int K = g.n_used, NE = g.n_expert, P = T * K;
-    const int64_t W = g.expert_width();
+    const int64_t W = g.expert_io();
     if (T > cap_) {
         err = "nemotronh prompt: a chunk wider than its buffers";
         return false;
