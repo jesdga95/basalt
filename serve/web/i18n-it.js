@@ -208,7 +208,7 @@ window.BASALT_LOCALES.it = {
   "topbar.chat": "Chat",
   "chat.close": "Chiudi",
   "chat.title": "Chat",
-  "chat.buddyHello": "Sono Salty, il tuo HEXesperto. Chiedimi perché un modello va lento, quali impostazioni vanno meglio per le tue schede o cosa fa un parametro.",
+  "chat.buddyHello": "Sono Salty, il tuo Hexperto. Chiedimi perché un modello va lento, quali impostazioni vanno meglio per le tue schede o cosa fa un parametro.",
   "chat.buddyTipSlow": "Prova: «Perché l'ultima richiesta è stata lenta?» Controllo il server in tempo reale prima di rispondere.",
   "chat.buddyTipKv": "Prova: «Che tipo di KV mi conviene usare per un contesto più grande?»",
   "chat.buddyTipReads": "Controllo la documentazione e la tua configurazione, così ti suggerisco solo chiavi che esistono davvero.",
