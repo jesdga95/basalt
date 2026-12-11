@@ -24,6 +24,8 @@
 <script defer src="web/marked.js"></script>
 <script defer src="web/chat.js"></script>
 <script defer src="web/app.js"></script>
+<script defer src="web/monitor.js"></script>
+<script defer src="web/shell.js"></script>
 </head>
 <body>
 
@@ -31,7 +33,7 @@
 
 <div class="lock" id="lock" hidden></div>
 
-<main>
+<main id="view-console" tabindex="-1" aria-label="Console" data-i18n-aria-label="topbar.console">
   <!-- decode, prefill and where the experts are; with no model, the screen saver -->
   <section class="hero" aria-label="Speed and where the experts live" data-i18n-aria-label="static.main.heroAriaLabel">
     <div class="col dec">
@@ -74,11 +76,49 @@
 
 </main>
 
+<main id="view-requests" tabindex="-1" aria-label="Requests" data-i18n-aria-label="topbar.requests" hidden>
+  <div class="mon">
+    <section class="mon-idx" aria-label="Requests" data-i18n-aria-label="static.monitor.requests">
+      <input id="search" type="search" autocomplete="off" aria-label="Filter requests" data-i18n-aria-label="static.monitor.filterRequests" placeholder="Filter by id, path or model" data-i18n-placeholder="static.monitor.filterByIdPath">
+      <div class="mon-tb"><div class="tog" id="mfilter" role="group" aria-label="Show" data-i18n-aria-label="static.monitor.show">
+        <button type="button" data-f="all" aria-pressed="true"><span data-i18n="static.monitor.all">All</span> <em id="n-all"></em></button><span aria-hidden="true">·</span><button type="button" data-f="active" aria-pressed="false"><span data-i18n="static.monitor.active">Active</span> <em id="n-active"></em></button><span aria-hidden="true">·</span><button type="button" data-f="error" aria-pressed="false"><span data-i18n="static.monitor.errors">Errors</span> <em id="n-error"></em></button>
+      </div>
+        <span class="grow"></span>
+        <button type="button" class="btn q sm" id="clear" data-i18n="static.monitor.clearAll">Clear all</button>
+      </div>
+      <div class="mon-list" id="rows" role="listbox" aria-label="Requests" data-i18n-aria-label="static.monitor.requests"></div>
+    </section>
+
+    <article class="mon-read" id="read" aria-label="Request" data-i18n-aria-label="static.monitor.request">
+      <div class="mon-none" id="empty"></div>
+      <div class="mon-page" id="sel" hidden>
+        <div class="mon-col">
+          <button type="button" class="mon-back" id="back" data-i18n="static.monitor.requests">Requests</button>
+          <div class="mon-kick" id="d-kick"></div>
+          <nav class="tabs" aria-label="Request content" data-i18n-aria-label="static.monitor.requestContent">
+            <div id="mtabs" role="tablist"></div>
+            <span class="grow"></span>
+            <button type="button" class="jump" id="copy" data-i18n="static.monitor.copy">Copy</button>
+          </nav>
+          <div id="d-body"></div>
+          <p class="mon-colo" id="d-colo"></p>
+        </div>
+        <dl class="mon-side" id="d-side"></dl>
+      </div>
+    </article>
+  </div>
+</main>
+
 <!-- always on screen: the newest log line (opens Logs) and the session totals -->
-<footer class="tail">
+<footer class="tail" id="foot-console">
   <button type="button" class="ticker" id="ticker" title="Open the logs (L)" data-i18n-title="static.main.openLogsTitle"><span id="ticker-t"></span></button>
   <button type="button" class="tot" id="totals" title="Pricing and totals" data-i18n-title="static.main.pricingAndTotals"></button>
   <button type="button" class="heart" id="support" title="Support Basalt" data-i18n-title="static.main.supportBasalt" aria-label="Support Basalt" data-i18n-aria-label="static.main.supportBasalt"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 14s-5.5-3.4-5.5-7.4A3 3 0 0 1 8 4.6a3 3 0 0 1 5.5 2c0 4-5.5 7.4-5.5 7.4z" fill="currentColor"/></svg></button>
+</footer>
+
+<footer class="tail" id="foot-requests" hidden>
+  <span class="grow" id="foot" data-i18n="static.monitor.connecting">Connecting</span>
+  <span class="tot mon-keys"><b>j</b> <b>k</b> <span data-i18n="static.monitor.move">move</span> · <b>1</b>–<b>4</b> <span data-i18n="static.monitor.tabs">tabs</span> · <b>c</b> <span data-i18n="static.monitor.copyHint">copy</span></span>
 </footer>
 
 </body>

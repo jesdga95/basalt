@@ -1,4 +1,7 @@
 "use strict";
+/* The Console view: the dashboard (model, slots, live numbers). It registers with shell.js, which calls start() when the view is shown and
+   stop() when it is hidden; everything that runs on its own (the log stream, the animation frames, the saver) lives between the two. */
+(globalThis.BTViews ??= {}).console = (() => {
 const $ = s => document.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const num = v => typeof v === "number" && Number.isFinite(v);
@@ -19,8 +22,9 @@ const API = { openai: "OpenAI", anthropic: "Anthropic" };
 
 const storeGet = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
 const storeSet = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
-let apiKey = storeGet("basalt.key") || "";
+const apiKey = () => BTLock.key();
 let M = null;          // the last combined state snapshot
+let active = false;    // shown: the only time anything here draws or runs
 
 /* ---- fields the page draws once the server sends them. Each is read only through ahead(); until it arrives, its panel is
    hidden or shows what the server sends now, never a made-up figure. Keyed by where the field lives. ---- */
@@ -290,7 +294,7 @@ function actKick() {
 }
 function actLoop(now) {
   XA.raf = 0;
-  if (!XA.cv || !XA.cv.isConnected) return;
+  if (!active || !XA.cv || !XA.cv.isConnected) return;
   const dt = Math.min(.1, (now - XA.last) / 1000);
   if (document.hidden) { XA.last = now; XA.raf = requestAnimationFrame(actLoop); return; }
   if (dt < .022) { XA.raf = requestAnimationFrame(actLoop); return; }   // ~45 frames a second is plenty
@@ -439,12 +443,12 @@ function setTab(t) {
   draw(); drawPanes();
 }
 $("#tabs").addEventListener("click", e => { const b = e.target.closest("button[data-t]"); if (b) setTab(b.dataset.t); });
-document.addEventListener("keydown", e => {
+const onKey = e => {
   if (e.target.closest("input, textarea, .top") || e.metaKey || e.ctrlKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k >= "1" && k <= "4") setTab(TABS[+k - 1]);
   else if (k === "l") setTab("logs");
-});
+};
 $("#ticker").addEventListener("click", () => setTab("logs"));
 function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
@@ -863,12 +867,11 @@ new ResizeObserver(() => { if (SS.on) { saverLayout(); saverFrame(true); } }).ob
 
 /* ---- the whole page ---- */
 function draw() {
-  if (!M) return;
+  if (!M || !active) return;
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
   const total = (live.slots || {}).total || 1, slots = M.slots || [];
   const models = M.models || [];
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
-  BTBar.update(M);
   drawTotals(M.totals);
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
@@ -932,16 +935,7 @@ function clearLog(note) {
   $("#ticker").dataset.lvl = "";
 }
 
-/* ---- streamed state and logs (stream() is topbar.js's) ---- */
-const connectState = stream(() => "api/state/stream", data => {
-  M = data; BTLock.hide(); draw();
-}, state => {
-  if (state === "locked" || state === "offline") {
-    if (state === "locked") BTLock.show(!!apiKey); else BTLock.hide();
-    M = null;
-    BTBar.update(null, state === "locked");
-  }
-}, () => apiKey);
+/* ---- streamed logs (stream() is topbar.js's; the state stream is the shell's, handed to state() below) ---- */
 let lastLog = null, logInstance = null;
 const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   `?after=${lastLog}&instance=${encodeURIComponent(logInstance)}`), data => {
@@ -957,8 +951,7 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   if (!logCount && !reset) clearLog(BTI18N.t('ui.noLogLinesYet'));
   if (reset && !fresh.length && !data.dropped) draw();
 }, state => text($("#log-status"), { connecting: BTI18N.t('ui.connecting'), locked: BTI18N.t('ui.apiKeyRequired'),
-  live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]), () => apiKey);
-BTLock.init(key => { apiKey = key; storeSet("basalt.key", apiKey); connectState(); connectLogs(); });
+  live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]), apiKey);
 
 /* ---- pricing dialog ---- */
 /* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
@@ -1018,7 +1011,7 @@ function openPricing() {
 const short = v => v >= 1e9 ? `${(v / 1e9).toFixed(2)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(v);
 const priceMeta = t => `<b>${esc(BTI18N.t('pricing.metaRequests', { n: short(t.requests || 0) }))}</b><br><b>${esc(BTI18N.t('pricing.metaPromptOutput', { prompt: short(t.prompt || 0), output: short(t.written || 0) }))}</b>`;
 function priceMsg(text, kind = "") { const m = $("#p-msg"); m.textContent = text; m.className = "price-msg" + (kind ? " " + kind : ""); }
-const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) });
+const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {}) });
 async function savePricing() {
   const body = { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
                  cost_cache_write_per_million: priceVal("#p-cw"), cost_cache_hit_per_million: priceVal("#p-ch") };
@@ -1049,5 +1042,25 @@ async function resetTotals() {
   } catch (e) { priceMsg(e.message, "err"); }
 }
 
-BTBar.init($("#top"), "console");
-drawPanes(); connectState(); connectLogs();
+/* ---- the shell's three calls ---- */
+// shown: draw what the bar already holds and open the log stream (it resumes after the last line it took)
+function start() {
+  active = true;
+  document.addEventListener("keydown", onKey);
+  M = BTBar.snapshot();
+  drawPanes(); draw(); connectLogs();
+}
+// hidden: close the stream, stop the frames and the saver; the DOM and the log lines stay as they are
+function stop() {
+  active = false;
+  document.removeEventListener("keydown", onKey);
+  connectLogs.stop();
+  cancelAnimationFrame(XA.raf); XA.raf = 0;
+  saver(false);
+}
+// the shell's state stream, while shown: null when the server is locked or offline
+function state(data) { M = data; if (data) draw(); }
+// the key was accepted: the log stream starts over with it
+function unlocked() { connectLogs(); }
+return { start, stop, state, unlocked };
+})();

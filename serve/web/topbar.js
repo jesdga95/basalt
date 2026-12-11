@@ -1,8 +1,7 @@
 "use strict";
 /* The top bar, one copy for the Console and the Requests page: wordmark, the model control, Console / Requests with the count
    of running requests, Share (a menu: Best this session, Bench) and the "..." menu. Both menus are one popover style (.pp).
-   The bar reads the same state object the console streams from api/state/stream (the Console hands it to BTBar.update, the
-   Requests page opens the same stream). The model picker loads through POST v1/load, the menu unloads through POST v1/unload,
+   The bar reads the state object streamed from api/state/stream: BTBar.follow opens the one stream for the whole shell. The model picker loads through POST v1/load, the menu unloads through POST v1/unload,
    the language list is BTI18N's switcher, and Share opens the best-since-start card or Bench (bench.js, the rig fixtures) over share.js's card. */
 
 /* ---- helpers the console and the bench card both read ---- */
@@ -25,14 +24,14 @@ function bestRead(best, reqs) {
 
 /* ---- a streamed endpoint (server-sent state or logs): one connection, retried every 2 s, key in the headers, never in the URL ---- */
 function stream(path, receive, status, getKey) {
-  let controller = null, retry = null, stopped = false;
+  let controller = null, retry = null, stopped = false, paused = false;
   function cancel() {
     clearTimeout(retry); retry = null;
     controller?.abort(); controller = null;
   }
   async function connect() {
     cancel();
-    if (stopped) return;
+    if (stopped || paused) return;
     const own = controller = new AbortController(), key = getKey();
     let reader;
     try {
@@ -57,7 +56,10 @@ function stream(path, receive, status, getKey) {
   }
   window.addEventListener("pagehide", () => { stopped = true; cancel(); });
   window.addEventListener("pageshow", () => { if (stopped) { stopped = false; connect(); } });
-  return connect;
+  // the returned function opens the stream (again); .stop() closes it until the next call
+  const open = () => { paused = false; return connect(); };
+  open.stop = () => { paused = true; cancel(); };
+  return open;
 }
 
 const BTBar = (function () {
@@ -65,7 +67,7 @@ const BTBar = (function () {
   const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ESC[c]);
   const isNum = v => typeof v === "number" && Number.isFinite(v);
-  const key = () => { try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
+  const key = () => BTLock.key();
   const ICO = {
     copy: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 5.5V4.5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1"/><rect x="5.5" y="5.5" width="8" height="8" rx="2"/></svg>`,
     check: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`,
@@ -197,7 +199,7 @@ const BTBar = (function () {
       + `<button type="button" class="mi" data-k="s:bench" data-act="bench"><span class="tx">${esc(t("topbar.bench"))}</span></button>`, t("topbar.share"));
   }
   function markup() {
-    if (locked && !M) return `<a class="brand" href="./" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
+    if (locked && !M) return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span><span class="locked">${esc(t("ui.locked"))}</span>`;
     const v = view();
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");
@@ -206,9 +208,9 @@ const BTBar = (function () {
     const modelBtn = `<button type="button" class="t caret" data-k="model" data-dd="model" aria-haspopup="menu" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""}${v.tip ? ` title="${esc(v.tip)}"` : ""}>${name}${word}</button>`;
     const n = !v.off && v.count > 0 ? `<span class="cnt">${v.count}</span>` : "";
     const cur = p => p === page ? ' aria-current="page"' : "";
-    return `<a class="brand" href="./" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span>`
+    return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span>`
       + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
-      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
+      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
       + `<button type="button" class="chatnav" data-act="chat" aria-expanded="${typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen()}" aria-controls="chat">${esc(t("topbar.chat"))}</button></nav>`
       + `<span class="sep"></span><div class="dd"${open === "share" ? " data-open" : ""}><button type="button" class="btn" data-k="share" data-dd="share" aria-haspopup="menu" aria-expanded="${open === "share"}">${esc(t("topbar.share"))}</button>${open === "share" ? sharePop(v) : ""}</div>`
       + `<div class="dd"${open === "more" ? " data-open" : ""}><button type="button" class="t dots btn q" data-k="more" data-dd="more" aria-haspopup="menu" aria-expanded="${open === "more"}" aria-label="${esc(t("topbar.menu"))}">${ICO.dots}</button>${open === "more" ? morePop(v) : ""}</div>`;
@@ -281,9 +283,13 @@ const BTBar = (function () {
     if (M) settle(M.models || []);
     render();
   }
-  // the Requests page has no state of its own: it opens the console's stream
-  function follow() {
-    const connect = stream(() => "api/state/stream", data => update(data), s => { if (s === "locked" || s === "offline") update(null, s === "locked"); }, key);
+  // the page the bar marks as current (the shell calls it on every switch)
+  function setPage(which) { if (which === page) return; page = which; render(); }
+  // the one state stream for every view: the bar takes each state, then onState(data) hands it to the view on screen (null when
+  // the server is locked or offline). Opens it; the returned function opens it again, e.g. once a key is accepted.
+  function follow(onState) {
+    const connect = stream(() => "api/state/stream", data => { BTLock.hide(); update(data); if (onState) onState(data); },
+      s => { if (s === "locked" || s === "offline") { if (s === "locked") BTLock.show(!!key()); else BTLock.hide(); update(null, s === "locked"); if (onState) onState(null); } }, key);
     connect();
     return connect;
   }
@@ -293,5 +299,5 @@ const BTBar = (function () {
     const m = (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
     return m ? m.id : (M.engine || {}).model || "";
   }
-  return { init, update, rig, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed }) };
+  return { init, update, setPage, rig, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed }) };
 })();
