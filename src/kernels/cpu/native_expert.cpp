@@ -83,8 +83,9 @@ bool kq256_kquant(int type) noexcept {
            type == GGML_TYPE_Q6_K;
 }
 
-bool kq256_use_type(int type, int nt, bool avx2, bool avx512) noexcept {
-    if (!avx2 || nt < 2) return false;
+bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni) noexcept {
+    if (!avx2 || nt <= 0) return false;
+    if (nt < 2 && (avx512 || !avxvnni)) return false;
     if (kq256_kquant(type)) return true;
     if (type == GGML_TYPE_Q5_1) return !avx512 || nt >= 3;
     if (type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) return !avx512;
@@ -411,8 +412,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512) &&
-            kq256_use_type(f.up_type, nt, avx2, avx512)) {
+        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni) &&
+            kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni)) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -434,7 +435,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512)) {
+    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni)) {
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -508,7 +509,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512)) {
+    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
