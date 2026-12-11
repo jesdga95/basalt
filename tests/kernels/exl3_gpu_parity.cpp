@@ -740,11 +740,64 @@ int pair_v8_grouped_check(cudaStream_t s) {
                 kG, exact_dev ? "BIT-EXACT ok" : "DIFFER FAIL");
     cudaFree(d_descs); cudaFree(d_eids); cudaFree(d_out_dev);
 
+    // Also verify SiTU-GLU softcap (ERNIE-5.5: gate_softcap=4.0, up_softcap=25.0) across grouped & v8_grouped
+    constexpr float kGateCap = 4.0f, kUpCap = 25.0f;
+    std::vector<float> x_hi = x;
+    for (float& v : x_hi) v *= 6.0f;
+    CK(cudaMemcpy(d_x, x_hi.data(), (size_t) kT * H * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemset(d_out_ref, 0, (size_t) kE * H * 4));
+    CK(cudaMemset(d_out_v8, 0, (size_t) kE * H * 4));
+    for (int g = 0; g < kG; ++g) {
+        const int cnt = start[g + 1] - start[g];
+        const int32_t st1[2] = {0, cnt}, ng1 = 1;
+        CK(cudaMemcpy(d_ptr, &ptr[g], sizeof(unsigned long long), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_start, st1, 8, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_ng, &ng1, 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_dst, dst.data() + start[g], (size_t) cnt * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_tok, tok.data() + start[g], (size_t) cnt * 4, cudaMemcpyHostToDevice));
+        k::exl3_expert_grouped(lays[g], d_ptr, d_start, d_ng, d_dst, d_tok, 1, cnt, d_x, d_scr, d_out_ref, s, 1,
+                               0.f, kGateCap, kUpCap);
+    }
+    CK(cudaMemcpy(d_ptr, ptr.data(), kG * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_start, start.data(), (kG + 1) * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ng, &ng_all, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_dst, dst.data(), kE * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tok, tok.data(), kE * 4, cudaMemcpyHostToDevice));
+    k::exl3_expert_grouped_v8(H, FF, d_ptr, d_start, d_ng, d_dst, d_tok, d_vo, d_do, d_gui, gu_b.data(), (int) gu_b.size(),
+                              d_di, d_b.data(), (int) d_b.size(), kE, d_x, d_scr, d_out_v8, s, 0.f, kGateCap, kUpCap);
+    std::vector<float> h_sc_ref((size_t) kE * H), h_sc_v8((size_t) kE * H);
+    CK(cudaMemcpyAsync(h_sc_ref.data(), d_out_ref, h_sc_ref.size() * 4, cudaMemcpyDeviceToHost, s));
+    CK(cudaMemcpyAsync(h_sc_v8.data(), d_out_v8, h_sc_v8.size() * 4, cudaMemcpyDeviceToHost, s));
+    CK(cudaStreamSynchronize(s));
+
+    // Double reference for entry 0 of group 0 (checks SiTU-GLU formula directly on GPU)
+    std::vector<float> g0_w((size_t) H * FF), u0_w((size_t) H * FF), d0_w((size_t) H * FF);
+    cpu::stq_dequant_inner(fmts[0].gu_type, h_blobs[0].data(), H, FF, g0_w.data());
+    cpu::stq_dequant_inner(fmts[0].gu_type, h_blobs[0].data() + fmts[0].up_off, H, FF, u0_w.data());
+    cpu::stq_dequant_inner(fmts[0].d_type, h_blobs[0].data() + fmts[0].down_off, FF, H, d0_w.data());
+    const uint8_t* v0 = h_blobs[0].data() + fmts[0].bytes - fmts[0].tail;
+    std::vector<double> xd(x_hi.begin() + (size_t) tok[0] * H, x_hi.begin() + (size_t) (tok[0] + 1) * H),
+        gg((size_t) FF), uu((size_t) FF), hh((size_t) FF), want0((size_t) H);
+    matrix_d(g0_w, v0, v0 + 2 * H, H, FF, xd.data(), gg.data());
+    matrix_d(u0_w, v0 + 2 * (H + FF), v0 + 2 * (2 * H + FF), H, FF, xd.data(), uu.data());
+    for (int r = 0; r < FF; ++r) {
+        const double gv = gg[(size_t) r], uv = uu[(size_t) r];
+        hh[(size_t) r] = ((double) kGateCap * std::tanh(gv / (double) kGateCap)) / (1.0 + std::exp(-gv)) *
+                         ((double) kUpCap * std::tanh(uv / (double) kUpCap));
+    }
+    matrix_d(d0_w, v0 + 4 * (H + FF), v0 + 4 * (H + FF) + 2 * FF, FF, H, hh.data(), want0.data());
+    std::vector<float> got0(h_sc_v8.begin() + (size_t) dst[0] * H, h_sc_v8.begin() + (size_t) (dst[0] + 1) * H);
+    const Err sc_err = err_of(got0, want0);
+    const bool sc_exact = std::memcmp(h_sc_ref.data(), h_sc_v8.data(), h_sc_ref.size() * 4) == 0;
+    const bool sc_ok = sc_exact && err_ok(sc_err);
+    std::printf("PAIR1 v8 SiTU-GLU (%.0f/%.0f) vs separate & fp64: %s, rel %.3e element rel %.3e %s\n",
+                kGateCap, kUpCap, sc_exact ? "BIT-EXACT" : "DIFFER", sc_err.rel, sc_err.max_rel, sc_ok ? "ok" : "FAIL");
+
     for (auto* p : d_blobs) cudaFree(p);
     cudaFree(d_x); cudaFree(d_out_ref); cudaFree(d_out_v8); cudaFree(d_scr);
     cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
     cudaFree(d_vo); cudaFree(d_do); cudaFree(d_gui); cudaFree(d_di);
-    return (exact && exact_dev) ? 0 : 1;
+    return (exact && exact_dev && sc_ok) ? 0 : 1;
 }
 
 // Mixed-rate device-planned v8 decode benchmark (`exl3_expert_grouped_v8_dev` with PDL):

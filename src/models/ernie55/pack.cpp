@@ -2,10 +2,12 @@
 #include "models/ernie55/pack.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/ernie55/cache_layout.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 
@@ -108,7 +110,156 @@ bool check_dim(int got, int want, const char* name, const std::string& path, std
     return false;
 }
 
+bool is_exl3_or_pair1(int t) noexcept {
+    return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t);
+}
+
+bool valid_expert_pair(int gu, int d) noexcept {
+    if (gu == GGML_TYPE_MXFP4 && d == GGML_TYPE_MXFP4) return true;
+    return (kernels::cpu::exl3_supported(gu) && kernels::cpu::exl3_supported(d)) ||
+           (kernels::cpu::stq_pair_supported(gu) && kernels::cpu::stq_pair_supported(d));
+}
+
 }  // namespace
+
+bool parse_experts_layout(const std::string& text, const Geometry& g, uint64_t section_bytes,
+                          std::vector<ExpertLayer>& out, std::string& err) {
+    out.assign((size_t) g.n_layers, ExpertLayer{});
+    struct ELine {
+        int layer = 0, expert = 0, gu = 0, d = 0;
+        uint64_t blob = 0;
+    };
+    std::vector<ELine> elines;
+    std::istringstream iss(text);
+    std::string line;
+    int version = 0, seen = 0;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("# experts v", 0) == 0) version = std::atoi(line.c_str() + 11);
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        if (line[0] == 'e' && line.size() > 1 && line[1] == ' ') {
+            if (version < 8) {
+                err = "experts.layout: per-expert line requires # experts v8";
+                return false;
+            }
+            char tag = 0;
+            long long l = -1, ex = -1, gu = 0, dn = 0, up = -1;
+            unsigned long long blob = 0;
+            if (!(ls >> tag >> l >> ex >> gu >> dn >> up >> blob) || l < g.n_dense || l >= g.n_layers ||
+                ex < 0 || ex >= g.n_expert || blob == 0) {
+                err = "experts.layout: bad v8 expert line '" + line + "'";
+                return false;
+            }
+            if (up != gu) {
+                err = "experts.layout: layer " + std::to_string(l) + " expert " + std::to_string(ex) +
+                      " gate and up differ in type";
+                return false;
+            }
+            if (!valid_expert_pair((int) gu, (int) dn)) {
+                err = "experts.layout: unsupported v8 expert types " + std::to_string(gu) + "/" + std::to_string(dn);
+                return false;
+            }
+            elines.push_back({(int) l, (int) ex, (int) gu, (int) dn, (uint64_t) blob});
+            continue;
+        }
+        long long l = -1, gu = 0, dn = 0, up = -1;
+        unsigned long long off = 0, blob = 0;
+        if (!(ls >> l >> gu >> dn >> off >> blob) || l < 0 || l >= g.n_layers || blob == 0) {
+            err = "experts.layout: malformed line: " + line;
+            return false;
+        }
+        if (version >= 7) {
+            if (!(ls >> up)) {
+                err = "experts.layout: v7+ line missing up_type: " + line;
+                return false;
+            }
+            if (up != gu) {
+                err = "experts.layout: layer " + std::to_string(l) + "'s gate and up differ in type";
+                return false;
+            }
+        }
+        if (l < g.n_dense || out[(size_t) l].present) {
+            err = "experts.layout: invalid or duplicate layer " + std::to_string(l);
+            return false;
+        }
+        if (!valid_expert_pair((int) gu, (int) dn)) {
+            err = "experts.layout: ernie55 expects MXFP4 (39) or EXL3/STQ-PAIR1 experts, got " +
+                  std::to_string(gu) + "/" + std::to_string(dn);
+            return false;
+        }
+        out[(size_t) l] = {true, (int) gu, (int) dn, (uint64_t) off, (uint64_t) blob, {}, {}, {}, {}};
+        ++seen;
+    }
+    if (seen != g.n_layers - g.n_dense) {
+        err = "experts.layout lists " + std::to_string(seen) + " layers, model has " +
+              std::to_string(g.n_layers - g.n_dense) + " MoE layers";
+        return false;
+    }
+    for (int l = g.n_dense; l < g.n_layers; ++l) {
+        ExpertLayer& el = out[(size_t) l];
+        bool has_e = false;
+        for (const ELine& x : elines)
+            if (x.layer == l) { has_e = true; break; }
+        if (!has_e) {
+            if (el.offset > section_bytes || el.blob_bytes * (uint64_t) g.n_expert > section_bytes - el.offset) {
+                err = "experts.layout: layer " + std::to_string(l) + " exceeds experts section";
+                return false;
+            }
+            continue;
+        }
+        el.expert_gu_type.assign((size_t) g.n_expert, 0);
+        el.expert_d_type.assign((size_t) g.n_expert, 0);
+        el.expert_off.assign((size_t) g.n_expert, 0);
+        el.expert_bytes.assign((size_t) g.n_expert, 0);
+        std::vector<uint8_t> seen_e((size_t) g.n_expert, 0);
+        uint64_t max_seen = 0;
+        const bool layer_stq = is_exl3_or_pair1(el.gu_type);
+        const bool layer_pair1 = kernels::cpu::stq_pair_supported(el.gu_type);
+        for (const ELine& x : elines) {
+            if (x.layer != l) continue;
+            if (seen_e[(size_t) x.expert]) {
+                err = "experts.layout: duplicate expert " + std::to_string(x.expert) + " in layer " + std::to_string(l);
+                return false;
+            }
+            if (is_exl3_or_pair1(x.gu) != layer_stq ||
+                (layer_stq && kernels::cpu::stq_pair_supported(x.gu) != layer_pair1)) {
+                err = "experts.layout: mixed expert formats in layer " + std::to_string(l);
+                return false;
+            }
+            if (x.blob > el.blob_bytes) {
+                err = "experts.layout: layer " + std::to_string(l) + " expert " + std::to_string(x.expert) +
+                      " exceeds layer slot bytes";
+                return false;
+            }
+            seen_e[(size_t) x.expert] = 1;
+            el.expert_gu_type[(size_t) x.expert] = x.gu;
+            el.expert_d_type[(size_t) x.expert] = x.d;
+            el.expert_bytes[(size_t) x.expert] = x.blob;
+            if (x.blob > max_seen) max_seen = x.blob;
+        }
+        for (int e = 0; e < g.n_expert; ++e) {
+            if (!seen_e[(size_t) e]) {
+                err = "experts.layout: layer " + std::to_string(l) + " missing expert " + std::to_string(e);
+                return false;
+            }
+        }
+        if (max_seen != el.blob_bytes) {
+            err = "experts.layout: layer " + std::to_string(l) + " slot bytes do not match widest expert";
+            return false;
+        }
+        uint64_t sum = 0;
+        for (int e = 0; e < g.n_expert; ++e) {
+            el.expert_off[(size_t) e] = sum;
+            if (el.offset > section_bytes || el.expert_bytes[(size_t) e] > section_bytes - el.offset - sum) {
+                err = "experts.layout: layer " + std::to_string(l) + " runs past the end of experts";
+                return false;
+            }
+            sum += el.expert_bytes[(size_t) e];
+        }
+    }
+    return true;
+}
 
 bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err) {
     exact = false;
@@ -256,39 +407,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         p.tensors.emplace(name, std::move(tr));
     }
 
-    p.experts.assign((size_t) g.n_layers, ExpertLayer{});
     std::vector<uint8_t> layout_raw;
     if (!p.file.read("experts.layout", layout_raw, err)) return false;
-    std::istringstream iss(std::string(layout_raw.begin(), layout_raw.end()));
-    std::string line;
-    while (std::getline(iss, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        int l = -1, gu = 0, dn = 0;
-        uint64_t off = 0, blob = 0;
-        std::istringstream ls(line);
-        if (!(ls >> l >> gu >> dn >> off >> blob)) {
-            err = path + ": malformed experts.layout line: " + line;
-            return false;
-        }
-        if (l < 0 || l >= g.n_layers) {
-            err = path + ": experts.layout layer out of range: " + std::to_string(l);
-            return false;
-        }
-        if (gu != GGML_TYPE_MXFP4 || dn != GGML_TYPE_MXFP4) {
-            err = path + ": ernie55 expects MXFP4 experts (type 39), got " + std::to_string(gu) + "/" + std::to_string(dn);
-            return false;
-        }
-        if (off + blob * (uint64_t) g.n_expert > p.experts_range.bytes) {
-            err = path + ": experts.layout exceeds experts section at layer " + std::to_string(l);
-            return false;
-        }
-        p.experts[(size_t) l] = {true, gu, dn, off, blob};
-    }
-    for (int l = g.n_dense; l < g.n_layers; ++l) {
-        if (!p.experts[(size_t) l].present) {
-            err = path + ": experts.layout misses MoE layer " + std::to_string(l);
-            return false;
-        }
+    if (!parse_experts_layout(std::string(layout_raw.begin(), layout_raw.end()), g, p.experts_range.bytes, p.experts, err)) {
+        err = path + ": " + err;
+        return false;
     }
 
     // Optional bundled DSpark speculative drafter section (`dspark`)

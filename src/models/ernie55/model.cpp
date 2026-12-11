@@ -8,7 +8,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -116,9 +118,28 @@ size_t ErnieModel::expert_stride() const {
     for (const ExpertLayer& el : pack_.experts) {
         blob = std::max<size_t>(blob, el.blob_bytes);
         if (!el.present) continue;
-        for (int t : {el.gu_type, el.d_type}) unit = std::lcm(unit, ggml_type_size((ggml_type) t));
+        std::vector<int> types{el.gu_type, el.d_type};
+        for (size_t i = 0; i < el.expert_gu_type.size(); ++i) {
+            types.push_back(el.expert_gu_type[i]);
+            types.push_back(el.expert_d_type[i]);
+        }
+        for (int t : types) {
+            if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) continue;
+            const size_t ts = ggml_type_size((ggml_type) t);
+            if (ts > 0) unit = std::lcm(unit, ts);
+        }
     }
     return (blob + unit - 1) / unit * unit;
+}
+
+bool ErnieModel::has_stq_layers() const {
+    for (const ExpertLayer& el : pack_.experts) {
+        if (!el.present) continue;
+        if (kernels::cpu::exl3_supported(el.gu_type) || kernels::cpu::stq_pair_supported(el.gu_type) ||
+            kernels::cpu::exl3_supported(el.d_type) || kernels::cpu::stq_pair_supported(el.d_type))
+            return true;
+    }
+    return false;
 }
 
 core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
@@ -142,7 +163,14 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
         lay.clamp = 0.0f;
         lay.gate_softcap = g.gate_softcap;
         lay.up_softcap = g.up_softcap;
-        s.layers.push_back(lay);
+        if (e.has_per_expert()) {
+            lay.expert_gu_type = e.expert_gu_type;
+            lay.expert_up_type = e.expert_gu_type;
+            lay.expert_d_type = e.expert_d_type;
+            lay.expert_offset = e.expert_off;
+            lay.expert_bytes = e.expert_bytes;
+        }
+        s.layers.push_back(std::move(lay));
     }
     s.path = path_;
     s.fd = fd_;
@@ -237,6 +265,13 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
                                                           // (plan_load's own gate: --spec-oracle keeps draft off and loads it)
         head_side += ErnieDsparkDrafter::device_weight_bytes(pack_, std::max(0, req_->draft_experts));   // auto: as if none
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
+    if (has_stq_layers()) {
+        // Per-card STQ prompt scratch: FP16 dequant ring (2x gate/up + 2x down), gate/up FP32 buffer, fused scratch & staging.
+        const uint64_t stq_room =
+            6ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull +
+            2048ull * (uint64_t) g.n_latent * 4ull + (64ull << 20);
+        for (uint64_t& f : s.fixed) f += stq_room;
+    }
     split_room_.clear();
     uint64_t room_total = 0;
     for (const model::GpuCards::Card& card : c.cards) {
@@ -266,7 +301,7 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
         int moe_i = 0;
         for (int l = 0; l < g.n_layers && (size_t) l < pack_.experts.size(); ++l) {
             if (l < g.n_dense || !pack_.experts[(size_t) l].present) continue;
-            const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
+            const uint64_t full_e = pack_.experts[(size_t) l].total_bytes(g.n_expert);
             if (full_e > 0) {
                 const double w = n_moe > 1 ? (1.30 - 0.60 * ((double) moe_i / denom)) : 1.0;
                 const uint64_t share = (uint64_t) ((double) expert_pool * (w / (double) n_moe));
@@ -360,6 +395,10 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
 
     if (!ctxp::cache_format(req.kv, cache_fmt_)) {
         return {model::Status::Error, "ernie55: unsupported --kv '" + req.kv + "' (use fp8 or fp16)"};
+    }
+    if (has_stq_layers() && req.gpus.mode == program::GpuMode::Peer) {
+        return {model::Status::Error,
+                "ernie55: STQ/EXL3 packs do not support --gpu-mode peer; use --gpu-mode split for multi-GPU or a single GPU"};
     }
 
     fd_ = platform::open_fd_utf8(path);

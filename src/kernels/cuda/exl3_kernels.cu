@@ -365,14 +365,15 @@ __global__ void __launch_bounds__(kHad) exl3_in_v8_dev_kernel(const unsigned lon
                   0, nullptr, n_embd, n_ff, cap, descs, ent_expert_ids, ent_dst);
 }
 
-// h[e] = H (suh_d * silu(g) * u), split,  g = H (gate inner) * svh_g,  u = H (up inner) * svh_u.
-// Grid (n_ff / 128, cap).  When swiglu_limit > 0: g capped at limit, u clamped to [-limit, limit].
+// h[e] = H (suh_d * act(g, u)), split,  g = H (gate inner) * svh_g,  u = H (up inner) * svh_u.
+// Grid (n_ff / 128, cap).  When gate_softcap > 0: SiTU-GLU. Else when swiglu_limit > 0: clamped SwiGLU.
 __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigned tx, float* sm, float* smax,
                                                const unsigned long long* __restrict__ grp_ptr,
                                                const int32_t* __restrict__ grp_start,
                                                const int32_t* __restrict__ n_groups, const float* __restrict__ gu,
                                                ActRef ha, size_t vec_off, const uint32_t* __restrict__ grp_vec_off,
                                                int n_embd, int n_ff, long long cap, float swiglu_limit,
+                                               float gate_softcap = 0.f, float up_softcap = 0.f,
                                                const Exl3ExpertDesc* __restrict__ descs = nullptr,
                                                const int32_t* __restrict__ ent_expert_ids = nullptr,
                                                const int32_t* __restrict__ ent_dst = nullptr) {
@@ -390,11 +391,18 @@ __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigne
     const __half* vec = (const __half*) (grp_ptr[g] + vo);
     float gv = fwht128(gu[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
     float uv = fwht128(gu[((size_t) cap + e) * n_ff + i], sm, tx) * __half2float(vec[2 * n_embd + n_ff + i]);
-    if (swiglu_limit > 0.f) {
-        gv = fminf(gv, swiglu_limit);
-        uv = fmaxf(fminf(uv, swiglu_limit), -swiglu_limit);
+    float h;
+    if (gate_softcap > 0.f) {
+        const float sg = __fmul_rn(gate_softcap * tanhf(gv / gate_softcap), 1.f / (1.f + expf(-gv)));
+        const float su = up_softcap > 0.f ? (up_softcap * tanhf(uv / up_softcap)) : uv;
+        h = __fmul_rn(sg, su);
+    } else {
+        if (swiglu_limit > 0.f) {
+            gv = fminf(gv, swiglu_limit);
+            uv = fmaxf(fminf(uv, swiglu_limit), -swiglu_limit);
+        }
+        h = (gv / (1.f + expf(-gv))) * uv;
     }
-    const float h = (gv / (1.f + expf(-gv))) * uv;
     split128(fwht128(h * __half2float(vec[2 * (n_embd + n_ff) + i]), sm, tx), smax, ha, (size_t) e, n_ff, bx, tx);
 }
 
@@ -403,11 +411,12 @@ __global__ void __launch_bounds__(kHad) exl3_mid_kernel(const unsigned long long
                                                         const int32_t* __restrict__ n_groups, const float* __restrict__ gu,
                                                         ActRef ha, size_t vec_off,
                                                         const uint32_t* __restrict__ grp_vec_off, int n_embd, int n_ff,
-                                                        long long cap, float swiglu_limit) {
+                                                        long long cap, float swiglu_limit,
+                                                        float gate_softcap, float up_softcap) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_mid_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, gu, ha,
-                   vec_off, grp_vec_off, n_embd, n_ff, cap, swiglu_limit);
+                   vec_off, grp_vec_off, n_embd, n_ff, cap, swiglu_limit, gate_softcap, up_softcap);
 }
 
 __global__ void __launch_bounds__(kHad) exl3_mid_v8_dev_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -421,7 +430,7 @@ __global__ void __launch_bounds__(kHad) exl3_mid_v8_dev_kernel(const unsigned lo
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     exl3_mid_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, gu, ha,
-                   0, nullptr, n_embd, n_ff, cap, swiglu_limit, descs, ent_expert_ids, ent_dst);
+                   0, nullptr, n_embd, n_ff, cap, swiglu_limit, 0.f, 0.f, descs, ent_expert_ids, ent_dst);
 }
 
 // out[dst[e]] = H (down inner) * svh_d.  Grid (n_embd / 128, cap).
@@ -1286,7 +1295,7 @@ void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
 void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                          int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                         int64_t grid_groups, float swiglu_limit) {
+                         int64_t grid_groups, float swiglu_limit, float gate_softcap, float up_softcap) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (!exl3_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff)) {
         basalt::log::error("basalt", "exl3_expert_grouped: types %d / %d at %lld x %lld", L.gu_type, L.d_type,
@@ -1328,7 +1337,8 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit,
+               gate_softcap, up_softcap);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
     if (cpu::stq_pair_supported(L.d_type)) launch_pair_rows(cpu::stq_pair_n(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
@@ -1343,7 +1353,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
                             const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                            float swiglu_limit) {
+                            float swiglu_limit, float gate_softcap, float up_softcap) {
     if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
     if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535) {
         basalt::log::error("basalt", "exl3_expert_grouped_v8: bad geometry %lld x %lld, entries %lld",
@@ -1387,7 +1397,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
         }
     }
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit,
+               gate_softcap, up_softcap);
     if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
                             (long long) cap_entries, 1, nf, ne, s)) {
         for (int bi = 0; bi < n_d_buckets; ++bi) {

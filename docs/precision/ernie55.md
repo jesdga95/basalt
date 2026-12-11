@@ -39,9 +39,9 @@ and [`dspark_ernie55_attach.py`](../../tools/convert/dspark_ernie55_attach.py) (
 
 | Stage | Format | Arithmetic |
 | --- | --- | --- |
-| Routed experts (decode, GPU 0 & peer GPUs) | MXFP4 (`type 39`) | `q8_1` activations (`native_mmvq` / `iq_kernels`), F32 accumulation, SiTU-GLU softcap `4.0 / 25.0` |
-| Routed experts (decode, RAM on CPU) | MXFP4 (`type 39`) | `q8_0` activations via AVX2 / AVX-VNNI `vpdpbusd` (`mxfp4_avx2*`, bitwise `ggml_vec_dot_mxfp4_q8_0`), F32 sums, SiTU-GLU `4.0 / 25.0` |
-| Routed experts (prompt chunks, `R` up to `8192`) | MXFP4 (`type 39`) | `q8_1` activations through Tensor-Core MMQ (`prefill::mmq::Context`) on GPU 0 and 50/50 dual-GPU `PeerShare`, F32 accumulation |
+| Routed experts (decode, GPU 0 & peer GPUs) | MXFP4 (`type 39`) or STQ `PAIR1` / EXL3 (`v8`) | MXFP4: `q8_1` activations (`native_mmvq` / `iq_kernels`); STQ/EXL3: Hadamard-rotated FP16-split activations (`exl3_expert_grouped_v8`); F32 accumulation, SiTU-GLU `4.0 / 25.0` |
+| Routed experts (decode, RAM on CPU) | MXFP4 (`type 39`) or STQ `PAIR1` / EXL3 (`v8`) | MXFP4: `q8_0` AVX2 / AVX-VNNI (`mxfp4_avx2*`); STQ/EXL3: `stq_pair_avx2` / `avx2_vnni` / `avx512`, F32 sums, SiTU-GLU `4.0 / 25.0` |
+| Routed experts (prompt chunks) | MXFP4 (`type 39`) or STQ `PAIR1` / EXL3 (`v8`) | MXFP4: `q8_1` Tensor-Core MMQ (`prefill::mmq::Context`); STQ/EXL3: fused `exl3_expert_grouped` (`<= 24` rows/expert) or overlapped FP16 dequant + cuBLAS FP16 GEMM (`> 24` rows/expert), F32 accumulation |
 | Q8_0 dense projections & output head | Q8_0 | decode: `q8_1` MMVQ (PDL fused); prompt: Q8_0 MMQ / cuBLAS, F32 logits |
 | Router | BF16 weights on GPU (F32 in file) | F32 logits + bias, bitonic top-10 selection (tie-breaking by lower expert id, parity-checked) |
 | mHC residuals, norms, VHA PostMix | F32 | F32 |
@@ -129,15 +129,43 @@ exceeding both the 128-token HCA compression ratio and the `2,048 + 128` MLA-DSA
 Because ERNIE-5.5 routes top-10 of 512 experts across 42 MoE layers, small floating-point differences between batched prefill and
 resumed decode can occasionally flip a boundary expert on near-tie tokens while preserving high first-token agreement.
 
+## STQ-Trellis (`PAIR1` v8) pack
+
+`ERNIE-5.5-Flash-Preview-STQ-2.500bpw-FullLDLQ.basalt` (`100.64 GiB`, `79.24 GiB` routed experts) quantizes all 42 MoE layers ×
+512 experts directly from `baidu/ERNIE-5.5-Flash-Preview-BF16` into per-expert mixed-rate STQ-Trellis `PAIR1` (`2.500 bpw` average),
+calibrated on a clean-room permissive chat/code corpus (`CC0-1.0` / `MIT` / `Apache-2.0`, no Wikipedia).
+
+- **No BF16 KLD reference yet:** `baidu/ERNIE-5.5-Flash-Preview-BF16` is ~`560 GB` and no `ernie55-bf16-base.kld` reference exists in
+  `jesdga/basalt-kld-bases` yet. Multi-domain KLD below is scored against `ERNIE-5.5-Flash-Preview-MXFP4.basalt`, so each number
+  combines both the STQ and MXFP4 quantization deltas:
+
+| Domain | Tokens | Mean KLD (vs. MXFP4) | Median KLD | Top-1 | PPL (`MXFP4 -> STQ`) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Held-out Chat (`UltraChat test_sft`, 0% calib overlap) | `8,482` | `0.0452` | `0.0100` | `93.15%` | `3.29 -> 3.43` |
+| Unseen 2026 Code/Docs | `10,334` | `0.0486` | `0.0214` | `89.57%` | `9.04 -> 8.96 (-0.81%)` |
+| WikiText-2 Test (`100` chunks)\* | — | — | — | — | — |
+
+  \* WikiText-2 KLD is intentionally withheld for now and should not be scored against this preview pack yet; an updated STQ pack is
+  planned and final KLD numbers will be added once it is published.
+- **76-task zero-shot executable coding/reasoning A/B (`temp=0`, `8192` token budget, `45K` context):**
+  - `STQ 2.500 bpw` (`100.64 GiB`): **`72 / 76 (94.7%)`**, `0` loops, `1` cutoff, `71.8 t/s` avg decode (`1,634 s` wall).
+  - `MXFP4` (`155.27 GiB`): `71 / 76 (93.4%)`, `0` loops, `2` cutoffs, `53.5 t/s` avg decode (`2,259 s` wall).
+  - Per pillar (`STQ` vs. `MXFP4`): Python algos `14/16` vs. `14/16`, C++20 systems **`11/12`** vs. `10/12`, repo debugging `8/8` vs.
+    `8/8`, multi-step math/reasoning `12/12` vs. `12/12`, cold technical APIs `19/20` vs. `19/20`, `16K–32K` strict JSON `8/8` vs.
+    `8/8`.
+
 ## Reference and verification
 
 - **Kernel & CPU parity (`-DWERROR=ON`):**
-  - `ernie55_kernels_parity`: **65/65 PASS** (HCA Q-RMSNorm, GQA HCA, parallel `hca_compress`, 64-head fast128 & BF16 Tensor-Core
+  - `ernie55_kernels_parity`: **0 failures** (HCA Q-RMSNorm, GQA HCA, parallel `hca_compress`, 64-head fast128 & BF16 Tensor-Core
     Lightning Indexer, deterministic radix top-K, MLA-DSA & FP8/FP16 pre-absorbed MLA, prompt SGEMM vs. decode BF16 router, mHC,
-    SiTU-GLU, PDL fused decode kernels, bitonic router).
-  - `ernie55_dspark_parity`: **5/5 PASS**.
+    SiTU-GLU, STQ prompt helpers `gather_f32_to_f16` (`err=0.0`) / `situ_glu_interleaved_f16` (`2.18e-4`), PDL fused decode kernels,
+    and bitonic router).
+  - `ernie55_dspark_parity`: **7/7 PASS**.
   - `ernie55_pack_test` & `ernie55_pretok_test`: **0 failures** (strict required-key validation, hard-coded kernel dim checks,
-    shared `cache_layout.hpp` strides, exact-BF16 router check, real pack open).
+    shared `cache_layout.hpp` strides, exact-BF16 router check, v8 per-expert STQ `PAIR1` parsing and codebook isolation).
+  - `stq_pair1_parity` (CPU) & `exl3_gpu_parity` (GPU): **0 failures** (PAIR1 + SiTU-GLU `4.0 / 25.0` bit-exact `native_gu_rows`
+    and `exl3_expert_grouped` / `exl3_expert_grouped_v8` parity, `rel 5.73e-7`).
   - `native_expert_parity --mxfp4`: **0 failures** (bitwise `memcmp == 0` across `nt = 1..8`, AVX2 & AVX-VNNI).
   - `prompt_cache_resume_drift_test.py`: **PASS** (cached resume vs. full recompute across short and long suffixes).
   - `conversation_store_test` & `conversation_cache_test`: **PASS** (hybrid HCA `ratio=128` + DSA multi-block roundtrip; 15,307 checks).

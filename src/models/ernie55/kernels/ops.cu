@@ -1312,4 +1312,41 @@ void merge_gate_q8(const float* src, const float* gate, int n_tokens, int n_grou
                    n_tokens, n_groups, gout, (Q81*) xq);
 }
 
+namespace {
+
+__global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
+                                    uint16_t* __restrict__ dst, int64_t total, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n;
+    const int c = (int) (i - r * n);
+    dst[i] = __half_as_ushort(__float2half_rn(x[(size_t) tok[r] * (size_t) n + (size_t) c]));
+}
+
+__global__ void k_situ_glu_interleaved_f16(const float* __restrict__ gu, uint16_t* __restrict__ h, int64_t n,
+                                           float beta, float linear_beta) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gu[2 * i], u = gu[2 * i + 1];
+    const float sg = __fmul_rn(beta * tanhf(g / beta), sigmoidf_ieee(g));
+    const float su = linear_beta > 0.0f ? (linear_beta * tanhf(u / linear_beta)) : u;
+    h[i] = __half_as_ushort(__float2half_rn(__fmul_rn(sg, su)));
+}
+
+}  // namespace
+
+void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
+    const int64_t total = rows * n;
+    if (total <= 0) return;
+    k_gather_f32_to_f16<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, tok, dst, total, n);
+}
+
+void situ_glu_interleaved_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float beta, float linear_beta,
+                              void* stream) {
+    const int64_t n = rows * n_ff;
+    if (n <= 0) return;
+    k_situ_glu_interleaved_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, beta,
+                                                                                                linear_beta);
+}
+
 }  // namespace basalt::models::ernie55
