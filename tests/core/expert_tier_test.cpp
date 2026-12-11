@@ -2,11 +2,13 @@
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -829,6 +831,161 @@ int main() {
             cudaFreeHost(h_rows);
             platform::close_fd(v8_fd);
         }
+    }
+    // Unified-memory direct file->VRAM path: zero RAM LRU, async FileReads into shared staging ring + inline SM copy
+    // into permanent VRAM slots, ext_ seeding + shrink/grow recall, >kStageSlots overflow fallback, and frozen mode.
+    if (core::current_device_unified_memory()) {
+        core::ExpertTierSpec s;
+        s.area = "basalt test";
+        s.name = "test-uma-direct";
+        s.n_layers = kLayers;
+        s.n_expert = kExperts;
+        s.top_k = 4;
+        s.n_embd = kDim;
+        s.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) s.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        s.path = path;
+        s.fd = fd;
+        s.range = core::FileRange(path, 0, data.size());
+        s.diag_tier_ram = 0;        // force homes_.ram == 0, homes_.file > 0 -> activates direct_vram_ssd_
+        s.diag_tier_vram = 12;      // cap total VRAM slots/layer at 12 (8 base + 4 ext) out of 48 experts
+        s.victim_half_life = 64;
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        cudaStream_t st = nullptr;
+        CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+        {
+            core::ExpertTier tier(s);
+            core::LoadPlan plan;
+            std::string err;
+            core::ExpertTier::Reserve res;
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            const uint64_t one_each = (uint64_t) kLayers * ((blob + 255ull) / 256ull * 256ull);
+            const uint64_t floor_b = platform::ram_reserve();
+            if (core::device_memory(-1, free_b, total_b, why) && free_b > floor_b + (uint64_t) kSlots * one_each + (64ull << 20)) {
+                // Leave room for 8 base homes during open(), plus 4 ext slots in attach() (up to diag_tier_vram = 12).
+                res.homes = free_b - floor_b - (uint64_t) kSlots * one_each;
+                res.beside_homes = 0;
+                res.modules = 0;
+            }
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) {
+                core::Loader loader;
+                ok = loader.run(plan, err) && tier.attach(err);
+            }
+            if (!ok) std::fprintf(stderr, "uma direct: %s\n", err.c_str());
+            CHECK(ok);
+            if (ok) {
+                CHECK(tier.ram_bytes() == 0);
+                const int64_t full_slots = tier.slots();
+                CHECK(full_slots >= (int64_t) kLayers * kSlots && full_slots <= (int64_t) kLayers * 12);
+                auto verify_vram = [&](int64_t expect_slots) {
+                    std::vector<uint8_t> back(blob);
+                    int n_res = 0;
+                    for (int l = 0; l < kLayers; ++l)
+                        for (int e = 0; e < kExperts; ++e) {
+                            const core::ExpertTier::Source src = tier.locate(l, e);
+                            if (!src.dev) continue;
+                            CHECK(cudaMemcpy(back.data(), src.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + (size_t) e) * blob, blob) == 0);
+                            ++n_res;
+                        }
+                    CHECK(n_res == expect_slots);
+                };
+                verify_vram(full_slots);
+                // 200 multi-expert windows wrapping the 16-slot staging ring repeatedly.
+                Lcg ru{2026};
+                for (int t = 0; t < 200; ++t) {
+                    tier.begin_token(4);
+                    for (int l = 0; l < kLayers; ++l) {
+                        int32_t ids[6];
+                        int n = 0;
+                        while (n < 6) {
+                            const int32_t e = (int32_t) (ru.next() % kExperts);
+                            bool dup = false;
+                            for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                            if (!dup) ids[n++] = e;
+                        }
+                        core::ExpertTier::Lookup lk;
+                        CHECK(tier.lookup(l, ids, 6, lk, err));
+                        const int nf = tier.fetch(l, lk);
+                        for (int i = 0; i < 6; ++i) CHECK(!lk.reading[i]);
+                        if (nf > 0) tier.await_fetch(st);
+                        tier.promote(l, lk);
+                    }
+                }
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+                tier.settle();
+                CHECK(tier.offloaded() > 0);
+                CHECK(tier.file_lookups() > 0);
+                verify_vram(full_slots);
+
+                // Exercise shrink() -> grow() recall restoration when ext_ slots were opened.
+                tier.shrink();
+                const int64_t shrunk_slots = tier.slots();
+                verify_vram(shrunk_slots);
+                tier.grow();
+                CHECK(tier.slots() == full_slots);
+                verify_vram(full_slots);
+
+                // Wide window with 20 misses (> 16 staging slots): first slots fill VRAM, excess stays host fallback.
+                {
+                    int32_t cold[20];
+                    int nc = 0;
+                    for (int e = 0; e < kExperts && nc < 20; ++e)
+                        if (!tier.locate(0, e).dev) cold[nc++] = e;
+                    CHECK(nc == 20);
+                    tier.begin_token(8);
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(0, cold, nc, lk, err));
+                    const int nf = tier.fetch(0, lk);
+                    CHECK(nf > 0 && nf <= full_slots / kLayers);
+                    tier.await_fetch(st);
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+                    int dev_cnt = 0, host_cnt = 0;
+                    for (int i = 0; i < nc; ++i) {
+                        if (lk.dev[i]) ++dev_cnt;
+                        else if (lk.host[i]) ++host_cnt;
+                    }
+                    CHECK(dev_cnt == nf && dev_cnt + host_cnt == nc);
+                    verify_vram(full_slots);
+                }
+
+                std::printf("expert_tier_test: UMA direct file->VRAM ok (slots=%lld->%lld->%lld, offloaded=%lld, file_lookups=%lld)\n",
+                            (long long) full_slots, (long long) shrunk_slots, (long long) tier.slots(),
+                            (long long) tier.offloaded(), (long long) tier.file_lookups());
+            }
+        }
+        // Frozen placement on UMA direct: fetch() must not evict or modify resident slots.
+        {
+            core::ExpertTierSpec sf = s;
+            sf.diag_tier_frozen = true;
+            core::ExpertTier tier(sf);
+            core::LoadPlan plan;
+            std::string err;
+            core::ExpertTier::Reserve res;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) {
+                core::Loader loader;
+                ok = loader.run(plan, err) && tier.attach(err);
+            }
+            CHECK(ok);
+            if (ok) {
+                int32_t cold = -1;
+                for (int e = 0; e < kExperts; ++e)
+                    if (!tier.locate(0, e).dev) { cold = e; break; }
+                CHECK(cold >= 0);
+                tier.begin_token(1);
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(0, &cold, 1, lk, err));
+                CHECK(tier.fetch(0, lk) == 0);
+                CHECK(!lk.dev[0] && lk.host[0] != nullptr);
+                CHECK(!tier.locate(0, cold).dev);
+            }
+        }
+        cudaStreamDestroy(st);
+        cudaFreeHost(h_rows);
     }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");

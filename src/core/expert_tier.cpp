@@ -1,5 +1,6 @@
 // src/core/expert_tier.cpp - the routed-expert tiers.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/region_copy.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -43,8 +44,10 @@ constexpr size_t kEvents = 2 * kMaxPending;      // a window's and the last one'
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
+    drain_direct_pending();
     std::string read_err;
-    await_reads(read_err);   // the reads write into the RAM tier freed below
+    await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
+    wait_stage_all();
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
@@ -59,6 +62,7 @@ ExpertTier::~ExpertTier() {
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
     close_fetch_scratch();
+    close_direct_staging();
     if (gap_ev_) cudaEventDestroy(gap_ev_);
     if (copy_stream_) cudaStreamDestroy(copy_stream_);
     if (out_stream_) cudaStreamDestroy(out_stream_);
@@ -249,25 +253,44 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             const uint64_t extra = unified ? (keep > reserve.homes ? keep - reserve.homes : 0) : keep;
             tier_reserve = ram_reserve + extra;
         }
-        // On unified memory, carve a small pinned RAM LRU cache from main_homes when experts spill to the file so the
-        // async file reader and VRAM promotion stay active (avoiding unpromotable synchronous mmap faults).
-        if (unified && s_.diag_tier_ram != 0) {
-            const int left = n_expert_ - std::min(peer_slots, n_expert_);
-            const int min_main = std::max(s_.top_k, 1);
-            int want_ram = 0;
-            if (s_.diag_tier_ram > 0) {
-                want_ram = std::min(left, s_.diag_tier_ram);
-            } else {
-                want_ram = core::policy::unified_file_cache_slots(n_expert_, main_homes, peer_slots, s_.top_k);
-                if (s_.resident_budget > 0)
-                    want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
+        // On unified memory, when experts spill to the file and the caller fetches misses through fetch()/await_fetch()
+        // (!keep_homes) without an explicit RAM tier cap, stream file misses through a small shared device-accessible
+        // host staging ring directly into permanent VRAM slots rather than carving a per-layer RAM LRU from main_homes.
+        const bool want_direct_ssd = unified && !s_.keep_homes && s_.diag_tier_ram <= 0 && max_blob > 0 &&
+                                     (homes_.ram == 0 || (cap_per_layer_ < 0 && s_.resident_budget == 0));
+        if (want_direct_ssd && open_direct_staging(max_blob)) {
+            direct_vram_ssd_ = true;
+            if (core::device_memory(-1, free_b, total_b, why)) {
+                main_homes = std::min(main_homes, main_homes_in(free_b));
+                if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
             }
-            const int carve = core::policy::unified_carve_homes(
-                avail, main_homes, one_each, one_each_ram, unified_gpu_reserve, tier_reserve, want_ram, min_main);
-            main_homes -= carve;
+            ram_slots = 0;
+            homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, /*ram_slots=*/0, ram_cap);
+            if (homes_.file == 0) {
+                direct_vram_ssd_ = false;
+                close_direct_staging();
+            }
+        } else {
+            // Fall back to carving a small pinned RAM LRU cache from main_homes (e.g., keep_homes callers or explicit
+            // --diag-tier-ram > 0) so async reads and VRAM promotion stay active.
+            if (unified && s_.diag_tier_ram != 0) {
+                const int left = n_expert_ - std::min(peer_slots, n_expert_);
+                const int min_main = std::max(s_.top_k, 1);
+                int want_ram = 0;
+                if (s_.diag_tier_ram > 0) {
+                    want_ram = std::min(left, s_.diag_tier_ram);
+                } else {
+                    want_ram = core::policy::unified_file_cache_slots(n_expert_, main_homes, peer_slots, s_.top_k);
+                    if (s_.resident_budget > 0)
+                        want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
+                }
+                const int carve = core::policy::unified_carve_homes(
+                    avail, main_homes, one_each, one_each_ram, unified_gpu_reserve, tier_reserve, want_ram, min_main);
+                main_homes -= carve;
+            }
+            ram_slots = ram_in();
+            homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
         }
-        ram_slots = ram_in();
-        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     const uint64_t est_ram_bytes =
@@ -385,9 +408,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
-    if (homes_.file > 0 && cover_ > 0) {
+    if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
         if (!reads_.open(s_.path, s_.fd, err)) return false;
-        uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
@@ -417,6 +440,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     program::warn_spill(spill(), peers_.empty() ? ", or --gpu 0,1 --gpu-mode peer" : "");
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %.2f GiB, %lld of %d experts per layer (%.0f%%); CPU pool %d workers",
                  cache_.gib(), (long long) per_layer_, n_expert_, 100.0 * (double) per_layer_ / n_expert_, pool_->workers());
+    if (direct_vram_ssd_)
+        basalt::log::info(s_.area.c_str(), "VRAM direct file tier: %d staging slots (%.0f MiB, %s)",
+                          kStageSlots, (double) stage_bytes_ / 1048576.0,
+                          stage_mapped_ > 0 ? "host VMM" : "mapped host");
     bool uniform = true;
     for (int l = 0; l < n_layers_; ++l) uniform = uniform && base_n(l) == per_layer_;
     if (!uniform) {
@@ -744,7 +771,7 @@ bool ExpertTier::attach(std::string& err) {
 // Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
-    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
+    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr || reads_.is_open()) return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
@@ -1161,8 +1188,10 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle() {
+    drain_direct_pending();
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+    wait_stage_all();
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
@@ -1185,10 +1214,17 @@ void ExpertTier::begin_token(int n_tokens) {
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+    if (!direct_read_err_.empty()) {
+        err = std::move(direct_read_err_);
+        direct_read_err_.clear();
+        return false;
+    }
+    drain_direct_pending();
     land(layer);
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (reads_.is_open() && !direct_vram_ssd_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (direct_vram_ssd_) std::fill(lk.reading, lk.reading + k, false);
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -1498,7 +1534,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             }
         }
     };
-    if (homes_.main == 0 || (homes_too && spare_[(size_t) layer] >= 0))
+    if (homes_.main == 0 || (homes_too && (spare_[(size_t) layer] >= 0 || direct_vram_ssd_)))
         scan(base_lo_[(size_t) layer], live_n(layer));
     if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
     if (slot < 0 && !looks_.empty()) best = tick_;
@@ -1700,8 +1736,10 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fet
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
+    if (s_.diag_tier_frozen) return 0;
+    if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
     // with the RAM tier caching the file the bus stays with the reads and the promotions
-    if (s_.diag_tier_frozen || reads_.is_open()) return 0;
+    if (reads_.is_open()) return 0;
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
@@ -1832,7 +1870,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     return started;
 }
 
-void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
+void ExpertTier::await_fetch(cudaStream_t main) {
+    if (direct_vram_ssd_) {
+        await_direct_ssd(main);
+        return;
+    }
+    cudaStreamWaitEvent(main, fetch_ev_, 0);
+}
 
 void ExpertTier::release_fetch(cudaStream_t main) {
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;
@@ -2366,7 +2410,7 @@ bool ExpertTier::plan_ext(std::string& err) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
+    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
     ext_n_ = per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source
         ? 0 : core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
@@ -2399,7 +2443,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             return false;
         }
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
+    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
     ext_n_ = per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source
         ? 0 : core::policy::grow_slots(free_b, reserve_ + (token_ > 0 ? 0 : modules_), free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
     grow();
@@ -2425,6 +2469,10 @@ void ExpertTier::grow() {
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
     cudaDeviceSynchronize();   // the arena's zeroing is not ordered against the copy stream
+    if (direct_vram_ssd_) {
+        seed_direct_ext();
+        return;
+    }
     if (recalled()) {   // what a shrink or lend took off the card goes back first
         restore(true);
         return;
@@ -2462,6 +2510,279 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 
 bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
 
+bool ExpertTier::open_direct_staging(uint64_t max_blob) {
+    close_direct_staging();
+    const uint64_t align = platform::DirectFile::alignment();
+    stage_stride_ = (max_blob + align - 1) / align * align;
+    stage_bytes_ = stage_stride_ * (uint64_t) kStageSlots;
+    stage_mapped_ = 0;
+    stage_buf_ = core::vmm::alloc_host(stage_bytes_, stage_mapped_);
+    if (stage_buf_ != nullptr) {
+        stage_dev_ = stage_buf_;
+    } else {
+        void* p = nullptr;
+        void* dp = nullptr;
+        if (cudaHostAlloc(&p, (size_t) stage_bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp == nullptr) {
+            (void) cudaGetLastError();
+            if (p) cudaFreeHost(p);
+            stage_stride_ = stage_bytes_ = 0;
+            return false;
+        }
+        stage_buf_ = static_cast<uint8_t*>(p);
+        stage_dev_ = static_cast<const uint8_t*>(dp);
+    }
+    for (int i = 0; i < kStageSlots; ++i) {
+        if (cudaEventCreateWithFlags(&stage_ev_[i], cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            close_direct_staging();
+            return false;
+        }
+        stage_in_flight_[i] = false;
+    }
+    stage_head_ = 0;
+    return true;
+}
+
+void ExpertTier::close_direct_staging() {
+    for (int i = 0; i < kStageSlots; ++i) {
+        if (stage_ev_[i]) {
+            if (stage_in_flight_[i]) cudaEventSynchronize(stage_ev_[i]);
+            cudaEventDestroy(stage_ev_[i]);
+            stage_ev_[i] = nullptr;
+        }
+        stage_in_flight_[i] = false;
+    }
+    if (stage_buf_) {
+        if (stage_mapped_ > 0) core::vmm::free_host(stage_buf_, stage_mapped_);
+        else cudaFreeHost(stage_buf_);
+        stage_buf_ = nullptr;
+        stage_dev_ = nullptr;
+        stage_mapped_ = 0;
+    }
+    stage_stride_ = 0;
+    stage_bytes_ = 0;
+    stage_head_ = 0;
+    direct_pending_.clear();
+}
+
+void ExpertTier::wait_stage_all() {
+    for (int i = 0; i < kStageSlots; ++i) {
+        if (stage_ev_[i] && stage_in_flight_[i]) {
+            cudaEventSynchronize(stage_ev_[i]);
+            stage_in_flight_[i] = false;
+        }
+    }
+}
+
+void ExpertTier::drain_direct_pending() {
+    if (direct_pending_.empty()) return;
+    std::string rerr;
+    (void) reads_.wait(rerr);
+    for (const DirectPending& p : direct_pending_) {
+        if (p.vram_slot >= 0 && p.vram_slot < (int32_t) owner_.size()) {
+            owner_[(size_t) p.vram_slot] = -1;
+            busy_[(size_t) p.vram_slot] = 0;
+        }
+    }
+    direct_pending_.clear();
+}
+
+void ExpertTier::seed_direct_ext() {
+    if (!direct_vram_ssd_ || ext_per_layer_ <= 0 || !reads_.is_open() || stage_buf_ == nullptr) return;
+    drain_direct_pending();
+    std::string rerr;
+    if (!reads_.wait(rerr)) {
+        basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed skipped: %s", rerr.c_str());
+        return;
+    }
+    wait_stage_all();
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Item {
+        int layer;
+        int expert;
+        int32_t slot;
+        uint64_t bytes;
+    };
+    const int64_t nb = base_slots();
+    std::vector<Item> items;
+    items.reserve((size_t) n_layers_ * (size_t) ext_per_layer_);
+    for (int l = 0; l < n_layers_; ++l) {
+        const size_t base = (size_t) l * (size_t) n_expert_;
+        const int64_t xlo = nb + (int64_t) l * ext_per_layer_;
+        int64_t placed = 0;
+        auto place_one = [&](int e) {
+            if (placed >= ext_per_layer_) return;
+            if (e < 0 || e >= n_expert_ || res_[base + (size_t) e] >= 0) return;
+            while (placed < ext_per_layer_ && owner_[(size_t) (xlo + placed)] >= 0) ++placed;
+            if (placed >= ext_per_layer_) return;
+            const int32_t slot = (int32_t) (xlo + placed);
+            // Avoid queuing duplicates within the same layer when recall_ overlaps ranked().
+            for (size_t k = items.size(); k > 0 && items[k - 1].layer == l; --k)
+                if (items[k - 1].expert == e) return;
+            items.push_back({l, e, slot, blob_bytes_at(l, e)});
+            ++placed;
+        };
+        if (l < (int) recall_.size()) {
+            for (int32_t e : recall_[(size_t) l]) place_one(e);
+            recall_[(size_t) l].clear();
+        }
+        for (int r = 0; r < n_expert_ && placed < ext_per_layer_; ++r) place_one(ranked(l, r));
+    }
+    if (items.empty()) return;
+    size_t seeded = 0;
+    uint64_t total_bytes = 0;
+    std::vector<FileReads::Blob> batch;
+    batch.reserve((size_t) kStageSlots);
+    SpanCopy spans[kStageSlots];
+    for (size_t i = 0; i < items.size(); i += (size_t) kStageSlots) {
+        const size_t n = std::min<size_t>((size_t) kStageSlots, items.size() - i);
+        batch.clear();
+        for (size_t j = 0; j < n; ++j) {
+            const Item& it = items[i + j];
+            uint8_t* stage = stage_buf_ + j * stage_stride_;
+            batch.push_back({blob_off_at(it.layer, it.expert), it.bytes, stage});
+            spans[j] = {const_cast<uint8_t*>(slot_ptr(it.slot)), stage_dev_ + j * stage_stride_, it.bytes};
+        }
+        reads_.start(batch);
+        if (!reads_.wait(rerr)) {
+            basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed read failed: %s", rerr.c_str());
+            break;
+        }
+        const cudaError_t ce = core::copy_spans_sm(spans, (int) n, copy_stream_);
+        if (ce != cudaSuccess || cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed copy failed");
+            break;
+        }
+        for (size_t j = 0; j < n; ++j) {
+            const Item& it = items[i + j];
+            const size_t idx = (size_t) it.layer * (size_t) n_expert_ + (size_t) it.expert;
+            res_[idx] = it.slot;
+            owner_[(size_t) it.slot] = it.expert;
+            stamp_[idx] = ++tick_;
+            total_bytes += it.bytes;
+            ++seeded;
+        }
+    }
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    basalt::log::info(s_.area.c_str(), "VRAM direct file tier seeded %zu ext experts (%.2f GiB) in %.2f s",
+                      seeded, (double) total_bytes / 1073741824.0, sec);
+}
+
+int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const int* start) {
+    if (!reads_.is_open() || stage_buf_ == nullptr) return 0;
+    drain_direct_pending();
+    int order[kMaxK];
+    int n_ord = 0;
+    for (int i = 0; i < lk.k; ++i) {
+        if (lk.dev[i] || lk.peer[i] || lk.dropped[i]) continue;
+        order[n_ord++] = i;
+    }
+    if (n_ord == 0) return 0;
+    if (n_ord > 1 && (use != nullptr || start != nullptr)) {
+        std::stable_sort(order, order + n_ord, [&](int a, int b) {
+            const int na = use ? use[a].nt : start[a + 1] - start[a];
+            const int nb = use ? use[b].nt : start[b + 1] - start[b];
+            return na > nb;
+        });
+    }
+    blobs_.clear();
+    direct_pending_.clear();
+    int started = 0;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    for (int idx = 0; idx < n_ord; ++idx) {
+        const int i = order[idx];
+        const int e = lk.experts[i];
+        // Duplicate expert in the same lookup: reuse the slot already queued in this batch.
+        int32_t dup_slot = -1;
+        for (const DirectPending& dp : direct_pending_) {
+            if (dp.expert == e) {
+                dup_slot = dp.vram_slot;
+                break;
+            }
+        }
+        if (dup_slot >= 0) {
+            lk.dev[i] = slot_ptr(dup_slot);
+            lk.host[i] = nullptr;
+            lk.fetched[i] = true;
+            --cpu_;
+            ++fetched_;
+            ++started;
+            continue;
+        }
+        if ((int) direct_pending_.size() >= kStageSlots) break;
+        const uint64_t bytes = blob_bytes_at(layer, e);
+        uint64_t best = ~0ull;
+        const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes);
+        if (vslot < 0 || best == tick_) continue;
+        const int ss = stage_head_;
+        stage_head_ = (stage_head_ + 1) % kStageSlots;
+        if (stage_in_flight_[ss]) {
+            cudaEventSynchronize(stage_ev_[ss]);
+            stage_in_flight_[ss] = false;
+        }
+        const int32_t old_e = owner_[(size_t) vslot];
+        if (old_e >= 0) res_[base + (size_t) old_e] = -1;
+        owner_[(size_t) vslot] = e;
+        busy_[(size_t) vslot] = 1;
+        stamp_[base + (size_t) e] = tick_;
+        uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
+        blobs_.push_back({blob_off_at(layer, e), bytes, stage});
+        direct_pending_.push_back({layer, e, vslot, ss, bytes});
+        lk.dev[i] = slot_ptr(vslot);
+        lk.host[i] = nullptr;
+        lk.fetched[i] = true;
+        --cpu_;
+        ++fetched_;
+        ++started;
+    }
+    if (!blobs_.empty()) {
+        read_ += (int64_t) blobs_.size();
+        reads_.start(blobs_);
+    }
+    return started;
+}
+
+void ExpertTier::await_direct_ssd(cudaStream_t main) {
+    if (direct_pending_.empty()) return;
+    std::string rerr;
+    if (!reads_.wait(rerr)) {
+        basalt::log::error(s_.area.c_str(), "VRAM direct file tier read failed: %s", rerr.c_str());
+        if (direct_read_err_.empty()) direct_read_err_ = rerr;
+        for (const DirectPending& p : direct_pending_) {
+            owner_[(size_t) p.vram_slot] = -1;
+            busy_[(size_t) p.vram_slot] = 0;
+        }
+        direct_pending_.clear();
+        return;
+    }
+    SpanCopy spans[kStageSlots];
+    const int n = (int) direct_pending_.size();
+    for (int i = 0; i < n; ++i) {
+        const DirectPending& p = direct_pending_[(size_t) i];
+        spans[i] = {const_cast<uint8_t*>(slot_ptr(p.vram_slot)), stage_dev_ + (size_t) p.stage_slot * stage_stride_,
+                    p.bytes};
+    }
+    if (const cudaError_t ce = core::copy_spans_sm(spans, n, main); ce != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "VRAM direct file tier copy failed: %s", cudaGetErrorString(ce));
+        if (direct_read_err_.empty()) direct_read_err_ = std::string("direct VRAM copy failed: ") + cudaGetErrorString(ce);
+        for (const DirectPending& p : direct_pending_) {
+            owner_[(size_t) p.vram_slot] = -1;
+            busy_[(size_t) p.vram_slot] = 0;
+        }
+        direct_pending_.clear();
+        return;
+    }
+    for (const DirectPending& p : direct_pending_) {
+        if (cudaEventRecord(stage_ev_[p.stage_slot], main) == cudaSuccess) stage_in_flight_[p.stage_slot] = true;
+        res_[(size_t) p.layer * (size_t) n_expert_ + (size_t) p.expert] = p.vram_slot;
+        busy_[(size_t) p.vram_slot] = 0;
+        ++promoted_;
+    }
+    direct_pending_.clear();
+}
+
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -2490,7 +2811,8 @@ void ExpertTier::report(const char* tag) const {
                  100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
                  100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
     if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
+                          direct_vram_ssd_ ? "VRAM" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
