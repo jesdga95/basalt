@@ -14,8 +14,10 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/program/gpu_select.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -110,11 +112,8 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
     s.layer.resize((size_t) g.n_layers);
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = layer_cache_bytes(g, l, want, kv_);
-        if (g.moe()) {
-            const uint64_t blob = pack_.experts[(size_t) l].blob_bytes;
-            bytes += (uint64_t) g.n_expert * ((blob + 255) / 256 * 256) + 4096 +
-                     (uint64_t) g.n_expert * sizeof(unsigned long long);
-        }
+        // the routed experts are not counted here: each card's tier holds what its room leaves (homes) and the rest in
+        // RAM, so the cut follows the layers' own bytes and the tier places the experts after it
         const std::string prefix = "blk." + std::to_string(l) + ".";
         auto it = pack_.tensors.lower_bound(prefix);
         while (it != pack_.tensors.end() && it->first.rfind(prefix, 0) == 0) {
@@ -144,6 +143,10 @@ bool Gemma4Model::split_place(const model::SplitCut& cut, const std::vector<int>
     }
     cut_ = cut.first[1];
     second_ = devices[1];
+    tier_lo_[0] = 0;
+    tier_n_[0] = cut_;
+    tier_lo_[1] = cut_;
+    tier_n_[1] = pack_.geo.n_layers - cut_;
     return true;
 }
 
@@ -161,29 +164,21 @@ ExpertRoom Gemma4Model::expert_room() const {
     return r;
 }
 
-// The homes a layer, h, leave the room of a prompt's staging of the other n_expert - h experts in two layers' buffers:
-// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier sizes its homes from the same room, so it holds
-// at least h a layer and the staging fits once its copies beside the homes give way (shrink).
-bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err) {
+// `card`'s routed experts: the MoE layers it covers (one card: every layer; a split: its layer slice), its own device
+// in a split, and the CPU pool the two split tiers share.
+core::ExpertTierSpec Gemma4Model::tier_spec(int card, const model::LoadRequest& req) const {
     const Geometry& g = pack_.geo;
-    const ExpertRoom room = expert_room();
-    const uint64_t left = free_b > need ? free_b - need : 0, all = 2 * (uint64_t) g.n_expert * room.slot;
-    int64_t h = left > all && room.one_each > 2 * room.slot ? (int64_t) ((left - all) / (room.one_each - 2 * room.slot)) : 0;
-    h = std::min<int64_t>(h, g.n_expert);
-    // an exact --expert-cache or the diagnostic's homes cap them as the tier does
-    if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
-    if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
-    stage_experts_ = (int) (g.n_expert - h);
-    stage_slot_ = room.slot;
+    const int lo = tier_lo_[(size_t) card], n = tier_n_[(size_t) card];
     core::ExpertTierSpec s;
     s.area = "basalt gemma4";
     s.name = "gemma4";
-    s.n_layers = g.n_layers;
+    s.n_layers = n;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.n_embd;
     s.n_ff = g.n_ff_exp;
-    for (const ExpertLayer& el : pack_.experts) {
+    for (int l = lo; l < lo + n; ++l) {
+        const ExpertLayer& el = pack_.experts[(size_t) l];
         core::ExpertTierSpec::Layer lay;
         lay.gu_type = el.gu_type;
         lay.d_type = el.d_type;
@@ -195,41 +190,79 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.path = req.paths.front();
     s.fd = fd_;
     s.range = pack_.experts_range;
-    s.gpus = req.gpus;
+    if (!split()) {
+        s.gpus = req.gpus;
+        s.pool_workers = req.pool_workers;
+    } else {   // the card of a split runs its own tier alone: its homes on its own device
+        s.gpus.mode = program::GpuMode::One;
+        s.gpus.cards.push_back({});
+        s.gpus.cards.back().device = card_device(card);
+        // one CPU worker budget for the split: the machine's full count in ONE pool both tiers join
+        const kernels::cpu::PoolAffinity aff =
+            req.pool_affinity_given ? req.pool_affinity : kernels::cpu::PoolAffinity::All;
+        if (!split_pool_)
+            split_pool_ = std::make_shared<kernels::cpu::ExpertPool>(
+                kernels::cpu::start_pool_workers(req.pool_workers, req.pool_affinity_given, aff), aff);
+        s.shared_pool = split_pool_;
+        // the profile ranks the model's MoE layers; a card's tier holds a slice of them and takes its slice
+        s.profile_layers = g.n_layers;
+        s.profile_layer_lo = lo;
+    }
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;
     s.diag_tier_frozen = req.diag_tier_frozen;
     s.vram_reserve_mib = 0;   // the card's spare is in `need`
+    s.peer_reserve_mib = req.peer_reserve_mib;
     s.expert_cache = req.expert_cache;
     s.resident_budget = req.resident_budget;
-    s.pool_workers = req.pool_workers;
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.keep_homes = true;   // a prompt stages the RAM experts beside the homes, it borrows no slot
-    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
-        cudaSuccess) {
+    return s;
+}
+
+// The homes a layer, h, leave the room of a prompt's staging of the other n_expert - h experts in two layers' buffers:
+// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier sizes its homes from the same room, so it holds
+// at least h a layer and the staging fits once its copies beside the homes give way (shrink).
+bool Gemma4Model::open_tier(const model::LoadRequest& req, int card, uint64_t need, uint64_t free_b,
+                            core::LoadPlan& reads, std::string& err) {
+    const Geometry& g = pack_.geo;
+    const ExpertRoom room = expert_room();
+    const uint64_t left = free_b > need ? free_b - need : 0, all = 2 * (uint64_t) g.n_expert * room.slot;
+    int64_t h = left > all && room.one_each > 2 * room.slot ? (int64_t) ((left - all) / (room.one_each - 2 * room.slot)) : 0;
+    h = std::min<int64_t>(h, g.n_expert);
+    // an exact --expert-cache or the diagnostic's homes cap them as the tier does (the tier's own layer count, so a
+    // split card's slice uses the same cap_per_layer the tier will)
+    if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / std::max(tier_n_[(size_t) card], 1));
+    if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
+    stage_experts_[(size_t) card] = (int) (g.n_expert - h);
+    stage_slot_[(size_t) card] = room.slot;
+    core::ExpertTierSpec s = tier_spec(card, req);
+    if (cudaHostAlloc((void**) &tier_rows_[(size_t) card], (size_t) kMoePairs * g.n_embd * sizeof(float),
+                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
-        tier_rows_ = nullptr;
+        tier_rows_[(size_t) card] = nullptr;
         err = "cannot pin the experts' host rows";
         return false;
     }
-    tier_ = std::make_unique<core::ExpertTier>(std::move(s));
+    tier_[(size_t) card] = std::make_shared<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = res.homes = need + 2 * (uint64_t) stage_experts_ * room.slot;
+    res.copies = res.homes = need + 2 * (uint64_t) stage_experts_[(size_t) card] * room.slot;
     res.beside_homes = need;
-    return tier_->open(res, tier_rows_, reads, err);
+    return tier_[(size_t) card]->open(res, tier_rows_[(size_t) card], reads, err);
 }
 
 Gemma4Model::~Gemma4Model() {
-    experts_.reset();   // its thread first, then the tier it reads
-    tier_.reset();
+    for (auto& e : experts_) e.reset();   // their threads first, then the tiers they read
+    for (auto& t : tier_) t.reset();
     for (int card = 0; card < (split() ? 2 : 1); ++card)
         if (clear_stream_[(size_t) card]) {
             core::OnDevice here(card_device(card));
             cudaStreamDestroy(clear_stream_[(size_t) card]);
         }
-    if (tier_rows_) cudaFreeHost(tier_rows_);
+    for (float* p : tier_rows_)
+        if (p) cudaFreeHost(p);
     for (auto [device, p] : dev_) {
         core::OnDevice here(device);
         cudaFree(p);
@@ -420,7 +453,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     weight_device_ = device_;
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
-    if (split() && g.moe()) split_expert_tabs_.resize((size_t) g.n_layers * g.n_expert);
+    // the experts load through each card's tier (tier_spec/open_tier), not as per-layer blobs here
     if (split()) {
         cut_norm_ = small("blk." + std::to_string(cut_) + ".attn_norm.weight", (uint64_t) E, reads, file, err);
         if (!cut_norm_) return fail(err);
@@ -464,40 +497,6 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         w.gu_type = el.gu_type;
         w.d_type = el.d_type;
         w.blob_bytes = el.blob_bytes;
-        if (split()) {
-            const uint64_t stride = (el.blob_bytes + 255) / 256 * 256;
-            const uint64_t bytes = (uint64_t) g.n_expert * stride;
-            auto* blobs = (uint8_t*) device_buf(bytes + 4096);
-            auto* tab = (unsigned long long*) device_buf((uint64_t) g.n_expert * sizeof(unsigned long long));
-            if (!blobs || !tab || cudaMemset(blobs, 0, bytes + 4096) != cudaSuccess)
-                return fail("out of device memory for layer " + std::to_string(l) + "'s experts");
-            if (stride == el.blob_bytes) {
-                core::LoadItem it;
-                it.file = file;
-                it.off = pack_.experts_range.offset + el.offset;
-                it.bytes = bytes;
-                it.dev = blobs;
-                it.device = weight_device_;
-                reads.add(it);
-            }
-            for (int e = 0; e < g.n_expert; ++e) {
-                if (stride != el.blob_bytes) {
-                    core::LoadItem it;
-                    it.file = file;
-                    it.off = pack_.experts_range.offset + el.offset + (uint64_t) e * el.blob_bytes;
-                    it.bytes = el.blob_bytes;
-                    it.dev = blobs + (uint64_t) e * stride;
-                    it.device = weight_device_;
-                    reads.add(it);
-                }
-                split_expert_tabs_[(size_t) l * g.n_expert + e] =
-                    (unsigned long long) (blobs + (uint64_t) e * stride);
-            }
-            if (cudaMemcpy(tab, split_expert_tabs_.data() + (size_t) l * g.n_expert,
-                           (size_t) g.n_expert * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess)
-                return fail("cannot write layer " + std::to_string(l) + "'s expert table");
-            w.expert_tab = tab;
-        }
     }
     weight_device_ = device_;
 
@@ -589,9 +588,14 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                 return fail("gpu-mode split: card " + std::to_string(card) + " needs " + std::to_string(need >> 20) +
                             " MiB for its caches and scratch after the weights, " + std::to_string(free_b >> 20) +
                             " MiB are free (lower --max-context or use --kv fp8)");
+            // the card's routed experts: its homes beside what its layers and the context need, the rest in RAM
+            if (g.moe() && !open_tier(req, card, need, free_b, reads, err)) return fail(err);
         }
+        int experts_ram = 0;
+        if (g.moe())
+            for (int card = 0; card < 2; ++card) experts_ram += stage_experts_[(size_t) card];
         basalt::log::info("basalt gemma4", "weights: layer split at %d of %d%s; context %lld, %s KV", cut_, g.n_layers,
-                          g.moe() ? ", experts on their layer's card" : "",
+                          g.moe() ? (experts_ram == 0 ? ", every expert on its layer's card" : ", experts in the cards' tiers") : "",
                           (long long) ctx_, kv_ == KvType::F8 ? "fp8" : "fp16");
         return {};
     }
@@ -628,10 +632,12 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                     " positions fit (a smaller --max-context, --kv fp8 or a lower --max-running)");
     }
     ctx_ = want;
+    tier_lo_[0] = 0;
+    tier_n_[0] = g.n_layers;
     uint64_t experts = 0;
     if (g.moe()) {   // the tier: the card's experts beside what the context needs, the rest in RAM
-        if (!open_tier(req, need, free_b, reads, err)) return fail(err);
-        for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) experts += c.bytes;
+        if (!open_tier(req, 0, need, free_b, reads, err)) return fail(err);
+        for (const core::ExpertTier::CardSlots& c : tier_[0]->slots_by_card()) experts += c.bytes;
     }
     int n_mx = 0;
     for (const ExpertLayer& el : pack_.experts) n_mx += el.gu_type == kTypeMxfp8;
@@ -640,8 +646,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     char ex[160] = "";
     if (g.moe())
         std::snprintf(ex, sizeof ex, ", experts (%s) %.2f GiB on the card (%lld of %d a layer), %.2f GiB in RAM", fmt.c_str(),
-                      (double) experts / (double) kGiB, (long long) (tier_->gpu_slots() / g.n_layers), g.n_expert,
-                      (double) tier_->ram_bytes() / (double) kGiB);
+                      (double) experts / (double) kGiB, (long long) (tier_[0]->gpu_slots() / g.n_layers), g.n_expert,
+                      (double) tier_[0]->ram_bytes() / (double) kGiB);
     basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
                       "%lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
@@ -651,10 +657,15 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 }
 
 model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    if (tier_) {
+    {
         std::string err;
-        if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
-            return {model::Status::Error, "gemma4: " + err};
+        for (int card = 0; card < (split() ? 2 : 1); ++card) {
+            core::ExpertTier* t = tier(card);
+            if (!t) continue;
+            core::OnDevice here(card_device(card));   // the tier's RAM tier, slots and tables belong to this card
+            if (!t->attach(err) || !(experts_[(size_t) card] = TierExperts::make(*this, *t, card, tier_rows_[(size_t) card], err)))
+                return {model::Status::Error, "gemma4: " + err};
+        }
     }
     if (pooled_) {
         for (int card = 0; card < (split() ? 2 : 1); ++card) {
@@ -718,7 +729,11 @@ uint64_t Gemma4Model::rings_bytes(int card) const {
     return n;
 }
 
-bool Gemma4Model::experts_off() const { return experts_ && experts_->off_card(); }
+bool Gemma4Model::experts_off() const {
+    for (int card = 0; card < (split() ? 2 : 1); ++card)
+        if (experts_[(size_t) card] && experts_[(size_t) card]->off_card()) return true;
+    return false;
+}
 
 int Gemma4Model::window_rows() const {
     return gemma4::window_rows(sessions(), (pooled_ || !pack_.geo.moe()) && !experts_off());

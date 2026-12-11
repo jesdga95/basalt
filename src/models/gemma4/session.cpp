@@ -366,8 +366,17 @@ public:
             win_pos_ = r.pos + t0;
             win_rows_ = n;
             if (!want) {
-                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != cudaSuccess)
-                    return {model::Status::Error, "gemma4: the window failed"};
+                bool off = false;
+                for (int card = 0; card < (m_.split() ? 2 : 1); ++card)
+                    if (TierExperts* ex = m_.experts(card); ex && ex->off_card()) { off = true; break; }
+                if (off && !last) {
+                    const int cards = m_.split() ? 2 : 1;
+                    for (int card = 0; card < cards; ++card) {
+                        core::OnDevice here(m_.card_device(card));
+                        if (core::window_sync::host_sync(card == 0 ? main_stream_ : second_stream_) != cudaSuccess)
+                            return {model::Status::Error, "gemma4: the window failed"};
+                    }
+                }
                 continue;
             }
             const int32_t* p = draw(r, t0, head, err, stream_);
@@ -453,6 +462,17 @@ public:
         stale_ = true;   // until the rows are in (an error or an exception leaves it set)
         std::string err;
         if (m_.split()) {
+            // each card's prompt path stages its own tier's experts off its card
+            if (!sh_->prompt.begin(stream_, err)) return {model::Status::Error, "gemma4: " + err};
+            struct End {
+                PromptPath& p;
+                ~End() { p.end(); }
+            } end{sh_->prompt};
+            if (!split_sh_->prompt.begin(second_stream_, err)) return {model::Status::Error, "gemma4: " + err};
+            struct EndSecond {
+                PromptPath& p;
+                ~EndSecond() { p.end(); }
+            } end_second{split_sh_->prompt};
             for (int t0 = 0; t0 < r.n_tokens;) {
                 if (r.stop && r.stop()) break;
                 const int64_t at = r.pos + t0;
@@ -629,11 +649,19 @@ public:
     // the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
     std::string info_words() const override {
         const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
+        if (m_.split() && g_.moe()) {
+            int64_t slots = 0, primary = 0;
+            uint64_t ram = 0;
+            for (int card = 0; card < 2; ++card)
+                if (core::ExpertTier* t = m_.tier(card)) {
+                    slots += t->gpu_slots();
+                    ram += t->ram_bytes();
+                    if (card == 0) primary = t->slots();
+                }
+            return "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
+                   " ram_experts_mib=" + std::to_string(ram >> 20) + " " + kv + " " + program::spill_words({});
+        }
         core::ExpertTier* t = m_.tier();
-        if (m_.split() && g_.moe())
-            return "expert_slots=" + std::to_string((int64_t) g_.n_layers * g_.n_expert) +
-                   " expert_slots_primary=" + std::to_string((int64_t) m_.cut() * g_.n_expert) +
-                   " ram_experts_mib=0 " + kv + " " + program::spill_words({});
         return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
                        " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
                  : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
@@ -958,25 +986,27 @@ public:
 
     // the tier's lookups when experts are off the card; else every lookup is a hit
     ExpertCounts expert_counts() const override {
-        const core::ExpertTier* t = m_.tier();
-        if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
-        return {lookups_, lookups_, 0, 0};
+        ExpertCounts n;
+        bool off = false;
+        for (int card = 0; card < (m_.split() ? 2 : 1); ++card) {
+            const core::ExpertTier* t = m_.tier(card);
+            if (t && m_.experts(card) && m_.experts(card)->off_card()) {
+                n.hits += t->hits();
+                n.lookups += t->lookups();
+                n.offloaded += t->offloaded();
+                n.files += t->file_lookups();
+                off = true;
+            }
+        }
+        return off ? n : ExpertCounts{lookups_, lookups_, 0, 0};
     }
     std::vector<CardExperts> experts_by_card() const override {
-        const core::ExpertTier* t = m_.tier();
-        if (!t) {
-            if (!m_.split() || !g_.moe()) return {};
-            std::vector<CardExperts> out(2);
-            for (int card = 0; card < 2; ++card) out[(size_t) card].device = m_.card_device(card);
-            for (int l = 0; l < g_.n_layers; ++l) {
-                CardExperts& c = out[(size_t) m_.card_of(l)];
-                c.slots += g_.n_expert;
-                c.bytes += (uint64_t) g_.n_expert * m_.layer(l).blob_bytes;
-            }
-            return out;
-        }
         std::vector<CardExperts> out;
-        for (const auto& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
+        for (int card = 0; card < (m_.split() ? 2 : 1); ++card) {
+            const core::ExpertTier* t = m_.tier(card);
+            if (!t) continue;
+            for (const auto& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
+        }
         return out;
     }
 
@@ -1029,6 +1059,29 @@ private:
     }
 
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
+        if (m_.split()) {
+            // each card's tier learns the window before it and takes the one before it back on its own stream
+            struct ReturnMain {
+                Session& s;
+                ~ReturnMain() { s.set_card(0); }
+            } return_main{*this};
+            for (int card = 0; card < 2; ++card) {
+                set_card(card);
+                if (TierExperts* ex = m_.experts(card); ex && !ex->begin_window(stream_, err)) return false;
+            }
+            set_card(0);   // launch_window reads the first card's layers first
+            const bool ok = launch_window(tokens, rows, pos0, head, err);
+            bool good = ok;
+            for (int card = 0; card < 2; ++card) {
+                set_card(card);
+                if (TierExperts* ex = m_.experts(card)) {
+                    ex->issue_copies();
+                    ex->end_window(rows, stream_);
+                    if (ex->failed(err)) good = false;
+                }
+            }
+            return good;
+        }
         TierExperts* ex = m_.experts();
         if (ex && !ex->begin_window(stream_, err)) return false;
         const bool ok = launch_window(tokens, rows, pos0, head, err);
@@ -1216,7 +1269,7 @@ private:
                 bk::RouterArgs ra;
                 ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
                 bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
-                TierExperts* ex = m_.experts();
+                TierExperts* ex = m_.experts(m_.card_of(l0));
                 const bool off = ex && ex->off_card();
                 if (off) ex->ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
                 bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex ? ex->tab(l) : w.expert_tab,

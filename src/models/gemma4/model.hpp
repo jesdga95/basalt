@@ -102,7 +102,6 @@ public:
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones(int card = 0) const { return card == 1 ? ones_second_ : ones_; } ///< router input's unweighted norm
-    const unsigned long long* split_expert_tabs() const { return split_expert_tabs_.data(); }
     int64_t n_ff_pad() const { return n_ff_pad_; }            ///< the MLP's inner width as the products read it
     bool mlp_nvfp4() const { return mlp_nvfp4_; }             ///< the MLP's projections are NVFP4 planes (else FP8)
     KvType kv_type() const { return kv_; }
@@ -118,13 +117,17 @@ public:
     /// [vision] The sessions' prompt path (session.cpp's shared scratch registers it, null once it is gone): its buffers are
     /// the room the image encoder borrows.
     void set_prompt(PromptPath* p) const { prompt_ = p; }
-    /// The routed experts' placement (null for a dense model) and their tables and hand-off (experts.hpp).
-    core::ExpertTier* tier() const { return tier_.get(); }
-    TierExperts* experts() const { return experts_.get(); }
-    /// A prompt's staging of the experts off the card: the experts a layer's buffer holds (0: every expert is on the card)
+    /// The routed experts' placement on `card` (null for a dense model) and their tables and hand-off (experts.hpp). A
+    /// split has one per card; a pack served on one card uses card 0.
+    core::ExpertTier* tier(int card = 0) const { return tier_[(size_t) card].get(); }
+    TierExperts* experts(int card = 0) const { return experts_[(size_t) card].get(); }
+    /// `card`'s tier covers layers [tier_lo, tier_lo + tier_n).
+    int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
+    int tier_n(int card = 0) const { return tier_n_[(size_t) card]; }
+    /// A prompt's staging of the experts off `card`: the experts a layer's buffer holds (0: every expert is on the card)
     /// and the bytes of each.
-    int stage_experts() const { return stage_experts_; }
-    uint64_t stage_slot() const { return stage_slot_; }
+    int stage_experts(int card = 0) const { return stage_experts_[(size_t) card]; }
+    uint64_t stage_slot(int card = 0) const { return stage_slot_[(size_t) card]; }
     /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
     /// its conversation grows, its rings and logits while it holds one.
     bool pooled() const { return pooled_; }
@@ -160,17 +163,24 @@ private:
     bool parked_ = false;
     uint64_t card_spare_ = 0;   ///< the free VRAM the plan keeps beside the caches
     ExpertRoom expert_room() const;
-    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
-    std::unique_ptr<core::ExpertTier> tier_;
+    /// The tier descriptor of `card`: the MoE layers it covers, its own device in a split, the shared CPU pool.
+    core::ExpertTierSpec tier_spec(int card, const model::LoadRequest& req) const;
+    /// Sizes `card`'s homes from what it has left (`need` is what the card keeps beside the tier) and queues its experts'
+    /// reads in `reads`.
+    bool open_tier(const model::LoadRequest& req, int card, uint64_t need, uint64_t free_b, core::LoadPlan& reads,
+                   std::string& err);
+    std::array<std::shared_ptr<core::ExpertTier>, 2> tier_;
     bool pooled_ = false;
     std::array<core::SharedKvPool, 2> kv_pool_;
     std::array<cudaStream_t, 2> clear_stream_{};
     std::array<uint64_t, 2> least_{}, pool_spare_{};
     uint64_t pool_room(int card = 0) const;   ///< the device memory the card's pool may take now
-    std::unique_ptr<TierExperts> experts_;
-    float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
-    int stage_experts_ = 0;
-    uint64_t stage_slot_ = 0;
+    std::array<std::unique_ptr<TierExperts>, 2> experts_;
+    std::array<float*, 2> tier_rows_{};   ///< mapped [kMoePairs][n_embd]: the host's expert rows, one per card
+    std::array<int, 2> stage_experts_{};
+    std::array<uint64_t, 2> stage_slot_{};
+    std::array<int, 2> tier_lo_{0, 0}, tier_n_{0, 0};
+    mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   ///< a split's two tiers share one CPU worker budget
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     /// An FP8 matrix, or with `nvfp4` an NVFP4-planes one; its bytes added to `bytes`.
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
@@ -189,7 +199,6 @@ private:
     float* output_norm_ = nullptr;
     float* ones_ = nullptr;
     float* ones_second_ = nullptr;
-    std::vector<unsigned long long> split_expert_tabs_;
     RopeTab rope_swa_[2], rope_full_[2];
     const float* cut_norm_ = nullptr;
     int cut_ = 0, second_ = -1, weight_device_ = 0;

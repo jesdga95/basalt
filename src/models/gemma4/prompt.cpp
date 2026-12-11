@@ -100,6 +100,7 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const Gemma4Model& m, std::string& err) {
     m_ = &m;
     cudaGetDevice(&device_);
+    card_ = m.split() && device_ == m.card_device(1) ? 1 : 0;
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -142,12 +143,7 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
-    if (m.split() && m.geo().moe() &&
-        cudaMemcpy(tabs_, m.split_expert_tabs(), (size_t) m.geo().n_layers * m.geo().n_expert * sizeof(unsigned long long),
-                   cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = "cannot write the split prompt's expert tables";
-        return false;
-    }
+    // the experts' tables come from this card's tier in begin() (a split has one prompt path per card)
     if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
     return true;
 }
@@ -155,51 +151,54 @@ bool PromptPath::unpark(std::string& err) {
 bool PromptPath::begin(cudaStream_t st, std::string& err) {
     const Gemma4Model& m = *m_;
     const Geometry& g = m.geo();
-    core::ExpertTier* tier = m.tier();
+    const core::OnDevice on(m.card_device(card_));
+    core::ExpertTier* tier = m.tier(card_);
     if (!tier) return true;
-    if (!m.experts()->prompt_begin(st, err)) return false;
+    if (!m.experts(card_)->prompt_begin(st, err)) return false;
     // every copy lands (the promotions the last window queued too); with experts off the card, the copies beside the
     // homes give the staging its room
-    if (m.stage_experts() > 0) tier->shrink();
+    const int stage = m.stage_experts(card_);
+    if (stage > 0) tier->shrink();
     tier->settle();
     const int NE = g.n_expert;
+    const int lo = m.tier_lo(card_), n_loc = m.tier_n(card_);
     ram_.assign((size_t) g.n_layers, {});
     int most = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
+    for (int i = 0; i < n_loc; ++i) {
         int n = 0;
-        for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
+        for (int e = 0; e < NE; ++e) n += tier->locate(i, e).dev == nullptr;
         most = std::max(most, n);
     }
-    if (most > m.stage_experts()) {
-        if (m.stage_experts() > 0) tier->grow();
-        err = "the prompt's staging holds " + std::to_string(m.stage_experts()) + " experts a layer, a layer has " +
+    if (most > stage) {
+        if (stage > 0) tier->grow();
+        err = "the prompt's staging holds " + std::to_string(stage) + " experts a layer, a layer has " +
               std::to_string(most) + " off the card";
         return false;
     }
     if (most > 0) {
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
-        const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
+        const size_t bytes = 2 * (size_t) most * m.stage_slot(card_) + 4096;
         if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
             cudaGetLastError();
             staging_ = nullptr;
-            if (m.stage_experts() > 0) tier->grow();
+            if (stage > 0) tier->grow();
             err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
             return false;
         }
     }
     began_ = true;
     std::vector<unsigned long long> tab((size_t) g.n_layers * NE);
-    for (int l = 0; l < g.n_layers; ++l) {
+    for (int l = lo; l < lo + n_loc; ++l) {
         int k = 0;
         for (int e = 0; e < NE; ++e) {
-            const core::ExpertTier::Source s = tier->locate(l, e);
+            const core::ExpertTier::Source s = tier->locate(l - lo, e);
             if (s.dev) {
                 tab[(size_t) l * NE + e] = (unsigned long long) s.dev;
                 continue;
             }
-            tab[(size_t) l * NE + e] = (unsigned long long) (staging_ + ((size_t) (l & 1) * stage_n_ + k) * m.stage_slot());
-            ram_[(size_t) l].push_back({k++, tier->host_blob(l, e), m.layer(l).blob_bytes});
+            tab[(size_t) l * NE + e] = (unsigned long long) (staging_ + ((size_t) (l & 1) * stage_n_ + k) * m.stage_slot(card_));
+            ram_[(size_t) l].push_back({k++, tier->host_blob(l - lo, e), m.layer(l).blob_bytes});
         }
     }
     if (cudaMemcpyAsync(tabs_, tab.data(), tab.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice, st) != cudaSuccess ||
@@ -213,6 +212,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
 
 void PromptPath::end() {
     if (!began_) return;
+    const core::OnDevice on(m_->card_device(card_));
     began_ = false;
     if (staging_) {
         cudaStreamSynchronize(copy_);
@@ -220,14 +220,14 @@ void PromptPath::end() {
         staging_ = nullptr;
         stage_n_ = 0;
     }
-    if (m_->stage_experts() > 0) m_->tier()->grow();
+    if (m_->stage_experts(card_) > 0) m_->tier(card_)->grow();
 }
 
 void PromptPath::issue(int l) {
     const int b = l & 1;
     cudaStreamWaitEvent(copy_, done_[b], 0);
     for (const Staged& x : ram_[(size_t) l])
-        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(), x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+        cudaMemcpyAsync(staging_ + ((size_t) b * stage_n_ + x.k) * m_->stage_slot(card_), x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
     cudaEventRecord(copied_[b], copy_);
 }
 
@@ -272,8 +272,8 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int64_t F = m.n_ff_pad();
     const float eps = g.rms_eps;
     const int32_t* pos = io_ + kChunk;
-    if (staging_)
-        for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
+    if (staging_)   // the slice's first two layers (a split card's first_layer is its lo, not 0)
+        for (int l = first_layer; l < std::min(first_layer + 2, g.n_layers); ++l) issue(l);
     constexpr int kSlice = 4;   // layers a paced slice launches
     if (last_layer < 0) last_layer = g.n_layers;
     for (int l = first_layer; l < last_layer; ++l) {

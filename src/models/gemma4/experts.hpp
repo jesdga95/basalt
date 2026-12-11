@@ -29,8 +29,10 @@ class Gemma4Model;
 class TierExperts {
 public:
     ~TierExperts();
-    /// `rows`: mapped host rows [kMoePairs][n_embd] the host's pairs land in.
-    static std::unique_ptr<TierExperts> make(const Gemma4Model& m, core::ExpertTier& tier, float* rows, std::string& err);
+    /// `rows`: mapped host rows [kMoePairs][n_embd] the host's pairs land in. `card`'s tier covers the model's layers
+    /// [tier_lo(card), tier_lo(card) + tier_n(card)) (a split card's slice; one card: every layer).
+    static std::unique_ptr<TierExperts> make(const Gemma4Model& m, core::ExpertTier& tier, int card, float* rows,
+                                             std::string& err);
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;

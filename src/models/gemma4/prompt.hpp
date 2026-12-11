@@ -69,6 +69,7 @@ private:
 
     const Gemma4Model* m_ = nullptr;
     int device_ = 0;
+    int card_ = 0;                     // the card whose layers this path reads (a split has one per card)
     void* base_ = nullptr;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
