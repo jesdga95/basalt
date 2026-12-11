@@ -29,6 +29,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -44,6 +45,19 @@
 namespace basalt::core {
 
 class NativeHead;
+
+inline void bind_batch_drawn_row(kernels::SamplerParams& sp, int t, int j, int n, const int32_t* tokens) {
+    if (sp.n_drawn > 0 && j < sp.n_drawn && j + 1 < n && sp.q_ids && sp.q_p && sp.q_n > 0) {
+        sp.n_drawn = 1;
+        sp.drafts = tokens + t + 1;
+        sp.q_ids += (size_t) j * sp.q_n;
+        sp.q_p += (size_t) j * sp.q_n;
+    } else {
+        sp.n_drawn = sp.q_n = 0;
+        sp.drafts = sp.q_ids = nullptr;
+        sp.q_p = nullptr;
+    }
+}
 
 struct Dflash2Config {
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0, conv_group = 0;
@@ -121,30 +135,42 @@ public:
                        std::string& err);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
-    /// exact top-k proposal distribution into last_q_ids_dev() / last_q_p_dev() for speculative rejection sampling.
+    /// exact top-k proposal distribution and tokens into the dedicated solo bank.
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
                const kernels::CandidateDraw* draw = nullptr);
-    const int32_t* last_ids_dev() const { return ids_; }
-    const int32_t* last_q_ids_dev() const { return q_ids_; }
-    const float* last_q_p_dev() const { return q_p_; }
-    const int32_t* batch_ids_dev(int i) const { return ids_ + (size_t) i * (size_t) drafts(); }
-    const int32_t* batch_q_ids_dev(int i) const { return q_ids_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
-    const float* batch_q_p_dev(int i) const { return q_p_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
-    /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
-    int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
-    /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
-    /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
-    /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
-    /// never waits between passes.
     static constexpr int kBatchSlots = 64;
+    static size_t bank_offset(int bank, int drafts, int top_k) { return (size_t) bank * drafts * top_k; }
+    const int32_t* slot_q_ids_dev(int sess) const { return q_ids_ + bank_offset(sess, drafts(), c_.top_k); }
+    const float* slot_q_p_dev(int sess) const { return q_p_ + bank_offset(sess, drafts(), c_.top_k); }
+    const int32_t* solo_ids_dev() const { return solo_ids_; }
+    const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots); }
+    const float* solo_q_p_dev() const { return slot_q_p_dev(kBatchSlots); }
+    static void bind_draw_bank(kernels::CandidateDraw& draw, const int* sess, int i, int drafts, int top_k, int32_t* ids, float* p) {
+        const size_t off = bank_offset(sess ? sess[i] : kBatchSlots, drafts, top_k);
+        draw.q_ids = draw.temperature > 0.0f ? ids + off : nullptr;
+        draw.q_p = draw.temperature > 0.0f ? p + off : nullptr;
+    }
+    /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
+    bool take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
+    static bool batch_plan_valid(const int* sess, int count) {
+        if (count < 1 || count > kBatchSlots) return false;
+        bool seen[kBatchSlots] = {};
+        for (int i = 0; i < count; ++i) {
+            if (sess[i] < 0 || sess[i] >= kBatchSlots || seen[sess[i]]) return false;
+            seen[sess[i]] = true;
+        }
+        return true;
+    }
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
     int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
+    /// Each session drafts from anchor[i] at pos[i] using its own rings and proposal bank sess[i].
+    /// Passes stage readbacks in compact launch order without waiting between passes.
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
                      const kernels::CandidateDraw* draws = nullptr);
-    /// Session i's drafts of the last draft_batch (i its index in that call; block - 1 of them, at most max_n); the
-    /// first call syncs `s`.
-    int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    uint64_t launch_gen() const { return launch_gen_; }
+    /// Read compact row i of launch gen. Its first read waits for the entire batch.
+    bool take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
 
     double ms_draft = 0;
     int64_t rounds = 0;
@@ -169,7 +195,8 @@ private:
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr);
-    void emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s);
+    bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
+    bool retire_scratch(std::string& err);
     void destroy_batch_graphs();
 
     Dflash2Config c_;
@@ -230,8 +257,9 @@ private:
                                         ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
                                         ///< projected (an OOB ring write)
     int32_t *tok_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
-    int32_t* q_ids_ = nullptr;   // [kBatchSlots][block-1][top_k] proposal ids on device (drawn drafts)
-    float* q_p_ = nullptr;       // [kBatchSlots][block-1][top_k] proposal probs on device (drawn drafts)
+    int32_t* solo_ids_ = nullptr;
+    int32_t* q_ids_ = nullptr;   // [physical slots + solo][block-1][top_k]
+    float* q_p_ = nullptr;
     kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
     kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
     int64_t sel_rows_ = 0;
@@ -240,7 +268,10 @@ private:
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
-    bool batch_synced_ = true;
+    uint64_t launch_gen_ = 0;
+    int batch_count_ = 0;
+    bool batch_synced_ = true, batch_failed_ = false, scratch_in_flight_ = false;
+    cudaStream_t scratch_stream_ = nullptr;
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
