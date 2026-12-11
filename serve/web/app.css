@@ -245,16 +245,28 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 /* Requests: queue and history | tokens per request | last, best, totals, cache */
 .pane#p-req { overflow: hidden; padding-bottom: 0; }
 /* the queue and history scroll in their column; the chart takes the column's height; the two figure lists never scroll */
-.rq { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 220px 250px 250px; gap: 40px; }
+.rq { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 150px 250px 250px; gap: 40px; }
 .rq > * { min-height: 0; overflow: auto; padding-bottom: 18px; }
 .rq > .fixed { overflow: visible; padding-bottom: 0; }
 .rq .fixed .kv > div { padding: 3px 0; line-height: 18px; }
 .rq .fixed h3:not(:first-child) { margin-top: 14px; }
-.rq td { padding: 8px 10px 8px 0; }
-.rq th { padding-right: 10px; }
+.rq td { padding: 8px 8px 8px 0; }
+.rq th { padding-right: 8px; }
+.rq tr > :last-child { padding-right: 0; }
+/* below the full page width the request table keeps the whole width and the three lists sit under it, the pane scrolling */
+@media (min-width: 1181px) and (max-width: 1599px) {
+  .pane#p-req { overflow: auto; }
+  .rq { height: auto; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px 40px; }
+  .rq-main { grid-column: 1 / -1; overflow: visible; }
+  .rq-side.chart .cx-chart { min-height: 140px; }
+}
 .rq-side.chart { display: flex; flex-direction: column; overflow: hidden; }
 .rq-side.chart .cx-hist { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .rq-side.chart .cx-chart { flex: none; height: clamp(110px, 16vh, 240px); }   /* the chart grows a little with the window; the rest is calm space */
+/* the narrow chart column: the count goes under the title and a legend entry never splits */
+.rq-side.chart h3 { flex-wrap: wrap; row-gap: 6px; }
+.rq-side.chart .lg { flex-wrap: wrap; row-gap: 4px; }
+.rq-side.chart .lg span { white-space: nowrap; }
 .rq-main h3:not(:first-child), .rq-side h3:not(:first-child) { margin-top: 24px; }
 .qnone { font: 400 var(--fs-meta)/1 var(--font-sans); color: var(--fg-3); padding: 2px 0; }
 .qsum { display: flex; gap: 24px; margin-bottom: 8px; font: 400 var(--fs-meta)/1 var(--font-mono); color: var(--fg-2); }
@@ -496,7 +508,8 @@ a.tot { color: inherit; text-decoration: none; }
   .col.exp .hd { align-self: stretch; }
   .map { flex: none; height: 240px; }
   .none { grid-column: 1 / -1; }
-  .rq { grid-template-columns: minmax(0, 1fr); gap: 32px; }
+  .rq { grid-template-columns: minmax(0, 1fr); gap: 32px; height: auto; }
+  .pane#p-req { overflow: auto; }
   .hw, .sl2, .scards.n2, .scards.n3, .scards.n4, .gpus.rich.n2, .gch3 { grid-template-columns: minmax(0, 1fr); gap: 20px; }
   .scard.full .secs, .scard.half .secs, .scard.quarter .secs { grid-template-columns: 1fr 1fr; row-gap: 16px; }
   .scards, .hw { height: auto; max-height: none; }
