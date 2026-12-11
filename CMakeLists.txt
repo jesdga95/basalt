@@ -10,7 +10,13 @@ endif()
 if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
 endif()
+# Set the default after reading the toolchain and before enabling the languages.
+list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 project(basalt VERSION 0.7.3 LANGUAGES C CXX CUDA)
+list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
+  unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
+endif()
 include(cmake/target_arch.cmake)
 # The version reaches the sources that print it as a header (on the include path of the targets that hold them), not
 # as a definition on every compile command: a new version recompiles those sources alone.
@@ -20,9 +26,6 @@ file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/basalt_version.h
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
-endif()
 
 option(BUILD_TESTING "Build the tests and parity programs" OFF)
 option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
