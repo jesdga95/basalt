@@ -62,6 +62,8 @@ def rewrite_projector_types(path) -> bytes:
     blob = pathlib.Path(path).read_bytes()
     w = GGUFWriter(alignment=src.alignment)
     for key, value in src.metadata.items():
+        if key == "general.file_type" and value == 1 and any(t.type_name == "F16" for t in src.tensors):
+            value = 32   # MOSTLY_BF16: the file no longer holds an F16 tensor it claims
         w.add(key, value, src.meta_types.get(key))
     for t in src.tensors:
         size = t.expected_bytes()
