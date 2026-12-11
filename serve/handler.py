@@ -1,6 +1,7 @@
 """The HTTP server and its request handler: routes, authentication, CORS and streaming."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -182,7 +183,19 @@ def make_handler(target: Service | Router):
                 if v:
                     return v
             v = req.get("session_id") if isinstance(req, dict) else None
-            return v if isinstance(v, str) and v else None
+            if isinstance(v, str) and v:
+                return v
+            messages = req.get("messages") if isinstance(req, dict) else None
+            if isinstance(messages, list) and len(messages) > 1:
+                for m in messages:
+                    if not isinstance(m, dict) or m.get("role") != "user":
+                        continue
+                    content = m.get("content")
+                    text = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=False)
+                    if isinstance(text, str) and text:
+                        return "chat:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+                    break
+            return None
 
         def _pin_session(self) -> bool:
             """Per-request opt-in (`x-session-conversations: 1`): keep this session pinned to a single slot."""
@@ -1007,7 +1020,8 @@ def make_handler(target: Service | Router):
             return True
 
         def _logs(self):
-            """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""
+            """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id.
+            With level=<info|warn|err>, only that level's lines: the newest `limit` of them in the buffer."""
             query = parse_qs(urlsplit(self.path).query)
 
             def number(name, default):
@@ -1018,8 +1032,12 @@ def make_handler(target: Service | Router):
             after = number("after", None) if "after" in query else None
             limit = min(number("limit", LOG_FIRST_LINES), LOG_MAX_LINES) if after is None else \
                 min(number("limit", LOG_MAX_LINES), LOG_MAX_LINES)
-            lines, last = shared.logs.since(after or 0, limit)
-            self._json(200, {"lines": lines, "last": last})
+            level = (query.get("level", [""])[0]).lower()
+            if level in ("info", "warn", "err"):
+                lines, last = shared.logs.level_lines(level, after or 0, limit)
+            else:
+                lines, last = shared.logs.since(after or 0, limit)
+            self._json(200, {"lines": lines, "last": last, "levels": shared.logs.levels()})
 
         def _sse(self):
             if self.sse_open:
