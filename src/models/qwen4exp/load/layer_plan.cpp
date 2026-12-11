@@ -37,7 +37,7 @@ int layer_plan(Context& context) {
     // Initial free-VRAM estimate per card used only to choose the layer-split cut before weights and sessions exist.
     // Once sessions and heads are allocated, cache_fill prices each stage's post-cache buffers from their exact shapes.
     const int64_t kWindowMib = 96;       // initial cut estimate for verify windows
-    const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
+    const int64_t kDrafterMib = 1000;    // the drafter (MTP or DFlash 2) and its copy of the head, on the first stage
     const int64_t kHeadMib = 600;        // the head, on the last stage
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);

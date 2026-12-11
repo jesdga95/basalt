@@ -620,7 +620,7 @@ int sessions(Context& context) {
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2 &&
         !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
-                      basalt::models::qwen4exp::window_rows(o), err)) {
+                      basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
         basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
     }
@@ -663,7 +663,7 @@ int sessions(Context& context) {
     }
     basalt::core::NativeHead native_head;
     basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
-    if (multi_gpu && mtp_on) {
+    if (multi_gpu && (mtp_on || df_on)) {
         if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;

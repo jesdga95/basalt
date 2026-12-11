@@ -86,7 +86,7 @@ public:
     /// (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none;
     /// `window_rows`: the most rows a verify window writes to lane 0's taps.
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-              int window_rows, std::string& err);
+              int window_rows, std::string& err, bool mapped_shared = false);
     /// One session's ring set, in bytes as it is allocated (one allocation).
     uint64_t ring_set_bytes() const;
     /// Session `sess` holds its ring set.
@@ -122,7 +122,8 @@ public:
 
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
-    bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
+                const float* taps_override = nullptr);
     /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
     /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
@@ -132,7 +133,7 @@ public:
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
-                       std::string& err);
+                       std::string& err, const float* taps_override = nullptr);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
     /// exact top-k proposal distribution and tokens into the dedicated solo bank.
@@ -140,11 +141,15 @@ public:
                const kernels::CandidateDraw* draw = nullptr);
     static constexpr int kBatchSlots = 64;
     static size_t bank_offset(int bank, int drafts, int top_k) { return (size_t) bank * drafts * top_k; }
-    const int32_t* slot_q_ids_dev(int sess) const { return q_ids_ + bank_offset(sess, drafts(), c_.top_k); }
-    const float* slot_q_p_dev(int sess) const { return q_p_ + bank_offset(sess, drafts(), c_.top_k); }
+    const int32_t* slot_q_ids_dev(int sess, int out_bank = 0) const {
+        return q_ids_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
+    }
+    const float* slot_q_p_dev(int sess, int out_bank = 0) const {
+        return q_p_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
+    }
     const int32_t* solo_ids_dev() const { return solo_ids_; }
-    const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots); }
-    const float* solo_q_p_dev() const { return slot_q_p_dev(kBatchSlots); }
+    const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots, 0); }
+    const float* solo_q_p_dev() const { return slot_q_p_dev(kBatchSlots, 0); }
     static void bind_draw_bank(kernels::CandidateDraw& draw, const int* sess, int i, int drafts, int top_k, int32_t* ids, float* p) {
         const size_t off = bank_offset(sess ? sess[i] : kBatchSlots, drafts, top_k);
         draw.q_ids = draw.temperature > 0.0f ? ids + off : nullptr;
@@ -167,7 +172,7 @@ public:
     /// Each session drafts from anchor[i] at pos[i] using its own rings and proposal bank sess[i].
     /// Passes stage readbacks in compact launch order without waiting between passes.
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err,
-                     const kernels::CandidateDraw* draws = nullptr);
+                     const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
     uint64_t launch_gen() const { return launch_gen_; }
     /// Read compact row i of launch gen. Its first read waits for the entire batch.
     bool take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
@@ -194,7 +199,7 @@ private:
     void* dev(size_t bytes, bool& ok);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
-                    std::string& err, const kernels::CandidateDraw* draws = nullptr);
+                    std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
     bool retire_scratch(std::string& err);
     void destroy_batch_graphs();
@@ -256,6 +261,17 @@ private:
                                         ///< windows) and the prompt-read thread both RMW it for the same session, and a
                                         ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
                                         ///< projected (an OOB ring write)
+    static constexpr int kOutBanks = 2;
+    bool mapped_shared_ = false;
+    void* solo_ids_host_ = nullptr;
+    void* ids_host_[kOutBanks] = {};
+    void* q_ids_host_[kOutBanks] = {};
+    void* q_p_host_[kOutBanks] = {};
+    int32_t* ids_bank_[kOutBanks] = {};
+    int32_t* q_ids_bank_[kOutBanks] = {};
+    float* q_p_bank_[kOutBanks] = {};
+    cudaEvent_t lane0_ev_ = nullptr;
+    bool lane0_ev_recorded_ = false;
     int32_t *tok_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int32_t* solo_ids_ = nullptr;
     int32_t* q_ids_ = nullptr;   // [physical slots + solo][block-1][top_k]
