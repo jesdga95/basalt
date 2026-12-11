@@ -1,0 +1,35 @@
+{
+  "submitter": "MrHuangTheHero",
+  "date": "2026-12-11",
+  "commit": "fcdf3034b7",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "4.0 x16"
+    }
+  ],
+  "ram_gib": 47,
+  "cpu": "AMD Ryzen 7 3700X, 8 cores",
+  "ram_gbps": 25.8,
+  "os": "WSL2",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3435.5,
+  "prefill_64k_tps": 7513.8,
+  "decode_tps": 574.2,
+  "decode_conv_tps": 313.1,
+  "decode_struct_tps": 895.3,
+  "decode_prose_tps": 246.8,
+  "accept_conv_pct": 71.5,
+  "accept_struct_pct": 94.2,
+  "accept_prose_pct": 62.6,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
