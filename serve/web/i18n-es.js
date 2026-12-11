@@ -106,7 +106,7 @@ window.BASALT_LOCALES.es = {
   "hardware.trafficOut": "Tráfico de salida",
   "hardware.expertsHeld": "Expertos en VRAM",
   "hardware.throttling": "Limitación",
-  "hardware.throttleNone": "ninguna",
+  "hardware.throttleNone": "N/A",
   "hardware.noGpuReadings": "Sin lecturas de GPU.",
   "hardware.experts": "Expertos",
   "hardware.other": "Otros",
