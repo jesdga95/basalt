@@ -80,6 +80,8 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     memo_keys_.clear();
     memo_ids_.clear();
     std::fill(byte_id_, byte_id_ + 256, -1);
+    std::fill(spm_ascii_, spm_ascii_ + 128, -1);
+    spm_space_id_ = -1;
     (void) tokenizer::cpt_flag_table();   // built here, not on the first request
 
     std::vector<int8_t> types;
@@ -158,8 +160,14 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
             size_t i = 0;
             if (ty == 3 || ty == 4 || bytes_of.empty()) continue;
             (void) json::next_cp(bytes_of, i);
-            if (i == bytes_of.size()) chars_.emplace(bytes_of, id);
+            if (i == bytes_of.size()) {
+                chars_.emplace(bytes_of, id);
+                if (bytes_of.size() == 1 && (uint8_t) bytes_of[0] < 0x80) spm_ascii_[(uint8_t) bytes_of[0]] = id;
+            }
         }
+        spm_space_id_ = spm_ascii_[' '];
+        for (int b = 0; b < 128; ++b)
+            if (spm_ascii_[b] < 0) spm_ascii_[b] = byte_id_[b];
     } else {
         for (int b = 0; b < 256; ++b) {
             const char c = (char) b;
@@ -250,26 +258,98 @@ int32_t Tokenizer::find_merge(int32_t left, int32_t right, uint32_t& rank) const
     }
 }
 
+void Tokenizer::merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out) const {
+    uint32_t rank[kScanMaxSymbols];
+    int32_t merged[kScanMaxSymbols];
+    constexpr uint32_t kNone = 0xFFFFFFFFu;
+    for (size_t i = 0; i + 1 < count; ++i) {
+        uint32_t r;
+        merged[i] = find_merge(sym[i], sym[i + 1], r);
+        rank[i] = merged[i] >= 0 ? r : kNone;
+    }
+    for (;;) {
+        size_t best = 0;
+        uint32_t best_rank = kNone;
+        for (size_t i = 0; i + 1 < count; ++i)
+            if (rank[i] < best_rank) { best_rank = rank[i]; best = i; }
+        if (best_rank == kNone) break;
+        sym[best] = merged[best];
+        if (best + 2 < count) std::memmove(sym + best + 1, sym + best + 2, (count - best - 2) * sizeof(int32_t));
+        if (best + 3 < count) {
+            std::memmove(rank + best + 1, rank + best + 2, (count - best - 3) * sizeof(uint32_t));
+            std::memmove(merged + best + 1, merged + best + 2, (count - best - 3) * sizeof(int32_t));
+        }
+        --count;
+        uint32_t r;
+        if (best + 1 < count) {
+            merged[best] = find_merge(sym[best], sym[best + 1], r);
+            rank[best] = merged[best] >= 0 ? r : kNone;
+        }
+        if (best > 0) {
+            merged[best - 1] = find_merge(sym[best - 1], sym[best], r);
+            rank[best - 1] = merged[best - 1] >= 0 ? r : kNone;
+        }
+    }
+    out.insert(out.end(), sym, sym + count);
+}
+
 bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err) {
     if (!whole_.empty()) {   // ignore_merges: a piece that is an entry is that token
         const auto it = whole_.find(std::string_view((const char*) p, n));
         if (it != whole_.end()) { out.push_back(it->second); return true; }
     }
     if (spm_) {   // each character's entry, or its bytes' fallback tokens; U+2581 is a space
-        sym_.clear();
-        for (size_t i = 0; i < n;) {
-            const uint8_t b = p[i];
-            size_t len = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
-            if (i + len > n) len = 1;
-            std::string_view ch((const char*) p + i, len);
-            if (ch == "\xE2\x96\x81") ch = " ";
-            const auto it = chars_.find(ch);
-            if (it != chars_.end()) sym_.push_back(it->second);
-            else
-                for (size_t j = 0; j < len; ++j) sym_.push_back(byte_id_[p[i + j]]);
-            i += len;
+        auto decode_spm = [&](auto&& emit) {
+            for (size_t i = 0; i < n;) {
+                const uint8_t b = p[i];
+                if (b < 0x80) {
+                    emit(spm_ascii_[b]);
+                    ++i;
+                } else if (b == 0xE2 && i + 2 < n && p[i + 1] == 0x96 && p[i + 2] == 0x81) {
+                    if (spm_space_id_ >= 0) {
+                        emit(spm_space_id_);
+                    } else {
+                        emit(byte_id_[0xE2]);
+                        emit(byte_id_[0x96]);
+                        emit(byte_id_[0x81]);
+                    }
+                    i += 3;
+                } else {
+                    size_t len = (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1;
+                    if (i + len > n) len = 1;
+                    const auto it = chars_.find(std::string_view((const char*) p + i, len));
+                    if (it != chars_.end()) emit(it->second);
+                    else
+                        for (size_t j = 0; j < len; ++j) emit(byte_id_[p[i + j]]);
+                    i += len;
+                }
+            }
+        };
+        if (n == 1 && p[0] < 0x80) {
+            out.push_back(spm_ascii_[p[0]]);
+            return true;
         }
-        n = sym_.size();
+        if (n <= kScanMaxSymbols) {
+            int32_t sym[kScanMaxSymbols];
+            size_t count = 0;
+            decode_spm([&](int32_t id) { sym[count++] = id; });
+            if (count == 0) return true;
+            if (count == 1) { out.push_back(sym[0]); return true; }
+            merge_scan(sym, count, out);
+            return true;
+        }
+        sym_.resize(n);
+        int32_t* dst = sym_.data();
+        size_t count = 0;
+        decode_spm([&](int32_t id) { dst[count++] = id; });
+        sym_.resize(count);
+        n = count;
+        if (n == 0) return true;
+        if (n == 1) { out.push_back(sym_[0]); return true; }
+        if (n <= kScanMaxSymbols) {
+            merge_scan(sym_.data(), n, out);
+            return true;
+        }
     } else {
         if (n == 1) {
             const int32_t id = byte_id_[p[0]];
@@ -279,44 +359,12 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& ou
         }
         if (n <= kScanMaxSymbols) {
             int32_t sym[kScanMaxSymbols];
-            uint32_t rank[kScanMaxSymbols];
-            int32_t merged[kScanMaxSymbols];
             for (size_t i = 0; i < n; ++i) {
                 const int32_t id = byte_id_[p[i]];
                 if (id < 0) { err = "a byte has no token in the vocabulary"; return false; }
                 sym[i] = id;
             }
-            size_t count = n;
-            const uint32_t kNone = 0xFFFFFFFFu;
-            for (size_t i = 0; i + 1 < count; ++i) {
-                uint32_t r;
-                merged[i] = find_merge(sym[i], sym[i + 1], r);
-                rank[i] = merged[i] >= 0 ? r : kNone;
-            }
-            for (;;) {
-                size_t best = 0;
-                uint32_t best_rank = kNone;
-                for (size_t i = 0; i + 1 < count; ++i)
-                    if (rank[i] < best_rank) { best_rank = rank[i]; best = i; }
-                if (best_rank == kNone) break;
-                sym[best] = merged[best];
-                if (best + 2 < count) std::memmove(sym + best + 1, sym + best + 2, (count - best - 2) * sizeof(int32_t));
-                std::memmove(rank + best, rank + best + 1, (count - best - 1) * sizeof(uint32_t));
-                std::memmove(merged + best, merged + best + 1, (count - best - 1) * sizeof(int32_t));
-                --count;
-                uint32_t r;
-                if (best + 1 < count) {
-                    merged[best] = find_merge(sym[best], sym[best + 1], r);
-                    rank[best] = merged[best] >= 0 ? r : kNone;
-                } else {
-                    rank[best] = kNone;
-                }
-                if (best > 0) {
-                    merged[best - 1] = find_merge(sym[best - 1], sym[best], r);
-                    rank[best - 1] = merged[best - 1] >= 0 ? r : kNone;
-                }
-            }
-            out.insert(out.end(), sym, sym + count);
+            merge_scan(sym, n, out);
             return true;
         }
 
@@ -445,6 +493,39 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         }
         return encode_plain(text.substr(a, b - a), out, err);
     };
+    const Span* plain_spans = nullptr;
+    size_t plain_count = 0;
+    if (!plain.empty() && !set.lits.empty()) {
+        bool ordered = true;
+        for (size_t i = 0; i < plain.size(); ++i) {
+            if (plain[i].begin >= plain[i].end || (i > 0 && plain[i - 1].end > plain[i].begin)) {
+                ordered = false;
+                break;
+            }
+        }
+        if (ordered) {
+            plain_spans = plain.data();
+            plain_count = plain.size();
+        } else {
+            plain_spans_.clear();
+            for (const Span& s : plain)
+                if (s.begin < s.end) plain_spans_.push_back(s);
+            std::sort(plain_spans_.begin(), plain_spans_.end(),
+                      [](const Span& a, const Span& b) { return a.begin != b.begin ? a.begin < b.begin : a.end < b.end; });
+            size_t out_i = 0;
+            for (size_t i = 0; i < plain_spans_.size(); ++i) {
+                if (out_i > 0 && plain_spans_[i].begin <= plain_spans_[out_i - 1].end) {
+                    plain_spans_[out_i - 1].end = std::max(plain_spans_[out_i - 1].end, plain_spans_[i].end);
+                } else {
+                    plain_spans_[out_i++] = plain_spans_[i];
+                }
+            }
+            plain_spans_.resize(out_i);
+            plain_spans = plain_spans_.data();
+            plain_count = plain_spans_.size();
+        }
+    }
+    size_t plain_idx = 0;
     while (scan < n && !set.lits.empty()) {
         // the next position at which a literal starts
         size_t at = scan;
@@ -471,7 +552,8 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         if (hit == nullptr) break;
         const size_t end = at + hit->text.size();
         bool inside = false;
-        for (const Span& s : plain) inside = inside || (s.begin <= at && at < s.end);
+        while (plain_idx < plain_count && plain_spans[plain_idx].end <= at) ++plain_idx;
+        if (plain_idx < plain_count && plain_spans[plain_idx].begin <= at) inside = true;
         scan = end;
         if (inside) continue;
         if (at > pos && !encode_run(pos, at)) return false;
