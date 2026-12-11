@@ -176,16 +176,16 @@ NemotronSession::NemotronSession(NemotronModel& model, std::string& err) : model
 bool NemotronSession::alloc_scratch(Scratch& sc, int T, std::string& err) {
     const Geometry& g = g_;
     const int E = g.n_embd, W = g.expert_io();
-    auto f = [&](float*& q, size_t n) {
+    auto f = [&]<typename P>(P*& q, size_t n) {
         if (!err.empty()) return;
         void* v = nullptr;
-        if (cudaMalloc(&v, std::max<size_t>(n, 1) * sizeof(float)) != cudaSuccess) {
+        if (cudaMalloc(&v, std::max<size_t>(n, 1) * sizeof(P)) != cudaSuccess) {
             cudaGetLastError();
             err = "nemotronh: out of device memory for a pass's scratch";
             return;
         }
         sc.blocks.push_back(v);
-        q = (float*) v;
+        q = static_cast<P*>(v);
     };
     f(sc.x, (size_t) T * E);
     f(sc.normed, (size_t) T * E);
@@ -206,7 +206,7 @@ bool NemotronSession::alloc_scratch(Scratch& sc, int T, std::string& err) {
     f(sc.esum, (size_t) T * W);
     f(sc.rlogits, (size_t) T * std::max(g.n_expert, 1));
     f(sc.rweights, (size_t) T * std::max(g.n_used, 1));
-    f(reinterpret_cast<float*&>(sc.rids), (size_t) T * std::max(g.n_used, 1));
+    f(sc.rids, (size_t) T * std::max(g.n_used, 1));
     return err.empty();
 }
 

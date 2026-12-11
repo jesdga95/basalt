@@ -2050,7 +2050,7 @@ int check_nemotronh(cudaStream_t s) {
     constexpr int64_t NE = 1024, NF = 2688;
     constexpr int NTOK = 3;
     int failures = 0;
-    for (const auto [up_type, d_type] : {std::pair<int, int>{GGML_TYPE_NVFP4, GGML_TYPE_NVFP4}, {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}}) {
+    for (const auto& [up_type, d_type] : {std::pair<int, int>{GGML_TYPE_NVFP4, GGML_TYPE_NVFP4}, {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}}) {
         const char* name = up_type == GGML_TYPE_NVFP4 ? "nvfp4/nvfp4" : "iq4_xs/iq4_nl";
         cpu::NativeFmt f;
         std::string err;
