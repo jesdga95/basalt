@@ -5,7 +5,8 @@ const fs = require("node:fs"), path = require("node:path");
 const { chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
   chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
 
-const h = chatRender("hi <img src=x onerror=1> `a<b`\n\n- one\n- two\n\n1. x\n\n```js\nif (a<b) { \"q\" }\n```");
+const tight = s => s.replace(/>\s+</g, "><");
+const h = tight(chatRender("hi <img src=x onerror=1> `a<b`\n\n- one\n- two\n\n1. x\n\n```js\nif (a<b) { \"q\" }\n```"));
 assert.ok(!/<img/.test(h) && h.includes("&lt;img"));
 assert.ok(h.includes("<code>a&lt;b</code>"));
 assert.ok(h.includes("<ul><li>one</li><li>two</li></ul>") && h.includes("<ol><li>x</li></ol>"));
@@ -18,11 +19,14 @@ assert.equal(chatSplit({ reasoning: "r", content: "" }).closed, false);
 const got = []; const feed = chatFrames(d => got.push(d));
 feed('data: {"a":1}\n\ndata: {"b"'); feed(':2}\n\ndata: [DONE]\n\n');
 assert.deepEqual(got, [{ a: 1 }, { b: 2 }, null]);
-const r = chatRender;
+const r = s => tight(chatRender(s));
 assert.ok(r("a **bold** b").includes("<strong>bold</strong>"));
 assert.ok(r("*it* and _it2_ and snake_case_name and 2*3*4").includes("<em>it</em>") && r("_it2_").includes("<em>it2</em>"));
 assert.ok(!r("snake_case_name").includes("<em>") && !r("2 * 3 * 4").includes("<em>"));
-assert.ok(r("# T\n## U\n### V").split('<p class="hd"><strong>').length === 4 && !r("#### no").includes("hd"));
+assert.ok(r("# T\n## U\n### V").split('<p class="hd"><strong>').length === 4 && r("#### four").includes("hd"), "every heading level is one bold line");
+const tb = r("| a | b |\n|---|---|\n| 1 | <b>2</b> |");
+assert.ok(tb.includes('<div class="tw"><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>&lt;b&gt;2&lt;/b&gt;</td></tr></tbody></table></div>'), "tables render, HTML in cells is text");
+assert.ok(!/<script|<img/.test(r("<script>x</script>\n\n![a](https://x.io/i.png)")), "raw HTML and images stay text");
 assert.ok(r("# <b>x</b>").includes("&lt;b&gt;"));
 const lk = r("see [docs](https://a.io/x_y_z?q=1&r=2) now");
 assert.ok(lk.includes('<a href="https://a.io/x_y_z?q=1&amp;r=2" target="_blank" rel="noopener noreferrer">docs</a>') && !lk.includes("<em>"));

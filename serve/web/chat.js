@@ -1,53 +1,38 @@
 "use strict";
 /* The chat drawer: a test bench for the loaded model, one conversation streamed from POST v1/chat/completions.
    It opens from the right under the top bar, over the page. Messages, the two settings and the open state live in
-   sessionStorage so a reload keeps them. Model text is escaped before any markup is built; the renderer knows paragraphs,
-   lists, inline code and fenced code, nothing else. */
+   sessionStorage so a reload keeps them. Model text is rendered by marked with raw HTML
+   escaped (see CHAT_MD). */
 
 const CHAT_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const chatEsc = s => String(s ?? "").replace(/[&<>"']/g, c => CHAT_ESC[c]);
 
 /* ---- the renderer: text in, escaped markup out ---- */
 const CHAT_COPY = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 5.5V4.5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1"/><rect x="5.5" y="5.5" width="8" height="8" rx="2"/></svg>`;
-// inline: code spans and links are lifted out first so nothing inside them is formatted, then bold and italic, all on escaped text
-const chatFmt = e => e.replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, "<strong>$1</strong>")
-  .replace(/(?<![*\w])\*(?=[^\s*])([^*\n]+?)(?<=[^\s*])\*(?![*\w])/g, "<em>$1</em>")
-  .replace(/(?<![\w_])_(?=[^\s_])([^_\n]+?)(?<=[^\s_])_(?![\w_])/g, "<em>$1</em>");
-function chatInline(s) {
-  const keep = [], hold = h => `\u0000${keep.push(h) - 1}\u0000`;
-  let e = chatEsc(s).replace(/`([^`\n]+)`/g, (_, c) => hold(`<code>${c}</code>`));
-  e = e.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s()<>]+)\)/g, (_, t, u) => hold(`<a href="${u}" target="_blank" rel="noopener noreferrer">${chatFmt(t)}</a>`));
-  return chatFmt(e).replace(/\u0000(\d+)\u0000/g, (_, i) => keep[+i]);
-}
+// Markdown goes through marked (serve/web/marked.js, MIT, vendored as published). Raw HTML in the model's text is shown
+// as text, links open only http(s), images show their alt text, headings of any level draw as one bold line.
+const CHAT_MD = (() => {
+  const { Marked } = typeof marked !== "undefined" ? marked : require("./marked.js");
+  const md = new Marked({ gfm: true, breaks: true, async: false });
+  md.use({ renderer: {
+    html: tok => chatEsc(tok.text),
+    image: tok => chatEsc(tok.text || ""),
+    heading(tok) { return `<p class="hd"><strong>${this.parser.parseInline(tok.tokens)}</strong></p>`; },
+    link(tok) {
+      const text = this.parser.parseInline(tok.tokens);
+      return /^https?:\/\//i.test(tok.href) ? `<a href="${chatEsc(tok.href)}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
+    },
+    code(tok) {
+      const lang = (tok.lang || "").split(/\s/)[0];
+      return `<div class="cc"><div class="cch"><span>${chatEsc(lang)}</span><button type="button" data-copy aria-label="${chatEsc(md.copyLabel)}" title="${chatEsc(md.copyLabel)}">${CHAT_COPY}</button></div><pre><code>${chatEsc(tok.text)}</code></pre></div>`;
+    },
+    table(tok) { return `<div class="tw">${this.constructor.prototype.table.call(this, tok)}</div>`; },
+  } });
+  return md;
+})();
 function chatRender(src, copyLabel = "Copy code") {
-  const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n"), out = [];
-  let para = [], list = null, fence = null;
-  const flushPara = () => { if (para.length) out.push(`<p>${para.map(chatInline).join("<br>")}</p>`); para = []; };
-  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map(i => `<li>${chatInline(i)}</li>`).join("")}</${list.tag}>`); list = null; };
-  const code = f => `<div class="cc"><div class="cch"><span>${chatEsc(f.lang)}</span><button type="button" data-copy aria-label="${chatEsc(copyLabel)}" title="${chatEsc(copyLabel)}">${CHAT_COPY}</button></div><pre><code>${chatEsc(f.lines.join("\n"))}</code></pre></div>`;
-  for (const line of lines) {
-    if (fence) {
-      if (/^\s*```\s*$/.test(line)) { out.push(code(fence)); fence = null; } else fence.lines.push(line);
-      continue;
-    }
-    const open = /^\s*```\s*([\w+#.-]*)/.exec(line);
-    if (open) { flushPara(); flushList(); fence = { lang: open[1], lines: [] }; continue; }
-    const hd = /^\s{0,3}#{1,3}\s+(.*?)\s*#*\s*$/.exec(line);
-    if (hd) { flushPara(); flushList(); out.push(`<p class="hd"><strong>${chatInline(hd[1])}</strong></p>`); continue; }
-    const li = /^\s*(?:([-*])|(\d+)[.)])\s+(.*)$/.exec(line);
-    if (li) {
-      flushPara();
-      const tag = li[1] ? "ul" : "ol";
-      if (list && list.tag !== tag) flushList();
-      (list = list || { tag, items: [] }).items.push(li[3]);
-      continue;
-    }
-    if (!line.trim()) { flushPara(); flushList(); continue; }
-    flushList(); para.push(line);
-  }
-  if (fence) out.push(code(fence));          // a fence still streaming
-  flushPara(); flushList();
-  return out.join("");
+  CHAT_MD.copyLabel = copyLabel;
+  return CHAT_MD.parse(String(src ?? "").replace(/\r\n?/g, "\n"));
 }
 // a reply's thinking and its answer: the stream's reasoning_content, else a leading <think> block in the text
 function chatSplit(m) {
@@ -259,7 +244,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.ctx = S.ctx === true;
   S.open = false;                                 // a load or refresh never opens the drawer
   const save = () => put(KEY, JSON.stringify(S));
-  let root, log, ta, ctl = null, streaming = false;
+  let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
 
   const num = (v, d) => BTI18N.num(v, d);
   function statLine(s) {
@@ -273,6 +258,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const TOOL_VIEW = 2000;
   // tool calls drawn like an agent harness: an icon per tool, the verb, its argument, a short outcome; a thread line joins a run
   const TICON = {
+    work: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2l6 3-6 3-6-3z"/><path d="M2 8l6 3 6-3"/><path d="M2 11l6 3 6-3"/></svg>',
     think: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg>',
     live_state: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h2.5l1.5-4 3 8 1.5-4H14"/></svg>',
     search_docs: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="M10.2 10.2L13.5 13.5"/></svg>',
@@ -296,39 +282,63 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const open = res && res.open, p = toolParts(c), o = toolOutcome(c, res);
     return `<div class="tc${open ? " open" : ""}"><button type="button" class="tch" data-tl="${ri}" aria-expanded="${!!open}"${res ? "" : " disabled"}>`
       + `<span class="ti">${TICON[c.function.name] || TICON.other}</span><span class="tv">${chatEsc(p.verb)}</span>`
-      + (p.arg ? `<span class="ta">${chatEsc(p.arg)}</span>` : "") + (o ? `<span class="to ${o.cls}">${chatEsc(o.text)}</span>` : "") + `</button>`
+      + (p.arg ? `<span class="ta">${chatEsc(p.arg)}</span>` : "") + (o ? (o.cls === "run" ? HEXRUN() : `<span class="to ${o.cls}">${chatEsc(o.text)}</span>`) : "") + `</button>`
       + (open ? `<pre class="tr">${chatEsc(chatClip(res.content, TOOL_VIEW))}</pre>` : "") + `</div>`;
   }
   // a turn is the run of assistant and tool messages between two user messages, drawn as one assistant bubble
+  // three small hexagons in a wave: the one progress mark for a live step (the word stays for screen readers)
+  const HEXRUN = () => `<span class="hx" role="img" aria-label="${chatEsc(t("chat.tsRunning"))}">`
+    + `<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 .8l3.6 2.1v4.2L5 9.2 1.4 7.1V2.9z"/></svg>`.repeat(3) + `</span>`;
   function msgHtml(g) {
     const first = S.msgs[g[0]];
     if (first.role === "user") return `<div class="cm u"><div class="bb">${chatRender(first.content, t("chat.copyCode"))}</div></div>`;
     const lastIdx = g[g.length - 1], live = streaming && lastIdx === S.msgs.length - 1;
-    let h = "", st = "", tail = null, thr = "";
-    const flush = () => { if (thr) { h += `<div class="tth">${thr}</div>`; thr = ""; } };
-    for (const i of g) {
-      const m = S.msgs[i];
-      if (m.role !== "assistant") continue;
+    const asst = g.filter(i => S.msgs[i].role === "assistant");
+    const tooled = asst.some(i => (S.msgs[i].tool_calls || []).length);
+    // the answer is the body of the last round that called no tools; with tools, everything before it folds into one Working block
+    const ans = asst.length && !(S.msgs[asst[asst.length - 1]].tool_calls || []).length ? asst[asst.length - 1] : -1;
+    let h = "", st = "", tail = null, work = "";
+    // a live Salty turn shows only "Working" until its answer text starts, so it never flashes Thinking first
+    if (live && streamingSalty && (ans < 0 || !chatSplit(S.msgs[ans]).body)) {
+      // the row names what is happening now: a tool still waiting for its result, else Thinking
+      const m = S.msgs[asst[asst.length - 1]];
+      const pending = (m && m.tool_calls || []).find(c => !S.msgs.some(x => x.role === "tool" && x.tool_call_id === c.id));
+      const name = pending ? pending.function.name : "think";
+      const verb = t({ think: "chat.tpThink", live_state: "chat.tpState", search_docs: "chat.tpSearch", read_doc: "chat.tpRead" }[name] || "chat.tpThink");
+      const err = m && m.error ? `<p class="er">${chatEsc(m.error)}</p>` : "";
+      return `<div class="cm a"><div class="bb"><div class="tch wkl"><span class="ti">${TICON[name] || TICON.think}</span>`
+        + `<span class="tv">${chatEsc(verb)}</span>${HEXRUN()}</div>${err}</div></div>`;
+    }
+    const thinkRow = (i, m, sp, run) => `<div class="tc${m.open ? " open" : ""}"><button type="button" class="tch" data-th="${i}" aria-expanded="${!!m.open}">`
+      + `<span class="ti">${TICON.think}</span><span class="tv">${chatEsc(t("chat.thinking"))}</span>`
+      + (run ? HEXRUN() : "") + `</button>`
+      + (m.open ? `<div class="tb">${chatRender(sp.think, t("chat.copyCode"))}</div>` : "") + `</div>`;
+    for (const i of asst) {
+      const m = S.msgs[i], sp = chatSplit(m), isAns = i === ans;
       tail = m;
-      const sp = chatSplit(m);
-      // thinking and tool calls share one thread style; body text between them closes the thread
-      if (sp.think) {
-        const thinking = live && i === lastIdx && !sp.body && !(m.tool_calls || []).length;
-        thr += `<div class="tc${m.open ? " open" : ""}"><button type="button" class="tch" data-th="${i}" aria-expanded="${!!m.open}">`
-          + `<span class="ti">${TICON.think}</span><span class="tv">${chatEsc(t("chat.thinking"))}</span>`
-          + (thinking ? `<span class="to run">${chatEsc(t("chat.tsRunning"))}</span>` : "") + `</button>`
-          + (m.open ? `<div class="tb">${chatRender(sp.think, t("chat.copyCode"))}</div>` : "") + `</div>`;
+      const thinkingNow = live && i === lastIdx && !sp.body && !(m.tool_calls || []).length;
+      if (!tooled) {                                           // plain chat: the Thinking row, then the answer
+        if (sp.think) h += `<div class="tth">${thinkRow(i, m, sp, thinkingNow)}</div>`;
+        if (sp.body) h += chatRender(sp.body, t("chat.copyCode"));
+      } else {
+        if (sp.think) work += thinkRow(i, m, sp, thinkingNow);
+        if (sp.body) { if (isAns) h += chatRender(sp.body, t("chat.copyCode")); else work += `<div class="wtx">${chatRender(sp.body, t("chat.copyCode"))}</div>`; }
+        for (const c of m.tool_calls || []) {
+          const ri = S.msgs.findIndex((x, j) => j > i && x.role === "tool" && x.tool_call_id === c.id);
+          work += toolHtml(c, i, ri >= 0 ? S.msgs[ri] : null, ri);
+        }
       }
-      if (sp.body) { flush(); h += chatRender(sp.body, t("chat.copyCode")); }
-      for (const c of m.tool_calls || []) {
-        const ri = S.msgs.findIndex((x, j) => j > i && x.role === "tool" && x.tool_call_id === c.id);
-        thr += toolHtml(c, i, ri >= 0 ? S.msgs[ri] : null, ri);
-      }
-      if (m.error || (m.stopped && !live)) flush();
       if (m.error) h += `<p class="er">${chatEsc(m.error)}</p>`;
       else if (m.stopped && !live) h += `<p class="mu">${chatEsc(t("chat.stopped"))}</p>`;
     }
-    flush();
+    if (work) {
+      const open = !!first.wopen;
+      const wk = `<div class="wk${open ? " open" : ""}"><button type="button" class="tch wkh" data-wk="${g[0]}" aria-expanded="${open}">`
+        + `<span class="ti">${TICON.work}</span><span class="tv">${chatEsc(t("chat.worked"))}</span>`
+        + `<span class="chev" aria-hidden="true"></span></button>`
+        + (open ? `<div class="tth wkb">${work}</div>` : "") + `</div>`;
+      h = wk + h;
+    }
     if (!live && tail) st = statLine(tail.stats);
     return `<div class="cm a">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
   }
@@ -338,11 +348,24 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     return out;
   }
   let frame = 0;
+  // each turn is one element; only a turn whose markup changed is replaced, so a live Working row keeps its animation
+  const tpl = document.createElement("template"), drawn = new WeakMap();
+  function patch(parts) {
+    parts.forEach((h, i) => {
+      const old = log.children[i];
+      if (old && drawn.get(old) === h) return;
+      tpl.innerHTML = h;
+      const el = tpl.content.firstElementChild;
+      drawn.set(el, h);
+      if (old) old.replaceWith(el); else log.appendChild(el);
+    });
+    while (log.children.length > parts.length) log.lastElementChild.remove();
+  }
   function draw(follow = true) {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-      log.innerHTML = S.msgs.length ? turns().map(msgHtml).join("") : `<p class="nil">${chatEsc(t("chat.empty"))}</p>`;
+      patch(S.msgs.length ? turns().map(msgHtml) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
       if (follow && near) log.scrollTop = log.scrollHeight;
       usage();
     });
@@ -467,12 +490,13 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     ta.value = ""; S.draft = ""; resize();
     streaming = true; ctl = new AbortController();
     const signal = ctl.signal, salty = on();
+    streamingSalty = salty;
     chrome(); draw();
     await chatRun({ msgs: S.msgs, on: salty, max: SALTY_MAX_ROUNDS,
       stream: (m, messages, last) => { draw(); return streamOnce(m, messages, signal, last ? undefined : chatTools(salty)); },
       exec: c => runTool(c, signal), change: () => draw(),
       capText: t("chat.toolsCap"), failText: e => t("chat.failed", { error: e.message }) });
-    streaming = false; ctl = null;
+    streaming = false; streamingSalty = false; ctl = null;
     save(); chrome(); draw();
   }
 
@@ -509,6 +533,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.hasAttribute("data-ctx")) { if (!docsErr) { S.ctx = !S.ctx; save(); chrome(); } }
       else if (b.dataset.tl != null) { const m = S.msgs[+b.dataset.tl]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
+      else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
       else if (b.hasAttribute("data-copy")) {
         const txt = b.closest(".cc").querySelector("code").textContent;
         BTBar.copy(txt).then(ok => { if (!ok) return; b.classList.add("ok"); setTimeout(() => b.classList.remove("ok"), 1200); });
