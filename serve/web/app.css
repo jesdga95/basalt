@@ -118,11 +118,8 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi .ic { color: var(--fg-3); }
 .pp .mi .tx { flex: 1; min-width: 0; display: grid; gap: 3px; }
 .pp .mi .tx > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pp .mi .tx small { font: 400 12px/1.2 var(--font-mono); color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pp .mi.two { min-height: 46px; }
 .pp .mi.ld { color: var(--fg); }
 .pp .mi.ld .ic, .pp .mi.lg .ic { color: var(--fg); }
-.pp .mi.ld small { color: var(--fg-2); }
 .pp .mi.lg { min-height: 32px; padding-left: 34px; }
 .pp .mi.lg[aria-checked="true"] { color: var(--fg); }
 .pp .mi.un { min-height: 36px; }

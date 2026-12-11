@@ -277,7 +277,6 @@ window.BASALT_LOCALES.es = {
   "topbar.factSlots": "slots",
   "topbar.factVideo": "vídeo",
   "topbar.factVision": "visión",
-  "topbar.ctx": "{n} ctx",
   "topbar.address": "Dirección",
   "topbar.copyAddress": "Copiar dirección",
   "topbar.language": "Idioma",

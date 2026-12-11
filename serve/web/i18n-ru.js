@@ -277,7 +277,6 @@ window.BASALT_LOCALES.ru = {
   "topbar.factSlots": "слотов",
   "topbar.factVideo": "видео",
   "topbar.factVision": "зрение",
-  "topbar.ctx": "{n} ctx",
   "topbar.address": "Адрес",
   "topbar.copyAddress": "Копировать адрес",
   "topbar.language": "Язык",

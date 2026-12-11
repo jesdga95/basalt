@@ -196,8 +196,8 @@ const BTBar = (function () {
     if (!v.models.length) return "";
     const rows = v.models.map(m => {
       const st = m.status.value, go = st === "unloaded" || (st === "failed" && !m.status.error) || (st === "loaded" && !!m.asleep);
-      const on = m.id === v.name && st === "loaded" && !m.asleep, ctx = m.context_length ? t("topbar.ctx", { n: kt(m.context_length) }) : "";
-      // one line: the name, its context, and an icon for its state; an unloaded model shows the power icon, lit on hover
+      const on = m.id === v.name && st === "loaded" && !m.asleep;
+      // the state icon; an unloaded model shows the power icon, lit on hover
       const asleep = st === "loaded" && !!m.asleep, k = on ? "on" : asleep ? "zzz" : ROW_ICON[st] || "off";
       const ic = k === "on" ? ICO.check : k === "zzz" ? ICON.zzz : k === "err" ? ICO.alert : k === "busy" ? `<span class="dots3">…</span>` : ICO.power;
       const tip = m.status.error || (k === "off" ? t("ui.load") : rowWord(m));

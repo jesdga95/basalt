@@ -277,7 +277,6 @@ window.BASALT_LOCALES.zh = {
   "topbar.factSlots": "槽位",
   "topbar.factVideo": "视频",
   "topbar.factVision": "视觉",
-  "topbar.ctx": "{n} ctx",
   "topbar.address": "地址",
   "topbar.copyAddress": "复制地址",
   "topbar.language": "语言",
