@@ -7,8 +7,6 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/cache.hpp"
 #include "models/glm5next/prefill_plan.hpp"      // window_bytes/kMaxChunk: what a prompt's window costs beside the homes
@@ -162,9 +160,7 @@ bool GlmModel::check_expert_layouts(std::string& err) {
     // One entry per model layer, positional: the tier and the forward pass both index by layer, and a pack whose
     // layout stops listing before the last layer (a trailing layer with no experts) still has to have a row there.
     auto expert_supported = [&](int gu_t, int d_t) {
-        const bool exl3 = kernels::cpu::exl3_supported(gu_t) || kernels::cpu::stq_pair_supported(gu_t);
-        return exl3 ? kernels::exl3_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp)
-                    : kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp);
+        return kernels::native_expert_supported(gu_t, d_t, g.n_embd, g.n_ff_exp);
     };
     elayouts_.assign((size_t) g.n_model_layers(), {});
     for (int l = 0; l < g.n_model_layers(); ++l) {
