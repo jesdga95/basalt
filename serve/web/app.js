@@ -377,12 +377,19 @@ function actFrame(dt) {
   return busy || XA.rip.length > 0 || (rate != null && XA.spr > 0);
 }
 new ResizeObserver(() => { mapKey = ""; if (M) draw(); }).observe($("#exp-map"));
+// the column reads like decode and prefill: the first tier is the figure, the others and the held count are the line under it.
 // ram: the CPU · RAM swatch drawn as the map draws a RAM cell (dark with an outline)
-const legend = (tiers, ram) => tiers.map(t => `<div style="--c:${t[1]}"${ram && t[3] !== "t0" && t[3] !== "t1" ? ` class="ram"` : ""}><span>${esc(t[0])}</span><b>${t[2] == null ? "-" : `${(t[2] * 100).toFixed(1)}%`}</b></div>`).join("");
+const swatch = (t, ram, inner) => `<span class="sw${ram && t[3] !== "t0" && t[3] !== "t1" ? " ram" : ""}" style="--c:${t[1]}">${inner}</span>`;
+function legend(tiers, ram, value, unit, extra) {
+  const [first, ...rest] = tiers;
+  html($("#exp-v"), `${first[2] == null || first[4] ? "-" : esc(value(first[2]))}<small>${unit ? `${esc(unit)} ` : ""}${swatch(first, ram, esc(first[0]))}</small>`);
+  html($("#exp-leg"), [...rest.map(t => swatch(t, ram, `${esc(t[0])} <b>${t[2] == null || t[4] ? "-" : esc(value(t[2]) + (unit ? ` ${unit}` : ""))}</b>`)),
+    ...(extra ? [`<span>${esc(extra)}</span>`] : [])].join(" · "));
+}
 function drawExperts(eng, r, peers) {
   // a dense model has no experts: the column says where its weights live, and flags any that are off the GPU
   const wmap = M.experts_map && M.experts_map.kind === "weights" ? M.experts_map : null, dense = wmap || num(eng.host_weight_bytes);
-  text($("#exp-h"), dense ? BTI18N.t('experts.weights') : BTI18N.t('experts.experts'));
+  html($("#exp-h"), `${esc(dense ? BTI18N.t('experts.weights') : BTI18N.t('experts.experts'))}${!dense && r ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : ""}`);
   if (dense) { actFeed(null); return drawWeights(eng, wmap); }
   // the tier split of the last request's routed lookups; the peer tier shows only when the engine reports it, the SSD tier and
   // the warning only while experts are read from the SSD. Every expert in VRAM: no lookup ledger exists, and the split is all VRAM
@@ -396,7 +403,7 @@ function drawExperts(eng, r, peers) {
   $(".exp").classList.toggle("spill", !!spill);
   const held = num(eng.expert_slots) && num(eng.expert_total) ? BTI18N.t('experts.heldLine', { slots: fmt(eng.expert_slots), total: fmt(eng.expert_total) }) : "";
   $("#exp-leg").title = [spill ? BTI18N.t('experts.ssdInUse') : resident ? BTI18N.t('experts.allInVram') : BTI18N.t('experts.whereLastRequestLookupsServed'), held].filter(Boolean).join("\n");
-  html($("#exp-leg"), legend(tiers, !!M.experts_map));
+  legend(tiers, !!M.experts_map, x => `${(x * 100).toFixed(1)}%`, "", "");
   const map = M.experts_map;
   const gb = spill ? (spill.bytes / 1024 ** 3).toFixed(1) : "";
   html($("#exp-key"), spill ? `<span class="warn"><b>${esc(BTI18N.t('experts.ssdLine', { n: spill.experts, gib: gb }))}</b></span>`
@@ -417,7 +424,7 @@ function drawWeights(eng, wmap) {
   $(".exp").classList.toggle("spill", bad);
   $("#exp-leg").title = ssd > 0 ? BTI18N.t('experts.ssdInUse') : spillRam > 0 ? BTI18N.t('experts.ramInUse') : BTI18N.t('experts.onTheGpu');
   const warn = ssd > 0 ? BTI18N.t('experts.weightsOnSsd', { gib: G(ssd) }) : BTI18N.t('experts.weightsInRam', { gib: G(spillRam) });
-  html($("#exp-leg"), tiers.map(t => `<div style="--c:${t[1]}"><span>${esc(t[0])}</span><b>${t[4] ? "-" : esc(BTI18N.t('ui.gibAmount', { n: G(t[2]) }))}</b></div>`).join(""));
+  legend(tiers, false, G, BTI18N.t('ui.gibAmount', { n: "" }).trim(), "");
   html($("#exp-key"), bad ? `<span class="warn"><b>${warn}</b> · ${esc(BTI18N.t('experts.slowerDecode'))}</span>` : "");
   if (!wmap) { XA.sweep = null; return drawSplit(tiers, BTI18N.t('experts.weightsSplitTitle', { cells: SPLIT_CELLS })); }
   // the weights in 576 slices, layer by layer, each where most of its bytes live; a forward pass sweeps them while a slot runs

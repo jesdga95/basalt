@@ -37,23 +37,24 @@
   <!-- decode, prefill and where the experts are; with no model, the screen saver -->
   <section class="hero" aria-label="Speed and where the experts live" data-i18n-aria-label="static.main.heroAriaLabel">
     <div class="col dec">
-      <div class="hd"><div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
+      <div class="k" id="dec-k" data-i18n="static.main.decode">Decode</div>
+      <div class="hd"><div class="v big" id="dec-v">-</div><div class="sub" id="dec-sub"></div></div>
       <div class="ch big" id="dec-chart"></div>
     </div>
     <div class="col pc">
-      <div class="hd"><div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
+      <div class="k" id="pre-k" data-i18n="static.main.prefill">Prefill</div>
+      <div class="hd"><div class="v mid" id="pre-v">-</div><div class="sub" id="pre-sub"></div></div>
       <div class="ch big" id="pre-chart"></div>
     </div>
     <div class="none" id="none" hidden></div>
     <div class="col exp">
       <div class="k" id="exp-h" data-i18n="static.main.experts">Experts</div>
-      <div class="leg" id="exp-leg"></div>
-      <div class="map" id="exp-map"></div>
-      <div class="key" id="exp-key"></div>
+      <div class="hd"><div class="v mid" id="exp-v">-</div><div class="sub leg" id="exp-leg"></div></div>
+      <div class="mapw"><div class="map" id="exp-map"></div><div class="key" id="exp-key"></div></div>
     </div>
   </section>
 
-  <!-- everything else: a panel of fixed height under the hero; tables and the log scroll inside it -->
+  <!-- everything else: the panel under the hero takes the height the hero leaves; tables and the log scroll inside it -->
   <section class="panel" aria-label="Details" data-i18n-aria-label="static.main.details">
     <nav class="tabs" aria-label="Details" data-i18n-aria-label="static.main.details">
       <div id="tabs" role="tablist"></div>
