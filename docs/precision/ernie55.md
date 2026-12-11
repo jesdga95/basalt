@@ -143,11 +143,10 @@ calibrated on a clean-room permissive chat/code corpus (`CC0-1.0` / `MIT` / `Apa
 | --- | ---: | ---: | ---: | ---: | --- |
 | Held-out Chat (`UltraChat test_sft`, 0% calib overlap) | `8,482` | `0.0452` | `0.0100` | `93.15%` | `3.29 -> 3.43` |
 | Unseen 2026 Code/Docs | `10,334` | `0.0486` | `0.0214` | `89.57%` | `9.04 -> 8.96 (-0.81%)` |
-| WikiText-2 Test (`100` chunks) | `25,495` | `0.5111` | `0.0470` | `80.89%` | `2.31 -> 2.86 (+24.0%)` |
+| WikiText-2 Test (`100` chunks)\* | — | — | — | — | — |
 
-  ERNIE-5.5 memorizes WikiText-2 to `PPL = 2.31` (`>52%` of tokens at `p >= 98%`), amplifying mean KLD on memorized proper nouns
-  while median KLD stays `0.0470`; chat/code calibration without Wikipedia prioritizes coding, reasoning, and instruction following
-  over cold encyclopedic recall.
+  \* WikiText-2 KLD is intentionally withheld for now and should not be scored against this preview pack yet; an updated STQ pack is
+  planned and final KLD numbers will be added once it is published.
 - **76-task zero-shot executable coding/reasoning A/B (`temp=0`, `8192` token budget, `45K` context):**
   - `STQ 2.500 bpw` (`100.64 GiB`): **`72 / 76 (94.7%)`**, `0` loops, `1` cutoff, `71.8 t/s` avg decode (`1,634 s` wall).
   - `MXFP4` (`155.27 GiB`): `71 / 76 (93.4%)`, `0` loops, `2` cutoffs, `53.5 t/s` avg decode (`2,259 s` wall).
