@@ -12,6 +12,7 @@
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/logit_bias.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
@@ -575,6 +576,31 @@ public:
     /// A SLEEP was answered and no WAKE or request has come since: the server may have the driver hold the process's
     /// GPU state in host memory (sleep_order.hpp), so the idle engine starts nothing that calls the GPU.
     bool asleep{};
+    bool stay_awake_enabled{};
+    basalt::platform::StayAwake stay_awake{};
+    void init_stay_awake() {
+        stay_awake_enabled = basalt::core::current_device_integrated() && basalt::platform::gpu_memory_pages() &&
+                             basalt::platform::StayAwake::supported();
+        sync_stay_awake();
+    }
+    void set_asleep(bool next) {
+        if (asleep == next) return;
+        asleep = next;
+        sync_stay_awake();
+    }
+    void sync_stay_awake() {
+        if (!stay_awake_enabled) return;
+        if (asleep) {
+            stay_awake.release();
+            return;
+        }
+        if (stay_awake) return;
+        stay_awake = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
+        if (stay_awake)
+            basalt::log::info("basalt serve", "keeping the system and display awake while serving");
+        else
+            basalt::log::warn("basalt serve", "stay-awake request refused: display sleep may stall serving");
+    }
     int admit_slot{};
     int solo_slot{};
     long long admit_max_new{};

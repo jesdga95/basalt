@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
@@ -67,6 +68,82 @@ int main() {
 
     const std::string os = host_os_name();
     check(gpu_memory_pages() == (os == "Windows" || os == "WSL2"), "gpu_memory_pages: only the Windows driver pages");
+
+    {
+        StayAwake empty;
+        check(!empty.active() && !static_cast<bool>(empty), "default StayAwake is inactive");
+        empty.release();
+        check(!empty.active(), "releasing an inactive StayAwake is a no-op");
+
+#if defined(_WIN32)
+        constexpr bool expect_supported = true;
+#else
+        constexpr bool expect_supported = false;
+#endif
+        check(StayAwake::supported() == expect_supported, "StayAwake::supported matches platform contract");
+
+        StayAwake g = StayAwake::acquire("basalt system_test");
+        check(static_cast<bool>(g) == g.active(), "StayAwake bool conversion matches active()");
+        if (!expect_supported) {
+            check(!g.active(), "StayAwake::acquire is inactive when unsupported");
+        } else {
+            std::printf("system_test: StayAwake::acquire active=%d\n", g.active() ? 1 : 0);
+        }
+
+        if (g.active()) {
+            StayAwake moved(std::move(g));
+            check(moved.active() && !g.active(), "StayAwake move constructor transfers ownership");
+
+            StayAwake dst;
+            dst = std::move(moved);
+            check(dst.active() && !moved.active(), "StayAwake move assignment transfers ownership");
+
+            StayAwake over = StayAwake::acquire("basalt system_test overwrite");
+            check(over.active(), "StayAwake second guard acquired before overwrite");
+            over = std::move(dst);
+            check(over.active() && !dst.active(),
+                  "StayAwake move assignment over an active guard releases and replaces it");
+
+            StayAwake* same = &over;
+            over = std::move(*same);
+            check(over.active(), "StayAwake self-move preserves state");
+
+            over.release();
+            check(!over.active() && !static_cast<bool>(over), "StayAwake release clears active state");
+            over.release();
+            check(!over.active(), "StayAwake release is idempotent");
+
+            StayAwake outer = StayAwake::acquire("basalt system_test outer");
+            check(outer.active(), "StayAwake outer guard acquired");
+            {
+                StayAwake inner = StayAwake::acquire("basalt system_test inner");
+                check(inner.active() && outer.active(), "StayAwake nested guards are independent");
+                inner.release();
+                check(!inner.active() && outer.active(), "StayAwake releasing inner guard leaves outer active");
+            }
+            check(outer.active(), "StayAwake outer guard survives inner scope exit");
+            outer.release();
+            check(!outer.active(), "StayAwake outer guard releases cleanly");
+
+            StayAwake def = StayAwake::acquire(nullptr);
+            check(def.active(), "StayAwake::acquire accepts a null reason");
+            def.release();
+        } else {
+            StayAwake moved(std::move(g));
+            check(!moved.active() && !g.active(), "inactive StayAwake move constructor stays inactive");
+
+            StayAwake dst;
+            dst = std::move(moved);
+            check(!dst.active() && !moved.active(), "inactive StayAwake move assignment stays inactive");
+
+            StayAwake* same = &dst;
+            dst = std::move(*same);
+            check(!dst.active(), "inactive StayAwake self-move stays inactive");
+
+            dst.release();
+            check(!dst.active(), "inactive StayAwake release is a no-op");
+        }
+    }
     const DynLib nvml = DynLib::open_nvml();
     if (nvml) {
         check(nvml.sym<void*>("nvmlInit_v2") != nullptr, "the management library, when present, exports nvmlInit_v2");
