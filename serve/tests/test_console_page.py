@@ -105,7 +105,7 @@ ctx.BTI18N = {
   tag: "en-US", lang: "en",
 };
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + `
   globalThis.out = {
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
@@ -203,7 +203,7 @@ ctx.fetch = (path, opts) => {           // the page's polls never answer; each p
   if (!opts || opts.method !== "POST") return new Promise(() => {});
   posts.push(path); return new Promise(res => { answer = res; });
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + `
   const models = (a, b) => [{ id: "A", status: { value: a } }, { id: "B", status: { value: b } }];
   const idle = { state: "idle", queued: 0 };
   const settleAll = async () => { for (let i = 0; i < 20; i++) await null; };     // let the post's answer run through
@@ -336,7 +336,7 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
     { id: "A", status: { value: "loaded" }, asleep: true, parked_mib: 3000 },
@@ -523,7 +523,7 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   const flush = async () => { for (let i = 0; i < 20; i++) await null; };
   globalThis.run = async () => {
     const out = {};
@@ -648,9 +648,9 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + "const BTLock = { init(h) { globalThis.submitKey = h; }, show() {}, hide() {} };" + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
   setTab("hw");
-  $("#auth").onsubmit({ preventDefault() {} });
+  submitKey("k1");
   const GiB = 1024 ** 3;
   drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
     ram_parts: { experts: 20 * GiB, other: 40 * GiB, page_cache: 16 * GiB } }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});

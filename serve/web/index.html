@@ -19,17 +19,16 @@
 <script defer src="web/logs.js"></script>
 <script defer src="web/topbar.js"></script>
 <script defer src="web/share.js"></script>
+<script defer src="web/bench.js"></script>
+<script defer src="web/lock.js"></script>
+<script defer src="web/chat.js"></script>
 <script defer src="web/app.js"></script>
 </head>
 <body>
 
 <header class="top" id="top"></header>
 
-<form class="auth" id="auth" hidden>
-  <label for="key" data-i18n="static.main.apiKey">API key</label>
-  <input id="key" type="password" autocomplete="off" placeholder="Required by this server" data-i18n-placeholder="static.main.apiKeyPlaceholder">
-  <button data-i18n="static.main.connect">Connect</button>
-</form>
+<div class="lock" id="lock" hidden></div>
 
 <main>
   <!-- decode, prefill and where the experts are; with no model, the screen saver -->

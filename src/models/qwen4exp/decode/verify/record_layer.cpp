@@ -380,6 +380,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
                 pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
+                pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
                 native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
             } else {
                 native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs, g.norm_topk);
@@ -454,7 +455,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
                       v_.plan_, (long long) v_.max_t_ * K, nullptr, 0, cs,
-                      v_.m_plan_err_);
+                      v_.m_plan_err_, v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr);
     } else {
         if (v_.device_plan_)   // every routed expert resident: this group's plan without the host
             resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,

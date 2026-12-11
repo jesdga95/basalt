@@ -1,0 +1,60 @@
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { BENCH_ORDER, benchPayload, benchFiller, benchPrefillPayload, benchBody, benchSpec, benchTimings, benchRow } = require("../web/bench.js");
+
+// fixed order: the drafter carries state across requests
+assert.deepEqual(BENCH_ORDER, ["conv", "struct", "prose", "prefill"]);
+
+// the payloads are bench.sh's, byte for byte (plus the model)
+assert.deepEqual(benchPayload("conv", "m"), { model: "m", messages: [{ role: "user", content: "Explain how a B-tree differs from an LSM tree, with a worked example of each. About 600 words." }],
+  max_tokens: 1200, temperature: 0.6, chat_template_kwargs: { enable_thinking: false } });
+assert.deepEqual(benchPayload("prose", "m"), { model: "m", messages: [{ role: "user", content: "Write an essay on the Odyssey." }],
+  max_tokens: 1200, temperature: 0.6, chat_template_kwargs: { enable_thinking: false } });
+const st = benchPayload("struct", "m");
+assert.equal(st.messages[0].content, 'Output a JSON array of 200 objects, no prose, no fence. Keys in order: "id" (1..200), "name" ("item_"+id), "category" (cycle alpha,beta,gamma,delta), "value" (id*7), "active" (true if id even), "tags" (["t1","t2"]). Start with [ end with ].');
+assert.equal(st.max_tokens, 8192); assert.equal(st.temperature, 0); assert.deepEqual(st.chat_template_kwargs, { enable_thinking: false });
+// and they match the rig's script when it is on this machine
+const script = path.join(process.env.HOME || "", "tools", "bench.sh");
+if (fs.existsSync(script)) {
+  const src = fs.readFileSync(script, "utf8");
+  for (const id of ["conv", "prose"]) assert.ok(src.includes(benchPayload(id, "").messages[0].content), `${id} prompt differs from bench.sh`);
+  assert.ok(src.includes(st.messages[0].content.replace(/"/g, '\\"')), "struct prompt differs from bench.sh");
+}
+
+// prefill: ~40k deterministic characters, nonce first, question last
+const f = benchFiller();
+assert.equal(f.length, 32700);
+assert.equal(f, benchFiller());
+assert.ok(/^[\x09\x0a\x20-\x7e]+$/.test(f), "plain ASCII");
+const p = benchPrefillPayload("m", 1234567);
+assert.ok(p.messages[0].content.startsWith("Document 1234567:\n") && p.messages[0].content.endsWith("\n\nIn one sentence, what is this document?"));
+assert.equal(p.messages[0].content.length, "Document 1234567:\n".length + 32700 + "\n\nIn one sentence, what is this document?".length);
+assert.equal(p.max_tokens, 32); assert.equal(p.temperature, 0); assert.deepEqual(p.chat_template_kwargs, { enable_thinking: false }); assert.equal(p.model, "m");
+assert.notEqual(benchPrefillPayload("m", 1).messages[0].content, benchPrefillPayload("m", 2).messages[0].content, "the nonce defeats the prompt cache");
+assert.deepEqual(benchBody("prefill", "m", 5), benchPrefillPayload("m", 5));
+assert.deepEqual(benchBody("conv", "m", 5), benchPayload("conv", "m"));
+
+// bench.sh report(): acceptance and len = n / (n - accepted); omitted without draft counters
+const sp = benchSpec(1000, 400, 300);
+assert.ok(Math.abs(sp.acc - 75) < 1e-9 && Math.abs(sp.len - 1000 / 700) < 1e-9);
+assert.equal(benchSpec(1000, 0, 0), null);
+assert.equal(benchSpec(100, 50, 100), null);
+
+// timings: the server's when present
+const T = benchTimings({ timings: { predicted_n: 7230, predicted_per_second: 250.5, prompt_n: 40, prompt_per_second: 900, draft_n: 5000, draft_n_accepted: 4000 }, usage: { completion_tokens: 7230, prompt_tokens: 40 } }, 30000);
+assert.equal(T.n, 7230); assert.equal(T.tps, 250.5); assert.equal(T.est, false);
+assert.ok(Math.abs(T.spec.acc - 80) < 1e-9 && Math.abs(T.spec.len - 7230 / 3230) < 1e-9);
+assert.deepEqual(benchRow("struct", T), { tps: 250.5, n: 7230, acc: T.spec.acc, len: T.spec.len, est: false });
+assert.deepEqual(benchRow("prefill", T), { tps: 900, n: 40, est: false });
+// no draft counters, no spec
+assert.equal(benchTimings({ timings: { predicted_n: 10, predicted_per_second: 5, prompt_n: 3, prompt_per_second: 9 } }, 1000).spec, null);
+// fallback: usage over the wall clock, marked estimated
+const E = benchTimings({ usage: { completion_tokens: 600, prompt_tokens: 16000 } }, 4000);
+assert.equal(E.est, true); assert.equal(E.n, 600); assert.equal(E.tps, 150); assert.equal(E.promptN, 16000); assert.equal(E.promptTps, 4000); assert.equal(E.spec, null);
+// a timings block with a null rate (the server has no engine clock) falls back per field
+const P = benchTimings({ timings: { predicted_n: 100, predicted_per_second: null, prompt_n: 20, prompt_per_second: 50 }, usage: {} }, 2000);
+assert.equal(P.tps, 50); assert.equal(P.promptTps, 50); assert.equal(P.est, true);
+assert.equal(benchTimings({}, 1000), null);
+console.log("test_web_bench: ok");

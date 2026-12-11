@@ -89,6 +89,47 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     return (whole_room / t) * n + (whole_room % t) * n / t;
 }
 
+/// Free host RAM left for the RAM expert tier on a unified-memory GPU (where GPU VRAM and host RAM share one physical
+/// pool), after subtracting the main card's planned expert homes and their full-context prompt reserve.
+inline uint64_t unified_ram_available(uint64_t host_avail, int main_homes, uint64_t one_each_gpu, uint64_t gpu_reserve) {
+    const uint64_t homes = main_homes > 0 ? (uint64_t) main_homes * one_each_gpu : 0;
+    const uint64_t commit = homes <= UINT64_MAX - gpu_reserve ? homes + gpu_reserve : UINT64_MAX;
+    return host_avail > commit ? host_avail - commit : 0;
+}
+
+/// Target pinned RAM LRU slots per layer to carve from `main_homes` on a unified-memory GPU when experts spill to the
+/// file (`main_homes + peer_slots < n_expert`). Keeping a small pinned RAM cache lets the async file reader and VRAM
+/// promotion stay active instead of leaving cold domain experts permanently unpromotable on synchronous mmap faults.
+inline int unified_file_cache_slots(int n_expert, int main_homes, int peer_slots, int top_k) {
+    const int left = n_expert - (peer_slots < n_expert ? peer_slots : n_expert);
+    if (left <= 0 || main_homes >= left) return 0;
+    const int min_main = top_k > 1 ? top_k : 1;
+    if (main_homes <= min_main) return 0;
+    const int rest = left - main_homes;
+    const int target = 2 * top_k > 8 ? 2 * top_k : 8;
+    const int cap_main = main_homes / 4;
+    int want = rest < target ? rest : target;
+    if (want > cap_main) want = cap_main;
+    return want > 0 ? want : 0;
+}
+
+/// Main-card home slots to yield on a unified-memory GPU so `want_ram` pinned RAM slots (plus one swap spare and the
+/// 1/37th pinned-page tracking overhead of `ram_tier_room`) fit above `tier_reserve` in `host_avail`. Never shrinks
+/// `main_homes` below `min_main`.
+inline int unified_carve_homes(uint64_t host_avail, int main_homes, uint64_t one_each_gpu, uint64_t one_each_ram,
+                               uint64_t gpu_reserve, uint64_t tier_reserve, int want_ram, int min_main) {
+    if (want_ram <= 0 || main_homes <= min_main || one_each_gpu == 0 || one_each_ram == 0) return 0;
+    const uint64_t need_room = (uint64_t) (want_ram + 1) * one_each_ram;
+    const uint64_t need_above = need_room + (need_room + 35) / 36;
+    const uint64_t need_avail = tier_reserve <= UINT64_MAX - need_above ? tier_reserve + need_above : UINT64_MAX;
+    const uint64_t cur_avail = unified_ram_available(host_avail, main_homes, one_each_gpu, gpu_reserve);
+    if (cur_avail >= need_avail) return 0;
+    const uint64_t short_bytes = need_avail - cur_avail;
+    const uint64_t raw = (short_bytes + one_each_gpu - 1) / one_each_gpu;
+    const int max_carve = main_homes - min_main;
+    return raw >= (uint64_t) max_carve ? max_carve : (int) raw;
+}
+
 /// Where the expert at routing rank `r` lives: the main card's homes first, then the head of the RAM tier when the
 /// main card's slots copy it (`copies` slots), the second card's homes, the rest of the RAM tier, the file.
 enum class Place { Main, Peer, Ram, File };

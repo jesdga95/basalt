@@ -333,13 +333,14 @@ int main(int argc, char** argv) {
                     tot[v] += ms;
                 }
             const double u0 = iters > 0 ? 1e3 * tot[0] / iters : 0.0, u1 = iters > 0 ? 1e3 * tot[1] / iters : 0.0;
-            const bool bad = missed || off_cpu || argmax_bad || width_bad || skip_bad;
+            const bool no_prune = std::strcmp(set, "spread") == 0 && rows >= 4096 && exact_rows[nc] >= 0.5 * rows;
+            const bool bad = missed || off_cpu || argmax_bad || width_bad || skip_bad || no_prune;
             std::printf("%s n_in %d ncols %d: %s (near-top rows not exact %ld, approximate rows off the CPU score %ld, max dev "
                         "%.2e, argmax differs %ld, columns differing from the column alone %ld, discarded-columns errors %ld; exact "
-                        "rows per column %.0f) | "
+                        "rows per column %.0f%s) | "
                         "cold: native_mmvq %6.1f us | vhead %6.1f us | %.2fx\n",
                         set, n_in, nc, bad ? "FAIL" : "ok", missed, off_cpu, max_dev, argmax_bad, width_bad, skip_bad,
-                        exact_rows[nc], u0, u1, u1 > 0.0 ? u0 / u1 : 0.0);
+                        exact_rows[nc], no_prune ? " [NO PRUNING]" : "", u0, u1, u1 > 0.0 ? u0 / u1 : 0.0);
             if (bad) fail = 1;
         }
     };

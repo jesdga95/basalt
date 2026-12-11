@@ -57,8 +57,8 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder, createLogParser,
 };
-// app.js and topbar.js (which it needs: the stream, the best-read rule, the bar) run as one script
-const page = () => fs.readFileSync(path.join(__dirname, "../web/topbar.js"), "utf8") + "\n" + fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
+// app.js, lock.js and topbar.js (which it needs: the stream, the best-read rule, the bar) run as one script
+const page = () => ["topbar.js", "lock.js", "app.js"].map(f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8")).join("\n");
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary.
 {
   const enCtx = { window: {} };

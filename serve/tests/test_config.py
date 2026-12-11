@@ -92,6 +92,23 @@ def engine_parser_flags() -> dict:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_line_comments_in_the_config(self):
+        alias = 'https://example.test/a"//b\\'
+        entry = json.dumps({"model": "m.basalt", "alias": alias})
+        path = write('// whole line\n{"models": [\n  ' + entry + ' // "unfinished\n]} // end')
+        (a, _, _, _), = model_settings(build_parser(), ["--config", path])
+        self.assertEqual(a.alias, alias)
+
+    def test_error_positions_after_comments(self):
+        prefix, comment = '{"models": [', '// models'
+        for invalid in ('@]}', '{"model":"unterminated // value', '{"model":"m"},]}', '/* model */]}'):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(json.JSONDecodeError) as expected:
+                    json.loads(prefix + " " * len(comment) + "\n" + invalid)
+                with self.assertRaises(ValueError) as actual:
+                    load_config_file(write(prefix + comment + "\n" + invalid), build_parser())
+                self.assertEqual(str(actual.exception), f"not valid JSON: {expected.exception}")
+
     def test_blocks(self):
         cfg = load_config_file(conf({"version": 2, "server": {"port": 9000, "lazy": False, "allowed-host": ["a", "b"]},
                                      "engine": {"--kv": "int8", "resident-experts": True, "vision": 2},
