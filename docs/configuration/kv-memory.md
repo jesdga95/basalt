@@ -46,7 +46,8 @@ twice. A start that cannot pin M beside the RAM reserve is refused. With the MTP
 ## Speed
 
 Qwen4-35B-A3B NVFP4 with `int8` K/V and `max-context` 524288 on an RTX 5080 16 GB (396 W) with 64 GB of RAM: the time until
-every agent is done, for 4 turns of 400 tokens each.
+every agent is done, for 4 turns of 400 tokens each. Measured before 0.7.3, with a VRAM reserve of 700 MiB; the smaller
+default since then leaves room for more experts in every row.
 
 | Mode | One 30K agent | Two 30K agents | 300K and 30K agents | Experts in VRAM | RAM free after the start |
 | --- | --- | --- | --- | --- | --- |
