@@ -89,12 +89,52 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     return (whole_room / t) * n + (whole_room % t) * n / t;
 }
 
+/// `cap_places` for a v8 per-expert tier whose whole RAM footprint is `compact_ram_total` and whose `main_homes`
+/// tiered main-card homes occupy `main_homes_bytes` of VRAM (for `min(main_homes, n_expert - min(peer_slots, n_expert))`
+/// homes). Comparing excess RAM (`slice_room - compact_ram_total`) against `main_homes_bytes` rather than
+/// `one_each_ram` keeps `plan_homes`'s `ram_cap >= left + homed` bar in the same byte units as tiered `main_homes`, so
+/// higher tiered slot counts never flip a roomy discrete-GPU host out of copies-only mode.
+inline uint64_t v8_cap_places(int n_expert, int main_homes, int peer_slots, uint64_t slice_room,
+                              uint64_t compact_ram_total, uint64_t one_each_ram, uint64_t main_homes_bytes) {
+    if (slice_room < compact_ram_total) return one_each_ram > 0 ? slice_room / one_each_ram : 0;
+    const uint64_t excess = slice_room - compact_ram_total;
+    const int left = n_expert - (peer_slots < n_expert ? peer_slots : n_expert);
+    const int homed = main_homes < left ? main_homes : left;
+    uint64_t extra = 0;
+    if (homed > 0 && main_homes_bytes > 0) {
+        const uint64_t h = (uint64_t) homed;
+        if (excess >= main_homes_bytes) {
+            extra = h + (one_each_ram > 0 ? (excess - main_homes_bytes) / one_each_ram : 0);
+        } else {
+            extra = excess <= UINT64_MAX / h
+                ? (excess * h) / main_homes_bytes
+                : std::min<uint64_t>(h - 1, (uint64_t) ((double) excess * ((double) h / (double) main_homes_bytes)));
+        }
+    } else if (one_each_ram > 0) {
+        extra = excess / one_each_ram;
+    }
+    return (uint64_t) n_expert + 1 + extra;
+}
+
 /// Free host RAM left for the RAM expert tier on a unified-memory GPU (where GPU VRAM and host RAM share one physical
-/// pool), after subtracting the main card's planned expert homes and their full-context prompt reserve.
+/// pool), after subtracting the main card's planned expert homes (`homes_bytes`) and their full-context prompt reserve.
+inline uint64_t unified_ram_available_bytes(uint64_t host_avail, uint64_t homes_bytes, uint64_t gpu_reserve) {
+    const uint64_t commit = homes_bytes <= UINT64_MAX - gpu_reserve ? homes_bytes + gpu_reserve : UINT64_MAX;
+    return host_avail > commit ? host_avail - commit : 0;
+}
+
 inline uint64_t unified_ram_available(uint64_t host_avail, int main_homes, uint64_t one_each_gpu, uint64_t gpu_reserve) {
     const uint64_t homes = main_homes > 0 ? (uint64_t) main_homes * one_each_gpu : 0;
-    const uint64_t commit = homes <= UINT64_MAX - gpu_reserve ? homes + gpu_reserve : UINT64_MAX;
-    return host_avail > commit ? host_avail - commit : 0;
+    return unified_ram_available_bytes(host_avail, homes, gpu_reserve);
+}
+
+/// Minimum `unified_ram_available_bytes(...)` needed so `want_ram` pinned RAM slots (plus one swap spare and the
+/// 1/37th pinned-page tracking overhead of `ram_tier_room`) fit above `tier_reserve`.
+inline uint64_t unified_ram_need_avail(uint64_t tier_reserve, uint64_t one_each_ram, int want_ram) {
+    if (want_ram <= 0 || one_each_ram == 0) return tier_reserve;
+    const uint64_t need_room = (uint64_t) (want_ram + 1) * one_each_ram;
+    const uint64_t need_above = need_room + (need_room + 35) / 36;
+    return tier_reserve <= UINT64_MAX - need_above ? tier_reserve + need_above : UINT64_MAX;
 }
 
 /// Target pinned RAM LRU slots per layer to carve from `main_homes` on a unified-memory GPU when experts spill to the
@@ -119,15 +159,27 @@ inline int unified_file_cache_slots(int n_expert, int main_homes, int peer_slots
 inline int unified_carve_homes(uint64_t host_avail, int main_homes, uint64_t one_each_gpu, uint64_t one_each_ram,
                                uint64_t gpu_reserve, uint64_t tier_reserve, int want_ram, int min_main) {
     if (want_ram <= 0 || main_homes <= min_main || one_each_gpu == 0 || one_each_ram == 0) return 0;
-    const uint64_t need_room = (uint64_t) (want_ram + 1) * one_each_ram;
-    const uint64_t need_above = need_room + (need_room + 35) / 36;
-    const uint64_t need_avail = tier_reserve <= UINT64_MAX - need_above ? tier_reserve + need_above : UINT64_MAX;
+    const uint64_t need_avail = unified_ram_need_avail(tier_reserve, one_each_ram, want_ram);
     const uint64_t cur_avail = unified_ram_available(host_avail, main_homes, one_each_gpu, gpu_reserve);
     if (cur_avail >= need_avail) return 0;
     const uint64_t short_bytes = need_avail - cur_avail;
     const uint64_t raw = (short_bytes + one_each_gpu - 1) / one_each_gpu;
     const int max_carve = main_homes - min_main;
     return raw >= (uint64_t) max_carve ? max_carve : (int) raw;
+}
+
+/// Main-card home slots to yield on a unified-memory GPU when `homes` slots occupy `homes_bytes_fn(homes)` bytes of
+/// VRAM (non-uniform tiered v8 layouts), so `want_ram` pinned RAM slots fit above `tier_reserve`. Never shrinks
+/// `main_homes` below `min_main`.
+template <class HomesBytesFn>
+inline int unified_carve_homes_by_bytes(uint64_t host_avail, int main_homes, HomesBytesFn&& homes_bytes_fn,
+                                        uint64_t one_each_ram, uint64_t gpu_reserve, uint64_t tier_reserve,
+                                        int want_ram, int min_main) {
+    if (want_ram <= 0 || main_homes <= min_main || one_each_ram == 0) return 0;
+    const uint64_t need_avail = unified_ram_need_avail(tier_reserve, one_each_ram, want_ram);
+    int h = main_homes;
+    while (h > min_main && unified_ram_available_bytes(host_avail, homes_bytes_fn(h), gpu_reserve) < need_avail) --h;
+    return main_homes - h;
 }
 
 /// Where the expert at routing rank `r` lives: the main card's homes first, then the head of the RAM tier when the
