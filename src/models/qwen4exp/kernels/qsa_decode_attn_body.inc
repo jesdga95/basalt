@@ -63,15 +63,23 @@ __device__ __forceinline__ void load8_fp4(const QsaAttnPools& p, bool value, lon
     const int b = d0 / QK4_0;
     const int rem = d0 % QK4_0;
     const block_q4_0* blk = reinterpret_cast<const block_q4_0*>((value ? p.v_q4 : p.k_q4) + row * bytes_per_head) + b;
-    const float d = kv4_e4m3_value(rem < 16 ? (blk->d & 0xffu) : (blk->d >> 8)) * 16384.0f;
+    const uint16_t d_bits = __ldg(&blk->d);
     const int j = (rem == 0 || rem == 16) ? 0 : 8;
-    const uint8_t* bytes = blk->qs + j;
-    if (rem < 16) {
+    // the codes' four u16 (2-byte aligned) as two nibble-shifted u32, then the 2^-14-scaled halves times the group
+    // scale's fp16 (exact, kv4_e2m1_nib2_h2); the staged queries take the 2^14 at the staging below
+    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk->qs + j);
+    const uint32_t w0 = (uint32_t) __ldg(q16) | ((uint32_t) __ldg(q16 + 1) << 16);
+    const uint32_t w1 = (uint32_t) __ldg(q16 + 2) | ((uint32_t) __ldg(q16 + 3) << 16);
+    const uint32_t lo = rem < 16 ? w0 : w0 >> 4, hi = rem < 16 ? w1 : w1 >> 4;
+    const __half2 sc = __half2half2(kv4_e4m3_half(rem < 16 ? (d_bits & 0xffu) : (d_bits >> 8)));
+    const uint32_t hs[4] = {kv4_e2m1_nib2_h2<0>(lo), kv4_e2m1_nib2_h2<2>(lo), kv4_e2m1_nib2_h2<0>(hi),
+                            kv4_e2m1_nib2_h2<2>(hi)};
+    const __half2* hp = reinterpret_cast<const __half2*>(hs);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) out[k] = kv4_e2m1_value14(bytes[k] & 0x0Fu) * d;
-    } else {
-#pragma unroll
-        for (int k = 0; k < 8; ++k) out[k] = kv4_e2m1_value14(bytes[k] >> 4) * d;
+    for (int e = 0; e < 4; ++e) {
+        const __half2 v = __hmul2(hp[e], sc);
+        out[2 * e] = __low2float(v);
+        out[2 * e + 1] = __high2float(v);
     }
 }
 __device__ __forceinline__ void load8_q80(const QsaAttnPools& p, long long row, int d0, float* out) {
@@ -151,7 +159,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         }
         p = tab.slots[sl].pools();
     }
-    for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+    for (int i = t; i < G * HD; i += THREADS)
+        sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i] * (KV_MODE == 4 ? 16384.0f : 1.0f);   // fp4 keys decode as code x 2^-14 (load8_fp4): the 2^14 lands on the queries
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -218,16 +227,19 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             const int e = t % K8V5_BLOCK;
             const int code = ((blk->qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (int) ((qh >> e) & 1u) << 4;
             v = d * (float) code + m;
-        } else if constexpr (KV_MODE == 4) {   // NVFP4 (E2M1 + E4M3/16), rotated
+        } else if constexpr (KV_MODE == 4) {   // NVFP4 (E2M1 + E4M3/16): rotated (`--kv nvfp4`) or unrotated (`--kv nvfp4-direct`)
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
             const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + srow[c] * bytes_per_head) + b;
-            const float d = kv4_e4m3_value(rem < 16 ? (blk->d & 0xffu) : (blk->d >> 8)) * 16384.0f;
+            const uint16_t d_bits = blk->d;
             const int j = rem < 16 ? rem : (rem - 16);
             const uint8_t byte = blk->qs[j];
             const uint32_t nibble = (rem < 16) ? (byte & 0x0Fu) : (byte >> 4);
-            v = kv4_e2m1_value14(nibble) * d;
+            // the code as its 2^-14-scaled fp16 times the group scale's fp16 (exact); the 2^14 comes back out below
+            const uint32_t bits14 = ((nibble << 9) & 0xe00u) | ((nibble << 12) & 0x8000u);
+            v = __half2float(__hmul(__ushort_as_half((unsigned short) bits14),
+                                    kv4_e4m3_half(rem < 16 ? (d_bits & 0xffu) : (d_bits >> 8)))) * 16384.0f;
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;

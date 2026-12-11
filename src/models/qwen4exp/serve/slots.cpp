@@ -319,6 +319,13 @@ bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std:
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
             const basalt::core::QsaState& st = t.qsa_states[t.qsa_ord0 + j];
+            // the FP32 spare key bit-copies; its E4M3 image (--indexer-fp8) must be coded, not copied
+            if (st.idx_fp8) {
+                basalt::kernels::native_qsa_indexer_spare_codes(st.idx_dead,
+                                                                st.idx_pooled_fp8 + row * st.idx_pooled_stride,
+                                                                g.idx_key_dim, k == 0 ? nullptr : stages[k - 1]->stream);
+                continue;
+            }
             if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
                                 k == 0 ? nullptr : stages[k - 1]->stream) != cudaSuccess) {
                 e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());

@@ -94,9 +94,10 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
 // native_qsa_indexer.cu's append<TAB> for one row (pos_base 0). Thread d < ID owns column d of the tail, the dead row and
 // the pooled rows (it alone reads and writes them), so the loads go out first and no barrier orders them; the RoPE angle
 // is taken before the norm's reduction.
-template <bool TAB>
+template <bool TAB, bool FP8 = false>
 __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, const float* gamma, float epsilon,
-                                                   float* tail, float* dead, float* pooled, int ps, int32_t* block_pos,
+                                                   float* tail, float* dead, float* pooled, int ps, uint8_t* pooled_fp8,
+                                                   int32_t* block_pos,
                                                    int max_cells, const RopeArgs& ra, float* values, float* partials, int rope_off) {
     const int d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
@@ -152,9 +153,15 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
             const float a = values[pair], z = values[pair + ROT / 2];
             y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
         }
-        pooled[std::size_t(b) * ps + d] = y;
-        if (pos == 0) dead[d] = y;
-        else pooled[std::size_t(b + 1) * ps + d] = dd;
+        if (FP8) {   // the pooled key as its plain E4M3 code - the same value the FP32 row would hold, coded
+            pooled_fp8[std::size_t(b) * ps + d] = (uint8_t) kv4_e4m3_code(y);
+            if (pos == 0) dead[d] = y;
+            else pooled_fp8[std::size_t(b + 1) * ps + d] = (uint8_t) kv4_e4m3_code(dd);
+        } else {
+            pooled[std::size_t(b) * ps + d] = y;
+            if (pos == 0) dead[d] = y;
+            else pooled[std::size_t(b + 1) * ps + d] = dd;
+        }
         if (d == 0 && pos != 0) *block_pos = rope_pos;
     }
     __syncthreads();
@@ -249,7 +256,7 @@ __device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int
 }
 
 // One block per token and KV head, followed by a block for the indexer snapshot and appends.
-template <bool TAB, bool KV8>
+template <bool TAB, bool KV8, bool FP8 = false>
 __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_kv, int page_size, const RopeArgs& ra,
                                             int b) {
     __shared__ float row[2 * HD];
@@ -286,7 +293,7 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             if (a.host.v_q51 != nullptr) kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(a.host.v_q51 + (uint64_t) hrow * kv8_value_bytes(HD)) + b32, lane, vd, vm, vqh, vbyte);
         } else if (a.k_q4 != nullptr) {
             float kv[] = {y, v};
-            fwht_row(kv, row, d);
+            if (a.kv_rot) fwht_row(kv, row, d);   // nvfp4-direct packs the unrotated values
             kp[d] = kv[0];
             append_q4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4, a.kv_fp4);
             append_q4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4, a.kv_fp4);
@@ -321,8 +328,8 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         const int pos = __ldg(a.steps + (size_t) t * kStepCount + kStepPos);
         // the slot's rows of the image position table: its rotary positions are staged as the table row, cell + offset
         const int rope_off = a.pos_k != nullptr ? __ldg(a.pos_k + (size_t) t * (a.pos_stride > 0 ? a.pos_stride : n_kv)) - pos : 0;
-        indexer_append_row<TAB>(a.idx_raw + (size_t) t * ID, pos, a.idx_k_norm, a.eps, a.tail, a.dead, a.pooled,
-                                a.pooled_stride, a.block_pos, a.max_cells, ra, row, sums, rope_off);
+        indexer_append_row<TAB, FP8>(a.idx_raw + (size_t) t * ID, pos, a.idx_k_norm, a.eps, a.tail, a.dead, a.pooled,
+                                a.pooled_stride, a.pooled_fp8, a.block_pos, a.max_cells, ra, row, sums, rope_off);
         __syncthreads();
     }
 }
@@ -356,9 +363,9 @@ __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_he
     if (d < ID) qp[d] = row[d];
 }
 
-template <bool TAB, bool KV8>
+template <bool TAB, bool KV8, bool FP8 = false>
 __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n, int n_kv, int page_size, RopeArgs ra) {
-    kv_post_dev<TAB, KV8>(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
+    kv_post_dev<TAB, KV8, FP8>(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
 }
 // the per-sequence fields of a post call, from a slot
 __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl) {
@@ -366,13 +373,14 @@ __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl)
     a.k_q80 = sl.k_q80; a.v_q51 = sl.v_q51;
     a.k_q4 = sl.k_q4; a.v_q4 = sl.v_q4; a.kv_fp4 = sl.kv_fp4;   // the row's slot's own 4-bit pools, over the args'
     a.k_pool = sl.k_pool; a.v_pool = sl.v_pool; a.page_table = sl.page_table;
-    a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.block_pos = sl.block_pos;
+    a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.pooled_fp8 = sl.pooled_fp8;
+    a.block_pos = sl.block_pos;
     a.max_cells = sl.max_cells; a.pooled_stride = sl.pooled_stride;
 }
 
 // kv_post_kernel with each row's slot from the table: blocks [0, n * n_kv) the rows' K/V, then one block per segment
 // for its indexer appends (the segment's rows, in order, on its slot's tail)
-template <bool TAB, bool KV8>
+template <bool TAB, bool KV8, bool FP8 = false>
 __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, QsaSegTable t, int n, int n_kv,
                                                               int page_size, RopeArgs ra) {
     const int b = blockIdx.x + (a.part == 2 ? n * n_kv : 0);
@@ -381,7 +389,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
         if (sl < 0) return;
         take_slot(a, t.slots[sl]);
         a.tail_snap = nullptr;
-        kv_post_dev<TAB, KV8>(a, n, n_kv, page_size, ra, b);
+        kv_post_dev<TAB, KV8, FP8>(a, n, n_kv, page_size, ra, b);
         return;
     }
     const QsaSeg sg = t.segs[b - n * n_kv];
@@ -392,7 +400,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
     a.idx_raw += (size_t) sg.first * ID;
     a.steps += (size_t) sg.first * kStepCount;
     if (a.pos_k != nullptr) a.pos_k += (size_t) sg.first * (a.pos_stride > 0 ? a.pos_stride : n_kv);   // its rows' rotary offsets
-    kv_post_dev<TAB, KV8>(a, sg.len, n_kv, page_size, ra, sg.len * n_kv);
+    kv_post_dev<TAB, KV8, FP8>(a, sg.len, n_kv, page_size, ra, sg.len * n_kv);
 }
 
 template <bool TAB>
@@ -436,10 +444,17 @@ void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const Rop
     const unsigned kv_blocks = a.part == 2 ? 0u : (unsigned) (n * s.n_head_kv);
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? 1 : 0);
     if (blocks == 0) return;
-    if (ra.rt.cos != nullptr)
-        kv_post_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+    const cudaStream_t cs = (cudaStream_t) stream;
+    // the pooled keys' storage picks the indexer half of the kernel; the K/V half is untouched by it
+    if (a.pooled_fp8 != nullptr) {
+        if (ra.rt.cos != nullptr)
+            kv_post_kernel<true, true, true><<<blocks, THREADS, 0, cs>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        else
+            kv_post_kernel<false, true, true><<<blocks, THREADS, 0, cs>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+    } else if (ra.rt.cos != nullptr)
+        kv_post_kernel<true, true><<<blocks, THREADS, 0, cs>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     else
-        kv_post_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        kv_post_kernel<false, true><<<blocks, THREADS, 0, cs>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     check("qsa_dec_kv_post");
 }
 
@@ -454,16 +469,24 @@ void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, con
     const unsigned kv_blocks = a.part == 2 ? 0u : (unsigned) (n * s.n_head_kv);
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? (unsigned) t.n_seg : 0u);
     if (blocks == 0) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const bool fp8 = a.pooled_fp8 != nullptr;   // the indexer half's storage; the slots carry the same one
     if (ra.rt.cos != nullptr) {
-        if (int8)
-            kv_post_seg_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
-        else
-            kv_post_seg_kernel<true, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        if (int8) {
+            if (fp8) kv_post_seg_kernel<true, true, true><<<blocks, THREADS, 0, cs>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            else kv_post_seg_kernel<true, true><<<blocks, THREADS, 0, cs>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        } else {
+            if (fp8) kv_post_seg_kernel<true, false, true><<<blocks, THREADS, 0, cs>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            else kv_post_seg_kernel<true, false><<<blocks, THREADS, 0, cs>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        }
     } else {
-        if (int8)
-            kv_post_seg_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
-        else
-            kv_post_seg_kernel<false, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        if (int8) {
+            if (fp8) kv_post_seg_kernel<false, true, true><<<blocks, THREADS, 0, cs>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            else kv_post_seg_kernel<false, true><<<blocks, THREADS, 0, cs>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        } else {
+            if (fp8) kv_post_seg_kernel<false, false, true><<<blocks, THREADS, 0, cs>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            else kv_post_seg_kernel<false, false><<<blocks, THREADS, 0, cs>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        }
     }
     check("qsa_dec_kv_post_seg");
 }

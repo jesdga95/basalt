@@ -101,6 +101,127 @@ bool range_is(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want,
     return true;
 }
 
+// qsa_state_copy_cells' storage-domain guard, direct: a copy across the domains (rotated against unrotated
+// NVFP4, fp8 against FP32 pooled keys) must refuse before queuing anything, with both sides' bytes pinned,
+// and a matching pair must still copy bitwise. The snapshot test asserts the restore's format refusals
+// (rotated/unrotated INT8, nvfp4 4/6, fp8/fp32, each direction); the state copy's own guard had no direct
+// test of its four cross-domain combinations.
+void copy_cells_domains() {
+    const ModelGeometry g;
+    basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
+    s.n_head_kv = g.n_head_kv;
+    s.head_dim = g.head_dim;
+    const int64_t pages = 8, cells = pages * s.page_size;
+    const size_t per = basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim);
+    const size_t kv_bytes = (size_t) pages * s.page_size * g.n_head_kv * per;
+    const size_t pooled_rows = (size_t) (cells / s.idx_block + 2);
+    const DeviceCopy copy = [&](void* d, const void* sp, uint64_t n) {
+        return cudaMemcpy(d, sp, n, cudaMemcpyDefault) == cudaSuccess;
+    };
+    const DeviceCopy2D copy_2d = DeviceCopy2D([&](void* d, size_t dp, const void* sp, size_t spch, size_t w, size_t r) {
+        return cudaMemcpy2D(d, dp, sp, spch, w, r, cudaMemcpyDefault) == cudaSuccess;
+    });
+    struct Side {
+        QsaState st{};
+        std::vector<std::pair<void*, size_t>> mem;
+        void* take(size_t bytes) {
+            void* p = nullptr;
+            CHECK(cudaMalloc(&p, bytes ? bytes : 1) == cudaSuccess);
+            mem.push_back({p, bytes});
+            return p;
+        }
+        ~Side() {
+            for (auto& [p, n] : mem) cudaFree(p);
+        }
+    };
+    auto make = [&](bool rot, bool fp4, bool fp8) {
+        Side sd;
+        sd.st.kv_q4 = fp4;
+        sd.st.kv_fp4 = fp4;
+        sd.st.kv_rot = rot;
+        sd.st.max_cells = cells;
+        sd.st.n_pages = pages;
+        sd.st.n_slots = pages;
+        sd.st.k_q4 = static_cast<uint8_t*>(sd.take(kv_bytes));
+        sd.st.v_q4 = static_cast<uint8_t*>(sd.take(kv_bytes));
+        sd.st.idx_pooled_rows = (int64_t) pooled_rows;
+        sd.st.idx_pooled_stride = (int64_t) s.idx_dim;   // a plain state's own rows (the group's would be idx_dim * layers)
+        sd.st.idx_fp8 = fp8;
+        if (fp8) {
+            sd.st.idx_pooled_fp8 = static_cast<uint8_t*>(sd.take(pooled_rows * (size_t) g.idx_key_dim));
+            sd.st.idx_pooled = nullptr;
+        } else {
+            sd.st.idx_pooled = static_cast<float*>(sd.take(pooled_rows * (size_t) g.idx_key_dim * 4));
+            sd.st.idx_pooled_fp8 = nullptr;
+        }
+        sd.st.idx_tail = static_cast<float*>(sd.take((size_t)(s.idx_block - 1) * g.idx_key_dim * 4));
+        sd.st.idx_dead = static_cast<float*>(sd.take((size_t) g.idx_key_dim * 4));
+        sd.st.idx_block_pos = static_cast<int32_t*>(sd.take(4));
+        for (auto& [p, n] : sd.mem) fill(p, n);
+        cudaDeviceSynchronize();
+        return sd;
+    };
+    auto bytes_of = [](Side& sd) {
+        std::vector<std::vector<uint8_t>> v;
+        for (auto& [p, n] : sd.mem) v.push_back(get(p, n));
+        return v;
+    };
+    auto refuses = [&](const char* what, Side& dst, Side& src) {
+        std::string err;
+        const std::vector<std::vector<uint8_t>> d = bytes_of(dst), sp = bytes_of(src);
+        CHECK(!qsa_state_copy_cells(dst.st, src.st, g, 3, 29, copy, err, copy_2d));
+        cudaDeviceSynchronize();
+        CHECK(err.find("one format") != std::string::npos);
+        CHECK(bytes_of(dst) == d && bytes_of(src) == sp);
+        std::printf("  copy cells %s: refused, both sides' bytes pinned\n", what);
+    };
+    auto copies = [&](const char* what, Side& dst, Side& src) {
+        std::string err;
+        // the spare row behind the copied range, before the copy: both sides are filled independently, so
+        // the dst's own bytes there are what an over-copy off by one row would overwrite with the src's
+        void* const pooled = dst.st.idx_fp8 ? (void*) dst.st.idx_pooled_fp8 : (void*) dst.st.idx_pooled;
+        const size_t row = (size_t) g.idx_key_dim * (dst.st.idx_fp8 ? 1u : 4u);
+        uint8_t* const spare = static_cast<uint8_t*>(pooled) + (size_t) (29 / s.idx_block + 2) * row;
+        const std::vector<uint8_t> spare_before = get(spare, row);
+        CHECK(qsa_state_copy_cells(dst.st, src.st, g, 3, 29, copy, err, copy_2d));
+        cudaDeviceSynchronize();
+        // the copy reaches pooled rows [0, 9) for cells [3, 29) and its spare; row 9 stays the dst's own
+        const size_t pooled_n = 9 * row;
+        bool same = true;
+        for (size_t i = 0; i < dst.mem.size(); ++i) {
+            const auto& [p, n] = dst.mem[i];
+            const size_t want = p == pooled ? pooled_n : n;
+            same = same && get(p, want) == get(src.mem[i].first, want);
+        }
+        CHECK(same);
+        CHECK(get(spare, row) == spare_before);
+        std::printf("  copy cells %s: bitwise, the spare row behind the range untouched\n", what);
+    };
+    {
+        Side rot = make(true, true, false), unrot = make(false, true, false);
+        refuses("rotated nvfp4 into unrotated", unrot, rot);
+        refuses("unrotated nvfp4 into rotated", rot, unrot);
+    }
+    {
+        Side fp8 = make(false, true, true), fp32 = make(false, true, false);
+        refuses("fp8 pooled keys into fp32", fp32, fp8);
+        refuses("fp32 pooled keys into fp8", fp8, fp32);
+    }
+    {
+        Side a = make(true, true, false), b = make(true, true, false);
+        copies("rotated nvfp4 into rotated", b, a);
+    }
+    {
+        Side a = make(false, true, true), b = make(false, true, true);
+        copies("fp8 pooled keys into fp8", b, a);
+    }
+    {
+        Side a = make(false, true, false), b = make(false, true, false);
+        copies("fp32 pooled keys into fp32", b, a);
+    }
+    cudaGetLastError();   // nothing here may leave an error for the callers after this function
+}
+
 void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, bool streamed = false,
                 bool elastic = false, bool k8v5 = false, bool use_2d = true) {
     qsa_set_kv_int8(int8);
@@ -260,6 +381,7 @@ int main() {
         std::printf("prompt_split_state_test: no GPU, skipped\n");
         return 77;
     }
+    copy_cells_domains();
     for (int dev : {0, n > 1 ? 1 : 0}) {
         run_format("fp16", false, false, false, dev);
         run_format("int8", true, false, false, dev);
