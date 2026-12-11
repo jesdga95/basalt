@@ -153,8 +153,11 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     using engine_local::LayerSplit;
     const size_t n = ask.cards.size();
     const int64_t K = g.n_expert_used;
-    // chain B's pair beside the first card's reserve (engine_run), two cards serving batches with the MTP drafter
-    const bool pair = n == 2 && o.serve && o.batch > 1 && !srcs.mtp_dense.empty() && (o.drafter.empty() || o.drafter == "mtp") &&
+    // chain B's pair beside the first card's reserve (engine_run), two cards serving batches with an MTP or DFlash 2 drafter
+    const bool has_split_drafter =
+        (!srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2")) ||
+        (!srcs.mtp_dense.empty() && (o.drafter.empty() || o.drafter == "mtp"));
+    const bool pair = n == 2 && o.serve && o.batch > 1 && has_split_drafter &&
                       !o.reproducible && !o.vision && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const uint64_t keep = reserve + (pair ? (uint64_t) serve::kPipeReserveMib * kMiB : 0);
     std::vector<uint64_t> extra(n, 0);
@@ -375,8 +378,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const uint64_t head = head_form.bytes();
     c.weights += core::cuda_malloc_bytes(head);
-    // the block drafter where one card runs the whole stack and speculation is on (run_engine; the default --spec is 8)
-    const bool dflash2 = !split && !srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);
+    // the block drafter when speculation is on (run_engine; the default --spec is 8)
+    const bool dflash2 = !srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);
     core::Dflash2Config dc;
     if (dflash2) {
         if (!core::Dflash2Config::from_meta(meta, g, srcs.dflash2.bytes, dc, err)) {
