@@ -250,7 +250,13 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 /* Requests: queue and history | tokens per request | last, best, totals, cache */
 .pane#p-req { overflow: hidden; padding-bottom: 0; }
 /* the queue and history scroll in their column; the chart takes the column's height; the two figure lists never scroll */
-.rq { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 150px 250px 250px; gap: 40px; }
+.rq { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); gap: 40px; }
+/* Stats: the chart takes the wide column and the panel's height; the two lists keep their width */
+.stats-tab { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) minmax(250px, 340px) minmax(250px, 340px); gap: clamp(40px, 4vw, 80px); }
+.stats-tab > * { min-height: 0; padding-bottom: 18px; }
+.stats-tab .fixed .kv > div { padding: 3px 0; line-height: 18px; }
+.stats-tab .fixed h3:not(:first-child) { margin-top: 14px; }
+.stats-tab .rq-side.chart .cx-chart { flex: 1; height: auto; min-height: 110px; }
 .rq > * { min-height: 0; overflow: auto; padding-bottom: 18px; }
 .rq > .fixed { overflow: visible; padding-bottom: 0; }
 .rq .fixed .kv > div { padding: 3px 0; line-height: 18px; }

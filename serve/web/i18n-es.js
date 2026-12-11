@@ -26,6 +26,7 @@ window.BASALT_LOCALES.es = {
   "experts.onTheGpu": "En la GPU",
   "experts.slowerDecode": "decode más lento",
   "tabs.requests": "Peticiones",
+  "tabs.stats": "Estadísticas",
   "tabs.slots": "Ranuras",
   "tabs.oneActive": "1 activo",
   "tabs.oneSlot": "1 ranura",

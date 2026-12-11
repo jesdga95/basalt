@@ -26,6 +26,7 @@ window.BASALT_LOCALES.en = {
   "experts.onTheGpu": "On the GPU",
   "experts.slowerDecode": "slower decode",
   "tabs.requests": "Requests",
+  "tabs.stats": "Stats",
   "tabs.slots": "Slots",
   "tabs.oneActive": "1 active",
   "tabs.oneSlot": "1 slot",
