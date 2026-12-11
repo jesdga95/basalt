@@ -709,6 +709,30 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_NEMOTRONH)
+# Nemotron-H (nemotronh): Mamba-2, attention and latent-MoE layers. The experts are not gated (relu^2) and live in the shared
+# expert tier; the Mamba-2 scan, its conv and gated norm, and the 128-wide attention are the model's own kernels.
+add_library(model_nemotronh STATIC src/models/nemotronh/adapter.cpp src/models/nemotronh/pack.cpp
+                                   src/models/nemotronh/model.cpp src/models/nemotronh/session.cpp
+                                   src/models/nemotronh/kernels/ops.cu)
+target_include_directories(model_nemotronh PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_nemotronh PUBLIC model tokenizer core kernels expert_tier ${_gpu_runtime_target} warnings)
+if(BUILD_TESTING)
+  # the Mamba-2 conv, scan and gated norm, the attention and the expert sum against double CPU references (GPU)
+  add_executable(nemotronh_ops_parity tests/models/nemotronh/ops_parity.cpp)
+  target_include_directories(nemotronh_ops_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(nemotronh_ops_parity PRIVATE model_nemotronh ${_gpu_runtime_target})
+  basalt_gpu_test(NAME nemotronh_ops_parity COMMAND nemotronh_ops_parity)
+  # the kernels' own cost at Super's geometry: us per call and GB/s over the bytes each moves (GPU)
+  if(BASALT_BUILD_BENCH)
+    add_executable(nemotronh_kernel_bench tests/models/nemotronh/kernels/bench.cpp)
+    target_include_directories(nemotronh_kernel_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+    target_link_libraries(nemotronh_kernel_bench PRIVATE model_nemotronh ${_gpu_runtime_target})
+    basalt_gpu_test(NAME nemotronh_kernel_bench COMMAND nemotronh_kernel_bench)
+  endif()
+endif()
+endif()
+
 if(BASALT_MODEL_QWEN35MOE)
 # qwen35moe: the dense stack's routed-expert layers, registered from the qwen35 library (one adapter, two architecture ids)
 add_library(model_qwen35moe INTERFACE)
@@ -1282,14 +1306,14 @@ target_link_libraries(grammar PRIVATE warnings)
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
             src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp
-            src/program/tokenizer/pretok_glm4.cpp)
+            src/program/tokenizer/pretok_glm4.cpp src/program/tokenizer/pretok_cased.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
 if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_glm4.cpp
-                 src/program/tokenizer/unicode_flags.cpp)
+                 src/program/tokenizer/pretok_cased.cpp src/program/tokenizer/unicode_flags.cpp)
   if(BASALT_MODEL_DEEPSEEK41)
     target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
     target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)
@@ -1305,6 +1329,10 @@ if(BUILD_TESTING)
   endif()
   basalt_cpu_test(NAME tokenizer_test COMMAND tokenizer_test)
   set_tests_properties(tokenizer_test PROPERTIES TIMEOUT 60)
+  # the tekken split (Nemotron 3, Pixtral) against the pieces Python's regex gives for the checkpoint's own expression
+  add_executable(pretok_tekken_test tests/program/pretok_tekken_test.cpp)
+  target_link_libraries(pretok_tekken_test PRIVATE tokenizer warnings)
+  basalt_cpu_test(NAME pretok_tekken_test COMMAND pretok_tekken_test)
 endif()
 # basalt-bench starts the engine, so it waits for it (add_dependencies below). Its sources are
 # an object library, which does not wait: on a clean build they compile beside the engine's, not after its link.
@@ -2902,6 +2930,8 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
   # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
   basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
+  # Nemotron-H's ungated relu2 experts ([up | down] blobs), NVFP4 and the heretic pack's IQ4_XS/IQ4_NL, CPU tier and GPU
+  basalt_gpu_test(NAME native_expert_parity_nemotronh COMMAND native_expert_parity --nemotronh)
   # the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
   basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
   # MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert

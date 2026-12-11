@@ -28,6 +28,8 @@ const ModelShape kShapes[] = {
     {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, "", nullptr},
     {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8", nullptr},
     {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, "", "glm5-next"},
+    {"Nemotron-3-Super-120B-A12B", "nemotronh", "nemotron_h_moe", 88, 4096, 512, "fp16", "nemotron_h_moe"},
+    {"Nemotron-3-Nano-30B-A3B", "nemotronh", "nemotron_h_moe", 52, 2688, 128, "fp16", "nemotron_h_moe"},
 };
 // registry:end
 
