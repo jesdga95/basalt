@@ -112,12 +112,12 @@ struct Shared {
         x = f(R * E), tmp = f(R * E), mlp = f(R * E), xr = f(R * E), xn = f(R * E);
         q = f(R * qmax), k = f(R * kmax), v = f(R * kmax), qp = f(R * qmax);
         g_alloc(f, R, F);
-        act = a(wg::act_bytes(std::max({E, qmax, F})));
+        act = a(packed_act_bytes(R, std::max({E, qmax, F})));
         attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
         // a batch window's logits (the side scratch reads prompts: no head)
         blog = main && m.sessions() > 1 ? f(R * g.n_vocab) : nullptr;
         io = (int32_t*) a(2 * R * 4);
-        mlp_workspace(g, F, m.mlp_nvfp4(), ws.partial_floats, ws.tickets_n);
+        mlp_workspace(g, F, m.mlp_nvfp4(), R, ws.partial_floats, ws.tickets_n);
         if (ws.tickets_n) {
             ws.partial = f((int64_t) ws.partial_floats);
             ws.tickets = (int32_t*) a(ws.tickets_n * 4);
@@ -1170,7 +1170,7 @@ private:
         Shared& first = *sh_;
         body(rows, 0, keys, nullptr, nullptr, 0, m_.cut());
         const size_t residual = (size_t) rows * E * 4;
-        const size_t act = wg::act_bytes(E);
+        const size_t act = packed_act_bytes(rows, E);
         const size_t io = 2 * (size_t) first.R * 4;
         uint8_t* h = (uint8_t*) m_.cut_stage();
         cudaMemcpyAsync(h, first.x, residual, cudaMemcpyDeviceToHost, stream_);

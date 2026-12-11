@@ -62,7 +62,7 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv) {
     return caches + kSessionFixed + (uint64_t) kRows * (uint64_t) g.n_vocab * 4;
 }
 
-void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets) {
+void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int rows, size_t& partial, size_t& tickets) {
     namespace wg = basalt::kernels::wgemm;
     partial = tickets = 0;
     if (!mlp_nvfp4) return;
@@ -78,8 +78,9 @@ void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& 
     for (const wg::Call* c : {&gu, &dn}) {
         size_t p = 0, t = 0;
         wg::workspace_need(*c, p, t);
-        partial = std::max(partial, p);
-        tickets = std::max(tickets, t);
+        const size_t groups = (size_t) (rows + kRows - 1) / kRows;
+        partial = std::max(partial, groups * p);
+        tickets = std::max(tickets, groups * t);
     }
 }
 
@@ -90,16 +91,18 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
     const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4; };
     const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0; };
     const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
-    size_t ws_p = 0, ws_t = 0;
-    mlp_workspace(g, n_ff_pad, mlp_nvfp4, ws_p, ws_t);
     // batch windows of the sessions' rows (window_rows: up to kBatchRows, a pack with experts without the KV pool kRows);
     // one session runs no batch window. `beside`: the single-card KV-pool path's decode-window scratch for a short prompt
     // piece read beside the windows. `head`: this card writes the batch logits (one card, or a split's first).
     const bool wide = pooled || !g.moe();
-    const uint64_t R = (uint64_t) window_rows(sessions, wide);
+    const int R = window_rows(sessions, wide);
+    size_t ws_p = 0, ws_t = 0, side_p = 0, side_t = 0;
+    mlp_workspace(g, n_ff_pad, mlp_nvfp4, R, ws_p, ws_t);
     const bool windows = sessions > 1;
-    const uint64_t side = beside && wide && windows ? rowbuf(kRows) + experts(kRows) + attn + (ws_p + ws_t) * 4 : 0;
-    return rowbuf(R) + experts(R) + attn + side + (ws_p + ws_t) * 4 + (windows && head ? R * (uint64_t) g.n_vocab * 4 : 0) + 256 * kMiB +
+    if (beside && wide && windows) mlp_workspace(g, n_ff_pad, mlp_nvfp4, kRows, side_p, side_t);
+    const uint64_t act = packed_act_bytes(R, std::max({(int64_t) E, (int64_t) qmax, n_ff_pad}));
+    const uint64_t side = beside && wide && windows ? rowbuf(kRows) + experts(kRows) + attn + packed_act_bytes(kRows, std::max({(int64_t) E, (int64_t) qmax, n_ff_pad})) + (side_p + side_t) * 4 : 0;
+    return rowbuf(R) + experts(R) + attn + act + side + (ws_p + ws_t) * 4 + (windows && head ? (uint64_t) R * (uint64_t) g.n_vocab * 4 : 0) + 256 * kMiB +
            PromptPath::bytes(g, n_ff_pad, mlp_nvfp4, context, kv, mxfp8);
 }
 
@@ -719,7 +722,7 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
         // window or chunk crosses the cut at a time
         const int64_t E = pack_.geo.n_embd;
         const uint64_t rows = (uint64_t) window_rows();
-        const size_t cut = (size_t) rows * (size_t) E * 4 + kernels::wgemm::act_bytes(E) + (size_t) 2 * rows * 4;
+        const size_t cut = (size_t) rows * (size_t) E * 4 + packed_act_bytes((int) rows, E) + (size_t) 2 * rows * 4;
         const size_t prompt = (size_t) kChunk * (size_t) E * 4;
         cut_stage_ = nullptr;
         if (cudaMallocHost(&cut_stage_, cut) != cudaSuccess) {

@@ -236,6 +236,6 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv);
 uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool pooled,
                       bool beside, bool head, int sessions);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
-void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets);
+void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int rows, size_t& partial, size_t& tickets);
 
 }  // namespace basalt::models::gemma4

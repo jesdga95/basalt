@@ -51,6 +51,11 @@ int main() {
     namespace g4 = basalt::models::gemma4;
     model_rows("gemma4", [](int n) { return g4::window_rows(n, true); }, g4::kRows, g4::kBatchRows);
     model_rows("gemma4 (experts off the card)", [](int n) { return g4::window_rows(n, false); }, g4::kRows, g4::kRows);
+    for (int n : {1, 2, 4}) {
+        const int rows = g4::window_rows(n, true);
+        check(g4::packed_act_bytes(rows, 2816) == (size_t) rows * 2816 * sizeof(uint16_t),
+              "gemma4: the split's packed hand-off has room for every batch row");
+    }
     namespace ik = basalt::models::inkling2;
     model_rows("inkling2", [](int n) { return ik::plan_batch_rows(n); }, ik::kPlanSlotRows, ik::kPlanBatchRows);
     check(ik::shared_batch_slab(1) < ik::shared_batch_slab(8) && ik::shared_batch_slab(8) < ik::shared_batch_slab(64),
