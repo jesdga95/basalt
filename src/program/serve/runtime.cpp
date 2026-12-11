@@ -395,7 +395,13 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
-    checks.push_back(std::move(c));
+    // a client's explicit breakpoints (cache_bp) take the chain's head, allocated back-to-front: checkpoints land
+    // in ascending read order and each is pinned at index 0 (the eviction policies' root slot), so the deepest mark
+    // ends up pinned - the one a chat client's next request matches when only its tail moved.  A mid-history
+    // rewrite invalidates every mark (the conversation lookup no longer reaches them); that is the store's
+    // prefix-matching limit, not an ordering one.
+    if (c.source == ConvCheckpoint::kBreakpoint) checks.insert(checks.begin(), std::move(c));
+    else checks.push_back(std::move(c));
     while ((int) checks.size() > o.prompt_cache) {
         std::vector<uint64_t> stamps;
         stamps.reserve(checks.size());
@@ -507,7 +513,8 @@ bool Runtime::slot_turn_checkpoint(int b) {
         return true;
     }
     c.used = ++check_clock;
-    // Keep the root, the latest turn ends, and the optional media boundaries under the shared pool budget.
+    // Keep the root, the latest turn ends, and the optional media boundaries under the shared pool budget -
+    // but never a client's explicit breakpoint (cache_bp): its next request matches that one.
     const int64_t media_prefix = sl.imgs.size() > 1 ? sl.imgs.back().start : -1;
     const int64_t media_end = media_end_boundary(sl.imgs, sl.ids, o.image_pad_id, o.video_pad_id);
     const bool has_media_prefix = std::any_of(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& k) {
@@ -519,7 +526,16 @@ bool Runtime::slot_turn_checkpoint(int b) {
     const size_t most =
         basalt::program::conv_cache::kSlotCheckpoints + (has_media_prefix ? 1 : 0) + (has_media_end ? 1 : 0);
     while (sl.checks.size() >= most) {
-        const size_t oldest = slot_checkpoint_victim(sl.checks, media_prefix, media_end);
+        size_t root = 0;
+        for (size_t i = 1; i < sl.checks.size(); ++i)
+            if (sl.checks[i].ids.size() < sl.checks[root].ids.size()) root = i;
+        size_t oldest = SIZE_MAX;
+        for (size_t i = 0; i < sl.checks.size(); ++i) {
+            if (i == root || sl.checks[i].source == ConvCheckpoint::kBreakpoint) continue;
+            if ((int64_t) sl.checks[i].ids.size() == media_prefix || (int64_t) sl.checks[i].ids.size() == media_end) continue;
+            if (oldest == SIZE_MAX || sl.checks[i].ids.size() < sl.checks[oldest].ids.size()) oldest = i;
+        }
+        if (oldest == SIZE_MAX) break;   // all remaining are protected: give way to the client's marks, over capacity
         sl.checks.erase(sl.checks.begin() + (std::ptrdiff_t) oldest);
     }
     sl.checks.push_back(std::move(c));

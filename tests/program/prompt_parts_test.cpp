@@ -109,6 +109,11 @@ int run_prompt_parts_test() {
     struct FakeCk {
         std::vector<int32_t> ids;
         std::vector<int32_t> imgs;
+        // the cache_bp feature reads `source`/`kBreakpoint` off any Checkpoint stub; mirror the real
+        // ConversationCheckpoint's Source enum so the template's breakpoint pass compiles (default kTurnEnd:
+        // no stub is a breakpoint, existing expectations unchanged)
+        enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2, kBreakpoint = 3 };
+        Source source = kTurnEnd;
     };
     auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
         return std::equal(a, a + n_ids, b);
@@ -258,6 +263,8 @@ int run_prompt_parts_test() {
             std::vector<int32_t> ids;
             std::vector<int32_t> imgs;
             uint64_t used;
+            enum Source : uint8_t { kTurnEnd = 0, kPeriodic = 1, kRoot = 2, kBreakpoint = 3 };
+            Source source = kTurnEnd;
         };
         std::vector<StampedCk> chain, slot;
         uint64_t clock = 0;

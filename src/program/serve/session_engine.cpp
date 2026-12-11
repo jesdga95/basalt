@@ -1,4 +1,6 @@
 // src/program/serve/session_engine.cpp - the shared server over a model's ModelSession: one token per window.
+#include <algorithm>
+
 #include "basalt/core/gpu_mem_info.hpp"
 #include "session_engine.hpp"
 
@@ -2273,7 +2275,9 @@ Flow SessionRequest::read_to(int64_t to) {
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     if (part_checkpoint(to) &&
-        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot
+                                    : (std::find(bp_at.begin(), bp_at.end(), to) != bp_at.end()
+                                           ? ConvCheckpoint::kBreakpoint : ConvCheckpoint::kTurnEnd), ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }

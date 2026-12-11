@@ -241,6 +241,24 @@ def _parts_of(content):
     return items
 
 
+def explicit_breakpoint(messages: list[dict]) -> int:
+    """The index of the last message carrying prompt_cache_breakpoint {"mode": "explicit"} (-1: none): everything
+    up to and including it is the client's stable prefix.  A pinned checkpoint there is what its next request
+    matches, however that one re-renders the tokens past it."""
+    last = -1
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and m.get("_cache_breakpoint"):
+            last = i
+    return last
+
+
+def explicit_breakpoints(messages: list[dict]) -> list[int]:
+    """Every message index carrying prompt_cache_breakpoint (ascending): each ends a stable prefix, and the engine
+    pins one checkpoint per mark - the deepest takes the chain's head - so a tail rewritten between two marks still
+    matches the deeper one, and a fold rewriting the middle still matches the shallower one."""
+    return [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("_cache_breakpoint")]
+
+
 def images_of(messages: list[dict]) -> list[str]:
     """The image sources of the conversation in prompt order."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
@@ -685,6 +703,18 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         if role == "developer":
             role = "system"
         out = {"role": role, "content": _parts_of(m.get("content"))}
+        # prompt_cache_breakpoint: the client names where its stable prefix ends (an OpenAI-style explicit
+        # cache breakpoint).  _parts_of drops the key, so it is kept here as _cache_breakpoint for render_text
+        bp = m.get("prompt_cache_breakpoint")
+        explicit = isinstance(bp, dict) and bp.get("mode") == "explicit"
+        if not explicit and isinstance(m.get("content"), list):
+            for part in m["content"]:
+                pb = part.get("prompt_cache_breakpoint") if isinstance(part, dict) else None
+                if isinstance(pb, dict) and pb.get("mode") == "explicit":
+                    explicit = True
+                    break
+        if explicit:
+            out["_cache_breakpoint"] = True
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         rc = m.get("reasoning_content")
