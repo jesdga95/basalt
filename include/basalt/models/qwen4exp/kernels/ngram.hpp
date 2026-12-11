@@ -140,10 +140,15 @@ struct PleIoOptions {
     PleIo mode = PleIo::Direct;
     uint32_t max_inflight = 256;     ///< outstanding SSD reads (decode needs 16; a prompt chunk saturates the SSD at 256)
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1,048,576 rows x 90 B ~ 95 MB; 0 disables
-    /// Mmap mode only (`--ple-io ram`): the whole table in RAM, held in physical memory from the open on
-    /// (core::RamTable), so no SSD read ever sits on the prompt or token path. Needs RAM for the full table;
-    /// `locked()` reports whether it is held.
+    /// Mmap mode only (`--ple-io ram`): the table in memory, held in physical memory from the open on, so no SSD
+    /// read ever sits on the prompt or token path. The whole table (core::RamTable: anonymous 2 MiB pages) unless
+    /// `lock_bytes` gives a smaller prefix, which is held in the file view instead (mlock/VirtualLock; the pages are
+    /// faulted in at the open). With no prefix the file view stays unlocked and the OS file cache serves it.
+    /// Needs RAM for what it holds; `locked()` reports whether the whole table is held.
     bool lock = false;
+    /// With `lock`: the bytes from the table's start to hold. UINT64_MAX: the whole table; 0: nothing, read through
+    /// the file mapping; N: the first N bytes, rounded down to a 4 KiB page.
+    uint64_t lock_bytes = 0;
     /// With `lock`: the start's plan, whose one pass then reads the table's bytes as a part of its total (rows read
     /// as zeros until it has run). None: open() reads them with a pass of its own.
     core::LoadPlan* reads = nullptr;
@@ -156,6 +161,15 @@ struct PleIoOptions {
     /// the artifact's.
     PleConsts consts = ple_artifact_consts();
 };
+
+/// The bytes of a table that PleIoOptions::lock_bytes asks to hold in RAM: 0 for none, `lock_bytes` rounded down
+/// to a 4 KiB page, or the whole table when that covers it.
+inline uint64_t ple_lock_bytes(uint64_t lock_bytes, uint64_t total_bytes) {
+    constexpr uint64_t kPage = 4096;
+    if (lock_bytes == 0) return 0;
+    if (lock_bytes >= total_bytes) return total_bytes;
+    return lock_bytes & ~(kPage - 1);
+}
 
 #ifdef BASALT_PLE_CAPTURE_SEAM
 /// Test seam — set only by tests, never by the engine (off by default): a PLE gather helper sleeps this long

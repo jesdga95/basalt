@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -183,6 +184,7 @@ struct PleTable::Impl {
     basalt::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
+    uint64_t lock_bytes = 0;   // a partial --ple-lock-mib hold: the bytes of the file view held in RAM
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     // The ring holds `n_prefetch` tokens in order: token t's rows at prefetch_keys[t * 16], their bytes at
@@ -359,30 +361,54 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
-        // --ple-io ram: the table whole in anonymous memory on 2 MiB pages, held in RAM (core::RamTable, as
-        // DeepSeek-V4.1 and Hy4-flash keep theirs) instead of a 4 KiB-stuck file view.  Its bytes come with the
-        // start's pass (io.reads), or with a pass of their own here.
-        const uint64_t table_offset = impl_->file->data_start() + t->offset;
-        const uint64_t n_rows = impl_->n_rows;
-        delete impl_->file;
-        impl_->file = nullptr;
-        impl_->data = nullptr;
-        core::LoadPlan own;
-        if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
-                             io.reads != nullptr ? *io.reads : own, err)) {
-            close();
-            return false;
-        }
-        if (io.reads == nullptr) {
-            core::Loader loader;
-            if (!loader.run(own, err)) {
+        // --ple-io ram: the table in RAM.  The whole table: anonymous memory on 2 MiB pages, held in RAM
+        // (core::RamTable, as DeepSeek-V4.1 and Hy4-flash keep theirs) instead of a 4 KiB-stuck file view; its bytes
+        // come with the start's pass (io.reads), or with a pass of their own here.  A prefix of it (--ple-lock-mib):
+        // the file view stays, and its first `want` bytes are held in RAM (mlock/VirtualLock, which faults the pages
+        // in, so they are read here once); the rest is a file mapping the OS may page out.
+        const uint64_t total_bytes = impl_->n_rows * (uint64_t) impl_->rb;
+        const uint64_t want = ple_lock_bytes(io.lock_bytes, total_bytes);
+        if (want >= total_bytes) {
+            const uint64_t table_offset = impl_->file->data_start() + t->offset;
+            const uint64_t n_rows = impl_->n_rows;
+            delete impl_->file;
+            impl_->file = nullptr;
+            impl_->data = nullptr;
+            core::LoadPlan own;
+            if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
+                                 io.reads != nullptr ? *io.reads : own, err)) {
                 close();
                 return false;
             }
+            if (io.reads == nullptr) {
+                core::Loader loader;
+                if (!loader.run(own, err)) {
+                    close();
+                    return false;
+                }
+            }
+            impl_->n_rows = n_rows;
+            impl_->data = impl_->ram.data();
+            impl_->locked = impl_->ram.held();
+        } else if (want == 0) {
+            basalt::log::info("basalt generate",
+                              "the n-gram table (%.1f GiB) is read through the file mapping; no part of it is held "
+                              "in RAM", (double) total_bytes / (1u << 30));
+        } else {
+            const basalt::platform::LockResult lr = basalt::platform::lock_resident(const_cast<uint8_t*>(impl_->data), want, {});
+            impl_->locked = false;
+            impl_->lock_bytes = lr.locked_bytes;
+            if (lr.locked_bytes == 0) {
+                basalt::log::warn("basalt generate",
+                                  "the n-gram table's first %.1f GiB were not held in RAM (%s); every page is read "
+                                  "through the file mapping", (double) want / (1u << 30), lr.note.c_str());
+            } else {
+                basalt::log::info("basalt generate",
+                                  "the n-gram table's first %.1f GiB of %.1f GiB held in RAM (%s); the rest is read "
+                                  "through the file mapping", (double) lr.locked_bytes / (1u << 30),
+                                  (double) total_bytes / (1u << 30), lr.note.c_str());
+            }
         }
-        impl_->n_rows = n_rows;
-        impl_->data = impl_->ram.data();
-        impl_->locked = impl_->ram.held();
     }
     impl_->mode = io.mode;
     return true;
@@ -443,6 +469,10 @@ void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
     impl_->ram.close();
+    if (impl_->lock_bytes > 0) {
+        basalt::platform::unlock_resident(const_cast<uint8_t*>(impl_->data), impl_->lock_bytes);
+        impl_->lock_bytes = 0;
+    }
     impl_->pending = false;
     impl_->locked = false;
     impl_->mode = PleIo::Mmap;
