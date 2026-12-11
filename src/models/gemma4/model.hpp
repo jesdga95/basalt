@@ -142,6 +142,9 @@ public:
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< projection and head bytes across the cards
     uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
     bool embedding_in_ram() const { return embd_host_ != nullptr; }
+    uint64_t gpu_embedding_bytes() const {
+        return embd_host_ ? 0 : embedding_bytes() * (1 + (embd_second_ && embd_second_ != embd_dev_ ? 1 : 0));
+    }
     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
     /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
     bool experts_off() const;
@@ -216,7 +219,7 @@ private:
     const model::LoadRequest* planning_ = nullptr;
     int64_t n_ff_pad_ = 0;
     bool mlp_nvfp4_ = false;
-    uint64_t weight_bytes_ = 0;              ///< the card's projection and head bytes
+    uint64_t weight_bytes_ = 0;              ///< projection and head bytes across the cards
     std::vector<uint64_t> layer_bytes_;      ///< each layer's projection bytes (the server's weight map)
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
