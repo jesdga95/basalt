@@ -263,6 +263,13 @@ def build_exl3(a, Job, source_record) -> None:
                     if vdt != "F16" or vshape != (n_v,):
                         raise S.ConvertError(f"{p}{part} is {vdt} {vshape}, expected F16 {(n_v,)}")
                     vs.append((vp, vo, n_v))
+                mp, mo, mdt, mshape = tmap[p + "mul1"]
+                if mdt != "I32" or mshape:
+                    raise S.ConvertError(f"{p}mul1 is {mdt} {mshape}, expected an I32 scalar")
+                with open(mp, "rb") as mf:
+                    mf.seek(mo)
+                    if int.from_bytes(mf.read(4), "little") != X.MUL1_MULT:
+                        raise S.ConvertError(f"{p}mul1 is not the mul1 codebook marker")
                 ex.append(((tp, to, tshape), vs[0], vs[1]))
             if got[0] != got[1]:
                 raise S.ConvertError(f"layer {l} expert {e}: gate is {got[0] / 2} bpw and up {got[1] / 2}")
