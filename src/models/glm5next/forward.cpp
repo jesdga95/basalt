@@ -1654,16 +1654,6 @@ void GlmForward::restored(int64_t pos) {
 }
 
 bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows) {
-    return run_impl(seq, tokens, nullptr, n_tokens, pos, err, logit_rows);
-}
-
-bool GlmForward::run_embeddings(int seq, const float* emb_rows, int n_tokens, int64_t pos, std::string& err,
-                                int logit_rows) {
-    return run_impl(seq, nullptr, emb_rows, n_tokens, pos, err, logit_rows);
-}
-
-bool GlmForward::run_impl(int seq, const int32_t* tokens, const float* emb_rows, int n_tokens, int64_t pos,
-                          std::string& err, int logit_rows) {
     logit_rows_ = 1;
     if (!ok_) { err = "glm5next forward: this pack is not usable"; return false; }
     if (n_tokens <= 0) { err = "glm5next forward: an empty window"; return false; }
@@ -1706,13 +1696,7 @@ bool GlmForward::run_impl(int seq, const int32_t* tokens, const float* emb_rows,
                             cudaMemcpyHostToDevice, session_.stream()), "cache lengths", err))
         return false;
 
-    if (emb_rows) {
-        if (!ck(cudaMemcpyAsync(s->normed, emb_rows, (size_t) n_tokens * E * sizeof(float), cudaMemcpyHostToDevice,
-                                session_.stream()), "image embeddings", err))
-            return false;
-    } else {
-        if (!embed(tokens, n_tokens, s->normed, err)) return false;
-    }
+    if (!embed(tokens, n_tokens, s->normed, err)) return false;
     // The embedding seeds every stream, so the head of layer 0 (stream 0 of the row) sees the embedding itself. The
     // streams are [T][4][E], so each stream i is one strided copy of the [T][E] embedding.
     for (int i = 0; i < kHcMult; ++i) {
