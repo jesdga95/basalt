@@ -72,10 +72,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .top .dd > .t { display: flex; align-items: center; gap: 10px; max-width: 100%; min-height: 34px; padding: 0 10px; border-radius: 6px; font: 500 14px/1 var(--font-sans); color: var(--fg); white-space: nowrap; }
 .top .dd > .t:hover, .top .dd[data-open] > .t { background: var(--surface); }
 .top .dd > .t:disabled { cursor: default; }
-.top .dd > .t.caret:disabled::after { display: none; }
 .top .dd > .t:disabled:hover { background: none; }
-.top .dd > .t.caret::after { content: ""; flex: none; width: 6px; height: 6px; border: solid var(--fg-3); border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
-.top .dd[data-open] > .t.caret::after { transform: translateY(1px) rotate(-135deg); }
 .top .mn { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .top .mn.off { color: var(--fg-3); }
 .top .stx { flex: none; margin-left: -5px; font: 400 13px/1 var(--font-sans); color: var(--fg-3); }
@@ -83,8 +80,14 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .top .stx[data-s="online"] { color: #9DAF55; }
 .top .stx[data-s="loading"] { color: var(--warn); }
 .top .stx[data-s="offline"] { color: #C4566B; }
+.top .stx.ic { display: inline-flex; margin-left: -2px; }
+.top .stx.ic svg { width: 15px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .top .dd > .t.dots { width: 34px; justify-content: center; padding: 0; }
 .top .dd > .t.dots.btn { min-height: 32px; border-radius: 8px; }
+.top .dd > .t.mdl { min-height: 32px; border-radius: 8px; padding: 0 12px; color: var(--fg); }
+.top .dd > .t.mdl[data-s="ready"] { border-color: #5F6E1F; box-shadow: inset 0 0 0 1px rgba(163, 184, 75, .12); }
+.top .dd > .t.mdl[data-s="zzz"] { color: var(--fg-2); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .state[data-s="generating"], .state[data-s="reading"] { color: var(--accent); }
 .state[data-s="offline"], .state[data-s="error"] { color: var(--err); }
 .state[data-s="loading"] { color: var(--warn); }

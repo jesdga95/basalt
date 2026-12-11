@@ -102,6 +102,10 @@ const BTBar = (function () {
     if ((pending.path === "v1/unload" ? v !== "loaded" : v === "loading" || (v === "loaded" && !m.asleep)) || pending.ok) pending = null;
   }
 
+  const ICON = {
+    zzz: '<svg viewBox="0 0 16 14" aria-hidden="true"><path d="M1 6.5h4.5L1 12h4.5M7.5 3.5H11L7.5 7.5H11M12.6 1h2.4l-2.4 2.8H15"/></svg>',
+    ready: "",
+  };
   const WORD = () => ({ loaded: t("ui.loaded"), unloaded: t("ui.load"), loading: t("ui.loading"), failed: t("ui.failed"), starting: t("ui.checking") });
   const rowWord = m => m.asleep && m.status.value === "loaded" ? t("ui.asleep") : WORD()[m.status.value] || m.status.value;
   const kt = n => n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n);   // a context length: 32768 reads 32k, 1048576 1M
@@ -127,18 +131,18 @@ const BTBar = (function () {
     const busy = models.some(m => m.status.value === "loading" || m.status.value === "starting") || !!pending;
     const name = (models.find(m => m.status.value === "loading") || {}).id || eng.model || "";
     if (failed && Date.now() > failed.until) failed = null;
-    let word = "", s = "", tip = "";
+    let word = "", s = "", tip = "", icon = "";
     if (failed) { word = failed.text.split(":")[0]; s = "offline"; tip = failed.text; }
     else if (pending && pending.path === "v1/load") { word = t("ui.loading"); s = "loading"; }
     else if (up) { word = t("ui.checking"); s = "loading"; tip = t("ui.checkingModelsLine", { checked: up.checked, total: up.total }); }
     else if (weights) { word = isNum(ld.percent) ? `${ld.percent}%` : t("ui.loading"); s = "loading"; }
     else if (ld) { word = t("ui.wakingUp"); s = "loading"; }
     else if (none) { if (models.some(m => m.status.value === "failed")) { word = t("ui.loadFailed"); s = "offline"; } }
-    else if (live.state === "asleep") { word = t("ui.asleep"); s = "idle"; }
-    else { word = t("topbar.ready"); s = "online"; }
+    else if (live.state === "asleep") { word = t("ui.asleep"); s = "idle"; icon = "zzz"; }
+    else { word = t("topbar.ready"); s = "online"; icon = "ready"; }   // ready: the picker's outline turns green (the word stays as its label)
     const refused = (M.startup && M.startup.failed) || [];
     if (refused.length) tip = refused.map(f => `${f.model}: ${f.error}`).join("\n");
-    return { name: none ? "" : name, word, s, tip, models, live, busy, none, off: false, count: ((live.slots || {}).active) || 0 };
+    return { name: none ? "" : name, word, s, tip, icon, models, live, busy, none, off: false, count: ((live.slots || {}).active) || 0 };
   }
 
   /* what the Bench panel and card show: the loaded model, the cards, the host and the engine build */
@@ -204,8 +208,11 @@ const BTBar = (function () {
     if (v.name) lastName = v.name;
     const nm = v.name || (v.off ? lastName : "");
     const name = nm ? `<span class="mn${v.off ? " off" : ""}">${esc(nm)}</span>` : v.off ? "" : `<span class="mn off">${esc(t("topbar.selectModel"))}</span>`;
-    const word = v.word ? `<span class="stx" data-s="${v.s}">${nm || !v.off ? "· " : ""}${esc(v.word)}</span>` : "";
-    const modelBtn = `<button type="button" class="t caret" data-k="model" data-dd="model" aria-haspopup="menu" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""}${v.tip ? ` title="${esc(v.tip)}"` : ""}>${name}${word}</button>`;
+    // asleep reads as an icon, ready as the picker's green outline (the word stays as the label); every other state keeps its word
+    const word = v.icon === "ready" ? `<span class="sr">${esc(v.word)}</span>`
+      : v.icon ? `<span class="stx ic" data-s="${v.s}" role="img" aria-label="${esc(v.word)}" title="${esc(v.word)}">${ICON[v.icon]}</span>`
+      : v.word ? `<span class="stx" data-s="${v.s}">${nm || !v.off ? "· " : ""}${esc(v.word)}</span>` : "";
+    const modelBtn = `<button type="button" class="t btn q mdl" data-s="${v.icon || ""}" data-k="model" data-dd="model" aria-haspopup="menu" aria-expanded="${open === "model"}"${v.off || !v.models.length ? " disabled" : ""}${v.tip ? ` title="${esc(v.tip)}"` : ""}>${name}${word}</button>`;
     const n = !v.off && v.count > 0 ? `<span class="cnt">${v.count}</span>` : "";
     const cur = p => p === page ? ' aria-current="page"' : "";
     return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a><span class="sep"></span>`
