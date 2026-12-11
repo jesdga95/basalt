@@ -521,7 +521,20 @@ int main() {
             split_by_bytes(std::vector<uint64_t>(2, rnd(9000000)), {card, card, card}, reserve, 384, h);
             CHECK(h == 0);
         }
-        // (f) optimal against brute force on seeded small cases
+        // (f) asymmetric peer reserves
+        {
+            const std::vector<uint64_t> lb(6, 100);
+            const std::vector<uint64_t> room = {1000, 1000};
+            int h_uniform = -1, h_per_peer = -1;
+            split_by_bytes(lb, room, 500, 10, h_uniform);
+            const PeerBlocks bp = split_by_bytes(lb, room, std::vector<uint64_t>{100, 500}, 10, h_per_peer);
+            CHECK(h_uniform == 1 && h_per_peer == 2 && bp.lo[0] == 0 && bp.hi[0] == 4 && bp.lo[1] == 4 && bp.hi[1] == 6);
+            int h_zero = -1, h_extra = -1;
+            split_by_bytes(lb, room, std::vector<uint64_t>{0, 0}, 10, h_zero);
+            split_by_bytes(lb, room, std::vector<uint64_t>{100, 500, 9999}, 10, h_extra);
+            CHECK(h_zero == 3 && h_extra == h_per_peer);
+        }
+        // (g) optimal against brute force on seeded small cases
         {
             uint64_t seed = 12345;
             auto next = [&seed] { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };

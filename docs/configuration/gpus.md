@@ -124,8 +124,9 @@ main card that holds every expert a peer holds copies only.
   its slots again, at a lower weight than ones nothing holds. The start line says how many there are (`peer GPU 1: N experts, ...
   M of them copies`). Copies come from the RAM copy, so there are none with `peer-exclusive`. A peer shared with another service
   needs a larger `peer-reserve-mib`, since the start fills the card to it.
-- **Tuning:** `peer-reserve-mib` (default 600) is the VRAM a peer keeps free beside its experts and prompt buffers; `peer-exclusive`
-  keeps the peer's experts out of RAM when RAM is short; `gpu 0` keeps everything on the main card.
+- `peer-reserve-mib` (default 600) is the VRAM each peer keeps free beside its experts and prompt buffers. Give one integer
+  for all peers, or a comma-separated list or JSON array with one value per peer in `gpu` order. `peer-exclusive` keeps the
+  peer's experts out of RAM when RAM is short. `gpu 0` keeps everything on the main card.
 
 What a peer does and does not change:
 

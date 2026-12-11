@@ -767,6 +767,17 @@ class Startup(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "script_filter"):
             checked_sampling({"script_filter": "invalid"})
 
+    def test_peer_reserve_mib_list_and_scalar(self):
+        from serve.config import engine_words
+        self.assertEqual(engine_words("peer-reserve-mib", 450), ["--peer-reserve-mib", "450"])
+        self.assertEqual(engine_words("peer-reserve-mib", [450]), ["--peer-reserve-mib", "450"])
+        self.assertEqual(engine_words("peer-reserve-mib", [0, 0]), ["--peer-reserve-mib", "0,0"])
+        self.assertEqual(engine_words("peer-reserve-mib", "450,2600"), ["--peer-reserve-mib", "450,2600"])
+        self.assertEqual(engine_words("peer-reserve-mib", [450, 2600]), ["--peer-reserve-mib", "450,2600"])
+        for bad in ([], [-1, 450], [True, 450], ["450", 2600], [450.5, 2600]):
+            with self.assertRaises(ValueError):
+                engine_words("peer-reserve-mib", bad)
+
 
 if __name__ == "__main__":
     unittest.main()

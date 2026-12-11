@@ -75,16 +75,23 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 
 # engine flags that take several values, with their form; every other engine flag takes one
 ENGINE_VALUE_FORMS = {"control-vector-layer-range": ["start", "end"]}
+ENGINE_COMMA_LISTS = frozenset({"peer-reserve-mib"})
 
 
 def engine_words(key: str, value) -> list[str]:
-    """The engine words for one config entry: a switch is true (the flag) or false (nothing), a string or number is
-    one value, and a flag that takes several values (`ENGINE_VALUE_FORMS`) is a list of exactly that many. ValueError
-    otherwise."""
+    """Convert a config entry to engine CLI words.
+
+    Booleans toggle switches. Strings and numbers take one word. Lists must
+    match the flag's argument count or supply nonnegative integers joined by commas.
+    """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     if isinstance(value, bool):
         return [flag] if value else []
+    if name in ENGINE_COMMA_LISTS and isinstance(value, list):
+        if not value or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value):
+            raise ValueError(f"engine.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")
+        return [flag, ",".join(str(x) for x in value)]
     form = ENGINE_VALUE_FORMS.get(name)
     if form:
         if not isinstance(value, list) or len(value) != len(form):

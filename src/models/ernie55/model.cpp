@@ -162,6 +162,7 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.route_prior = flags_.route.prior;
     s.vram_reserve_mib = flags_.vram_reserve_mib;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
+    s.peer_reserves_mib = flags_.peer_reserves_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
     if (cards() == 1) {

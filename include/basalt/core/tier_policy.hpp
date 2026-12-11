@@ -178,14 +178,16 @@ inline int uniform_peer_slots(const std::vector<uint64_t>& room, const std::vect
 /// are more cards than layers. Feasibility only falls as homes rise, so a binary search finds the best count; each count
 /// is checked exactly over every contiguous split (reach[c][i]: the first c cards can hold the first i layers). Filling
 /// each card as far as it goes is NOT enough when the cards' rooms differ: a big early block can starve a small card.
-inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room, uint64_t reserve,
-                                 int n_expert, int& homes) {
+/// Reserves are in bytes. Missing entries use zero and extra entries are ignored.
+inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room,
+                                 const std::vector<uint64_t>& reserves, int n_expert, int& homes) {
     const int L = (int) layer_bytes.size(), n = (int) room.size();
     auto fill = [&](uint64_t h, PeerBlocks& b) {
         // from[c][i]: where card c-1's block starts when the first c cards hold exactly the first i layers, -1: cannot
         std::vector<std::vector<int>> from((size_t) n + 1, std::vector<int>((size_t) L + 1, -1));
         from[0][0] = 0;
         for (int c = 0; c < n; ++c) {
+            const uint64_t reserve = (size_t) c < reserves.size() ? reserves[(size_t) c] : 0;
             const uint64_t cap = room[(size_t) c] > reserve ? room[(size_t) c] - reserve : 0;
             for (int i = 0; i < L; ++i) {
                 if (from[(size_t) c][(size_t) i] < 0) continue;
@@ -223,6 +225,10 @@ inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const
         }
     }
     return best;
+}
+inline PeerBlocks split_by_bytes(const std::vector<uint64_t>& layer_bytes, const std::vector<uint64_t>& room, uint64_t reserve,
+                                 int n_expert, int& homes) {
+    return split_by_bytes(layer_bytes, room, std::vector<uint64_t>(room.size(), reserve), n_expert, homes);
 }
 
 /// A second-card slot in its own card's numbering: the card's first layer starts at 0. The tier's global slot of

@@ -34,6 +34,16 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
+    if (choice.error.empty() && !o.peer_reserves_mib.empty()) {
+        const size_t peers = choice.cards.size() > 1 ? choice.cards.size() - 1 : 0;
+        if (choice.mode != bp::GpuMode::Peer || peers == 0) {
+            choice.error = "peer-reserve-mib: a per-peer list needs gpu-mode peer with two or more cards";
+        } else if (o.peer_reserves_mib.size() != peers) {
+            choice.error = "peer-reserve-mib: expected one value for every peer or one per peer (" +
+                           std::to_string(peers) + (peers == 1 ? " peer" : " peers") + "), got " +
+                           std::to_string(o.peer_reserves_mib.size());
+        }
+    }
     if (o.gpu_plan) {
         std::string lossy;
         for (const auto& f : o.lossy) lossy += (lossy.empty() ? "" : ",") + f.flag;

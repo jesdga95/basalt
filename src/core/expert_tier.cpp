@@ -467,7 +467,11 @@ model::PeerSpec ExpertTier::peer_spec() const {
     s.deal = model::PeerDeal::Blocks;
     for (int l = 0; l < n_layers_; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
     s.block_most = n_expert_;
-    s.reserve = (uint64_t) s_.peer_reserve_mib << 20;
+    s.reserve = (uint64_t) std::max(s_.peer_reserve_mib, 0) << 20;
+    if (!s_.peer_reserves_mib.empty()) {
+        s.reserves.reserve(peers_.size());
+        for (size_t c = 0; c < peers_.size(); ++c) s.reserves.push_back((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20);
+    }
     s.main_holds_all = main_homes_ >= n_expert_;
     return s;
 }
@@ -609,7 +613,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 for (int s = 0; s < homes_.peer; ++s) sizes.push_back((int64_t) s_.layers[(size_t) l].blob_bytes);
             if (!peers_[c]->open_slots(sizes, err)) return false;
             // scratch slots for the misses the card fetches over its own link, in what its homes leave above its reserve
-            const uint64_t keep = (uint64_t) s_.peer_reserve_mib << 20, room = peers_[c]->room();
+            const uint64_t keep = (uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20, room = peers_[c]->room();
             const uint64_t slot = (max_blob + 255) / 256 * 256;
             const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
             std::string se;
