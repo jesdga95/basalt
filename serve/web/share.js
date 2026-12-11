@@ -69,7 +69,7 @@ function drawBench(c,d){
  x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
  x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
  const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
- const rows=[["conv","Conversation"],["struct","Structured JSON"],["prose","Prose"],["prefill","Prefill"]];
+ const rows=[["conv","Conversation"],["struct","Structured JSON"],["prose","Prose"],["prefill","Prefill (16K)"]];
  rows.forEach(([id,label],i)=>{
   const r=d.bench.rows[id],y=318+i*56;if(!r)return;
   // one size per row: label, the number right-aligned in one column, the unit

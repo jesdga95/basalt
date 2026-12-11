@@ -11,6 +11,7 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
+import copy
 import faulthandler
 import json
 import os
@@ -31,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on,
+                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, read_config,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -568,6 +569,8 @@ def main() -> int:
         fail(str(e))
     shared = Shared(logs)
     shared.image_sources = image_sources
+    if a.config:
+        shared.config_entries = copy.deepcopy(read_config(a.config)["models"])
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):

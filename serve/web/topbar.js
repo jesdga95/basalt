@@ -293,5 +293,5 @@ const BTBar = (function () {
     const m = (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
     return m ? m.id : (M.engine || {}).model || "";
   }
-  return { init, update, rig, follow, control, model, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed }) };
+  return { init, update, rig, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed }) };
 })();

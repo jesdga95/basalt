@@ -28,6 +28,7 @@ from serve.engine.process import WakeEvent
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
+from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
@@ -578,6 +579,9 @@ def make_handler(target: Service | Router):
                         self._json(404, {"error": {"message": "model not found"}})
                     else:
                         self._json(200, router.metrics(shown))
+            elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
+                if self._authorized():
+                    self._salty(path)
             elif path == "/api/logs":
                 if self._authorized():
                     self._logs()
@@ -1058,6 +1062,29 @@ def make_handler(target: Service | Router):
                                                   "message": f"The model '{name}' does not exist",
                                                   "code": "model_not_found"}})
             self._json(200, row)
+
+        def _salty(self, path: str) -> None:
+            """The read-only routes of the console chat's tools: the docs (search, read) and the loaded model's config entry."""
+            q = parse_qs(urlsplit(self.path).query)
+            one = lambda k: (q.get(k) or [None])[0]
+            try:
+                if path == "/api/docs/search":
+                    return self._json(200, {"results": DOCS_INDEX.search(one("q") or "")})
+                if path == "/api/docs/read":
+                    return self._json(200, DOCS_INDEX.read(one("path") or "", one("section")))
+            except DocsError as e:
+                return self._json(e.status, {"error": {"message": e.message}})
+            shown = router.shown()
+            if shown is None or not shown.loaded():
+                return self._json(409, {"error": {"message": "no model is loaded"}})
+            entries = getattr(shared, "config_entries", None)
+            if not entries:
+                return self._json(409, {"error": {"message": "this server was not started from a config file"}})
+            entry = next((e for e in entries if shown.model in (e.get("alias"), os.path.basename(str(e.get("model", ""))))), None)
+            if entry is None:
+                return self._json(409, {"error": {"message": f"no config entry for {shown.model}"}})
+            self._json(200, {"model": shown.model, "entry": {k: v for k, v in entry.items()
+                                                              if not re.search(r"key|token|secret|password", str(k), re.I)}})
 
         def _unsupported(self, family: str) -> None:
             """The 501 for an OpenAI family this server does not implement, naming what it does serve."""
