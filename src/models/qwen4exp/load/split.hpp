@@ -18,8 +18,8 @@
 namespace basalt::models::qwen4exp::engine_local {
 
 /// What the cut counts a stage holding past its layers before the sessions exist (layer_plan, and the dry run): verify
-/// windows on a later card, the MTP drafter and its copy of the head on the first, the head on the last, and a later
-/// card's share of chain B's pair.
+/// windows on a later card, the drafter (MTP or DFlash 2) and its copy of the head on the first, the head on the last,
+/// and a later card's share of chain B's pair.
 inline constexpr int64_t kSplitWindowMib = 96, kSplitDrafterMib = 1000, kSplitHeadMib = 600, kSplitPairLaterMib = 160;
 
 class LayerSplit final : public basalt::model::SplitHooks {

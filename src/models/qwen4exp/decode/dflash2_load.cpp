@@ -182,7 +182,8 @@ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* su
 }
 
 bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-                          int window_rows, std::string& err) {
+                          int window_rows, std::string& err, bool mapped_shared) {
+    mapped_shared_ = mapped_shared;
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
     vocab_ = vocab;
     const Json* tens = meta.get("dflash2")->get("tensors");
@@ -395,6 +396,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     if (ok && cudaStreamCreateWithFlags(&early_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     if (ok && cudaEventCreateWithFlags(&early_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && mapped_shared_ && cudaEventCreateWithFlags(&lane0_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     x_ = (float*) dev((size_t) RB * N * 4, ok);
     dyn_ = (float*) dev((size_t) RB * 4 * groups * 4, ok);
     q_ = (float*) dev((size_t) RB * AQ * 4, ok);
@@ -412,12 +414,41 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     lp_ = (float*) dev((size_t) RB * kernels::kLogprobStride * 4, ok);
     tok_ = (int32_t*) dev((size_t) (4 * RB + 64) * 4, ok);   // draft_batch: the tokens, then 3 positions a row
     picks_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
-    ids_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
     conf_ = (float*) dev((size_t) (RB + 64) * 4, ok);
-    solo_ids_ = (int32_t*) dev((size_t) (B - 1) * sizeof(int32_t), ok);
     const size_t q_cells = bank_offset(kBatchSlots + 1, B - 1, c_.top_k);
-    q_ids_ = (int32_t*) dev(q_cells * sizeof(int32_t), ok);
-    q_p_ = (float*) dev(q_cells * sizeof(float), ok);
+    if (!mapped_shared_) {
+        ids_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
+        solo_ids_ = (int32_t*) dev((size_t) (B - 1) * sizeof(int32_t), ok);
+        q_ids_ = (int32_t*) dev(q_cells * sizeof(int32_t), ok);
+        q_p_ = (float*) dev(q_cells * sizeof(float), ok);
+        ids_bank_[0] = ids_;
+        q_ids_bank_[0] = q_ids_;
+        q_p_bank_[0] = q_p_;
+    } else {
+        const size_t ids_bytes = (size_t) (RB + 64) * 4;
+        const size_t solo_bytes = (size_t) (B - 1) * sizeof(int32_t);
+        const size_t q_ids_bytes = q_cells * sizeof(int32_t);
+        const size_t q_p_bytes = q_cells * sizeof(float);
+        if (ok && (cudaHostAlloc(&solo_ids_host_, solo_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                   cudaHostGetDevicePointer((void**) &solo_ids_, solo_ids_host_, 0) != cudaSuccess)) {
+            ok = false;
+            (void) cudaGetLastError();
+        }
+        for (int b = 0; b < kOutBanks && ok; ++b) {
+            if (cudaHostAlloc(&ids_host_[b], ids_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(&q_ids_host_[b], q_ids_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(&q_p_host_[b], q_p_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &ids_bank_[b], ids_host_[b], 0) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &q_ids_bank_[b], q_ids_host_[b], 0) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &q_p_bank_[b], q_p_host_[b], 0) != cudaSuccess) {
+                ok = false;
+                (void) cudaGetLastError();
+            }
+        }
+        ids_ = ids_bank_[0];
+        q_ids_ = q_ids_bank_[0];
+        q_p_ = q_p_bank_[0];
+    }
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||

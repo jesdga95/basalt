@@ -111,7 +111,7 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
 // (the two last terms) starts from a command, which drains the pipeline first. On a split, a prompt read is one part on
 // the serving thread.
 bool Session::batch_stage0_capable() const {
-    if (!e_.pipe_batch_on || e_.n_stages != 2 || !e_.mtp_on || e_.df_on || e_.dm_on || e_.turns) return false;
+    if (!e_.pipe_batch_on || e_.n_stages != 2 || (!e_.mtp_on && !e_.df_on) || e_.dm_on || e_.turns) return false;
     if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
     // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
     return e_.pipe_batch_on && e_.pipe_ok_ && e_.pipe_since_upkeep_ < Engine::kPipeUpkeepJobs && !e_.o.reproducible &&
@@ -225,7 +225,10 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             const Session& s = *static_cast<Session*>(sessions[i]);
             sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
+        const basalt::core::OnDevice on_df(0);
+        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err,
+                                      rt.multi_gpu ? rt.df_tap_dev[rt.pipe_batch_on ? (kc & 1) : 0] : nullptr))
+            return {Status::Error, err};
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
@@ -352,10 +355,14 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
                     dr_cfg[ci].pos0 = ps[ci];
                     s.drawn_pos_ = ps[ci];
                     s.drawn_anchor_ = an[ci];
+                    s.drawn_bank_ = rt.pipe_batch_on ? (dc & 1) : 0;
                     any_draw = true;
                 }
             }
-            if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr)) return {Status::Error, err};
+            const basalt::core::OnDevice on_df(0);
+            if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err, any_draw ? dr_cfg : nullptr,
+                                        rt.pipe_batch_on ? (dc & 1) : 0))
+                return {Status::Error, err};
             const uint64_t gen = rt.dflash2.launch_gen();
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
             // host's per-slot work between the windows runs while the drafter does
@@ -445,9 +452,10 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
         const uint64_t gen = std::exchange(take_gen_, 0);
         const bool pending = std::exchange(drawn_pending_, false);
         std::string err;
+        const basalt::core::OnDevice on_df(0);
         if (gen == e_.df_settle_failed_gen_ ||
             !e_.dflash2.take_batch(gen, idx, e_.chain(chain_).v0->stream(), dr_, dp_, basalt::kernels::kVerifyMaxT, n_dr_, err) ||
-            !e_.commit_settle(err)) {
+            !e_.commit_settle(chain_, err)) {
             clear_drawn();
             n = n_dr_ = 0;
             if (err.empty()) err = "qwen4exp: the draft batch's commit failed";
