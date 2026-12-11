@@ -188,6 +188,12 @@ bool devices_allocate(const std::vector<int>& ordinals, std::string& why) {
 }
 
 double device_h2d_gbps(int ordinal) {
+    // The timed rate does not change in a run: probe once per card.
+    static std::atomic<double> cached[64];
+    if (ordinal >= 0 && ordinal < 64) {
+        const double rate = cached[ordinal].load(std::memory_order_relaxed);
+        if (rate > 0.0) return rate;
+    }
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kCopies = 6;
     int prev = 0;
@@ -225,6 +231,7 @@ double device_h2d_gbps(int ordinal) {
     if (host) cudaFreeHost(host);
     cudaGetLastError();
     cudaSetDevice(prev);
+    if (best > 0.0 && ordinal >= 0 && ordinal < 64) cached[ordinal].store(best, std::memory_order_relaxed);
     return best;
 }
 
