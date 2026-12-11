@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/models/vram_reserve.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "context.hpp"
 #include "split_budget.hpp"
@@ -393,7 +394,7 @@ int sessions(Context& context) {
                 }
             }
             auto keep_for_slots = [&](int n_slots) -> uint64_t {
-                constexpr int kSmallReserveMib = 300;
+                constexpr int kSmallReserveMib = basalt::models::kQwen4expSmallCardReserveMib;
                 const int res_mib = (n_slots <= 1 && !o.vram_reserve_given)
                     ? std::min(o.vram_reserve_mib, kSmallReserveMib) : o.vram_reserve_mib;
                 const uint64_t reserve_b = (uint64_t) std::max(res_mib, 0) << 20;

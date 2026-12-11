@@ -255,20 +255,6 @@ int cache_fill(Context& context) {
             plan_cache();
         }
 
-        constexpr int kSmallReserveMib = 300;
-        if (o.serve && o.prefill_chunk > 0 && pf_borrow && !mc.holds_all &&
-            (int64_t) sized.size() < mc.slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
-            const int64_t fit_mib = ((int64_t) fb - (int64_t) post_b - (int64_t) mc.bytes) >> 20;
-            if (fit_mib >= kSmallReserveMib) {
-                const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                basalt::log::warn("basalt generate", "layer split, CUDA%d expert cache: the %d MiB reserve leaves too few "
-                                     "slots (%zu, needs %lld): a %d MiB reserve instead",
-                                  st.dev, o.vram_reserve_mib, sized.size(), (long long) mc.slots, r);
-                o.vram_reserve_mib = r;
-                plan_cache();
-            }
-        }
-
         basalt::log::info("basalt generate", "layer split, CUDA%d: %.2f GiB free of %.2f, %d MiB reserved "
                              "(+%lld MiB for what loads after) -> %.2f GiB for experts (%zu slots)",
                           st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, o.vram_reserve_mib,
