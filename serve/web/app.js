@@ -216,7 +216,7 @@ function buildMap(N, pad = 0) {
   mapKey = key;
   const { c, r, w, h } = mapLayout(N, W, H, 2, pad), g = 2, sx = w + g, sy = h * .75 + g * .87;
   mapCols = c;
-  const usedW = c * sx + sx / 2 - g, usedH = r * sy + h * .25, ox = (W - usedW + pad * sx) / 2, oy = (H - usedH) / 2;
+  const usedW = c * sx + sx / 2 - g, usedH = r * sy + h * .25, ox = 1 + pad * sx, oy = (H - usedH) / 2;   // flush left with the text above, centred in the height
   const pts = (cx, cy) => [0, 1, 2, 3, 4, 5].map(k => { const a = Math.PI / 3 * k - Math.PI / 2; return `${(cx + Math.cos(a) * h / 2).toFixed(1)},${(cy + Math.sin(a) * h / 2).toFixed(1)}`; }).join(" ");
   let p = "";
   const xs = new Float32Array(N), ys = new Float32Array(N);
