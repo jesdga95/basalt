@@ -57,6 +57,10 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder, createLogParser,
 };
+// app.js, lock.js and topbar.js (which it needs: the stream, the best-read rule, the bar) run as one script. app.js is a view
+// (its code sits between the registration line and the final return); the test runs that code at the top level to reach its functions.
+const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");
+const page = () => ["topbar.js", "lock.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return f === "app.js" ? unwrap(src) : src; }).join("\n");
 // app.js resolves UI strings through BTI18N; give the vm the English dictionary.
 {
   const enCtx = { window: {} };
@@ -74,7 +78,7 @@ const ctx = {
     tag: "en-US", lang: "en",
   };
 }
-vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8") + `
+vm.runInNewContext(page() + `
   clearLog("No log lines yet.");
   append([]);
   append(null);
@@ -100,7 +104,7 @@ const restrictedCtx = {
     setItem() { throw new Error("SecurityError"); },
   },
 };
-vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8") + `
+vm.runInNewContext(page() + `
   setTab("logs");
   globalThis.restrictedTab = tab;`, restrictedCtx);
 assert.equal(restrictedCtx.restrictedTab, "logs");
@@ -108,7 +112,7 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
 // A dictionary string with markup characters shows escaped wherever it goes into html.
 {
   const hostile = { ...ctx, makeEl, BTI18N: { ...ctx.BTI18N, t: key => `<img src=x onerror=${key}>&"`, stateLabel: () => "<b>state</b>" } };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8") + `
+  vm.runInNewContext(page() + `
     drawTotals({ requests: 1, prompt: 2, output: 3, reused: 0, prompt_ms: 0, decode_ms: 0, since: 1 });
     globalThis.hostileTotals = $("#totals").innerHTML;
     globalThis.hostileSession = sessionList({ requests: 1, prompt: 2, output: 3, reused: 0, written: 3, prompt_ms: 1, decode_ms: 1, since: 1 });

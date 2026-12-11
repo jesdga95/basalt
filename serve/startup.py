@@ -33,6 +33,7 @@ class Shared:
         self.health_loading_503 = False               # --health-loading 503: /health answers 503 while a model loads
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.telemetry = None
+        self.config_entries: list[dict] = []          # the --config file's "models", as written, for /api/salty/config
 
 
 @dataclass

@@ -588,9 +588,9 @@ bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
     cudaMalloc(&dg, gate.size() * 4);
     cudaMalloc(&du, up.size() * 4);
     cudaMalloc(&y, (std::size_t) TM * n_embd * 4);
-    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(du, up.data(), up.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpyAsync(dw, w.data(), w.size(), cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice, s);
+    cudaMemcpyAsync(du, up.data(), up.size() * 4, cudaMemcpyHostToDevice, s);
     std::vector<float> ref((std::size_t) TM * n_embd), got((std::size_t) 3 * n_embd);
     long long diff = 0;
     for (const int T : {32, 1, 3, 4, 8}) {   // the unfused window, the widest first
@@ -709,17 +709,25 @@ int main(int argc, char** argv) {
         if (parity_pick == nullptr) {
             ok = swiglu_down_identity(512, 2048, s) && ok;
             ok = swiglu_down_identity(1024, 4096, s) && ok;
-            for (const Case& c : CASES)
-                if (c.type == 1001) ok = i8_wide_identity(c, nullptr, s) && ok;
-            const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
-            for (const Case& c : CASES) {
-                if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
-                if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
-                if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
-            }
-            ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
-            ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
         }
+        for (const Case& c : CASES)
+            if ((c.type == 1001 || c.type == 8) && match_cases(c.name, parity_pick))
+                ok = i8_wide_identity(c, nullptr, s) && ok;
+        const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
+        const Case* q8 = nullptr; const Case* z8 = nullptr;
+        for (const Case& c : CASES) {
+            if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
+            if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
+            if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
+            if (std::strcmp(c.name, "qkv Q8_0") == 0) q8 = &c;
+            if (std::strcmp(c.name, "z Q8_0") == 0) z8 = &c;
+        }
+        if (match_cases(q->name, parity_pick) || match_cases(z->name, parity_pick))
+            ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
+        if (match_cases(kv->name, parity_pick))
+            ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
+        if (match_cases(q8->name, parity_pick) || match_cases(z8->name, parity_pick))
+            ok = i8_wide_identity(*q8, z8, s) && ok;   // the Q8_0 GDN qkv and z pair
     }
     if (run_bench) {
         if (bench_pair_on) bench_pair(s, warm);

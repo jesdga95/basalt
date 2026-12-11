@@ -18,7 +18,6 @@
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/conv_cache.hpp"
-#include "basalt/program/probe_rates.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
@@ -198,36 +197,6 @@ public:
     int64_t preempted_total_ = 0;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
-    void probe_command(const std::string& line, std::string& e) override {
-        basalt::program::ProbeEnv env;
-        if (const basalt::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }
-        if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K: a live value for the next requests
-            std::istringstream kvs(line.substr(10));
-            for (std::string kv; kvs >> kv;) {
-                const int v = kv.rfind("workers=", 0) == 0 ? std::atoi(kv.c_str() + 8) : -1;
-                if (v >= 1) env.pool->set_active_workers(v);
-                else if (const basalt::model::Result r = session().probe_command("PROBE set " + kv); !r.ok()) e = r.message;
-            }
-            if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
-        } else if (line == "PROBE rates") {
-            basalt::program::probe_rates(env, stdout, e);
-        } else if (const basalt::model::Result r = session().probe_command(line); !r.ok()) {
-            e = r.message;
-        } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
-            // the experts sit as at READY again: a request after this reads its whole prompt, as after a load (the
-            // slots are idle: the command is refused while any decodes)
-            shed_park_pool();
-            ckd_finish();
-            live.clear();
-            live_imgs.clear();
-            live_ok = false;
-            checks.clear();
-            for (BSlot& sl : bs)
-                if (!sl.active) sl.cached = false;
-            (void) conversations->take_reuse(&session());
-            while (conversations->size() > 0) (void) conversations->take(0);
-        }
-    }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override {
         char* end = nullptr;
@@ -533,6 +502,9 @@ public:
     }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         return sessions_[0]->expert_map(total, homes, routed);
+    }
+    bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        return sessions_[0]->weight_map(total, homes, routed);
     }
     std::vector<CardFacts> card_facts() override {
         std::vector<CardFacts> out;
@@ -1892,7 +1864,16 @@ bool SessionRuntime::next_batch_window() {
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
-            if (!y.active || y.swapped || !swap_out(*it)) continue;
+            if (!y.active || y.swapped) continue;
+            // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
+            bool job_in_flight = false;
+            for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
+            if (!drain_split_pipeline()) return false;
+            if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
+                r = pool_back(b, want, true);
+                if (r.status != basalt::model::Status::Refused) continue;
+            }
+            if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
             r = pool_back(b, want, true);
         }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];

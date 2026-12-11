@@ -72,7 +72,9 @@ namespace {
 // ---------------------------------------------------------------------------------------------- small helpers
 
 // Without --engine / --fixtures: the install's own (an unpacked release has them beside this program), else the build's.
+// The device the hardware measurements run through follows the same rule.
 std::string engine_default() { return default_engine(basalt::platform::module_path(), BASALT_BENCH_ENGINE); }
+std::string device_default() { return default_beside(basalt::platform::module_path(), "basalt-device", BASALT_BENCH_DEVICE); }
 std::string fixtures_default() { return default_fixtures(basalt::platform::install_root(), BASALT_BENCH_FIXTURES); }
 
 std::string fmt(const char* f, ...) {
@@ -723,7 +725,7 @@ Hardware measure_hardware() {
     const basalt::platform::CpuInfo c = basalt::platform::cpu_info();
     h.cpu = basalt::program::cpu_label(c.name, c.physical_cores);
     h.ram_gbps = basalt::program::measure_ram_read_gbps();
-    const std::string dev = BASALT_BENCH_DEVICE;
+    const std::string dev = device_default();
     if (!dev.empty() && fs::exists(dev))
         if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) h.h2d = basalt::program::parse_link_rates(*out);
     return h;
@@ -1841,7 +1843,13 @@ int main(int argc, char** argv) {
         const std::string dir = o.community_dir.empty() ? std::string(BASALT_BENCH_SOURCE_DIR) + "/docs/community" : o.community_dir;
         std::string why;
         basalt::program::CommunityEdit edit;
-        const bool added = basalt::program::community_write_run(dir, crow, why, &edit);
+        bool added = false;
+        std::error_code dir_ec;
+        // a release build names the checkout of the machine that built it: never create that path here
+        if (o.community_dir.empty() && !fs::is_directory(dir, dir_ec))
+            why = "the checkout this build came from is not on this machine; give --community-dir DIR";
+        else
+            added = basalt::program::community_write_run(dir, crow, why, &edit);
         std::printf("\nCOMMUNITY ROW:\n%s\n", (added ? edit.row_text : community_row).c_str());
         std::fflush(stdout);
         if (added && edit.replaced) {

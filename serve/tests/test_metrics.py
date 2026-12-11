@@ -212,6 +212,18 @@ class Http(unittest.TestCase):
         for path in ("/api/requests", "/settings", "/config", "/mcp"):
             self.assertEqual(self.call(path)[0], 404, path)
 
+    def test_both_urls_serve_the_one_shell(self):
+        pages = {}
+        for path in ("/", "/?x=1", "/api-monitor", "/api-monitor/", "/api-monitor?id=1", "/#tab=logs"):
+            with urllib.request.urlopen(self.base + path, timeout=10) as r:
+                self.assertEqual(r.status, 200, path)
+                self.assertTrue(r.headers["Content-Type"].startswith("text/html"), path)
+                pages[path] = r.read()
+        self.assertEqual(len(set(pages.values())), 1)        # one document, whichever URL
+        body = pages["/"]
+        for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
+            self.assertIn(part, body)
+
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
             self.assertEqual(r.status, 200)
