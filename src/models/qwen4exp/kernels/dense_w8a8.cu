@@ -93,6 +93,24 @@ void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* s
 
 std::size_t w8a8_plane_bytes(long long n_out, int n_in) { return basalt::prefill::i8::plane_bytes(n_out, n_in); }
 
+const float* w8a8_plane_scales_ptr(const void* plane, long long n_out, int n_in) {
+    return basalt::prefill::i8::plane_scales(const_cast<void*>(plane), n_out, n_in);
+}
+
+void* w8a8_act_plane(const void* key) { return scratch_of(key).p; }
+
+void w8a8_head_slice(const void* codes, const float* scales, int n_in, int n_rows, const void* act_plane, int ncols,
+                     float* y, int ld_y, void* stream) {
+    namespace i8 = basalt::prefill::i8;
+    const i8::Segment seg{codes, n_rows, y, ld_y, scales};
+    i8::gemm_segmented(&seg, 1, n_in, act_plane, ncols, i8::Epilogue::Store, stream);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "w8a8_head_slice: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
                     float* y, void* stream) {
     namespace i8 = basalt::prefill::i8;

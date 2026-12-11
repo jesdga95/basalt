@@ -59,6 +59,7 @@ struct Context {
     basalt::vision::CudaEncoder& vis_enc;
     std::vector<std::unique_ptr<engine_local::GpuStage>>& stages;
     engine_local::GpuStage* const& last_st;
+    engine_local::TpPeer& tp;
     std::function<int(int64_t)> stage_of;
     std::vector<std::pair<int32_t, int32_t>>& profile_all;
     const int64_t& kv_floor;

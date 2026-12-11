@@ -3,6 +3,7 @@
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -12,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <algorithm>
 #include <exception>
@@ -51,7 +53,7 @@ bool Verifier::WindowRecorder::head() {
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;
                 h.w_norm = (const float*) hn->data; h.w_down = (const uint16_t*) hd->data; h.w_up = (const uint16_t*) hu->data;
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
-                if (v_.head_ != nullptr && v_.head_->loaded() && hc_fused_q8_rows_ok()) {
+                if (v_.head_ != nullptr && v_.head_->loaded() && v_.head_->i8() == nullptr && hc_fused_q8_rows_ok()) {
                     h.xq = v_.xq_;
                     head_q8 = true;
                 }
@@ -64,16 +66,38 @@ bool Verifier::WindowRecorder::head() {
                 BlockBuffers bb = ss.block;
                 bb.R = Rt(t);
                 bb.mixed = v_.head_mixed_ + t * N;
-                if (v_.head_ != nullptr && v_.head_->loaded()) {
+                if ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) {
                     if (!lm_head_mix(wt, g, bb, cs, err)) return false;
                 } else if (!lm_head(wt, g, bb, v_.head_logits_ + (size_t) t * v_.n_vocab_, cs, err)) {
                     return false;
                 }
             }
         }
+        static const bool tp_topk_flag = basalt::core::exp_flag("tp_head_topk", 1.0) != 0.0;
+        const bool tp_topk_on = tp_topk_flag && T <= TpSync::kHeadMaxT && v_.head_keep_d_ != nullptr;
+        if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 1 && v_.tp_head_w_ != nullptr) {
+            try {
+                w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                w8a8_head_slice(v_.tp_head_w_, nullptr, (int) N, v_.tp_r1_, w8a8_act_plane(v_.xq_), T,
+                                v_.tp_head_logits_, v_.tp_r1_, cs);
+                if (tp_topk_on && v_.tp_sync_->peer_head_topk != nullptr) {
+                    tp_head_push(v_.tp_head_logits_, v_.tp_peer_logits_ + v_.tp_r0_, v_.head_keep_d_,
+                                 T, v_.tp_r0_, v_.tp_r1_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
+                } else {
+                    tp_push_logits_f32(v_.tp_head_logits_, v_.tp_peer_logits_ + v_.tp_r0_, T, v_.tp_r1_,
+                                       (int) v_.n_vocab_, *v_.tp_sync_, cs);
+                }
+            } catch (const std::exception& e) {
+                err = std::string("verify head (tp2 rank 1): ") + e.what();
+                return false;
+            }
+            stamp(g.n_layers, 1);
+            return true;
+        }
+        bool tp_sampled_here = false;
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
-                if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (!head_q8 && v_.head_->i8() == nullptr) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;
@@ -86,7 +110,20 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 0 && v_.head_->i8() != nullptr) {
+                    w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                    w8a8_head_slice(v_.head_->i8(),
+                                    w8a8_plane_scales_ptr(v_.head_->i8(), (long long) v_.n_vocab_, (int) N),
+                                    (int) N, v_.tp_r0_, w8a8_act_plane(v_.xq_), T,
+                                    v_.head_logits_, (int) v_.n_vocab_, cs);
+                    if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr) {
+                        tp_head_finish(v_.head_logits_, v_.m_out_, v_.head_keep_d_,
+                                       T, v_.tp_r0_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
+                        tp_sampled_here = true;
+                    } else {
+                        tp_wait_logits(*v_.tp_sync_, cs);
+                    }
+                } else if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
                 } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
@@ -147,10 +184,12 @@ bool Verifier::WindowRecorder::head() {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+        if (!tp_sampled_here) {
+            SamplerParams sp;
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+            sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+        }
     }
     stamp(g.n_layers, 1);
     return true;

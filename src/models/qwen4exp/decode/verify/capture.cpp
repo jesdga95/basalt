@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <algorithm>
@@ -13,6 +14,7 @@ using namespace verify_detail;
 // Whether the zero-doorbell graph is right for the next window: only while every expert of [lb_, le_) is in VRAM
 // now (the host table is the one the device copy was uploaded from).
 void Verifier::refresh_ar() {
+    if (tp_sync_ != nullptr) return;
     if (!all_resident_ || ar_forced_ || hits_.h_res == nullptr || g_ == nullptr) return;
     const int64_t ne = g_->n_expert;
     const int32_t* r = hits_.h_res + lb_ * ne;
@@ -39,6 +41,7 @@ void Verifier::pick_ple_dev() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    const OnDevice on_device(device_);
     pick_ple_dev();
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];

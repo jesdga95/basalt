@@ -640,11 +640,12 @@ _IQ4_NL_MID = (IQ4_NL_TABLE[:-1] + IQ4_NL_TABLE[1:]) * np.float32(0.5)
 # the inverse-scale lanes iq4_nl tries: lane 0 maps the block's largest-magnitude value to +127 (clipped to +113 when
 # it is positive), lanes 1..15 map it to -134..-120, past and onto the -127 end of the codebook
 _IQ4_NL_LANES = np.concatenate([[127.0], np.arange(-134, -119)]).astype(np.float32)
-PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
-PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34, "bf16": 64}    # a row of `dim` values is dim / 32 of these (90, 170 and 320 at 160)
+PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8), "bf16": ("BF16", 30)}
 # how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
 PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
-                  "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)"}
+                  "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)",
+                  "bf16": "two bytes per value (round to nearest even; exact from an fp8 code x scale)"}
 
 
 def iq4_nl(x: np.ndarray, chunk: int = 4096) -> bytes:
@@ -696,6 +697,24 @@ def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
     return iq4_nl(x)
 
 
+def bf16(x: np.ndarray) -> bytes:
+    """float32 values -> BF16 rows, round-to-nearest-even (ggml's fp32->bf16: 0x7FFF plus the kept bit, so halfway cases
+    go to the even mantissa)."""
+    a = np.ascontiguousarray(np.asarray(x, dtype=np.float32).reshape(-1))
+    if not np.isfinite(a).all():
+        raise ConvertError("cannot write a non-finite value as BF16")
+    v = a.view(np.uint32).astype(np.uint32)
+    return (((v + np.uint32(0x7FFF) + ((v >> 16) & np.uint32(1))) >> 16).astype(np.uint16)).tobytes()
+
+
+def fp8_rows_to_bf16(raw: np.ndarray, scale: float) -> bytes:
+    """Rows of FP8 codes times the tensor's scale -> BF16 rows (2 bytes per value)."""
+    x = fp8_e4m3_table()[raw.reshape(-1)] * np.float32(scale)
+    if not np.isfinite(x).all():
+        raise ConvertError("the FP8 table holds a non-finite value")
+    return bf16(x)
+
+
 def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
     """Rows of PLE_DIM FP8 codes times the tensor's scale -> Q8_0 rows (5 blocks of 34 bytes each)."""
     with np.errstate(invalid="ignore", over="ignore"):
@@ -709,7 +728,9 @@ def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
 def _ple_job(args):
     path, off, rows, scale, quant, dim = args
     raw = np.fromfile(path, dtype=np.uint8, count=rows * dim, offset=off)
-    return fp8_rows_to_iq4_nl(raw, scale) if quant == "iq4_nl" else fp8_rows_to_q8_0(raw, scale)
+    if quant == "iq4_nl":
+        return fp8_rows_to_iq4_nl(raw, scale)
+    return fp8_rows_to_bf16(raw, scale) if quant == "bf16" else fp8_rows_to_q8_0(raw, scale)
 
 
 def read_safetensors_header(path):
@@ -755,7 +776,7 @@ class PleFp8:
 
     def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", dim: int = PLE_DIM):
         if quant not in PLE_ROW_BLOCK_BYTES:
-            raise ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+            raise ConvertError(f"{quant}: the PLE is iq4_nl, q8_0 or bf16")
         if dim % 32:
             raise ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
         self.dim = dim

@@ -570,7 +570,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 
 }  // namespace mkc
 
-#ifdef MID_VARIANT   // another width's build: its entry points carry the suffix, the default build dispatches to them
+#if defined(MID_VARIANT) && MID_VARIANT == 2
+#define MID_FN(x) x##_a3b_tp2
+#elif defined(MID_VARIANT)
 #define MID_FN(x) x##_a3b
 #else
 #define MID_FN(x) x
@@ -581,6 +583,9 @@ namespace basalt::kernels {
 void mid_chain_init_a3b();
 bool mid_chain_supported_a3b(const MidChainArgs& a);
 void mid_chain_a3b(const MidChainArgs& a, void* stream);
+void mid_chain_init_a3b_tp2();
+bool mid_chain_supported_a3b_tp2(const MidChainArgs& a);
+void mid_chain_a3b_tp2(const MidChainArgs& a, void* stream);
 #endif
 namespace {
 using namespace MID_NS;
@@ -643,6 +648,7 @@ MFn mid_pick(int T, int q, int z, int o, bool st = false) {
 void MID_FN(mid_chain_init)() {
 #ifndef MID_VARIANT
     mid_chain_init_a3b();
+    mid_chain_init_a3b_tp2();
 #endif
     MidDev& d = mid_dev();
     if (d.checked) return;
@@ -692,7 +698,7 @@ bool mid_chain_out_exact(int type_o, const void* wo) {
 
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 #ifndef MID_VARIANT
-    if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
+    if (a.rec.n_embd == 2048) return a.rec.h_v == 16 ? mid_chain_supported_a3b_tp2(a) : mid_chain_supported_a3b(a);
 #endif
     const MidDev& d = mid_dev();
     return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT && types_ok(a) &&
@@ -704,7 +710,11 @@ bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 
 void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 #ifndef MID_VARIANT
-    if (a.rec.n_embd == 2048) { mid_chain_a3b(a, stream); return; }
+    if (a.rec.n_embd == 2048) {
+        if (a.rec.h_v == 16) mid_chain_a3b_tp2(a, stream);
+        else mid_chain_a3b(a, stream);
+        return;
+    }
 #endif
     MidDev& d = mid_dev();
     if (!MID_FN(mid_chain_supported)(a)) {

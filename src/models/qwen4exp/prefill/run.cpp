@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
 #include <string>
 
@@ -60,6 +61,10 @@ bool Prefill::Run::finish() {
     ss.ple_prev[1] = prev[1];
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
+        err = "prefill (tp2): P2P all-reduce watchdog timed out";
         return false;
     }
     // an expert copy that failed on the copy stream surfaces here, not in the next request

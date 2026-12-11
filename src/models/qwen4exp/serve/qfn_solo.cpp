@@ -9,6 +9,11 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+namespace {
+double g_prof_ver_ms = 0, g_prof_draft_ms = 0, g_prof_flush_ms = 0, g_prof_take_ms = 0;
+int g_prof_n = 0, g_prof_dn = 0;
+}  // namespace
+
 using basalt::model::Result;
 using basalt::model::Status;
 
@@ -23,6 +28,11 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     if (solo_bound_ != nullptr) solo_leave(e);
     make_view(rviews[(size_t) b], b);
     basalt::core::SessionState* view = &rviews[(size_t) b];
+    basalt::core::SessionState* tp_view = nullptr;
+    if (tp.active) {
+        make_tp_view(tp_rviews[(size_t) b], b);
+        tp_view = &tp_rviews[(size_t) b];
+    }
     // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
     // recently used slot's set, pointed at it); a set takes device memory: with the elastic KV it comes out of the expert
     // cache, as a batch window's does
@@ -37,14 +47,17 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
             fresh = (kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
                     graph_room(kSoloGraphBytes, e);
         }
-        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
+        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh) ||
+            (tp.active && !tp.ver.warm_session(tp_view, e, fresh))) {
             if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
             return false;
         }
     }
-    if (!ver.bind_session(view, e) || (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
+    if (!ver.bind_session(view, e) || (tp.active && !tp.ver.bind_session(tp_view, e)) ||
+        (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
     solo_bound_ = view;
+    tp_solo_bound_ = tp_view;
     solo_b_ = b;
     return true;
 }
@@ -69,10 +82,18 @@ void QfnEngine::solo_leave(std::string& e) {
         t.ple_prev[0] = solo_bound_->ple_prev[0];
         t.ple_prev[1] = solo_bound_->ple_prev[1];
         t.ple_token = solo_bound_->ple_token;
+        if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) {
+            basalt::core::SessionState& t1 = tp_slot_state(solo_b_);
+            t1.ple_prev[0] = tp_solo_bound_->ple_prev[0];
+            t1.ple_prev[1] = tp_solo_bound_->ple_prev[1];
+            t1.ple_token = tp_solo_bound_->ple_token;
+        }
     }
     (void) ver.bind_session(&ss, e);
+    if (tp.active) (void) tp.ver.bind_session(&tp.ss, e);
     if (mtp_on) mtp.set_ple_session(&ss);
     solo_bound_ = nullptr;
+    tp_solo_bound_ = nullptr;
     solo_b_ = -1;
 }
 
@@ -82,7 +103,10 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
-    if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+    if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
+        make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+        if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);
+    }
     if (bslot_ss.empty()) {   // a start without slots has no round to run these
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
         if (!round_begin(1, e)) return {Status::Error, e};
@@ -120,6 +144,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         // main sequence, which takes the same rows
         const int32_t ro = vis_rope_offset(b);
         ver.set_solo_rope_offset(ro);
+        if (tp.active) tp.ver.set_solo_rope_offset(ro);
         if (pipe_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
@@ -133,12 +158,31 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
-            solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
+            const cudaEvent_t tp_ev = (tp.active && dflash2.tp_on()) ? tp.ver.df_taps_event() : nullptr;
+            solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, df_stream(), solo_early_err_, 0, tp_ev);
             if (!solo_early_ && solo_early_err_.empty()) solo_early_err_ = "dflash2: the early commit failed";
         });
     }
+    const auto s_t0 = basalt::core::diagnostics().profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_taps_hook(nullptr);
+    if (basalt::core::diagnostics().profile) {
+        g_prof_ver_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_t0).count();
+        if (++g_prof_n >= 128) {
+            const int dn = std::max(g_prof_dn, 1);
+            basalt::log::raw("basalt solo wall (ms/win over %d): ver=%.3f draft_call=%.3f commit_flush=%.3f take=%.3f (draft_tot=%.3f)\n",
+                             g_prof_n, g_prof_ver_ms / g_prof_n, g_prof_draft_ms / dn, g_prof_flush_ms / dn, g_prof_take_ms / dn,
+                             (g_prof_draft_ms + g_prof_flush_ms + g_prof_take_ms) / dn);
+            g_prof_n = g_prof_dn = 0;
+            g_prof_ver_ms = g_prof_draft_ms = g_prof_flush_ms = g_prof_take_ms = 0;
+            const std::string pr0 = ver.profile_report();
+            if (!pr0.empty()) basalt::log::raw("basalt solo rank0 GPU stages (ms/window):%s\n", pr0.c_str());
+            if (tp.active) {
+                const std::string pr1 = tp.ver.profile_report();
+                if (!pr1.empty()) basalt::log::raw("basalt solo rank1 GPU stages (ms/window):%s\n", pr1.c_str());
+            }
+        }
+    }
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
@@ -165,7 +209,7 @@ Result QfnEngine::solo_kept(int keep) {
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
+    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, df_stream(), e))
         return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
@@ -234,13 +278,24 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     std::string e, ce;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
-    const cudaStream_t s = ver.stream();
+    const cudaStream_t s = df_stream();
+    const bool prof = basalt::core::diagnostics().profile;
+    const auto d0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!dflash2.draft(sess, anchor, pos, s, e))
         return {Status::Error, e};
+    const auto d1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool flushed = ver.commit_flush(ce);
+    const auto d2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    if (prof) {
+        const auto d3 = std::chrono::steady_clock::now();
+        g_prof_draft_ms += std::chrono::duration<double, std::milli>(d1 - d0).count();
+        g_prof_flush_ms += std::chrono::duration<double, std::milli>(d2 - d1).count();
+        g_prof_take_ms += std::chrono::duration<double, std::milli>(d3 - d2).count();
+        ++g_prof_dn;
+    }
     return {};
 }
 

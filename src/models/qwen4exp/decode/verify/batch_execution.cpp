@@ -16,10 +16,12 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <string>
 
 namespace basalt::core {
@@ -30,10 +32,20 @@ namespace {
 constexpr uint64_t kBatchGraphBytes = 28ull << 20;
 }
 
+bool Verifier::wait_commit_slots_self(std::string& err) {
+    if (!commit_slots_pending_) return true;
+    const OnDevice on_device(device_);
+    commit_slots_pending_ = false;
+    const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+    return true;
+}
+
 bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                            std::string& err) {
     using namespace basalt::kernels;
     if (!commit_flush(err)) return false;
+    if (!wait_commit_slots_self(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     int R = 0;
     for (int s = 0; s < S; ++s) R += lens != nullptr ? lens[s] : 1;
@@ -76,7 +88,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const int64_t CB = 2 + max_t_;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-    const bool do_ple = ss_->ple.ready() && ple_stage();
+    const bool do_ple = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
@@ -128,6 +140,9 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
+    if (lb_ == 0)
+        for (Verifier* v = next_; v != nullptr; v = v->next_)
+            if (v->lb_ > 0 && v->h_flag_ != nullptr) *(volatile uint32_t*) (v->h_flag_ + 12) = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     last_t_ = R;
     in_place_run_ = -1;
@@ -171,6 +186,92 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
+    if (tp_peer_ != nullptr) {
+        {
+            const OnDevice on1(tp_peer_->device_);
+            if (!tp_peer_->stage_batch(rows, lens, S, tokens, pos, err)) return false;
+        }
+        order_after_commit();
+        if (wait_ev_ != nullptr) {
+            cudaEvent_t wv = wait_ev_;
+            wait_ev_ = nullptr;
+            if (cudaStreamWaitEvent(cs_, wv, 0) != cudaSuccess) {
+                err = std::string("verify: batch wait event: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        set_head_keep(0);
+        if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+        {
+            const OnDevice on1(tp_peer_->device_);
+            tp_peer_->order_after_commit();
+            if (tp_peer_->h_plan_err_ != nullptr) *(volatile uint32_t*) tp_peer_->h_plan_err_ = 0;
+            const cudaError_t le1 = cudaGraphLaunch(tp_peer_->exec_bm_[tp_peer_->bkey(R)], tp_peer_->cs_);
+            if (le1 != cudaSuccess) {
+                err = std::string("verify: batch launch (tp2 rank 1): ") + cudaGetErrorString(le1);
+                return false;
+            }
+            (void) cudaStreamQuery(tp_peer_->cs_);
+        }
+        const cudaError_t le0 = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
+        if (le0 != cudaSuccess) {
+            tp_peer_->release_gpu_waits(5000);
+            err = std::string("verify: batch launch (tp2 rank 0): ") + cudaGetErrorString(le0);
+            return false;
+        }
+        (void) cudaStreamQuery(cs_);
+        if (ple_defer_n_ > 0) {
+            const size_t n = ple_defer_n_;
+            ple_defer_n_ = 0;
+            if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
+                ar_handoff();
+                tp_peer_->ar_handoff();
+                (void) cudaStreamSynchronize(cs_);
+                { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+                return false;
+            }
+            std::memcpy(tp_peer_->h_ple_, h_ple_, n * (size_t) g.n_embd * sizeof(float));
+        }
+        ar_handoff();
+        tp_peer_->ar_handoff();
+        if (!sample_rows(R, err, false)) return false;
+        if (taps_hook_) {
+            const std::function<void()> f = std::move(taps_hook_);
+            taps_hook_ = nullptr;
+            f();
+        }
+        if (overlap_hook_) {
+            std::function<bool(std::string&)> oh = std::move(overlap_hook_);
+            overlap_hook_ = nullptr;
+            if (!oh(err)) {
+                (void) cudaStreamSynchronize(cs_);
+                { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+                return false;
+            }
+        }
+        progress_at("verify batch (tp2): waiting for GPUs to finish the window", R);
+        const cudaError_t se0 = cudaStreamSynchronize(cs_);
+        cudaError_t se1 = cudaSuccess;
+        {
+            const OnDevice on1(tp_peer_->device_);
+            se1 = cudaStreamSynchronize(tp_peer_->cs_);
+        }
+        if (!window_intact(err)) return false;
+        if (basalt::kernels::tp_sync_timed_out(*tp_sync_) || basalt::kernels::tp_sync_timed_out(*tp_peer_->tp_sync_)) {
+            err = "verify batch (tp2): P2P all-reduce watchdog timed out";
+            return false;
+        }
+        if (se0 != cudaSuccess) { err = std::string("verify batch (tp2 rank 0): ") + cudaGetErrorString(se0); return false; }
+        if (se1 != cudaSuccess) { err = std::string("verify batch (tp2 rank 1): ") + cudaGetErrorString(se1); return false; }
+        if (!ar_plan_intact(err)) return false;
+        if (prof_on_) collect_profile();
+        ++windows;
+        ++tp_peer_->windows;
+        for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        progress_at("decode");
+        progress_beat();
+        return true;
+    }
     const bool dm = dm_ != nullptr && batch_dm_ && R <= dm_rows_;
     if (dm && !dm_begin(err, nullptr)) return false;
     if (dm && !dm_stage_places(err)) {
@@ -179,6 +280,15 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         return false;
     }
     order_after_commit();
+    if (wait_ev_ != nullptr) {
+        cudaEvent_t wv = wait_ev_;
+        wait_ev_ = nullptr;
+        if (cudaStreamWaitEvent(cs_, wv, 0) != cudaSuccess) {
+            if (dm) { release_gpu_waits(5000); (void) peer_released(); }
+            err = std::string("verify: batch wait event: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
@@ -261,6 +371,26 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;
     if (tail_sample && !sample_rows(R, err, false)) return false;
+    if (tail_sample && taps_hook_) {
+        const std::function<void()> f = std::move(taps_hook_);
+        taps_hook_ = nullptr;
+        f();
+    }
+    if (tail_sample && overlap_hook_) {
+        std::function<bool(std::string&)> oh = std::move(overlap_hook_);
+        overlap_hook_ = nullptr;
+        if (!oh(err)) {
+            (void) cudaStreamSynchronize(cs_);
+            return false;
+        }
+    }
+    // Zero-doorbell layer split across GPUs: stage and launch the next stage's graph while this stage is still running on
+    // its GPU. The next stage copies its metadata and waits on m_flag_[12], which this stage's graph raises right after
+    // writing hand_out_, eliminating the CPU round-trip between stages.
+    const bool overlap_next = le_ < g.n_layers && ar_on() && next_ != nullptr && next_->device_ != device_ && next_->ar_on();
+    bool next_ok = true;
+    if (overlap_next)
+        next_ok = next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     const bool dm_ok = !dm || dm_end(err);
@@ -269,6 +399,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (!ar_plan_intact(err)) return false;
     if (prof_on_) collect_profile();
     ++windows;
+    if (overlap_next) return next_ok;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
     for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     progress_at("decode");
@@ -276,12 +407,55 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     return true;
 }
 
+bool Verifier::stage_and_launch_batch_async(const int* slots, const int* lens, int S, const int32_t* tokens,
+                                            const int64_t* pos0, cudaEvent_t wait_ev, std::string& err) {
+    const OnDevice on_device(device_);
+    if (!ar_on() || le_ >= g_->n_layers) { err = "verify: async batch launch requires zero-doorbell earlier stage"; return false; }
+    if (!stage_batch(slots, lens, S, tokens, pos0, err)) return false;
+    const int R = last_t_;
+    order_after_commit();
+    if (wait_ev != nullptr && cudaStreamWaitEvent(cs_, wait_ev, 0) != cudaSuccess) {
+        err = std::string("verify: async batch wait event: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
+    if (le != cudaSuccess) {
+        err = std::string("verify: async batch launch: ") + cudaGetErrorString(le);
+        return false;
+    }
+    (void) cudaStreamQuery(cs_);
+    if (ple_defer_n_ > 0) {
+        const size_t n = ple_defer_n_;
+        ple_defer_n_ = 0;
+        if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
+            ar_handoff();
+            (void) cudaStreamSynchronize(cs_);
+            return false;
+        }
+    }
+    ar_handoff();
+    return true;
+}
+
+bool Verifier::finish_batch_async(std::string& err) {
+    const OnDevice on_device(device_);
+    const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (!window_intact(err)) return false;
+    if (se != cudaSuccess) { err = std::string("verify: async batch sync: ") + cudaGetErrorString(se); return false; }
+    if (!ar_plan_intact(err)) return false;
+    if (prof_on_) collect_profile();
+    ++windows;
+    return true;
+}
+
 bool Verifier::commit_slots(const int* n_keep, std::string& err) {
-    return commit_slots_begin(n_keep, err) && commit_slots_end(err);
+    return commit_slots_begin(n_keep, err) && commit_slots_end(err) && wait_commit(err);
 }
 
 bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     if (!commit_flush(err)) return false;
+    if (!wait_commit_slots_self(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     commit_t0_ = Clock::now();
@@ -303,6 +477,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     order_after_commit();
     const cudaError_t le = cudaGraphLaunch(commit_bm_[last_t_], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+    commit_slots_pending_ = true;
     // (the PLE history the commit leaves is known from the tokens: it advances now, the graph runs beside the caller)
     if (ple_stage())
         for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
@@ -314,15 +489,19 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
             }
         }
     commit_next_keep_.assign(n_keep != nullptr ? n_keep : nullptr, n_keep != nullptr ? n_keep + last_nseg_ : nullptr);
+    if (tp_peer_ != nullptr && !tp_peer_->commit_slots_begin(n_keep, err)) return false;
     return true;
 }
 
 bool Verifier::commit_slots_end(std::string& err) {
-    const OnDevice on_device(device_);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
-    if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+    if (!wait_commit_slots_self(err)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->wait_commit_slots_self(err)) return false;
     ms_commit += ms_since(commit_t0_);
-    return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);
+    // Launch later stages' batch commits asynchronously so they overlap with stage 0 of the next window.
+    const int* kp = commit_next_keep_.empty() ? nullptr : commit_next_keep_.data();
+    for (Verifier* v = next_; v != nullptr; v = v->next_)
+        if (!v->commit_slots_begin(kp, err)) return false;
+    return true;
 }
 
 bool Verifier::sample_rows(int S, std::string& err, bool sync) {

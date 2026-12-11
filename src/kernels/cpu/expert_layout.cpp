@@ -257,4 +257,39 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     return true;
 }
 
+bool expert_layout_can_tp2_moe() {
+    if (!g_layout.native || g_layout.fmt.empty()) return false;
+    for (const auto& f : g_layout.fmt) {
+        if (f.gu_type != 40 || f.up_type != 40 || f.d_type != 40) return false;
+        if (f.n_embd != 2048 || f.n_ff != 512) return false;
+        if (f.tail != 16) return false;
+    }
+    return true;
+}
+
+bool expert_layout_halve_ff(std::string& err) {
+    if (!expert_layout_can_tp2_moe()) {
+        err = "expert_layout_halve_ff: layout is not uniform NVFP4 2048x512";
+        return false;
+    }
+    ExpertLayout L = g_layout;
+    L.max_blob = 0;
+    uint64_t at = 0;
+    const uint64_t ne = (uint64_t) L.n_expert;
+    for (int64_t l = 0; l < L.n_layers; ++l) {
+        const auto& old = g_layout.fmt[(size_t) l];
+        NativeFmt f;
+        if (!native_fmt(old.gu_type, old.d_type, old.n_embd, old.n_ff / 2, f, err, old.swiglu_limit, old.up_type))
+            return false;
+        L.fmt[(size_t) l] = f;
+        L.offset[(size_t) l] = at;
+        L.bytes[(size_t) l] = f.bytes;
+        if (f.bytes > L.max_blob) L.max_blob = f.bytes;
+        at += f.bytes * ne;
+    }
+    L.total = at;
+    g_layout = std::move(L);
+    return true;
+}
+
 }  // namespace basalt::kernels::cpu

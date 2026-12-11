@@ -106,10 +106,16 @@ private:
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
     double acc_ = 0.6;
+    double kept_ema_ = 2.0;
     int64_t since_draft_ = 0;
+    int64_t dr_pos_ = -1;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
+    int32_t dr_tail_[basalt::spec::DraftPolicy::kMaxT] = {};
+    float dp_tail_[basalt::spec::DraftPolicy::kMaxT] = {};
+    int n_dr_tail_ = 0;
+    bool pipe_hit_win_ = false;   ///< current window reused leftover drafts from a speculative pipeline hit
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path

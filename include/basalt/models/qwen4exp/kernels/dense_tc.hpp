@@ -62,7 +62,15 @@ void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, 
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
+/// The FP32 row scales inside a row-scaled int8 plane of n_out rows of n_in.
+const float* w8a8_plane_scales_ptr(const void* plane, long long n_out, int n_in);
+/// The device activation plane written by w8a8_quantize for `key` on the current device.
+void* w8a8_act_plane(const void* key);
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);
+/// W8A8 head on a contiguous slice of `n_rows` rows (`codes`, optional `scales` when detached from codes) writing into
+/// `y[t * ld_y + r]` from an already-quantized activation plane `act_plane`.
+void w8a8_head_slice(const void* codes, const float* scales, int n_in, int n_rows, const void* act_plane, int ncols,
+                     float* y, int ld_y, void* stream);
 /// w8a8_head over the rows ids[0, n_rows) of the plane's n_out (y[t * n_rows + i] scores row ids[i]; a negative id scores
 /// row 0), read in place: the same kernel and bits as those rows of w8a8_head, at most 8 columns.
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,

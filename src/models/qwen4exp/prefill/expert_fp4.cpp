@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -21,6 +22,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
     if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
     else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
+    if (m.tp_sync != nullptr && m.tp_d_res != nullptr)
+        basalt::kernels::tp_mask_nonresident_ids(m.ids, m.tp_d_res + (size_t) l * (size_t) E, T * K, E, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
@@ -43,11 +46,16 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             } else {
                 const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
                 if (rs < 0) {
-                    err = "prefill: an expert is neither resident nor streamed";
-                    return false;
+                    if (m.tp_sync != nullptr && m.cache != nullptr) {
+                        b.blob[e - e0] = m.cache->device_slot(0);   // masked out (cnt[e] == 0, never read)
+                    } else {
+                        err = "prefill: an expert is neither resident nor streamed";
+                        return false;
+                    }
+                } else {
+                    b.blob[e - e0] = m.cache->device_slot(rs);
+                    ++owner.stats_.experts_resident;
                 }
-                b.blob[e - e0] = m.cache->device_slot(rs);
-                ++owner.stats_.experts_resident;
             }
         }
         b.n = e - e0;

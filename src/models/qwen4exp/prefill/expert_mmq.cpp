@@ -14,9 +14,10 @@ namespace basalt::prefill {
 using namespace detail;
 
 void Prefill::Run::Chunk::Experts::Group::prepare_products() {
+    if (m.tp_sync != nullptr && rows_local <= 0) return;
     if (use_mmq) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
-        if (!fp4_l) mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
+        if (!fp4_l) mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, rows_local, m.cs);
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
         // reads the group's own quantized H)
         const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
@@ -41,7 +42,7 @@ void Prefill::Run::Chunk::Experts::Group::prepare_products() {
             else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
         }
     } else {
-        gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+        gather_rows16(m.mixed_h, m.src_dev, m.Xs, rows_local, N, m.cs);
     }
     // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
 }
@@ -114,7 +115,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
-    gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
+    gu.total_rows = rows_local; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
     if (in_place) gu.w_ptrs = ptrs;
     // gate rows and up rows of two types (or, in place, not adjacent in the blob): a product each, into the two halves of GU
     if (mmq_ut != mmq_gt || (in_place && f.up_off != mmq_gb)) {

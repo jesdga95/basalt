@@ -13,6 +13,7 @@ namespace basalt::models::qwen4exp::serve {
 
 int64_t QfnEngine::gpu_slots() const {
     int64_t n = xcache.slots();
+    if (tp.active) n += tp.cache.slots();
     for (const auto& st : stages) n += st->cache.slots();
     if (peer.valid()) n += peer.cache().slots();
     for (const auto& xpe : xpeers)
@@ -25,6 +26,7 @@ std::vector<basalt::model::ModelSession::CardExperts> QfnEngine::cards_experts()
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
     std::vector<basalt::model::ModelSession::CardExperts> out{{dev, (int64_t) xcache.slots(), (uint64_t) xcache.mapped_bytes()}};
+    if (tp.active) out.push_back({tp.dev, (int64_t) tp.cache.slots(), (uint64_t) tp.cache.mapped_bytes()});
     for (const auto& st : stages) out.push_back({st->dev, (int64_t) st->cache.slots(), (uint64_t) st->cache.mapped_bytes()});
     if (peer.valid()) out.push_back({peer.device(), (int64_t) peer.cache().slots(), (uint64_t) peer.cache().mapped_bytes()});
     for (const auto& xpe : xpeers)
@@ -47,6 +49,7 @@ bool QfnEngine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vec
     for (const int32_t p : m.pairs()) {
         const int64_t l = p / g.n_expert, e = p % g.n_expert;
         bool on_gpu = (size_t) p < host_res.size() && host_res[(size_t) p] >= 0;
+        if (tp.active) on_gpu = on_gpu || ((size_t) p < tp.host_res.size() && tp.host_res[(size_t) p] >= 0);
         for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
         bool on_peer = peer.valid() && peer.has(l, e);
         for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
@@ -151,6 +154,10 @@ QfnEngine::~QfnEngine() {
         const basalt::core::OnDevice on(st->dev);
         (void) cudaDeviceSynchronize();
     }
+    if (tp.active) {
+        const basalt::core::OnDevice on1(tp.dev);
+        (void) cudaDeviceSynchronize();
+    }
     for (PfPart& p : pf_parts) {   // a read beside the decoding slots that ended with its own memory still held
         if (p.own == nullptr) continue;
         const basalt::core::OnDevice on(p.dev);
@@ -194,6 +201,7 @@ std::string QfnEngine::info_words() {
     const int64_t mib_primary = (int64_t) (xcache.bytes() >> 20);
     const int64_t slots_all = gpu_slots();
     int64_t mib_all = mib_primary;
+    if (tp.active) mib_all += (int64_t) (tp.cache.bytes() >> 20);
     for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
     char line[1200];
     std::snprintf(line, sizeof line,

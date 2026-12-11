@@ -18,6 +18,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
@@ -65,6 +66,36 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                    std::string& err) {
     const std::function<void()> served = std::move(served_hook_);
     served_hook_ = nullptr;
+    if (tp_peer_ != nullptr) {
+        {
+            const OnDevice on0(device_);
+            refresh_ar();
+            if (!capture(T, err) || !capture_commit(err)) return false;
+        }
+        {
+            const OnDevice on1(tp_peer_->device_);
+            tp_peer_->refresh_ar();
+            if (!tp_peer_->capture(T, err) || !tp_peer_->capture_commit(err)) return false;
+        }
+        set_head_keep(T <= basalt::kernels::TpSync::kHeadMaxT ? head_keep() : 0);
+        if (!tp_peer_->run_begin(T, tokens, pos0, err)) {
+            tp_peer_->release_gpu_waits(5000);
+            return false;
+        }
+        if (!run_begin(T, tokens, pos0, err)) {
+            release_gpu_waits(5000);
+            tp_peer_->release_gpu_waits(5000);
+            return false;
+        }
+        if (served) served();
+        if (!commit_early(err)) return false;
+        const bool ok0 = run_end(out, err);
+        std::string err1;
+        const bool ok1 = tp_peer_->run_end(nullptr, err1);
+        if (!ok0) return false;
+        if (!ok1) { err = err1; return false; }
+        return true;
+    }
     bool one_card = false;
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (v->lb_ > 0 && v->h_flag_ != nullptr) *(volatile uint32_t*) (v->h_flag_ + 12) = 0;
@@ -123,7 +154,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     staged_ = false;
     const bool ple_on = ss.ple.ready() && ple_stage();
     static const bool ple_check = basalt::core::exp_flag("ple_dev", 0) == 2;   // both gathers, compared at the end
-    const bool do_ple = ple_on && (ple_dev_ == nullptr || ple_check);   // the host's gather
+    const bool do_ple = ple_on && tp_rank_ != 1 && (ple_dev_ == nullptr || ple_check);   // the host's gather
     if (ple_on && ple_dev_ != nullptr) {
         h_pprev_[0] = ss.ple_prev[0];
         h_pprev_[1] = ss.ple_prev[1];
@@ -165,7 +196,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    set_head_keep(head_keep());
+    if (tp_sync_ == nullptr) set_head_keep(head_keep());
     if (!hs_launch(T, err)) {
         if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
@@ -180,6 +211,26 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
+    (void) cudaStreamQuery(cs_);
+    // Raise the zero-doorbell hand-off immediately after launching the graph (and before any host-side
+    // kernel launches such as early_sample / taps_hook_ / post_launch), so lazy module loads in those
+    // hooks cannot deadlock behind a GPU spinning on m_flag_.
+    if (ar_on() && tp_rank_ != 1) {
+        if (do_ple) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                if (tp_peer_ != nullptr) tp_peer_->release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
+            if (tp_peer_ != nullptr)
+                std::memcpy(tp_peer_->h_ple_, h_ple_, (size_t) T * (size_t) g.n_embd * sizeof(float));
+            ms_host += ms_since(tp);
+        }
+        ar_handoff();
+        if (tp_peer_ != nullptr) tp_peer_->ar_handoff();
+    }
     // a sampled or penalized request's head sampling queued behind the window now, not after a sync
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool biased = sampling_.logit_bias != nullptr;
@@ -203,7 +254,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
-    (void) cudaStreamQuery(cs_);
     if (taps_hook_) {
         const std::function<void()> f = std::move(taps_hook_);
         taps_hook_ = nullptr;
@@ -220,18 +270,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.biased = biased;
     fl_.early_sample = early_sample;
     fl_.probe = probe;
-    if (ar_on()) {
-        if (do_ple) {
-            const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
-                release_gpu_waits(5000);
-                (void) peer_released();
-                return false;
-            }
-            ms_host += ms_since(tp);
-        }
-        ar_handoff();
-    } else {
+    if (!ar_on()) {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_ || lb_ == 1) && do_ple;
     if (ple_early) {
@@ -414,6 +453,10 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     gm.mark(-1);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (tp_sync_ != nullptr && basalt::kernels::tp_sync_timed_out(*tp_sync_)) {
+        err = "verify (tp2): P2P all-reduce watchdog timed out";
+        return false;
+    }
     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
         return false;
@@ -454,7 +497,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
     // the position it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
-    if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
+    if (le_ < g.n_layers || tp_rank_ == 1) {   // earlier stage or TP=2 rank 1: no host sampling or pick readback
         ++windows;
         return true;
     }

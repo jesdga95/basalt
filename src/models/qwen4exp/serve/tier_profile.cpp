@@ -114,7 +114,7 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
             if (i < rank_new.size() && rank_new[i] == (int32_t) q.size()) rank_new[i] = (int32_t) r;
         }
     }
-    if (!ver.wait_commit(e)) return false;
+    if (!wait_all_commits(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "PROBE adapt: an adaptive swap failed"; return false; }
     if (peer.valid()) peer.apply_pending(true);

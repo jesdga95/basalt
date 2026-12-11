@@ -637,8 +637,8 @@ bool QfnEngine::xq_drain() {
 }
 
 int QfnEngine::init_tiers() {
-    all_experts_resident = !host_res.empty() &&
-        std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+    all_experts_resident = tp.active || (!host_res.empty() &&
+        std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }));
     if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
 

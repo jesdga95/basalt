@@ -150,6 +150,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
+    const OnDevice on_device(device_);
     if (s == nullptr || ss_ == nullptr) { err = "verify: bind_session without a session"; return false; }
     if (s == ss_) return true;
     if (!wait_commit(err)) return false;   // the last commit still works on the old session's state
@@ -194,6 +195,7 @@ int Verifier::solo_set_count() const {
 }
 
 bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
+    const OnDevice on_device(device_);
     SessionState* home = ss_;
     if (!bind_session(s, err, fresh)) return false;
     refresh_ar();
@@ -205,9 +207,13 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
 }
 
 bool Verifier::warm_graphs(std::string& err) {
-    refresh_ar();
-    for (int T = 1; T <= solo_max_t(); ++T)
-        if (!capture(T, err)) return false;
+    {
+        const OnDevice on_device(device_);
+        refresh_ar();
+        for (int T = 1; T <= solo_max_t(); ++T)
+            if (!capture(T, err)) return false;
+    }
+    if (tp_peer_ != nullptr && !tp_peer_->warm_graphs(err)) return false;
     // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made
     // from the expert cache then, so a start holds none of them
     return true;

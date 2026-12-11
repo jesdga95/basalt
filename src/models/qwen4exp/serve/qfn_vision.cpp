@@ -36,6 +36,8 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
         sv.range = 0;
         sv.off = (int32_t) shift;
         ver.set_slot_rope_offset(b, sv.off);
+        if (tp.active) tp.ver.set_slot_rope_offset(b, sv.off);
+        if (pipe_on) ver_b.set_slot_rope_offset(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
     }
@@ -80,11 +82,17 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
         const basalt::core::OnDevice on(st->dev);
         ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
+    if (tp.active && tp.mrope != nullptr) {
+        const basalt::core::OnDevice on1(tp.dev);
+        ok = ok && basalt::core::device_copy(tp.mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
     if (!ok) { e = "the image position upload failed"; return false; }
     sv.imgs = std::move(imgs);
     sv.range = range;
     sv.off = (int32_t) (range * cells);
     ver.set_slot_rope_offset(b, sv.off);
+    if (tp.active) tp.ver.set_slot_rope_offset(b, sv.off);
+    if (pipe_on) ver_b.set_slot_rope_offset(b, sv.off);
     if (mtp_on) mtp.set_rope_offset(b, sv.off);
     return true;
 }
@@ -102,6 +110,10 @@ void QfnEngine::vis_select(int b) {
         const basalt::core::OnDevice on(st->dev);
         basalt::kernels::mrope_table_set(st->mrope + off);
     }
+    if (tp.active && tp.mrope != nullptr) {
+        const basalt::core::OnDevice on1(tp.dev);
+        basalt::kernels::mrope_table_set(tp.mrope + off);
+    }
 }
 
 void QfnEngine::vis_unselect() {
@@ -112,6 +124,10 @@ void QfnEngine::vis_unselect() {
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
         basalt::kernels::mrope_table_set(st->mrope);
+    }
+    if (tp.active && tp.mrope != nullptr) {
+        const basalt::core::OnDevice on1(tp.dev);
+        basalt::kernels::mrope_table_set(tp.mrope);
     }
 }
 
@@ -170,6 +186,34 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
 // missing meanwhile, and vis_detach gives each its expert back from RAM.
 bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
+    if (tp.active) {
+        if (vis_attached_tokens >= tokens) return true;
+        if (vis_attached_tokens > 0) vis_detach();
+        ba_join();
+        if (!wait_all_commits(e)) return false;
+        const basalt::core::OnDevice on_vis(tp.dev);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            e = std::string("device: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        const size_t bytes = vis_enc.arena_bytes((int) tokens);
+        void* buf = nullptr;
+        if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            e = "TP=2 dynamic vision: could not allocate " + std::to_string((long long) (bytes >> 20)) +
+                " MiB on CUDA" + std::to_string(tp.dev);
+            return false;
+        }
+        std::string eerr;
+        if (!vis_enc.attach(buf, bytes, (int) tokens, eerr)) {
+            cudaFree(buf);
+            e = eerr.empty() ? "the encoder could not be placed" : eerr;
+            return false;
+        }
+        vis_tp_buf = buf;
+        vis_attached_tokens = tokens;
+        return true;
+    }
     if (pf_parts.size() != 1 || pf_parts[0].first < 0 || !stages.empty()) {
         e = "the in-engine image encoder needs one GPU's expert cache with a prompt lend region";
         return false;
@@ -177,7 +221,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (vis_attached_tokens >= tokens) return true;
     if (vis_attached_tokens > 0) vis_detach();
     ba_join();
-    if (!ver.wait_commit(e)) return false;
+    if (!wait_all_commits(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
@@ -221,6 +265,16 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
 
 // the lent slots get their experts back from RAM, in the same slots, then the table goes up again
 void QfnEngine::vis_detach() {
+    if (tp.active) {
+        const basalt::core::OnDevice on_vis(tp.dev);
+        if (vis_attached_tokens > 0) vis_enc.detach();
+        if (vis_tp_buf != nullptr) {
+            cudaFree(vis_tp_buf);
+            vis_tp_buf = nullptr;
+        }
+        vis_attached_tokens = 0;
+        return;
+    }
     if (pf_parts.empty()) return;
     PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
@@ -247,6 +301,7 @@ void QfnEngine::vis_detach() {
 
 bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
+    const basalt::core::OnDevice on_vis(tp.active ? tp.dev : 0);
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
         return false;

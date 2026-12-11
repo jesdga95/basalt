@@ -82,6 +82,8 @@ public:
     /// Rows with a VRAM copy (0: none), and its bytes.
     int64_t hot_rows() const { return n_hot_; }
     uint64_t hot_bytes() const { return (uint64_t) n_hot_ * row_; }
+    /// True when the table lives in portable pinned host memory (accessible from every CUDA device).
+    bool portable() const { return host_ != nullptr; }
     static constexpr int64_t kHotRows = 8192;
 
 private:

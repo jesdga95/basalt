@@ -5,6 +5,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
@@ -106,7 +107,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
-        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+        float* const df_dst = !owner.df_tap_slots_.empty()
+                                  ? owner.df_tap_slots_[(size_t) (owner.df_slot_ % (int) owner.df_tap_slots_.size())]
+                                  : owner.df_taps_;
+        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && df_dst != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
         float* mixed32 = tap < 0 ? nullptr : m.mixed;
@@ -125,9 +129,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            cudaMemcpy2DAsync(owner.df_taps_ + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
+            cudaMemcpy2DAsync(df_dst + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
                               m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                              (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
+                              (size_t) nt, owner.df_taps_host_ ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -137,6 +141,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         } else {
             if (!moe(l, v)) return false;
         }
+        if (m.tp_sync != nullptr)
+            basalt::kernels::tp_allreduce_bf16(m.bo, m.bo, (int) (T * N), *m.tp_sync, m.cs);
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
         const int64_t nl = half == 0 ? l : l + 1;

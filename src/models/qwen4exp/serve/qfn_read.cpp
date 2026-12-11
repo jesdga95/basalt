@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 
@@ -297,23 +298,24 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
 
 bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
+    basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
-    const auto on_chunk = [this](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+    const auto on_chunk = [this, &head](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
         // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
         const bool batched = rt_.mtp_on && !rt_.multi_gpu && rt_.sp.draft_kv(rt_.mtp, R_rows, nxt.data(), T, p0, ce);
         if (!ce.empty() || (rt_.mtp_on && !batched && !rt_.mtp.prefill(R_rows, nxt.data(), T, p0, ce))) return false;
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
-            const int64_t nt = rt_.sp.dflash2_tap_rows(T);
-            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
+            const int64_t nt = std::min<int64_t>(T, rt_.dflash2.tap_rows());
+            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce, head.dflash2_tap_slot()))
+                return false;
         }
         if (progress_) progress_(p0 + T);
         basalt::core::progress_at("reading the prompt (batched), done up to token", p0 + T);
         basalt::core::progress_beat();
         return true;
     };
-    basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
@@ -333,6 +335,85 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
 
 // the whole part on the main card, in the prompt path's own chunks
 bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
+    if (rt_.tp.active) {
+        // Run Rank 0 and Rank 1 concurrently over the FULL prompt [a0, b0) so async next-chunk PLE prefetching
+        // overlaps GPU compute, while synchronizing cancellation at every chunk boundary via `TpChunkBarrier`
+        // and sharing Rank 0's gathered PLE rows with Rank 1 via `TpPleShare` (zero duplicate SSD reads).
+        struct TpChunkBarrier {
+            std::mutex mu;
+            std::condition_variable cv;
+            int arrived = 0;
+            int epoch = 0;
+            bool stop = false;
+            bool aborted = false;
+
+            bool check(const std::function<bool()>& fn) {
+                std::unique_lock<std::mutex> lk(mu);
+                if (aborted) return true;
+                const int my_ep = epoch;
+                if (++arrived == 2) {
+                    stop = fn ? fn() : false;
+                    arrived = 0;
+                    ++epoch;
+                    cv.notify_all();
+                    return stop;
+                }
+                cv.wait(lk, [&] { return aborted || epoch != my_ep; });
+                return aborted ? true : stop;
+            }
+            void abort() {
+                std::lock_guard<std::mutex> lk(mu);
+                aborted = true;
+                cv.notify_all();
+            }
+        } barrier;
+        basalt::prefill::TpPleShare ple_share;
+
+        const auto stop_fn = rt_.sp.should_stop;
+        auto sync_stop = [&barrier, &stop_fn] { return barrier.check(stop_fn); };
+        rt_.sp.should_stop = sync_stop;
+        rt_.tp.sp.should_stop = sync_stop;
+        rt_.sp.set_tp_ple_share(&ple_share);
+        rt_.tp.sp.set_tp_ple_share(&ple_share);
+        rt_.tp.sp.embd_rows = rt_.sp.embd_rows;
+        rt_.tp.sp.set_head_chunk(0);
+        rt_.sp.set_head_chunk(0);
+        struct Restore {
+            basalt::prefill::Prefill& sp0;
+            basalt::prefill::Prefill& sp1;
+            std::function<bool()> fn;
+            ~Restore() {
+                sp0.set_tp_ple_share(nullptr);
+                sp1.set_tp_ple_share(nullptr);
+                sp0.should_stop = std::move(fn);
+                sp1.should_stop = nullptr;
+                sp1.embd_rows = nullptr;
+            }
+        } restore{rt_.sp, rt_.tp.sp, stop_fn};
+
+        bool ok1 = false;
+        std::string e1;
+        const int64_t total = b0 - a0;
+        rt_.tp.pf_runner.run([this, a0, total, &ok1, &e1, &barrier, &ple_share] {
+            const basalt::core::OnDevice on1(rt_.tp.dev);
+            ok1 = rt_.tp.sp.run(ids + a0, total, a0, e1);
+            if (!ok1) {
+                ple_share.abort();
+                barrier.abort();
+                basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[0]);
+            }
+        });
+        const bool ok0 = rt_.sp.run(ids + a0, total, a0, e);
+        if (!ok0) {
+            ple_share.abort();
+            barrier.abort();
+            basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[1]);
+        }
+        rt_.tp.pf_runner.join();
+        if (!ok0) return false;
+        if (!ok1) { e = e1.empty() ? "TP=2 rank 1 prefill failed" : e1; return false; }
+        return true;
+    }
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
     if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }

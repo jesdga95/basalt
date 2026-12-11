@@ -25,6 +25,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -43,7 +44,7 @@
 #include <vector>
 
 namespace basalt::kernels::cpu { class ExpertPool; }
-namespace basalt::kernels { struct DmMixLayer; }
+namespace basalt::kernels { struct DmMixLayer; struct TpSync; }
 
 namespace basalt::core {
 class LoadPlan;
@@ -164,10 +165,7 @@ public:
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
     /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
-    bool capture_batch_rows(int R, std::string& err) {
-        refresh_ar();
-        return capture_batch(R, err) && capture_commit_batch(R, err);
-    }
+    bool capture_batch_rows(int R, std::string& err);
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -246,6 +244,26 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    /// 2-GPU Tensor Parallelism: configure Rank 0 (paired with Rank 1's Verifier) or Rank 1 before init().
+    void set_tp_rank0(Verifier* peer, const basalt::kernels::TpSync* sync, int r0, int r1, bool moe_tp = false) {
+        tp_peer_ = peer;
+        tp_sync_ = sync;
+        tp_rank_ = 0;
+        tp_r0_ = r0;
+        tp_r1_ = r1;
+        tp_moe_tp_ = moe_tp;
+    }
+    void set_tp_rank1(const basalt::kernels::TpSync* sync, const void* head_w, float* head_logits, int r0, int r1, bool moe_tp = false) {
+        tp_sync_ = sync;
+        tp_rank_ = 1;
+        tp_head_w_ = head_w;
+        tp_head_logits_ = head_logits;
+        tp_r0_ = r0;
+        tp_r1_ = r1;
+        tp_moe_tp_ = moe_tp;
+    }
+    void set_tp_peer_logits(float* peer_logits) { tp_peer_logits_ = peer_logits; }
+    float* head_logits_ptr() const { return head_logits_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
     /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
@@ -273,6 +291,7 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.  `parts`: 1 launches
     /// the commit graph, 2 advances `ss.ple_prev` (3: both, in that order).
+    bool commit_self(int n_keep, std::string& err, int parts);
     bool commit(int n_keep, std::string& err, int parts = 3);
     /// The commit with its graph launched later: `ss.ple_prev` advances now, the graph at commit_flush (the drafter's
     /// launch hook, so the draft's kernels go first), or before anything that needs it (a window, wait_commit, a commit)
@@ -332,6 +351,32 @@ public:
     /// not listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
     bool run_slot_segs(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                        PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// The next batch window on this stage waits for `e` on the GPU before launching its graph (then forgets it).
+    void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
+    /// `f` runs on the calling thread of the next tail-stage batch window right after its graph, sampling and taps hook
+    /// have been queued and before the stream syncs (used to launch speculative Stage 0 work on the peer GPU).
+    void set_overlap_hook(std::function<bool(std::string&)> f) { overlap_hook_ = std::move(f); }
+    /// Whether batch window and commit graphs for `R` rows are already captured for the current residency mode.
+    bool has_batch_graph(int R) {
+        refresh_ar();
+        return exec_bm_.count(bkey(R)) > 0 && exec_bm_[bkey(R)] != nullptr && commit_bm_.count(R) > 0 && commit_bm_[R] != nullptr;
+    }
+    /// Snapshot slot `slot`'s Stage 0 state (GDN, QSA indexer, PLE history/predecessors) into `pair_snap_` on `cs_`.
+    bool pl_save_slot(int slot, int64_t pos0, std::string& err);
+    /// Restore the slot snapshotted by `pl_save_slot` on `cs_` and sync `cs_`.
+    bool pl_restore_slot(std::string& err);
+    /// Restore the slot snapshotted by `pl_save_slot` on `cs_` behind `after_ev`, without syncing the host.
+    bool pl_restore_slot_async(cudaEvent_t after_ev, std::string& err);
+    /// Launch an optimistic 1-segment batch commit of `n_keep` rows on `cs_` and record `ev_opt_` behind it.
+    bool commit_slots_opt_begin(int n_keep, std::string& err);
+    /// Record `ev_opt_` on `cs_` behind the last async `commit_slots_begin` so another chain's stream can wait on it.
+    bool record_commit_event(std::string& err);
+    cudaEvent_t commit_opt_event() const { return ev_opt_; }
+    /// Stage and launch a zero-doorbell Stage 0 batch window asynchronously behind `wait_ev` (returns without syncing).
+    bool stage_and_launch_batch_async(const int* slots, const int* lens, int S, const int32_t* tokens,
+                                      const int64_t* pos0, cudaEvent_t wait_ev, std::string& err);
+    /// Wait for a batch window launched by `stage_and_launch_batch_async` and verify it completed intact.
+    bool finish_batch_async(std::string& err);
     /// Keep the first n_keep[s] (1..lens[s]) rows of segment s: its slot's state advances by those tokens only and
     /// is exactly what a solo commit of that many leaves.
     bool commit_slots(const int* n_keep, std::string& err);
@@ -350,11 +395,13 @@ public:
             slot_rope_off_[(size_t) slot] = offset;
         }
         if (next_) next_->set_slot_rope_offset(slot, offset);
+        if (tp_peer_) tp_peer_->set_slot_rope_offset(slot, offset);
     }
     /// The solo windows' offset into the same table (the bound slot's): their rows rotate by table rows `offset + cell`.
     void set_solo_rope_offset(int32_t offset) {
         solo_rope_off_ = offset;
         if (next_) next_->set_solo_rope_offset(offset);
+        if (tp_peer_) tp_peer_->set_solo_rope_offset(offset);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
@@ -402,20 +449,20 @@ public:
     // commits A with its real count as for any window.  The head of each chain calls these.
     /// Before init, on a chain's first stage: the verifier keeps a snapshot of its state in `snap` (`pair_snapshot_bytes`).
     void set_pipelined(void* snap) { pair_snap_ = snap; }
-    /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
-    /// overlap, such as the drafter's chain.
-    void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+    /// `host_dest`: `taps` is pinned host memory (an earlier stage of a layer split relaying its taps to the drafter's GPU).
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool host_dest = false) {
+        const OnDevice on(device_);
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
+        df_taps_host_ = host_dest;
         if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
-    /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage), else
-    /// null: the block drafter's commit of the window's rows may start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && dm_ == nullptr ? df_taps_ev_ : nullptr; }
+    /// The window's graph on the last stage records this once its layers (so its taps) are done, else null:
+    /// the block drafter's commit of the window's rows may start there, beside the window's head.
+    cudaEvent_t df_taps_event() const { return next_ == nullptr && dm_ == nullptr ? df_taps_ev_ : nullptr; }
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once).
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
@@ -507,12 +554,14 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
+    bool df_taps_host_ = false;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
+    int snap_slot_ = -1;
     int64_t snap_pos0_ = 0;
     int32_t snap_ple_[2] = {-1, -1};
     bool pl_save(std::string& err);
-    bool pl_qsa_copy(bool save, std::string& err);
+    bool pl_qsa_copy(bool save, std::string& err, SessionState* target = nullptr);
     static constexpr int kPairRows = 4;     ///< indexer pooled rows a commit of one window can complete
     bool pl_restore(std::string& err);
     bool pl_commit_opt(int n_keep, std::string& err);
@@ -699,11 +748,14 @@ private:
     std::function<void()> post_launch_;
     std::function<void()> served_hook_;
     std::function<void()> taps_hook_;   ///< set_taps_hook
+    std::function<bool(std::string&)> overlap_hook_;   ///< set_overlap_hook
     cudaEvent_t df_taps_ev_ = nullptr;  ///< df_taps_event
     cudaEvent_t fence_ev_ = nullptr;      // dm_fence
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+    bool commit_slots_pending_ = false;
+    bool wait_commit_slots_self(std::string& err);
     int commit_deferred_ = 0;   ///< commit_defer's kept rows, its graph not launched yet
     bool go_recorded_ = false;  ///< ev_commit_go_ already marks the window the deferred commit follows
     bool early_ = false;        ///< commit_early launched the last window's commit graph
@@ -848,6 +900,15 @@ private:
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    // 2-GPU Tensor Parallelism state
+    Verifier* tp_peer_ = nullptr;
+    const basalt::kernels::TpSync* tp_sync_ = nullptr;
+    int tp_rank_ = -1;
+    const void* tp_head_w_ = nullptr;
+    float* tp_head_logits_ = nullptr;
+    float* tp_peer_logits_ = nullptr;
+    int tp_r0_ = 0, tp_r1_ = 0;
+    bool tp_moe_tp_ = false;
 };
 
 /// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.

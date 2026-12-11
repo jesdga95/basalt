@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 
 namespace basalt::kernels::q8mma {
@@ -265,10 +266,12 @@ struct Args {
 
 template <class Cfg>
 void launch(const Args& a) {
-    static bool attr = false;
-    if (!attr) {
+    static std::atomic<bool> attr[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
         cudaFuncSetAttribute(q8_a16_mma_kernel<Cfg>, cudaFuncAttributeMaxDynamicSharedMemorySize, Cfg::kSharedBytes);
-        attr = true;
+        attr[dev].store(true, std::memory_order_release);
     }
     Segs sg{};
     int tiles = 0;
@@ -508,10 +511,12 @@ void launch_sliced(const Args& a) {
     }
     sg.n = a.nseg;
     constexpr int smem = (int) sizeof(SlicedStorage<S>);
-    static bool attr = false;
-    if (!attr) {
+    static std::atomic<bool> attr[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
         cudaFuncSetAttribute(q8_sliced_kernel<S, SharedScales>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        attr = true;
+        attr[dev].store(true, std::memory_order_release);
     }
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cap - 1) / Cap));
     launch_pdl(q8_sliced_kernel<S, SharedScales>, grid, dim3(S::kThreads), (size_t) smem, a.s,

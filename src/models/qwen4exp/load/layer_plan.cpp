@@ -24,7 +24,8 @@ int layer_plan(Context& context) {
     // no VRAM of its own and this reserve is zero.  Only without a profile to fill a cache from do the buffers take a reserve, and then this estimate stands in for buffers that cannot be
     // priced exactly yet because the sessions do not exist.  `plan_lend` uses the exact `Prefill::bytes_needed` as
     // soon as it can.
-    const bool pf_borrow = !o.expert_profile.empty();   // (a dense model has no profile and no cache to borrow from)
+    const bool tp_on = context.tp != nullptr && context.tp->active;
+    const bool pf_borrow = !o.expert_profile.empty() && !tp_on;   // (a dense model or TP=2 does not borrow cache slots)
     // From 1024-token chunks the prompt path also holds a ring of whole expert blobs, which a split without borrowing
     // books here (without it the cards would fill and the draft head no longer fit).
     const int64_t split_ring_mib =
@@ -39,8 +40,10 @@ int layer_plan(Context& context) {
     // already made before a stage's cache is sized, so what has to be held back here is the windows and, on those
     // stages, the drafter and the head.
     const int64_t kWindowMib = 96;       // the verify windows, with margin
-    const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
+    const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head on the first stage, or DFlash 2 on the last
     const int64_t kHeadMib = 600;        // the head, on the last stage
+    const bool split_df = !o.dflash2.empty() && o.spec >= 2;
+    const bool split_mtp = !o.mtp.empty() && o.spec >= 2;
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
@@ -64,8 +67,19 @@ int layer_plan(Context& context) {
         in.dense_i8 = context.dense_i8;
         in.k = K;
         in.max_context = o.max_context;
+        in.extra_slots = (o.serve && o.batch > 1 && !o.gpus.diag_same) ? o.batch - 1 : 0;
+        in.balance_experts = split_df;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
+            const int64_t extra = i == 0 ? (split_mtp ? kDrafterMib : 0)
+                                : i + 1 == ns ? kHeadMib + (split_df ? kDrafterMib : 0)
+                                              : 0;
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, extra);
+        };
+        in.total_vram = [&](size_t i) -> uint64_t {
+            const int dev = i == 0 ? -1 : o.gpus.cards[i].device;
+            const basalt::core::OnDevice on(dev);
+            size_t fb = 0, tb = 0;
+            return basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess ? (uint64_t) tb : 0;
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;

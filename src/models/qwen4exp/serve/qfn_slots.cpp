@@ -22,6 +22,41 @@ basalt::core::SessionState& QfnEngine::stage_state(size_t k, int b) {
 
 basalt::core::SessionState& QfnEngine::slot_state(int b) { return stage_state(0, b); }
 
+basalt::core::SessionState& QfnEngine::tp_slot_state(int b) {
+    if (tp.bslot_ss.empty()) return tp.ss;
+    return *tp.bslot_ss[(size_t) b];
+}
+
+void QfnEngine::make_tp_view(basalt::core::SessionState& v, int b) {
+    const basalt::core::SessionState& t = tp_slot_state(b);
+    v = tp.ss;
+    v.gdn_state = t.gdn_state;
+    v.qsa_states = t.qsa_states;
+    v.ple_hist = t.ple_hist;
+    v.ple.hist = t.ple_hist;
+    v.ple_prev[0] = t.ple_prev[0];
+    v.ple_prev[1] = t.ple_prev[1];
+    v.ple_token = t.ple_token;
+    v.ple.token = &v.ple_token;
+    v.ple.prev = v.ple_prev;
+}
+
+bool QfnEngine::tp_regions(int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e) {
+    basalt::core::SessionState& u = tp_slot_state(b);
+    basalt::core::ConversationStateSizes z;
+    if (!basalt::core::conversation_session_sizes(g, u, z, e)) return false;
+    out.clear();
+    out.push_back({u.gdn_state, z.gdn});
+    if (u.ple_hist) out.push_back({u.ple_hist, z.ple});
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        out.push_back({st.idx_tail, z.tail});
+        out.push_back({st.idx_dead, z.dead});
+        out.push_back({st.idx_block_pos, z.block_pos});
+    }
+    return true;
+}
+
 // a view of the solo session carrying slot b's state: what the prompt path works on for a prompt read into that slot
 void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     // A start without slots has one conversation, and its state on each card is that card's own session (what
@@ -43,16 +78,27 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
-    // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
-    if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
+    // any deferred, speculative or async later-stage commit lands before the slot is zeroed
+    if (!wait_all_commits(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        if (&u == &ss || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
+        const basalt::core::SessionState* base = k == 0 ? &ss : &stages[k - 1]->ss;
+        if (&u == base || bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    if (tp.active) {
+        basalt::core::SessionState& u = tp_slot_state(b);
+        const basalt::core::OnDevice on1(tp.dev);
+        if (&u == &tp.ss || tp.bslot_ss.empty()) basalt::core::session_zero(u, g, nullptr, (void*) tp.stream);
+        else basalt::core::slot_state_zero(u, g, (void*) tp.stream);
+        if (cudaStreamSynchronize(tp.stream) != cudaSuccess) {
+            e = std::string("zeroing slot ") + std::to_string(b) + "'s TP rank 1 state: " + cudaGetErrorString(cudaGetLastError());
             return false;
         }
     }
@@ -62,6 +108,11 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
         solo_bound_->ple_prev[0] = -1;
         solo_bound_->ple_prev[1] = -1;
         solo_bound_->ple_token = -1;
+        if (tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) {
+            tp_solo_bound_->ple_prev[0] = -1;
+            tp_solo_bound_->ple_prev[1] = -1;
+            tp_solo_bound_->ple_token = -1;
+        }
     }
     return true;
 }
@@ -182,6 +233,10 @@ size_t QfnEngine::running_bytes(int b) {
         if (!stage_regions(k, b, r, err)) return 0;
         n += basalt::core::RunningState::sum(r);
     }
+    if (tp.active) {
+        if (!tp_regions(b, r, err)) return 0;
+        n += basalt::core::RunningState::sum(r);
+    }
     return n;
 }
 
@@ -194,6 +249,13 @@ bool QfnEngine::cards_idle(const char* what, std::string& e) {
             return false;
         }
     }
+    if (tp.active) {
+        const basalt::core::OnDevice on1(tp.dev);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            e = std::string(what) + " (TP rank 1): " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
     return true;
 }
 
@@ -201,7 +263,8 @@ bool QfnEngine::cards_idle(const char* what, std::string& e) {
 bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
-    if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
+    if (save && (!commit_settle(e) || !wait_all_commits(e) || !cards_idle("running state", e))) return false;   // every stream is idle
+    if (!save && (!commit_settle(e) || !wait_all_commits(e))) return false;
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -229,6 +292,11 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
             s.further.push_back(std::move(later));
         }
     }
+    if (tp.active) {
+        if (!tp_regions(b, s.peer_regions, e)) return false;
+        s.peer_stream = tp.stream;
+        s.peer_device = tp.dev;
+    }
     return true;
 }
 
@@ -236,6 +304,7 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
+    if (tp.active) std::memcpy(tp_slot_state(b).ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
         int32_t n = 0;
         std::memcpy(&n, head + 2 * sizeof(int32_t), sizeof n);
@@ -261,6 +330,20 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
             }
         }
     }
+    if (tp.active) {
+        const basalt::core::SessionState& t = tp_slot_state(b);
+        basalt::core::ConversationStateSizes z;
+        if (!basalt::core::conversation_session_sizes(g, t, z, e)) return false;
+        const basalt::core::OnDevice on1(tp.dev);
+        for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
+            const basalt::core::QsaState& st = t.qsa_states[t.qsa_ord0 + j];
+            if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
+                                tp.stream) != cudaSuccess) {
+                e = std::string("running state (TP rank 1): ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+    }
     return cards_idle("running state", e);
 }
 
@@ -272,17 +355,30 @@ size_t QfnEngine::slot_cells_bytes(int b, int64_t positions) {
         for (int64_t j = 0; j < u.qsa_alloc; ++j)
             n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true);
     }
+    if (tp.active) {
+        const basalt::core::SessionState& u = tp_slot_state(b);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j)
+            n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true);
+    }
     if (draft_cells()) n += basalt::core::conversation_kv_bytes(mtp.kv_state(), g, positions, false);
     return n;
 }
 
 bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
+    if (!wait_all_commits(e) || !cards_idle("saving cells", e)) return false;
     kv.clear();
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+            kv.emplace_back();
+            if (!basalt::core::conversation_kv_save(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+        }
+    }
+    if (tp.active) {
+        basalt::core::SessionState& u = tp_slot_state(b);
+        const basalt::core::OnDevice on1(tp.dev);
         for (int64_t j = 0; j < u.qsa_alloc; ++j) {
             kv.emplace_back();
             if (!basalt::core::conversation_kv_save(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
@@ -301,6 +397,7 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
     solo_leave(e);
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
+    if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
     if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
@@ -311,6 +408,12 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
+            if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+    }
+    if (tp.active) {
+        basalt::core::SessionState& u = tp_slot_state(b);
+        const basalt::core::OnDevice on1(tp.dev);
         for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
             if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
     }
@@ -327,6 +430,11 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     basalt::core::SessionState& u = slot_state(b);
     u.ple_prev[0] = n >= 2 ? tokens[n - 2] : -1;
     u.ple_prev[1] = n >= 1 ? tokens[n - 1] : -1;
+    if (tp.active) {
+        basalt::core::SessionState& u1 = tp_slot_state(b);
+        u1.ple_prev[0] = u.ple_prev[0];
+        u1.ple_prev[1] = u.ple_prev[1];
+    }
 }
 
 // ---- the prompt
@@ -335,6 +443,7 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
+    if (!commit_settle(e) || !wait_all_commits(e)) return 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
@@ -355,6 +464,10 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
+    if (tp.active) {
+        make_tp_view(tp_rviews[(size_t) b], b);
+        tp.sp.set_session(tp_rviews[(size_t) b]);
+    }
     // a layer split's later stages read into the slot's own state on their cards too, not their solo session
     for (size_t k = 0; k < stages.size(); ++k) {
         make_view(sviews[k][(size_t) b], b, k + 1);
@@ -399,6 +512,13 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         slot.ple_prev[0] = view.ple_prev[0];
         slot.ple_prev[1] = view.ple_prev[1];
         slot.ple_token = view.ple_token;
+        if (tp.active) {
+            basalt::core::SessionState& tp_slot = tp_slot_state(b);
+            const basalt::core::SessionState& tp_view = tp_rviews[(size_t) b];
+            tp_slot.ple_prev[0] = tp_view.ple_prev[0];
+            tp_slot.ple_prev[1] = tp_view.ple_prev[1];
+            tp_slot.ple_token = tp_view.ple_token;
+        }
         return ok;
     };
     const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
@@ -450,7 +570,7 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         q += T;
         if (r.progress) r.progress((int) (q - a));
     }
-    return ver.wait_commit(e);
+    return wait_all_commits(e);
 }
 
 bool QfnEngine::read_finish(int b, std::string& e) {
@@ -459,6 +579,7 @@ bool QfnEngine::read_finish(int b, std::string& e) {
     QfnRead rd(*this, nullptr, nullptr, 0);
     const bool ok = rd.finish(e);
     sp.set_session(ss);
+    if (tp.active) tp.sp.set_session(tp.ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);
     return ok;

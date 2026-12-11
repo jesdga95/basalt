@@ -38,7 +38,9 @@ public:
     // or a context the elastic base covers) holds every slot's cells whole: one slot, --max-running N for more.
     int pool_slots(const program::CommonOptions& o) const override {
         const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
-        const bool split = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0;   // (--gpu-mode, as given)
+        const bool split = gb != std::string::npos &&
+                           (o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0 ||
+                            o.gpu_mode.compare(gb, ge - gb + 1, "tensor") == 0);   // (--gpu-mode, as given)
         const bool elastic = !split && o.kv_resident == 0 && !static_cast<const Options&>(o).vram_elastic &&
                              o.max_context > core::kElasticKvBaseBatch;
         return elastic ? kernels::kMaxBatchSlots : 1;
@@ -46,8 +48,9 @@ public:
     // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
     bool reads_beside(const program::CommonOptions&) const override { return false; }
 
-    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive)
-    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 0, true}; }
+    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
+    // tensor: 2-GPU tensor parallelism (EP=2 MoE + TP=2 GDN/QSA/Shared/Head)
+    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 2, true}; }
 
     // pinned tiers; without --resident-experts a pack larger than free RAM is refused
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }

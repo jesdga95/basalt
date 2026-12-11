@@ -35,8 +35,8 @@ bool Verifier::tile_layer(int64_t l) const {
     if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
     const auto& f = lay.fmt[(size_t) l];
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
-           L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+    return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && (f.n_ff == 512 || f.n_ff == 256) &&
+           L.bytes == basalt::kernels::moe::tail_offset(2048, (int) f.n_ff) + 16;
 }
 using namespace verify_detail;
 

@@ -170,6 +170,10 @@ struct Prefill::Impl {
     const core::ExpertCache* remote_cache = nullptr;
     int remote_dev = -1;
     PeerStage peer_stage;                    // the asynchronous host-staged copy of those experts
+    // 2-GPU Tensor Parallelism (direct-P2P BF16 all-reduce + EP=2 partial residency)
+    const kernels::TpSync* tp_sync = nullptr;
+    const int32_t* tp_d_res = nullptr;
+    TpPleShare* tp_ple = nullptr;
     // row-cache warm-up of the prompt's later parts (set_ple_warm)
     struct PleWarm {
         std::vector<int64_t> tok;            // tokens[from - 2, to)
