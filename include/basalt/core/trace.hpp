@@ -14,6 +14,16 @@
 #include "basalt/core/trace_ring.hpp"
 
 #if defined(BASALT_NVTX) && BASALT_NVTX
+// on Windows nvToolsExt.h includes <windows.h>: without these, its min and max macros break std::min and
+// std::max in every translation unit that includes this header (basalt/platform/win.hpp sets the same two)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include <nvtx3/nvToolsExt.h>
 #define BASALT_TRACE_NVTX 1
 #else

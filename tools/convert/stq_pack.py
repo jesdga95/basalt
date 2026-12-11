@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import collections
 import json
-import os
 import struct
 import sys
 import time
@@ -28,10 +27,13 @@ from pathlib import Path
 
 import numpy as np
 
-_TOOLS_DIR = Path(__file__).resolve().parent.parent
-if str(_TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(_TOOLS_DIR))
-from model_file import ModelFile, ModelWriter  # noqa: E402
+_CONV_DIR = Path(__file__).resolve().parent
+_TOOLS_DIR = _CONV_DIR.parent
+for _p in (str(_CONV_DIR), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import model_sections as S  # noqa: E402
+from model_file import ModelFile  # noqa: E402
 
 PAIR1_TYPE_BASE = 192
 PAIR1_N_MIN = 24
@@ -129,31 +131,51 @@ def match_router(
     stq_w = read_sf_tensor_f32(stq_trunk, f"layers.{layer}.ffn.gate.weight")
     if stq_w.shape != base_w.shape:
         raise ValueError(f"L{layer:02d}: router shape mismatch base={base_w.shape} vs stq={stq_w.shape}")
+    if not np.isfinite(base_w).all():
+        raise ValueError(f"L{layer:02d}: non-finite value in base ffn_gate_inp.weight")
+    if not np.isfinite(stq_w).all():
+        raise ValueError(f"L{layer:02d}: non-finite value in {stq_trunk.name} layers.{layer}.ffn.gate.weight")
     n_exp = base_w.shape[0]
     bn = base_w / np.maximum(np.linalg.norm(base_w, axis=1, keepdims=True), 1e-30)
     sn = stq_w / np.maximum(np.linalg.norm(stq_w, axis=1, keepdims=True), 1e-30)
     sim = bn @ sn.T
+    if not np.isfinite(sim).all():
+        raise ValueError(f"L{layer:02d}: non-finite router cosine similarity ({stq_trunk})")
     perm = np.argmax(sim, axis=1).astype(np.int64)
     if len(set(perm.tolist())) != n_exp:
         raise ValueError(f"L{layer:02d}: router match with {stq_trunk.name} is NOT a bijection!")
     min_cos = float(np.min(sim[np.arange(n_exp), perm]))
-    if min_cos < min_cos_tol:
+    if not (min_cos >= min_cos_tol):
         raise ValueError(f"L{layer:02d}: router min_cos={min_cos:.6f} < {min_cos_tol} ({stq_trunk})")
     max_bias = 0.0
     if base_bias is not None:
+        if not np.isfinite(base_bias).all():
+            raise ValueError(f"L{layer:02d}: non-finite value in base exp_probs_b.bias")
         stq_b = read_sf_tensor_f32(stq_trunk, f"layers.{layer}.ffn.gate.bias")
+        if not np.isfinite(stq_b).all():
+            raise ValueError(f"L{layer:02d}: non-finite value in {stq_trunk.name} layers.{layer}.ffn.gate.bias")
+        if stq_b.shape != base_bias.shape:
+            raise ValueError(f"L{layer:02d}: gate.bias shape mismatch base={base_bias.shape} vs stq={stq_b.shape}")
         diff = float(np.max(np.abs(base_bias - stq_b[perm])))
-        max_bias = max(max_bias, diff)
-        if diff > max_bias_tol:
+        if not (diff <= max_bias_tol):
             raise ValueError(f"L{layer:02d}: gate.bias max_abs={diff:.3e} > {max_bias_tol}")
+        max_bias = max(max_bias, diff)
     if base_bias_vl is not None:
+        if not np.isfinite(base_bias_vl).all():
+            raise ValueError(f"L{layer:02d}: non-finite value in base exp_probs_b_vl.bias")
         _, hdr = read_sf_header(stq_trunk)
         if f"layers.{layer}.ffn.gate.bias_vl" in hdr:
             stq_bvl = read_sf_tensor_f32(stq_trunk, f"layers.{layer}.ffn.gate.bias_vl")
+            if not np.isfinite(stq_bvl).all():
+                raise ValueError(f"L{layer:02d}: non-finite value in {stq_trunk.name} layers.{layer}.ffn.gate.bias_vl")
+            if stq_bvl.shape != base_bias_vl.shape:
+                raise ValueError(
+                    f"L{layer:02d}: gate.bias_vl shape mismatch base={base_bias_vl.shape} vs stq={stq_bvl.shape}"
+                )
             diff_vl = float(np.max(np.abs(base_bias_vl - stq_bvl[perm])))
-            max_bias = max(max_bias, diff_vl)
-            if diff_vl > max_bias_tol:
+            if not (diff_vl <= max_bias_tol):
                 raise ValueError(f"L{layer:02d}: gate.bias_vl max_abs={diff_vl:.3e} > {max_bias_tol}")
+            max_bias = max(max_bias, diff_vl)
     return perm, min_cos, max_bias
 
 
@@ -441,8 +463,44 @@ def build_pack(
     name: str | None = None,
     dry_run: bool = False,
     verify: bool = False,
+    force: bool = False,
 ) -> dict:
     t0 = time.monotonic()
+    base_path = Path(base_path)
+    stq_dir = Path(stq_dir)
+    out_path = Path(out_path)
+    if stq_hi_dir is not None:
+        stq_hi_dir = Path(stq_hi_dir)
+    if engram_from is not None:
+        engram_from = Path(engram_from)
+
+    if not dry_run and out_path.exists() and not force:
+        raise SystemExit(f"stq_pack: {out_path} exists (use --force to overwrite)")
+
+    engram_mf: ModelFile | None = None
+    engram_meta: dict | None = None
+    engram_tensor_entry: tuple[str, dict] | None = None
+    if engram_from is not None:
+        engram_mf = ModelFile(str(engram_from))
+        if "engram" not in engram_mf.sections:
+            raise ValueError(f"{engram_from}: missing 'engram' section")
+        if "meta" not in engram_mf.sections:
+            raise ValueError(f"{engram_from}: missing 'meta' section")
+        em = json.loads(engram_mf.read("meta"))
+        em_engram = em.get("engram")
+        if not isinstance(em_engram, dict):
+            raise ValueError(f"{engram_from}: missing 'engram' metadata in meta")
+        e_sz = engram_mf.sections["engram"][1]
+        if "bytes" in em_engram and int(em_engram["bytes"]) != e_sz:
+            raise ValueError(
+                f"{engram_from}: meta.engram bytes ({em_engram['bytes']}) != 'engram' section size ({e_sz})"
+            )
+        engram_meta = em_engram
+        tname = em_engram.get("tensor")
+        em_tensors = em.get("tensors")
+        if isinstance(tname, str) and isinstance(em_tensors, dict) and tname in em_tensors:
+            engram_tensor_entry = (tname, em_tensors[tname])
+
     base_meta, layer_plans, layout_text, stats = plan_pack(base_path, stq_dir, stq_hi_dir, hybrid)
     print(
         f"Plan verified in {time.monotonic() - t0:.1f}s: "
@@ -473,15 +531,12 @@ def build_pack(
         "router_order": "canonical base BF16 order (0..n_expert-1)",
     }
 
-    engram_mf = ModelFile(str(engram_from)) if engram_from else None
-    if engram_mf is not None:
-        em = json.loads(engram_mf.read("meta"))
-        if "engram" in em:
-            new_meta["engram"] = em["engram"]
-
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    if tmp_path.exists():
-        tmp_path.unlink()
+    if engram_meta is not None:
+        new_meta["engram"] = engram_meta
+        if engram_tensor_entry is not None:
+            new_tensors = dict(new_meta.get("tensors") or {})
+            new_tensors[engram_tensor_entry[0]] = engram_tensor_entry[1]
+            new_meta["tensors"] = new_tensors
 
     def stream_experts():
         n_layers = len(layer_plans)
@@ -509,19 +564,31 @@ def build_pack(
                     flush=True,
                 )
 
-    w = ModelWriter(str(tmp_path))
+    partial, w = S.stage_pack(out_path)
+    ok = False
     try:
+        def copy_engram() -> None:
+            assert engram_mf is not None
+            e_off, e_sz, e_sha = engram_mf.sections["engram"]
+            print(f"Copying section 'engram' ({e_sz / 1024**3:.2f} GiB) from {engram_from}...", flush=True)
+            w.add_file("engram", str(engram_from), e_off, e_sz)
+            if w.entries[-1][3] != e_sha:
+                raise IOError(f"{engram_from}: copied 'engram' section SHA-256 does not match header")
+
+        wrote_engram = False
         for sec_name, (sec_off, sec_sz, _) in mf.sections.items():
             if sec_name in ("experts", "experts.layout", "meta"):
                 continue
             if sec_name == "engram" and engram_mf is not None:
-                e_off, e_sz, _ = engram_mf.sections["engram"]
-                print(f"Copying section 'engram' ({e_sz / 1024**3:.2f} GiB) from {engram_from}...", flush=True)
-                w.add_file("engram", str(engram_from), e_off, e_sz)
+                copy_engram()
+                wrote_engram = True
                 continue
             if sec_sz >= 100 << 20:
                 print(f"Copying section '{sec_name}' ({sec_sz / 1024**3:.2f} GiB) from {base_path.name}...", flush=True)
             w.add_file(sec_name, str(base_path), sec_off, sec_sz)
+
+        if engram_mf is not None and not wrote_engram:
+            copy_engram()
 
         w.add_bytes("experts.layout", layout_text.encode("utf-8"))
         print(f"Streaming section 'experts' ({stats['experts_gib']:.2f} GiB)...", flush=True)
@@ -530,16 +597,16 @@ def build_pack(
             raise IOError(f"experts section wrote {written} bytes, expected {stats['experts_bytes']}")
         w.add_bytes("meta", json.dumps(new_meta, indent=2).encode("utf-8"))
         w.close()
-    except BaseException:
-        try:
-            w.f.close()
-        except OSError:
-            pass
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+        ok = True
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
 
-    os.replace(tmp_path, out_path)
+    S.publish_pack(partial, out_path, force=force)
     total_size = out_path.stat().st_size
     print(
         f"Wrote {out_path} ({total_size / 1024**3:.2f} GiB) in {time.monotonic() - t0:.1f}s",
@@ -573,6 +640,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=None, help="Output .basalt path (required unless --dry-run)")
     ap.add_argument("--dry-run", action="store_true", help="Verify router bijections, shapes, and byte budget without writing")
     ap.add_argument("--verify", action="store_true", help="Re-read output file and verify every section SHA-256")
+    ap.add_argument("--force", action="store_true", help="Overwrite existing --out file")
     args = ap.parse_args(argv)
 
     if not args.dry_run and args.out is None:
@@ -588,6 +656,7 @@ def main(argv: list[str] | None = None) -> int:
         name=args.name,
         dry_run=args.dry_run,
         verify=args.verify,
+        force=args.force,
     )
     return 0
 

@@ -51,6 +51,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/verify_kernels.cu
   src/models/qwen4exp/kernels/dense_tc.cu
   src/models/qwen4exp/kernels/dense_w8a8.cu
+  src/models/qwen4exp/kernels/i8p_head.cu
   src/models/qwen4exp/kernels/dense_sk.cu
   src/models/qwen4exp/kernels/dense_sk_q8.cu
   src/models/qwen4exp/kernels/mid_chain.cu

@@ -50,11 +50,11 @@ for (const code of ["es", "ru", "zh"]) {
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
-for (const f of ["app.js", "monitor.js", "topbar.js", "share.js", "bench.js"]) {
+for (const f of ["app.js", "monitor.js", "shell.js", "topbar.js", "share.js", "bench.js"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   for (const m of src.matchAll(/'([a-z][\w]*(?:\.[\w]+)+)'/g)) referenced.add(m[1]);
 }
-for (const f of ["index.html", "monitor.html"]) {
+for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   for (const m of src.matchAll(/data-i18n(?:-[\w-]+)?="([\w.]+)"/g)) referenced.add(m[1]);
 }
@@ -120,7 +120,7 @@ assert.equal(ctx2.textEl.textContent, "Decode");
 assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 
 // both pages load every dictionary before the loader and carry the top bar
-for (const f of ["index.html", "monitor.html"]) {
+for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
   assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-ru") > at("i18n-es") && at("i18n-zh") > at("i18n-ru") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
@@ -170,7 +170,7 @@ assert.equal(chinese.titleEl.attrs.title, "定价与总计");
 console.log("Web i18n dictionaries and loader: passed");
 
 // Visible static text in the pages carries a data-i18n key (its own element), apart from the id and path text the scripts fill in.
-for (const f of ["index.html", "monitor.html"]) {
+for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/<(script|style|head)[\s\S]*?<\/\1>/g, "");
   for (const m of src.matchAll(/<(\w+)([^>]*)>([^<]*[A-Za-z][^<]*)</g)) {
     const text = m[3].trim();

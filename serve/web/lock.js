@@ -1,14 +1,16 @@
 "use strict";
-/* The locked screen, one copy for the Console and the Requests page: while the server asks for a key and the browser has none (or a
+/* The locked screen, one copy for the Console and the Requests views: while the server asks for a key and the browser has none (or a
    wrong one) the page body is replaced by one centred panel over the Share card's contour terrain (share.js's lockTerrain).
-   BTLock.init(onKey) once; BTLock.show(refused) on a 401 (refused: a key was sent and turned down); BTLock.hide() when data flows. */
+   BTLock.init(onKey) once; BTLock.key() is the key both views and the stream read (kept in sessionStorage where the browser allows it); BTLock.show(refused) on a 401 (refused: a key was sent and turned down); BTLock.hide() when data flows. */
 const BTLock = (function () {
   const t = (k, p) => BTI18N.t(k, p);
   const EYE = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>`;
   const EYE_OFF = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path d="M4 4l16 16"/></svg>`;
   const LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  let host = null, onKey = null, shown = false, refused = false, resize = 0;
+  let host = null, onKey = null, shown = false, refused = false, resize = 0, typed = null;
+  const key = () => { if (typed !== null) return typed; try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
+  const keep = k => { typed = k; try { sessionStorage.setItem("basalt.key", k); } catch (_) { /* private mode: kept for this page only */ } };
 
   function build() {
     const [pre, post] = t("lock.hint", { flag: "\u0001" }).split("\u0001");
@@ -30,7 +32,7 @@ const BTLock = (function () {
     host.querySelector("form").onsubmit = e => {
       e.preventDefault();
       const k = input.value.trim();
-      if (k && onKey) onKey(k);
+      if (k) { keep(k); if (onKey) onKey(k); }
     };
     lockTerrain(host.querySelector("canvas"));
     input.focus();
@@ -57,5 +59,5 @@ const BTLock = (function () {
     if (!shown) return;
     shown = false; host.hidden = true; host.replaceChildren(); document.body.classList.remove("locked");
   }
-  return { init, show, hide };
+  return { init, show, hide, key };
 })();

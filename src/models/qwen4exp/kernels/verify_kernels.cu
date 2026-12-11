@@ -482,8 +482,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     // reads the step's last word (it lands once that part is in L2), then looks at the stop word again
     uint64_t total_b = 0;
     for (int r = 0; r < kLazyPfRanges; ++r) total_b += pf.n[r];
+    const int pf_blocks = min((int) gridDim.x, kLazyPfBlocks);
     uint32_t acc = 0;
-    for (uint64_t o0 = (uint64_t) blockIdx.x * kLazyPfStep; o0 < total_b; o0 += (uint64_t) kLazyPfBlocks * kLazyPfStep) {
+    for (uint64_t o0 = (uint64_t) blockIdx.x * kLazyPfStep; o0 < total_b; o0 += (uint64_t) pf_blocks * kLazyPfStep) {
         const uint64_t o1 = min(o0 + kLazyPfStep, total_b);
         const char* last = nullptr;
         for (uint64_t o = o0; o < o1;) {

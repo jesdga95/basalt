@@ -462,6 +462,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.force_call_on_reopen = a.force_call_on_reopen
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
+    # what the console's model menu shows: the cards and whether it reads video, and in its tooltip the KV type and slots
+    svc.card = {k: v for k, v in {"gpus": len(svc.gpu_indices),
+                                  "kv": flag_value(engine_args(cfg), "--kv") if not a.mock_engine else None,
+                                  "slots": a.max_running or None,
+                                  "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
     if multi:
         svc.start_tries = SWAP_START_TRIES
     return svc

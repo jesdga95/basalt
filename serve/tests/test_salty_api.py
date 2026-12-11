@@ -1,6 +1,8 @@
 """The console chat's read-only routes: /api/docs/search, /api/docs/read and /api/salty/config."""
 import json
+import math
 import os
+import re
 import tempfile
 import unittest
 import urllib.error
@@ -10,13 +12,57 @@ from pathlib import Path
 
 from serve import ROOT
 from serve.frontend import ChatTemplate
-from serve.docs_api import READ_CAP, DocsError, DocsIndex, split_sections
+from serve.docs_api import SKIP, TOP, _snippet, query_terms, READ_CAP, DocsError, DocsIndex, split_sections
 from serve.handler import serve
 from serve.service import Service
 from serve.tests.test_server import CTX, RecordingEngine
 from serve.util.text import ByteTokenizer
 
 DOC = "# Title\nintro words\n\n## Alpha\nalpha body zebra\n\n### Deep\ndeep body\n\n## Beta\nbeta body\n\n```\n# not a heading\n```\n"
+
+
+def _reference_search(base: Path, query: str) -> list[dict]:
+    """Brute-force regex BM25 reference for equivalence testing."""
+    terms = query_terms(query)
+    if not terms:
+        raise DocsError(400, "q is empty: give words to search for")
+    sections = []
+    for p in sorted(base.rglob("*.md")):
+        rel_parts = p.relative_to(base).parts
+        if rel_parts[0] in SKIP and len(rel_parts) > 1 or not p.is_file():
+            continue
+        rel = p.relative_to(base).as_posix()
+        title = p.stem
+        for s in split_sections(p.read_text("utf-8", errors="replace")):
+            if s["level"] == 1 and title == p.stem:
+                title = s["heading"]
+            heading = s["heading"] or title
+            sections.append({"path": rel, "heading": heading, "body": s["body"],
+                             "hay": heading.lower(), "text": s["body"].lower(), "file": rel.lower(),
+                             "words": len(s["body"].split()) + 1})
+    n = len(sections)
+    avg = sum(s["words"] for s in sections) / max(n, 1)
+    pats = {t: re.compile(r"(?<![\w-])" + re.escape(t)) for t in terms}
+    idf = {t: math.log(1 + (n - df + 0.5) / (df + 0.5))
+           for t in terms for df in [sum(bool(pats[t].search(s["hay"]) or pats[t].search(s["text"])
+                                              or pats[t].search(s["file"])) for s in sections)]}
+    scored = []
+    for s in sections:
+        score, hits = 0.0, 0
+        for t in terms:
+            p = pats[t]
+            tf = len(p.findall(s["text"])) + 6 * bool(p.search(s["hay"])) + 3 * bool(p.search(s["file"]))
+            if not tf:
+                continue
+            hits += 1
+            score += idf[t] * tf * 2.2 / (tf + 1.2 * (0.7 + 0.3 * s["words"] / avg))
+        if s["path"].startswith("changelog/"):
+            score *= 0.5
+        if hits:
+            scored.append((-hits, -score, s["path"], s["heading"], s))
+    scored.sort(key=lambda x: x[:4])
+    return [{"path": s["path"], "heading": s["heading"], "snippet": _snippet(s["body"], terms)}
+            for *_, s in scored[:TOP]]
 
 
 class Sections(unittest.TestCase):
@@ -41,15 +87,22 @@ class Index(unittest.TestCase):
         (self.base / "link.md").symlink_to(Path(self.tmp.name) / "secret.md")
         self.idx = DocsIndex(self.base)
 
-    def test_search_all_terms_and_heading_weight(self):
+    def test_search_ranks_by_words_matched_and_heading_weight(self):
         r = self.idx.search("alpha zebra")
-        self.assertEqual([(x["path"], x["heading"]) for x in r], [("a.md", "Alpha")])
+        self.assertEqual((r[0]["path"], r[0]["heading"]), ("a.md", "Alpha"))         # both words beat one
+        self.assertIn(("sub/b.md", "Other"), [(x["path"], x["heading"]) for x in r])  # one word is enough to be listed
         self.assertEqual(self.idx.search("ZEBRA"), self.idx.search("zebra"))
         self.assertNotIn("community/c.md", [x["path"] for x in self.idx.search("zebra")])
         self.assertEqual(self.idx.search("alpha")[0]["heading"], "Alpha")        # a heading hit ranks first
         with self.assertRaises(DocsError) as e:
             self.idx.search("  ")
         self.assertEqual(e.exception.status, 400)
+
+    def test_forgiving_query(self):
+        self.assertEqual(query_terms("What is the zebras overview?"), ["zebra", "overview"])
+        self.assertEqual(query_terms("what is"), ["what", "is"])                     # all filler: keep it all
+        self.assertEqual(query_terms("gpu-mode peer"), ["gpu-mode", "peer"])
+        self.assertEqual(self.idx.search("whats a zebras")[0]["path"], "sub/b.md")
 
     def test_index_follows_mtime(self):
         self.assertEqual(self.idx.search("gamma"), [])
@@ -85,16 +138,115 @@ class Index(unittest.TestCase):
                 call()
             self.assertEqual((e.exception.status, e.exception.message), (503, "docs not found"))
 
+    def test_empty_docs_dir(self):
+        empty = Path(self.tmp.name) / "empty_docs"
+        (empty / "community").mkdir(parents=True)
+        (empty / "community" / "ignored.md").write_text("# Ignored\nalpha\n")
+        idx = DocsIndex(empty)
+        self.assertEqual(idx.search("alpha"), [])
+        with self.assertRaises(DocsError) as e:
+            idx.search("---")
+        self.assertEqual(e.exception.status, 400)
+
+    def test_bm25_equivalence_and_invalidation(self):
+        root = Path(self.tmp.name) / "equiv"
+        for sub in ("community", "img", "assets", "changelog", "sub/community", "sub/changelog", "dir.md"):
+            (root / sub).mkdir(parents=True)
+        (root / "community" / "skip.md").write_text("# Skip\npeer caching --gpu-mode\n")
+        (root / "img" / "skip.md").write_text("# Skip\npeer\n")
+        (root / "assets" / "skip.md").write_text("# Skip\npeer\n")
+        (root / "community.md").write_text("# Community guide\npeer guide for community runs\n")
+        (root / "sub" / "community" / "nested.md").write_text("# Nested\npeer nested community note\n")
+        (root / "dir.md" / "inside.md").write_text("# Inside\ninside directory ending with md\n")
+        (root / "cache-guide.md").write_text(
+            "# Caching Options\ncaches cacheable cached --gpu-mode ---gpu-mode disk_kv_in_files _disk_kv\n\n"
+            "## BareHeading\n\n"
+            "## Duplicate\nalpha beta\n\n"
+            "## Duplicate\nalpha gamma\n"
+        )
+        (root / "peer-mode.md").write_text("# Peer to Peer\nuse --gpu-mode peer and gpu-mode tensor with ple-io\n")
+        (root / "changelog" / "0.7.0.md").write_text("# 0.7.0\npeer caching --gpu-mode disk_kv_in_files\n")
+        (root / "sub" / "changelog" / "note.md").write_text("# Sublog\npeer caching\n")
+
+        idx = DocsIndex(root)
+        queries = [
+            "peer",
+            "gpu-mode",
+            "--gpu-mode",
+            "gpu-mode peer",
+            "ple-io",
+            "disk_kv",
+            "disk_kv_in_files",
+            "caching",
+            "caches",
+            "cach",
+            "bareheading",
+            "alpha",
+            "community",
+            "inside",
+            "what is",
+            "peer caching --gpu-mode",
+            "nonexistent_term",
+        ]
+        for q in queries:
+            with self.subTest(phase="initial", q=q):
+                self.assertEqual(idx.search(q), _reference_search(root, q))
+
+        # Add a new file
+        added = root / "added.md"
+        added.write_text("# Added\nquantum_token caching peer\n")
+        for q in ("quantum_token", "caching", "peer"):
+            with self.subTest(phase="add", q=q):
+                self.assertEqual(idx.search(q), _reference_search(root, q))
+
+        # Edit an existing file
+        added.write_text("# Added Updated\nrevised_token caching\n")
+        os.utime(added, ns=(1, added.stat().st_mtime_ns + 5_000_000_000))
+        for q in ("quantum_token", "revised_token", "caching"):
+            with self.subTest(phase="edit", q=q):
+                self.assertEqual(idx.search(q), _reference_search(root, q))
+
+        # Delete the file
+        added.unlink()
+        for q in ("revised_token", "caching", "peer"):
+            with self.subTest(phase="delete", q=q):
+                self.assertEqual(idx.search(q), _reference_search(root, q))
+
 
 class RealDocs(unittest.TestCase):
     def test_ranking(self):
         from serve.docs_api import INDEX
         top = lambda q: [(x["path"], x["heading"]) for x in INDEX.search(q)]
         self.assertIn(("configuration/gpus.md", "Peer mode"), top("peer"))
-        self.assertEqual(top("gpu-mode peer")[0], ("configuration/gpus.md", "Peer mode"))
-        self.assertIn("configuration/index.md", [p for p, _ in top("max-running")])
+        self.assertIn("configuration/gpus.md", [p for p, _ in top("gpu-mode peer")[:3]])
+        self.assertEqual(top("kv cache fp8")[0], ("configuration/index.md", "Context and KV cache"))
+        self.assertEqual(top("max-running")[0], ("configuration/index.md", "Slots"))
+        for q in ("what is Basalt", "whats basalt", "who founded basalt"):
+            self.assertEqual(top(q)[0][0], "about.md", q)
         self.assertTrue(all(len(x["snippet"]) <= 310 for x in INDEX.search("kv")))
         self.assertFalse(any(p.startswith(("community/", "img/", "assets/")) for q in ("peer", "kv", "run") for p, _ in top(q)))
+
+    def test_equivalence_with_reference(self):
+        docs = ROOT / "docs"
+        idx = DocsIndex(docs)
+        queries = [
+            "peer",
+            "gpu-mode peer",
+            "--kv fp8",
+            "kv cache fp8",
+            "max-running",
+            "what is Basalt",
+            "what is",
+            "disk_kv_in_files",
+            "ple-io",
+            "changelog 0.7",
+            "caching",
+            "a",
+            "nonexistentxyzzy",
+        ]
+        for q in queries:
+            with self.subTest(q=q):
+                self.assertEqual(idx.search(q), _reference_search(docs, q))
 
 
 class Routes(unittest.TestCase):

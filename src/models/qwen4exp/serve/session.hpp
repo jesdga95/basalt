@@ -96,8 +96,6 @@ public:
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) override;
 
     // the engine's facts
-    basalt::model::Result probe_env(basalt::program::ProbeEnv& env) override;
-    basalt::model::Result probe_command(const std::string& line) override { return e_.probe_command(line); }
     basalt::model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     basalt::model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     ExpertCounts expert_counts() const override;
