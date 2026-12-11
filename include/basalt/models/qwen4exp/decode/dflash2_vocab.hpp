@@ -11,19 +11,12 @@
 
 namespace basalt::core {
 
-/// What the drafter's head scores: every row, the 2-bit screen of every row, or the draft vocabulary's rows by id.
-enum class Dflash2Head { Whole, Screen, Listed };
+/// What the drafter's head scores: every row, or the draft vocabulary's rows by id.
+enum class Dflash2Head { Whole, Listed };
 
-/// The head's mode from what the planner and bind both know: the pack's draft vocabulary of `list_bytes` (0: none), a
-/// Q8_0 head (`q80`; the planner, which does not know the head's type, passes true), whether the rows-by-id kernel reads
-/// it (`rows`) and whether the 2-bit screen does (`screen`).  A list's presence decides Listed: bind refuses a list it
-/// cannot read (of any size, a wrong one included) rather than treating it as absent, so it never takes the screen the
-/// planner did not reserve.
-inline Dflash2Head dflash2_head_mode(uint64_t list_bytes, bool q80, bool rows, bool screen) {
-    if (!q80) return Dflash2Head::Whole;
-    if (list_bytes > 0 && rows) return Dflash2Head::Listed;
-    return screen ? Dflash2Head::Screen : Dflash2Head::Whole;
-}
+/// The head's mode: a pack's draft vocabulary of `list_bytes` (0: none) decides Listed. Bind refuses a list it cannot
+/// read (of any size, a wrong one included) rather than treating it as absent.
+inline Dflash2Head dflash2_head_mode(uint64_t list_bytes) { return list_bytes > 0 ? Dflash2Head::Listed : Dflash2Head::Whole; }
 
 /// The base tier of a draft vocabulary of `n` int32 ids (its ids up to the first descent; an added tier may follow) the
 /// head scores: its length, when the list holds 1 .. n_vocab ids and the tier's ids are strictly ascending (so distinct),
@@ -43,17 +36,18 @@ inline int64_t dflash2_list_base(const int32_t* ids, int64_t n, int64_t n_vocab,
 }
 
 /// Bind's read of the draft vocabulary at `r`: its base tier (dflash2_list_base), or false with `err`.
-inline bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, std::vector<int32_t>& base, std::string& err) {
+inline bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, std::vector<int32_t>& base, std::string& err,
+                              const char* tag = "dflash2") {
     const uint64_t bytes = r.size();
     if (bytes == 0 || bytes % 4 != 0 || bytes / 4 > (uint64_t) n_vocab) {
-        err = "dflash2: the draft vocabulary is not 1 .. n_vocab int32 token ids";
+        err = std::string(tag) + ": the draft vocabulary is not 1 .. n_vocab int32 token ids";
         return false;
     }
     std::vector<int32_t> ids((size_t) (bytes / 4));
     if (!read_range_at(r, 0, ids.data(), bytes, err)) return false;
     std::string why;
     const int64_t n_base = dflash2_list_base(ids.data(), (int64_t) ids.size(), n_vocab, top_k, why);
-    if (n_base == 0) { err = "dflash2: the draft vocabulary " + why; return false; }
+    if (n_base == 0) { err = std::string(tag) + ": the draft vocabulary " + why; return false; }
     ids.resize((size_t) n_base);
     base = std::move(ids);
     return true;
@@ -151,5 +145,8 @@ private:
     int64_t at_ = 0, sent_ = 0;     ///< tokens noted, and noted before the last upload
     bool busy_ = false;
 };
+
+/// The positions the head scores for a list of `n_base` tokens: those and the context rows, in whole 128-row producers.
+inline int64_t dflash2_listed_rows(int64_t n_base) { return (n_base + Dflash2CtxRows::kRows + 127) / 128 * 128; }
 
 }  // namespace basalt::core

@@ -63,9 +63,9 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
     if (ple_wide()) ple_2560::native_ple_window(a, w, stream);
     else ple_2048::native_ple_window(a, w, stream);
 }
-void native_ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
-                              float* query_norm, float* gated, float* gate, int T, void* stream) {
-    if (ple_wide()) ple_2560::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gated, gate, T, stream);
-    else ple_2048::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gated, gate, T, stream);
+void native_ple_postops_batch(const float* key, float* hidden, const float* value, float* history, const PleWeights& w,
+                              float* query_norm, float* gate, int T, void* stream) {
+    if (ple_wide()) ple_2560::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gate, T, stream);
+    else ple_2048::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gate, T, stream);
 }
 } // namespace basalt::kernels

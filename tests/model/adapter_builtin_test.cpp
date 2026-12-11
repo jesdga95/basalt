@@ -1,21 +1,25 @@
 // tests/model/adapter_builtin_test.cpp - the program's own registration: every adapter the build holds, once each, DeepSeek's
-// load error and the flags each model reports as lossy. Linking the models needs the CUDA runtime, so this runs where
-// that is installed; no GPU work.
+// load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
+// so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
+#include "basalt/core/expert_cache.hpp"
+#include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/builtin.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-int main() {
+int main(int argc, char** argv) {
     using namespace basalt;
     int failures = 0;
     const auto check = [&](bool ok, const char* what) {
@@ -93,6 +97,26 @@ int main() {
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
         const auto o = ds->make_options();
         check(!ds->finish_flags(*o) && o->lossy.empty(), "deepseek41 with no flag is not lossy");
+        // the drafter's ranking ranks its own 3 x 128 experts: one file for every pack, one with experts removed too
+        const std::string ranking = "deepseek41-dspark-3x128.prof";
+        check(ds->shipped_profiles("deepseek41-40x384") == std::vector<std::string>{"deepseek41-40x384.prof", ranking},
+              "deepseek41 40 x 384 ships its routing order and the drafter's ranking");
+        check(ds->shipped_profiles("deepseek41-40x192") == std::vector<std::string>{ranking},
+              "deepseek41 with experts removed reads the same drafter ranking");
+        if (argc < 2) {
+            check(false, "deepseek41: the data/profiles folder is given");
+        } else {
+            const std::string path = std::string(argv[1]) + "/" + ranking;
+            uint64_t bytes = 0;
+            std::vector<std::pair<int32_t, int32_t>> pairs;
+            int64_t slots = 0;
+            std::string err;
+            check(core::missing_shipped_profile(argv[1], ds->shipped_profiles("deepseek41-40x384")).empty(),
+                  "deepseek41: every profile it ships is in data/profiles");
+            check(platform::file_size(path, bytes) &&
+                      core::read_expert_profile(core::FileRange{path, 0, bytes}, 3, 128, pairs, slots, err) && pairs.size() == 3 * 128,
+                  "deepseek41: the drafter's ranking reads at its 3 stages x 128 experts");
+        }
     }
     // the flags as the command line gives them, through the model's own parser and finish_flags
     const auto lossy_of = [](const model::ModelAdapter& a, std::vector<std::string> words) {

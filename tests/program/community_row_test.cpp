@@ -9,6 +9,7 @@
 #include "basalt/program/community_row.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/host_rates.hpp"
+#include "basalt_version.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -28,7 +29,7 @@ void check(bool ok, const std::string& what, const std::string& got = "") {
 
 CommunityRow plain_row() {
     CommunityRow r;
-    r.submitter = "tester"; r.date = "2026-10-24"; r.commit = "abc1234"; r.preset = "community-1";
+    r.submitter = "tester"; r.date = "2026-10-24"; r.commit = "abc1234"; r.engine_version = BASALT_VERSION; r.preset = "community-1";
     r.model = "Qwen3.8-Flash-Next"; r.kv = "int8";
     r.gpus = {{"RTX 5090", 32, 400, "5.0 x16", 55.3}, {"RTX 5060 Ti", 16, 180, "5.0 x8", 27.9}};
     r.cpu = "Test CPU 9, 16 cores";
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
     }
 
     const std::string one =
-        "{\n  \"submitter\": \"tester\",\n  \"date\": \"2026-10-24\",\n  \"commit\": \"abc1234\",\n"
+        "{\n  \"submitter\": \"tester\",\n  \"date\": \"2026-10-24\",\n  \"commit\": \"abc1234\",\n  \"engine_version\": \"" BASALT_VERSION "\",\n"
         "  \"preset\": \"community-1\",\n  \"model\": \"Qwen3.8-Flash-Next\",\n  \"gpus\": [\n    {\n      \"name\": \"RTX 5090\",\n"
         "      \"vram_gib\": 32,\n      \"power_w\": 400,\n      \"pcie\": \"5.0 x16\",\n      \"h2d_gbps\": 55.3\n    },\n    {\n      \"name\": \"RTX 5060 Ti\",\n"
         "      \"vram_gib\": 16,\n      \"power_w\": 180,\n      \"pcie\": \"5.0 x8\",\n      \"h2d_gbps\": 27.9\n    }\n  ],\n  \"ram_gib\": 64,\n"
@@ -156,7 +157,7 @@ int main(int argc, char** argv) {
         check(ok && !e.replaced && e.path == dir + "/runs/qwen3.8-flash-next/" + community_run_id(r) + ".json" && read_all(e.path.c_str(), text) &&
                   text == one + "\n", "a run is written as its own file with a final newline", err + text);
         CommunityRow back;
-        check(community_parse_row(text, back, err) && back.submitter == "tester" && back.model == "Qwen3.8-Flash-Next" && back.gpus.size() == 2 &&
+        check(community_parse_row(text, back, err) && back.submitter == "tester" && back.engine_version == BASALT_VERSION && back.model == "Qwen3.8-Flash-Next" && back.gpus.size() == 2 &&
                   back.gpus[1].power_w == 180 && back.ram_gib == 64 && back.cpu == "Test CPU 9, 16 cores" && back.notes.empty() &&
                   community_run_id(back) == community_run_id(r), "the file reads back to the same setup and id", err);
         r.notes = "hand \"written\"\n\x08\x0c \xE2\x82\xAC\xF0\x9F\x98\x80";

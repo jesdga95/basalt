@@ -56,6 +56,9 @@ struct MmqPlan {
     bool any = false, fallback = true;
     std::vector<char> layer;                   // per layer: MMQ
     size_t gu_max = 0, d_max = 0;
+    // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
+    bool mx8_any = false;
+    std::vector<char> mx8;                     // per layer
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
@@ -78,18 +81,29 @@ struct Fp4FusedPtrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     void* grp;
-    int32_t *tile_off, *blk_off;
+    int32_t *tile_off, *blk_off, *blk_gate;
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
+
+// The MXFP8 path's buffers (moe_bufs): the tokens' activation planes in Xq, the products' FP32 H [T * K][FF] in H, its
+// activation planes then the blob table and block plan in Hq, the GPU grouping tables in GU.
+struct Mx8Ptrs {
+    void* xa;
+    float* hf;
+    void* ha;
+    unsigned long long* blobs;
+    int32_t* blk_off;
+    void* grp;
+};
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok);
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);
-uint64_t gdn_qkv_bytes(size_t T);
 uint64_t gdn_set_bytes(size_t T);
-uint64_t hc_set_bytes(size_t T);
+uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes);
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s);
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);

@@ -39,14 +39,14 @@ bool cuda_ok(const char* what, std::string& err) {
 namespace wg = kernels::wgemm;
 
 // A decode window's products: F8 and NVFP4-plane matrices on window_gemm, whose rows' arithmetic never depends on the
-// window's rows (up to kBatch) and which applies the tensor scale; others (the drafters' Q8_0) on MMQ with the tile of
-// kNarrow or kBatch rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
+// window's rows (up to Model::rows) and which applies the tensor scale; others (the drafters' Q8_0) on MMQ with the tile of
+// kNarrow or Model::rows rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
 // which rows are written), the scale applied after.  The window gemm's activations go to m.ws.xq, MMQ's to m.ws.x8.
 bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P; }
 // the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
 // F8 and NVFP4 planes (their products apply it)
 const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
-int mmq_tile(int T) { return T <= kNarrow ? kNarrow : kBatch; }
+int mmq_tile(const Model& m, int T) { return T <= kNarrow ? kNarrow : m.rows; }
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
@@ -59,7 +59,7 @@ const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaSt
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
     }
-    prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(T), s);
+    prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(m, T), s);
     return m.ws.x8;
 }
 // the RMS norm of x's rows into xn, readied for products of `type` (one kernel on the window gemm)
@@ -99,9 +99,9 @@ void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStr
     p.xq = xq;
     p.bounds = m.ws.bounds;
     p.ids = m.ws.iota;
-    p.total_rows = mmq_tile(T);
-    p.max_rows = mmq_tile(T);
-    p.opt_rows = mmq_tile(T);
+    p.total_rows = mmq_tile(m, T);
+    p.max_rows = mmq_tile(m, T);
+    p.opt_rows = mmq_tile(m, T);
     p.dst = y;
     p.ld_dst = l.rows;
     m.mmq->run(p, s);
@@ -314,14 +314,14 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     WindowScratch& b = m.ws;
     const int H = g.n_embd, C = g.conv_channels();
     const void* xq = wnorm(m, b.x, L.attn_norm, b.xn, L.qkv.type, H, T, g.eps, s);
-    float* qkv = b.rec_qkv + (size_t) gi * kBatch * C;   // a lone window's rows from row 0 (rec_row)
+    float* qkv = b.rec_qkv + (size_t) gi * m.rows * C;   // a lone window's rows from row 0 (rec_row)
     prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, qkv}, {&L.z, b.z}}, T, s);
     kernels::DecRecArgs a = gdn_args(m, L);
     a.state = st.gdn + (size_t) gi * st.gdn_floats;
     a.qkv = qkv;
-    a.h = b.rec_h + (size_t) gi * kBatch * C;
-    a.gate = b.rec_gate + (size_t) gi * kBatch * g.gdn_v_heads;
-    a.beta = b.rec_beta + (size_t) gi * kBatch * g.gdn_v_heads;
+    a.h = b.rec_h + (size_t) gi * m.rows * C;
+    a.gate = b.rec_gate + (size_t) gi * m.rows * g.gdn_v_heads;
+    a.beta = b.rec_beta + (size_t) gi * m.rows * g.gdn_v_heads;
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
@@ -391,10 +391,9 @@ void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
         } else {
-            kernels::moe::expert_rows(x, n, H, ms.xh, s);
             kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-            kernels::moe::gate_up_tile(ex, tp, ms.xh, ms.h16, s);
+            kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
             kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
@@ -627,14 +626,13 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
             prefill::fp4_dense::product_bf16(L.z.w, L.z.scale, L.z.rows, H, b.a4, b.gs, T, bf(b.z), L.z.rows, s);
         }
         kernels::gdn_gating_proj(bf(b.xn), L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
-        kernels::gdn_conv(hist, bf(b.qkv), L.conv, bf(b.hc), T, s, HV);
         if (f8) {
-            kernels::gdn_recurrence_bf16(state, bf(b.hc), b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
+            kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
                                          (uint8_t*) b.xq, prefill::fp8::act_scales(b.xq, T, VD), nullptr, nullptr, HV);
             chunk_residual_f8(m, L.out, T, s);
             return;
         }
-        kernels::gdn_recurrence_bf16(state, bf(b.hc), b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
+        kernels::gdn_recurrence_bf16(state, hist, bf(b.qkv), L.conv, b.gate, b.beta, bf(b.z), L.gamma, g.eps, b.work, b.y, T, s, g.gdn_gate,
                                      nullptr, nullptr, bf(b.yn), b.hmax, HV);
         chunk_residual_fp4(m, L.out, bf(b.yn), b.hmax, VD, T, s);
         return;
@@ -647,8 +645,7 @@ void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaSt
         gemm(m, L.z, b.z, T, s);
     }
     kernels::gdn_gating_proj(b.xn, L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
-    kernels::gdn_conv(hist, b.qkv, L.conv, b.hc, T, s, HV);
-    kernels::gdn_recurrence(state, b.hc, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
+    kernels::gdn_recurrence(state, hist, b.qkv, L.conv, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
     chunk_residual(m, L.out, b.yn, VD, T, s);
 }
 
@@ -732,8 +729,8 @@ void commit_window(Model& m, SessionState& st, int n, cudaStream_t s, bool conv_
     a.gate = b.rec_gate + (size_t) st.rec_row * g.gdn_v_heads;
     a.beta = b.rec_beta + (size_t) st.rec_row * g.gdn_v_heads;
     a.state_stride = st.gdn_floats;
-    a.h_stride = (size_t) kBatch * C;
-    a.gb_stride = (size_t) kBatch * g.gdn_v_heads;
+    a.h_stride = (size_t) m.rows * C;
+    a.gb_stride = (size_t) m.rows * g.gdn_v_heads;
     a.C = C;
     a.h_k = g.gdn_k_heads;
     a.h_v = g.gdn_v_heads;
@@ -770,7 +767,7 @@ void window_layers(Model& m, int rows, float* dacc, LayerFn layer, cudaStream_t 
     WindowScratch& b = m.ws;
     const SplitHand* h = m.hand;
     const int64_t half = (int64_t) rows * g.n_embd / 2;   // the rows' BF16 values, as floats for the mapped copies
-    const size_t slot = (size_t) kBatch * g.n_embd;
+    const size_t slot = (size_t) m.rows * g.n_embd;
     const BlockDrafter& bd = m.bd_dec;
     const bool block = m.o.drafter == Drafter::Block;
     if (m.lb > 0) {
@@ -922,12 +919,21 @@ const kernels::AttnBatchMeta* batch_ameta(const Model& m) {
     return reinterpret_cast<const kernels::AttnBatchMeta*>(reinterpret_cast<const char*>(m.ws.btab) + offsetof(BatchTable, ameta));
 }
 
-int batch_total_tiles(const Geometry& g, const BatchSeg* segs, int S) {
+int batch_total_tiles(const Geometry& g, const BatchSeg* segs, int S, int ntl) {
     if (g.n_kv <= 0) return 0;
-    const int G = g.n_head / g.n_kv;
+    const int G = g.n_head / g.n_kv, R = 16 * ntl;
     int tiles = 0;
-    for (int k = 0; k < S; ++k) tiles += (segs[k].T * G + 15) / 16;
+    for (int k = 0; k < S; ++k) tiles += (segs[k].T * G + R - 1) / R;
     return tiles;
+}
+
+int batch_attn_ntl(const Model& m, const BatchSeg* segs, int S, bool mtp) {
+    if (m.g.n_kv <= 0) return 1;
+    const int t1 = batch_total_tiles(m.g, segs, S, 1);
+    const int t2 = batch_total_tiles(m.g, segs, S, 2);
+    const bool i8 = !mtp && m.o.kv_quantized();
+    const bool f4 = i8 && m.o.kv_fp4;
+    return kernels::gqa_decode_segs_dev_ntl(t1, t2, m.o.max_context, i8, f4);
 }
 
 int batch_max_n_bucket(int max_n) {
@@ -937,7 +943,7 @@ int batch_max_n_bucket(int max_n) {
     return 16;
 }
 
-void batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, cudaStream_t s) {
+void batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, int ntl, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -957,7 +963,7 @@ void batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, cud
     const bool gated = on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
                                       m.o.max_context, gated ? nullptr : b.ao, s, gated ? b.qfull : nullptr,
-                                      gated ? (uint16_t*) b.xq : nullptr);
+                                      gated ? (uint16_t*) b.xq : nullptr, ntl);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
     win_attn_out(m, L, rows, s, k5);
 }
@@ -991,7 +997,7 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
     {
         kernels::PdlScope p(true, cap != cudaStreamCaptureStatusActive);
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * gdn_floats, S, max_n, rows, s,
-                                       b.btab->sdst, (size_t) gi * kBatch * C, (size_t) gi * kBatch * g.gdn_v_heads, b.gab);
+                                       b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab);
     }
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
 }
@@ -1007,10 +1013,13 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
         for (int k = 0; k < S && !xn; ++k) xn = segs[k].st->hid != nullptr;
         need_xn = xn ? 1u : 0u;
     }
+    const int ntl = m.n_attn > 0 ? batch_attn_ntl(m, segs, S, false) : 1;
+    const uint64_t attn_key =
+        m.n_attn > 0 ? (((uint64_t) batch_total_tiles(m.g, segs, S, ntl) << 1) | (ntl == 2 ? 1u : 0u)) : 0u;
     return {
         m.n_gdn > 0 ? (uint64_t) S : 0u,
         m.n_gdn > 0 ? (uint64_t) batch_max_n_bucket(max_n) : 0u,
-        m.n_attn > 0 ? (uint64_t) batch_total_tiles(m.g, segs, S) : 0u,
+        attn_key,
         need_xn,
     };
 }
@@ -1028,7 +1037,8 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         rows += segs[k].T;
         max_n = std::max(max_n, segs[k].T);
     }
-    const int total_tiles = m.n_attn > 0 ? batch_total_tiles(g, segs, S) : 0;
+    const int ntl = m.n_attn > 0 ? batch_attn_ntl(m, segs, S, false) : 1;
+    const int total_tiles = m.n_attn > 0 ? batch_total_tiles(g, segs, S, ntl) : 0;
     const size_t gdn_floats = segs[0].st->gdn_floats;
     const Weights& w = m.wd;
     {
@@ -1038,7 +1048,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         window_layers(m, rows, b.dacc, [&](int il) {
             const Layer& L = w.layers[(size_t) il];
             if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
-            else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, s);
+            else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s);
             win_ffn(m, L, rows, s);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
@@ -1058,6 +1068,7 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
     BatchTable tab{};
     tab.ameta.n = S;
     const int G = m.g.n_kv > 0 ? m.g.n_head / m.g.n_kv : 0;
+    const int R = 16 * (m.n_attn > 0 ? batch_attn_ntl(m, segs, S, false) : 1);
     std::vector<kernels::AttnSegKv> host_kv;
     if (m.n_attn > 0) host_kv.resize((size_t) S * (size_t) m.n_attn);
     for (int k = 0; k < S; ++k) {
@@ -1066,7 +1077,7 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
         st.alt_ready = false;   // the batch recurrence leaves its state to the commit, but a one-row segment's
         st.state_written = T == 1 && m.n_gdn > 0;   // state, which it writes in place (the commit keeps the conv history)
         tab.ameta.row0[k + 1] = rows + T;
-        if (G > 0) tab.ameta.tile0[k + 1] = tab.ameta.tile0[k] + (T * G + 15) / 16;
+        if (G > 0) tab.ameta.tile0[k + 1] = tab.ameta.tile0[k] + (T * G + R - 1) / R;
         tab.ameta.pos0[k] = (int32_t) segs[k].pos;
         tab.ameta.tree_mask[k] = segs[k].tree ? segs[k].tree->mask : nullptr;
         for (int ai = 0; ai < m.n_attn; ++ai)
@@ -1347,7 +1358,7 @@ bool block_draft(Model& m, SessionState& st, int32_t anchor, int64_t pos, int wi
 
 bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchors, const int64_t* pos, const int* widths, int S,
                        std::string& err, cudaStream_t stream) {
-    if (S < 1 || S > kBatch) {
+    if (S < 1 || S > m.rows) {
         err = "block drafter: a batch of " + std::to_string(S) + " sessions";
         return false;
     }
@@ -1368,7 +1379,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
         r0[k + 1] = r0[k] + widths[k];
     }
     const int R = r0[S];
-    if (R > kBatch) {
+    if (R > m.rows) {
         err = "block drafter: a batch of " + std::to_string(R) + " rows";
         return false;
     }
@@ -1631,17 +1642,17 @@ bool mtp_window(Model& m, SessionState& st, const float* hid, const int32_t* tok
 }
 
 namespace {
-int stage_mtp_attn(Model& m, const BatchSeg* segs, int S, cudaStream_t s) {
+int stage_mtp_attn(Model& m, const BatchSeg* segs, int S, int ntl, cudaStream_t s) {
     kernels::AttnBatchMeta ameta{};
     ameta.n = S;
-    const int G = m.g.n_head / m.g.n_kv;
+    const int G = m.g.n_head / m.g.n_kv, R = 16 * ntl;
     std::vector<kernels::AttnSegKv> kv((size_t) S);
     int row = 0;
     for (int k = 0; k < S; ++k) {
         SessionState& st = *segs[k].st;
         const int T = segs[k].T;
         ameta.row0[k + 1] = row + T;
-        ameta.tile0[k + 1] = ameta.tile0[k] + (T * G + 15) / 16;
+        ameta.tile0[k + 1] = ameta.tile0[k] + (T * G + R - 1) / R;
         ameta.pos0[k] = (int32_t) segs[k].pos;
         kv[(size_t) k] = {st.mtp_kc, st.mtp_vc, mtp_cells(st), {}};
         row += T;
@@ -1675,14 +1686,15 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
     const int32_t bounds[2] = {0, S};
     cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-    const int total_tiles = stage_mtp_attn(m, segs.data(), S, s);
+    const int ntl = batch_attn_ntl(m, segs.data(), S, true);
+    const int total_tiles = stage_mtp_attn(m, segs.data(), S, ntl, s);
     {   // the rows through the drafter as mtp_body takes one, each row's attention over its own session's cache
         kernels::PdlScope pdl(true, true);
         kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, S, H, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, S, s);
         prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, S, s), b.tmp, S, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) S * H, s);
-        batch_attn(m, d.layer, -1, S, total_tiles, s);
+        batch_attn(m, d.layer, -1, S, total_tiles, ntl, s);
         win_ffn(m, d.layer, S, s);
         const int64_t nv = mtp_vocab(m);
         const Linear& hd = m.mtp_head.w ? m.mtp_head : m.w.head;
@@ -1723,7 +1735,7 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
         SessionState& st = *h.st;
         const int T = h.n - 1 + (h.tail ? 1 : 0);
         if (T <= 0) continue;
-        if (rows + T > kBatch || (int) segs.size() >= kernels::kWindowSegsMax) {
+        if (rows + T > m.rows || (int) segs.size() >= kernels::kWindowSegsMax) {
             err = "a batched drafter history exceeds batch limits";
             return false;
         }
@@ -1745,14 +1757,15 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
     const int32_t bounds[2] = {0, rows};
     cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-    const int total_tiles = stage_mtp_attn(m, segs.data(), (int) segs.size(), s);
+    const int ntl = batch_attn_ntl(m, segs.data(), (int) segs.size(), true);
+    const int total_tiles = stage_mtp_attn(m, segs.data(), (int) segs.size(), ntl, s);
     {   // as mtp_body without an output: the drafter's cells of every row, each segment in its own session's cache
         kernels::PdlScope pdl(true, true);
         kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, rows, H, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, rows, s);
         prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, rows, s), b.tmp, rows, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) rows * H, s);
-        batch_attn(m, d.layer, -1, rows, total_tiles, s);
+        batch_attn(m, d.layer, -1, rows, total_tiles, ntl, s);
     }
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
     return cuda_ok("batched drafter history", err);

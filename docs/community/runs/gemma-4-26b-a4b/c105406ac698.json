@@ -1,0 +1,36 @@
+{
+  "submitter": "miloaissatu",
+  "date": "2026-12-09",
+  "commit": "36ce9ad1ca",
+  "engine_version": "0.7.2",
+  "preset": "community-1",
+  "model": "Gemma-4-26B-A4B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 396,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.4
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 5900X, 12 cores",
+  "ram_gbps": 50.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 10075.2,
+  "prefill_64k_tps": 5989.6,
+  "decode_tps": 417.4,
+  "decode_conv_tps": 319.4,
+  "decode_struct_tps": 471.5,
+  "decode_prose_tps": 261.2,
+  "accept_conv_pct": 66.0,
+  "accept_struct_pct": 97.9,
+  "accept_prose_pct": 54.3,
+  "draft_len_conv": 3.8,
+  "draft_len_struct": 5.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 65361"
+}

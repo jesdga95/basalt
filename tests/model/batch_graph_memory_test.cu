@@ -79,6 +79,26 @@ int main() {
         while (cudaMalloc(&p, chunk) == cudaSuccess) hog.push_back(p);
         (void) cudaGetLastError();
     }
+    // A driver that pages device memory (Windows' WDDM) still builds such a graph on a full card: the no-memory path
+    // cannot be reached there
+    {
+        cudaStream_t probe;
+        cudaStreamCreate(&probe);
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        cudaStreamBeginCapture(probe, cudaStreamCaptureModeThreadLocal);
+        for (int i = 0; i < kLaunches; ++i) touch<<<1, 1, 0, probe>>>(buf, i);
+        const bool built = cudaStreamEndCapture(probe, &g) == cudaSuccess && cudaGraphInstantiate(&ex, g, 0) == cudaSuccess;
+        if (ex) cudaGraphExecDestroy(ex);
+        if (g) cudaGraphDestroy(g);
+        cudaStreamDestroy(probe);
+        (void) cudaGetLastError();
+        if (built) {
+            for (void* p : hog) cudaFree(p);
+            std::printf("skip: this driver builds a %d-launch graph on a full card\n", kLaunches);
+            return 77;
+        }
+    }
     bool ok = true;
     for (int i = 0; i < 4; ++i) ok = window(10 + i).ok() && ok;
     check(ok, "windows of a composition whose graph finds no memory all complete");

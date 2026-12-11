@@ -23,7 +23,7 @@ import checkpoint_qwen35 as Q  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelFile  # noqa: E402
-from test_checkpoint import basalt_values, bf16, modelopt_values, ue4m3, write_safetensors  # noqa: E402
+from test_checkpoint import basalt_values, bf16, modelopt_values, needs_regex, ue4m3, write_safetensors  # noqa: E402
 
 H = 256                    # hidden size (Q8_0 rows and 64-value NVFP4 blocks need multiples of 32 and 64)
 FF = 128                   # dense intermediate size
@@ -249,6 +249,7 @@ class Pack:
         return self.mmraw[self.mm.data_start + t.offset:self.mm.data_start + t.offset + n]
 
 
+@needs_regex
 class Qwen35Test(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -515,6 +516,7 @@ def nvfp4_dequant(codes: np.ndarray, sc: np.ndarray) -> np.ndarray:
     return v * np.repeat(E4M3[sc], 16, axis=1)
 
 
+@needs_regex
 class Qwen35CompressedTensorsTest(unittest.TestCase):
     """The compressed-tensors checkpoint: GDN, attention and MLP projections move as planes with 1 / weight_global_scale,
     the a / b projections become BF16 of their values, the BF16 head is rounded to NVFP4 (--head nvfp4)."""
@@ -605,6 +607,7 @@ class Qwen35CompressedTensorsTest(unittest.TestCase):
         np.testing.assert_array_equal(Q.e2m1_round(x), [0, 1, 2, 2, 4, 4, 6, 6, 7, 7, 10, 0])
 
 
+@needs_regex
 class Qwen35Fp8HeadTest(unittest.TestCase):
     """The compressed-tensors checkpoint by default: the BF16 head becomes E4M3 rows, each with its FP32 scale."""
 
@@ -732,6 +735,7 @@ class Qwen35RefusalTest(unittest.TestCase):
             with self.assertRaisesRegex(S.ConvertError, "NVFP4 codes are U8"):
                 Q.Plan(C.Checkpoint(d))
 
+    @needs_regex
     def test_scalar_base_model_and_single_nvfp4_decode(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:
@@ -800,6 +804,7 @@ def write_drafter(d: Path, targets=(0, 1)) -> dict:
     return vals
 
 
+@needs_regex
 class Qwen35DrafterTest(unittest.TestCase):
     """--checkpoint with --drafter: the block drafter's BF16 projections become Q8_0 beside the model."""
 

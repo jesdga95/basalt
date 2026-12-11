@@ -36,7 +36,8 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
 __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const int8_t* codes = (value ? p.v_q : p.k_q) + row * HD + d0;
     const uint16_t sbits = (value ? p.v_scale : p.k_scale)[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
-    const float sc = __half2float(__ushort_as_half(sbits));
+    const float sc0 = __half2float(__ushort_as_half(sbits));
+    const float sc = isfinite(sc0) ? sc0 : 0.0f;   // a group saved before the write clamp holds inf: inf * 0 is a NaN
     const uint2 raw = *reinterpret_cast<const uint2*>(codes);
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[j] = (float) packed_s8(j < 4 ? raw.x : raw.y, j & 3) * sc;
@@ -122,7 +123,6 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0,
                                                              QsaSegTable tab = {}) {
-    if constexpr (SEG) p = tab.slots[tab.rows[blockIdx.z].slot].pools();
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -142,6 +142,14 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     if (n_here <= 0) {
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
+    }
+    if constexpr (SEG) {
+        const int sl = tab.rows[blockIdx.z].slot;
+        if (sl < 0) {
+            if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+            return;
+        }
+        p = tab.slots[sl].pools();
     }
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
     if (t < CHUNK) {
@@ -197,8 +205,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         if constexpr (KV_MODE == 0) {
             v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
         } else if constexpr (KV_MODE == 1) {
-            const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-            v = (float) p.v_q[srow[c] * HD + t] * sc;
+            const float sc0 = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+            v = (float) p.v_q[srow[c] * HD + t] * (isfinite(sc0) ? sc0 : 0.0f);   // a pre-clamp inf scale: 0, not NaN
         } else if constexpr (KV_MODE == 7) {   // k8v5: V from its Q5_1 blocks, rotated
             constexpr int bytes_per_head = (HD / K8V5_BLOCK) * sizeof(block_q5_1_kv);
             const block_q5_1_kv* blk =
@@ -342,7 +350,9 @@ void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_
 }
 
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
-    const int64_t chunks = (cap + CHUNK - 1) / CHUNK;
+    // the most chunks of any reader of this scratch: CHUNK-cell chunks, or qsa_dec_attn's verify_attn (two per 128 cells)
+    const int64_t c64 = (cap + CHUNK - 1) / CHUNK, c128 = 2 * ((cap + 127) / 128);
+    const int64_t chunks = c64 > c128 ? c64 : c128;
     return (uint64_t) chunks * (uint64_t) s.n_head * (HD + 2) + 64;
 }
 

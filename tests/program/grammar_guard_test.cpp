@@ -54,18 +54,21 @@ static PackVocab load() {
     return pv;
 }
 
-// the refused row's draws: `tokens` are returned in turn (the last repeats); the masks they were drawn under are kept
+// the refused row's draws: `tokens` are returned in turn (the last repeats); the packed bitmasks they were drawn under are kept
 struct Draws {
     std::vector<int32_t> tokens;
-    std::vector<std::vector<float>> masks;
+    std::vector<std::vector<uint32_t>> masks;
     std::vector<float> logits;
     bool fail = false;
     DrawFn draw() {
-        return [this](const std::vector<float>& bias, int32_t& t) {
-            masks.push_back(bias);
+        return [this](const uint32_t* allow_mask, size_t n_words, int32_t& t) {
+            masks.emplace_back(allow_mask, allow_mask + n_words);
             t = tokens[std::min(masks.size(), tokens.size()) - 1];
             return !fail;
         };
+    }
+    bool allows(int32_t id, size_t call = 0) const {
+        return ((masks[call][(size_t) id >> 5] >> ((uint32_t) id & 31u)) & 1u) != 0u;
     }
     LogitsFn read() {
         return [this](std::vector<float>& lg) { lg = logits; return true; };
@@ -143,8 +146,8 @@ int run_grammar_guard_test() {
         Draws d{{0}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw(user, d.draw(), d.read(), tok) == Redraw::drawn && tok == 0);
-        CHECK(d.masks.size() == 1 && d.masks[0].size() == pv.vocab->size());
-        CHECK(d.masks[0][0] == 5.0f && std::isinf(d.masks[0][12]) && std::isinf(d.masks[0][8]));
+        CHECK(d.masks.size() == 1 && d.masks[0].size() == GrammarState::bitmask_words(pv.vocab->size()));
+        CHECK(d.allows(0) && !d.allows(12) && !d.allows(8));
         const int32_t rest[] = {2, 3, 4, 1};
         CHECK(g.scan(rest, 4, 0) == -1);
         CHECK(g.misses() == 1 && g.on());
@@ -181,7 +184,7 @@ int run_grammar_guard_test() {
         Draws d{{10}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
-        CHECK(d.masks[0][10] == 0.0f && std::isinf(d.masks[0][12]));
+        CHECK(d.allows(10) && !d.allows(12));
     }
     {   // a reply of blocks: thinking blocks pass, the grammar holds the answer block, the ends wait for the value
         const PackVocab bv = load_blocks();
@@ -198,7 +201,7 @@ int run_grammar_guard_test() {
         Draws d{{4}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 4);
-        CHECK(std::isinf(d.masks[0][9]) && std::isinf(d.masks[0][8]) && std::isinf(d.masks[0][5]) && d.masks[0][4] == 0.0f);
+        CHECK(!d.allows(9) && !d.allows(8) && !d.allows(5) && d.allows(4));
         const int32_t end_early[] = {8};
         CHECK(g.scan(end_early, 1, 0) == 0);
         Draws d2{{1}, {}, {}};
@@ -224,7 +227,7 @@ int run_grammar_guard_test() {
         Draws d{{10}, {}, {}};
         int32_t tok = -1;
         CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
-        CHECK(std::isinf(d.masks[0][9]) && d.masks[0][8] == 0.0f && d.masks[0][10] == 0.0f);
+        CHECK(!d.allows(9) && d.allows(8) && d.allows(10));
         // before a header only a header; after it, a tag or the value's first text
         Guard k(bv);
         CHECK(k.begin(jo, nullptr, 0, err));
@@ -232,12 +235,12 @@ int run_grammar_guard_test() {
         CHECK(k.scan(text, 1, 0) == 0);
         Draws d3{{5}, {}, {}};
         CHECK(k.redraw({}, d3.draw(), d3.read(), tok) == Redraw::drawn && tok == 5);
-        CHECK(d3.masks[0][5] == 0.0f && std::isinf(d3.masks[0][0]) && std::isinf(d3.masks[0][6]));
+        CHECK(d3.allows(5) && !d3.allows(0) && !d3.allows(6));
         const int32_t text2[] = {10};
         CHECK(k.scan(text2, 1, 0) == 0);
         Draws d4{{6}, {}, {}};
         CHECK(k.redraw({}, d4.draw(), d4.read(), tok) == Redraw::drawn && tok == 6);
-        CHECK(d4.masks[0][0] == 0.0f && d4.masks[0][6] == 0.0f && d4.masks[0][7] == 0.0f && std::isinf(d4.masks[0][10]));
+        CHECK(d4.allows(0) && d4.allows(6) && d4.allows(7) && !d4.allows(10));
     }
     {   // out-of-range end_ids (negative and >= n_vocab) must not write out of bounds in mask_bias()
         ReplyForm rf;
@@ -256,7 +259,7 @@ int run_grammar_guard_test() {
         Draws d{{10}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 10);
-        CHECK(d.masks[0].size() == 12 && std::isinf(d.masks[0][9]) && d.masks[0][10] == 0.0f);
+        CHECK(d.masks[0].size() == GrammarState::bitmask_words(12) && !d.allows(9) && d.allows(10) && (d.masks[0][0] & ~((1u << 12) - 1u)) == 0u);
     }
     {   // "think": false: no thinking block; the header takes the answer
         const PackVocab bv = load_blocks();
@@ -280,7 +283,7 @@ int run_grammar_guard_test() {
         Draws d{{7}, {}, {}};
         int32_t tok = -1;
         CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 7);
-        CHECK(std::isinf(d.masks[0][6]) && d.masks[0][5] == 0.0f && d.masks[0][7] == 0.0f);
+        CHECK(!d.allows(6) && d.allows(5) && d.allows(7));
         const int64_t header[] = {5};
         Guard p(bv);   // a prompt that ends with a header: the first token is the block's
         CHECK(p.begin(R"({"kind":"text","think":false})", header, 1, err));
@@ -300,7 +303,7 @@ int run_grammar_guard_test() {
         Draws d{{7}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 7);
-        CHECK(d.masks[0][7] == 0.0f && std::isinf(d.masks[0][10]) && std::isinf(d.masks[0][6]));
+        CHECK(d.allows(7) && !d.allows(10) && !d.allows(6));
     }
     {   // "think": false under a lazy tool grammar: free text until a call, the thinking block still refused
         const PackVocab bv = load_blocks();
@@ -344,7 +347,7 @@ int run_grammar_guard_test() {
         Draws d{{12}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw(user, d.draw(), d.read(), tok) == Redraw::drawn && tok == 12);
-        CHECK(std::isinf(d.masks[0][6]) && !std::isinf(d.masks[0][12]));
+        CHECK(!d.allows(6) && d.allows(12));
         Guard on(pv);   // thinking on: the tag is the model's to write
         CHECK(on.begin(kTools, nullptr, 0, err));
         CHECK(on.scan(text_then_think, 3, 0) == -1);
@@ -379,7 +382,7 @@ int run_grammar_guard_test() {
         Draws d{{3}, {}, {}};
         int32_t tok = -1;
         CHECK(a.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 3);
-        CHECK(d.masks[0][3] == 0.0f && std::isinf(d.masks[0][12]));
+        CHECK(d.allows(3) && !d.allows(12));
         const int32_t na[] = {4, 1};
         CHECK(a.scan(na, 2, 0) == -1);   // the corrected row 3 is what the slot continues from
         const int32_t nb[] = {1};
@@ -398,7 +401,7 @@ int run_grammar_guard_test() {
         const int32_t rest[] = {1, 8};
         CHECK(g.scan(rest, 2, 0) == -1);   // the object is complete: enforcement went on
     }
-    {   // Repeated redraws reuse bias_ cleanly across empty and non-empty user_bias with no stale values
+    {   // Repeated redraws reuse mask_bits_ cleanly across empty and non-empty user_bias with no stale bits
         Guard g(pv);
         CHECK(g.begin(jo, nullptr, 0, err));
         const int32_t bad1[] = {12};
@@ -408,12 +411,12 @@ int run_grammar_guard_test() {
         Draws d1{{0}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw(user, d1.draw(), d1.read(), tok) == Redraw::drawn && tok == 0);
-        CHECK(d1.masks[0][0] == 3.5f && std::isinf(d1.masks[0][1]) && std::isinf(d1.masks[0][12]));
-        // Second redraw with empty user_bias: previously allowed token 0 must be -inf and newly allowed 1 must be 0.0f
+        CHECK(d1.allows(0) && !d1.allows(1) && !d1.allows(12));
+        // Second redraw with empty user_bias: previously allowed token 0 must be banned and newly allowed 1, 2 allowed
         CHECK(g.scan(bad1, 1, 0) == 0);
         Draws d2{{1}, {}, {}};
         CHECK(g.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 1);
-        CHECK(std::isinf(d2.masks[0][0]) && d2.masks[0][1] == 0.0f && d2.masks[0][2] == 0.0f && std::isinf(d2.masks[0][12]));
+        CHECK(!d2.allows(0) && d2.allows(1) && d2.allows(2) && !d2.allows(12));
         // Third redraw with user_bias excluding every allowed token returns Redraw::dead without invoking draw()
         CHECK(g.scan(bad1, 1, 0) == 0);
         std::vector<float> all_ban(pv.vocab->size(), -INFINITY);
@@ -644,7 +647,7 @@ int run_grammar_guard_test() {
             Draws d{{13}, {}, {}};
             int32_t tok = -1;
             CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 13);
-            CHECK(d.masks[0][13] == 0.0f && d.masks[0][14] == 0.0f && std::isinf(d.masks[0][17]));
+            CHECK(d.allows(13) && d.allows(14) && !d.allows(17));
         }
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
@@ -707,12 +710,12 @@ int run_grammar_guard_test() {
             Draws d{{11}, {}, {}};
             int32_t tok = -1;
             CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 11);
-            CHECK(d.masks[0][11] == 0.0f && std::isinf(d.masks[0][0]));
+            CHECK(d.allows(11) && !d.allows(0));
             const int32_t miss_end[] = {12, 0, 2, 3, 4, 1, 1, 9};   // expects <|end_message|> (8), not turn end (9) yet
             CHECK(g.scan(miss_end, 8, 0) == 7);
             Draws d2{{8}, {}, {}};
             CHECK(g.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 8);
-            CHECK(d2.masks[0][8] == 0.0f && std::isinf(d2.masks[0][9]));
+            CHECK(d2.allows(8) && !d2.allows(9));
             const int32_t fin[] = {9};
             CHECK(g.scan(fin, 1, 0) == -1);
         }
@@ -727,7 +730,7 @@ int run_grammar_guard_test() {
             Draws d{{10}, {}, {}};
             int32_t tok = -1;
             CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 10);
-            CHECK(d.masks[0][10] == 0.0f && std::isinf(d.masks[0][7]) && std::isinf(d.masks[0][6]));
+            CHECK(d.allows(10) && !d.allows(7) && !d.allows(6));
             const int32_t rest[] = {11, 12, 0, 2, 3, 4, 1, 1, 8, 9};
             CHECK(g.scan(rest, 10, 0) == -1);
         }
@@ -740,7 +743,7 @@ int run_grammar_guard_test() {
             Draws d{{14}, {}, {}};
             int32_t tok = -1;
             CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 14);
-            CHECK(std::isinf(d.masks[0][8]) && std::isinf(d.masks[0][5]) && d.masks[0][14] == 0.0f);
+            CHECK(!d.allows(8) && !d.allows(5) && d.allows(14));
             const int32_t finish[] = {1, 8, 9};
             CHECK(g.scan(finish, 3, 0) == -1);
 
@@ -776,8 +779,8 @@ int run_grammar_guard_test() {
             Draws d{{10}, {}, {}};
             int32_t tok = -1;
             CHECK(gc.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 10);
-            CHECK(d.masks[0][0] == 0.0f && d.masks[0][10] == 0.0f && d.masks[0][7] == 0.0f && d.masks[0][6] == 0.0f);
-            CHECK(std::isinf(d.masks[0][5]) && std::isinf(d.masks[0][8]) && std::isinf(d.masks[0][4]));
+            CHECK(d.allows(0) && d.allows(10) && d.allows(7) && d.allows(6));
+            CHECK(!d.allows(5) && !d.allows(8) && !d.allows(4));
             const int32_t rest[] = {11, 12, 0, 2, 3, 4, 1, 1, 8, 9};
             CHECK(gc.scan(rest, 10, 0) == -1);
         }
@@ -793,7 +796,7 @@ int run_grammar_guard_test() {
             Draws d{{11}, {}, {}};
             int32_t tok = -1;
             CHECK(gp.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 11);
-            CHECK(d.masks[0][11] == 0.0f && std::isinf(d.masks[0][0]));
+            CHECK(d.allows(11) && !d.allows(0));
             const int32_t rest[] = {12, 0, 2, 3, 4, 1, 1, 8, 9};
             CHECK(gp.scan(rest, 9, 0) == -1);
         }
@@ -1135,6 +1138,190 @@ int run_grammar_guard_test() {
             const int32_t eos[] = {98};
             CHECK(g2.scan(eos, 1, 0) == -1);
         }
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
+    {   // Streaming DeepSeek-V4.1 Guard test: mixed string-or-object union + close-tag masking inside JSON strings
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        const std::string dsml = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+        ToolForm ds;
+        ds.call_open = "<" + dsml + " calls>\n";
+        ds.call_close = "\n</" + dsml + " calls>";
+        ds.fn_open = "<" + dsml + " invoke name=\"";
+        ds.fn_mid = "\">\n";
+        ds.fn_close = "</" + dsml + " invoke>";
+        ds.param_open = "<" + dsml + " parameter name=\"";
+        ds.param_mid_text = "\" string=\"true\">";
+        ds.param_mid_value = "\" string=\"false\">";
+        ds.param_close = "</" + dsml + " parameter>\n";
+        ds.text_end = "</" + dsml + " parameter>";
+        ds.calls_share_block = true;
+        ds.trigger = "<" + dsml + " calls>";
+        set_tool_form(ds);
+        set_reply_form(ReplyForm());
+
+        // Vocab with single-char ASCII (0..94), "\n" (95), fullwidth bar "｜" (96),
+        // whole closing tag "</｜DSML｜ parameter>" (97), whole open-block tag "<｜DSML｜ calls>" (98), and EOS (99).
+        std::vector<std::string> toks;
+        for (int ch = 32; ch <= 126; ++ch) toks.push_back(std::string(1, (char) ch));
+        toks.push_back("\n");                    // 95
+        toks.push_back("\xef\xbd\x9c");          // 96: U+FF5C '｜'
+        toks.push_back(ds.text_end);             // 97: "</｜DSML｜ parameter>"
+        toks.push_back(ds.trigger);              // 98: "<｜DSML｜ calls>"
+        toks.push_back("");                      // 99: EOS
+        PackVocab dspv;
+        dspv.vocab = std::make_shared<const Vocab>(toks, std::vector<int32_t>{99});
+
+        auto encode_ds = [&](const std::string& s) {
+            std::vector<int32_t> ids;
+            for (size_t i = 0; i < s.size();) {
+                if (s.compare(i, 3, "\xef\xbd\x9c") == 0) {
+                    ids.push_back(96);
+                    i += 3;
+                } else if (s[i] == '\n') {
+                    ids.push_back(95);
+                    ++i;
+                } else {
+                    ids.push_back((int32_t) ((unsigned char) s[i] - 32));
+                    ++i;
+                }
+            }
+            return ids;
+        };
+        auto stream_scan = [&](Guard& g, const std::string& s) {
+            const std::vector<int32_t> ids = encode_ds(s);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (g.scan(&ids[i], 1, 0) != -1) return (int) i;
+            }
+            return -1;
+        };
+
+        const std::string req = R"({"kind":"tools","tools":[{"name":"SendMessage","parameters":{"type":"object",)"
+                                R"("properties":{"to":{"type":"string"},"message":{"anyOf":[{"type":"string"},)"
+                                R"({"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"],)"
+                                R"("additionalProperties":false}]}},"required":["to","message"],"additionalProperties":false}}]})";
+
+        // 1) Streaming plain-text message through string="true" succeeds end-to-end.
+        {
+            Guard g(dspv);
+            CHECK(g.begin(req, nullptr, 0, err));
+            const std::string call = ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid +
+                                     ds.param_open + "to" + ds.param_mid_text + "alice" + ds.param_close +
+                                     ds.param_open + "message" + ds.param_mid_text + "hello" + ds.param_close +
+                                     ds.fn_close + ds.call_close;
+            CHECK(stream_scan(g, call) == -1);
+            const int32_t eos = 99;
+            CHECK(g.scan(&eos, 1, 0) == -1);
+        }
+
+        // 2) Inside a string="false" JSON object string, both the whole close-tag token (97) and completing '>'
+        //    after "</｜DSML｜ parameter" are refused by scan() and masked out by redraw().
+        {
+            Guard g(dspv);
+            CHECK(g.begin(req, nullptr, 0, err));
+            const std::string prefix = ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid +
+                                       ds.param_open + "to" + ds.param_mid_text + "alice" + ds.param_close +
+                                       ds.param_open + "message" + ds.param_mid_value + R"({"reason":"hi )";
+            CHECK(stream_scan(g, prefix) == -1);
+            // Whole closing-tag token 97 must be refused and masked out
+            const int32_t whole_tag = 97;
+            CHECK(g.scan(&whole_tag, 1, 0) == 0);
+            Draws d1{{'o' - 32}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d1.draw(), d1.read(), tok) == Redraw::drawn && tok == 'o' - 32);
+            CHECK(!d1.allows(97) && d1.allows('"' - 32) && d1.allows('o' - 32));
+            // Streaming partial tag "</｜DSML｜ parameter" is still allowed, then completing '>' is refused and masked out
+            const std::string near_tag = "</" + dsml + " parameter";
+            CHECK(stream_scan(g, near_tag) == -1);
+            const int32_t gt = '>' - 32;
+            CHECK(g.scan(&gt, 1, 0) == 0);
+            Draws d2{{'"' - 32}, {}, {}};
+            CHECK(g.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == '"' - 32);
+            CHECK(!d2.allows('>' - 32) && d2.allows('"' - 32) && d2.allows('a' - 32));
+            // Finish valid JSON object and close the call cleanly
+            const std::string tail = "}" + ds.param_close + ds.fn_close + ds.call_close;
+            CHECK(stream_scan(g, tail) == -1);
+            const int32_t eos = 99;
+            CHECK(g.scan(&eos, 1, 0) == -1);
+        }
+
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
+    {   // Byte-decode LUT parity: all 256 byte-level BPE code points plus non-alphabet Unicode pass-through
+        std::string vjson = "{", tjson = "[";
+        uint32_t next_cp = 256;
+        auto append_utf8_json = [](std::string& dst, uint32_t cp) {
+            std::string tmp;
+            if (cp < 0x80u) {
+                tmp += (char) cp;
+            } else if (cp < 0x800u) {
+                tmp += (char) (0xC0u | (cp >> 6));
+                tmp += (char) (0x80u | (cp & 0x3Fu));
+            } else if (cp < 0x10000u) {
+                tmp += (char) (0xE0u | (cp >> 12));
+                tmp += (char) (0x80u | ((cp >> 6) & 0x3Fu));
+                tmp += (char) (0x80u | (cp & 0x3Fu));
+            } else {
+                tmp += (char) (0xF0u | (cp >> 18));
+                tmp += (char) (0x80u | ((cp >> 12) & 0x3Fu));
+                tmp += (char) (0x80u | ((cp >> 6) & 0x3Fu));
+                tmp += (char) (0x80u | (cp & 0x3Fu));
+            }
+            for (unsigned char c : tmp) {
+                if (c == '"' || c == '\\') { dst += '\\'; dst += (char) c; }
+                else dst += (char) c;
+            }
+        };
+        for (int b = 0; b < 256; ++b) {
+            const bool plain = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+            const uint32_t cp = plain ? (uint32_t) b : next_cp++;
+            if (b > 0) { vjson += ","; tjson += ","; }
+            vjson += "\"";
+            append_utf8_json(vjson, cp);
+            vjson += "\":" + std::to_string(b);
+            tjson += "1";
+        }
+        // Non-alphabet code points (>= 324 or unmapped) keep their literal UTF-8 encoding
+        const uint32_t extras[] = {0x0144u, 0x4E2Du, 0xFF5Cu, 0x1F600u};
+        const char* extra_utf8[] = {"\xC5\x84", "\xE4\xB8\xAD", "\xEF\xBD\x9C", "\xF0\x9F\x98\x80"};
+        for (size_t k = 0; k < 4; ++k) {
+            vjson += ",\"";
+            append_utf8_json(vjson, extras[k]);
+            vjson += "\":" + std::to_string(256 + k);
+            tjson += ",1";
+        }
+        vjson += "}";
+        tjson += "]";
+        std::vector<std::string> decoded;
+        PackVocab bpv;
+        std::string berr;
+        CHECK(decode_pack_bytes(vjson, tjson, 260, {}, decoded, bpv, berr));
+        for (int b = 0; b < 256; ++b) {
+            CHECK(decoded[(size_t) b].size() == 1 && (unsigned char) decoded[(size_t) b][0] == (unsigned char) b);
+        }
+        for (size_t k = 0; k < 4; ++k) CHECK(decoded[256 + k] == extra_utf8[k]);
+    }
+    {   // Guard lazy word-trigger redraw mask across partial boundary overlap in tail_
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        set_test_tool_form();
+        set_reply_form(ReplyForm());
+        std::vector<std::string> toks = {
+            "<tool_", "call>bad", "call>\n", "<tool_call>bad", "<tool_call>\n", "hello", ""
+        };
+        PackVocab lpv;
+        lpv.vocab = std::make_shared<const Vocab>(toks, std::vector<int32_t>{6});
+        Guard g(lpv);
+        std::string lerr;
+        CHECK(g.begin(kTools, nullptr, 0, lerr) && g.on());
+        const int32_t seq[] = {5, 0, 1};   // "hello", "<tool_", "call>bad" -> refused at row 2
+        CHECK(g.scan(seq, 3, 0) == 2);
+        Draws d{{2}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 2);
+        CHECK(!d.allows(1) && d.allows(2) && !d.allows(3) && d.allows(4) && d.allows(5));
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }

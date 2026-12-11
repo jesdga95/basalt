@@ -29,8 +29,10 @@ jobs:
           repo = os.environ["REPO"]
 
           spark_re = re.compile(r"\b(dgx[\s-]?spark|gb10|sm_121)\b|^spark[-/]", re.I)
+          # Bare "peer" and "peers" count: the word is enough to say the work spans cards. The longer forms the old
+          # pattern listed (peer card, peer tier, peer gpu) already match through it.
           multi_re = re.compile(
-              r"\b(multi[\s-]?gpu|multi[\s-]?card|peer[\s-]?(card|tier|ada|ampere|row|expert|gpu)|"
+              r"\b(multi[\s-]?gpu|multi[\s-]?card|peers?|"
               r"second card|layer[\s-]?split|prompt[\s-]?split|tensor[\s-]?parallel|sm_89|sm_86|sm_80)\b",
               re.I,
           )

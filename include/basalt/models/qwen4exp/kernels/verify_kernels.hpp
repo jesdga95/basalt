@@ -16,28 +16,43 @@
 
 #include <cstdint>
 
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 
 namespace basalt::kernels {
 
 /// Rows of one batch window (the rows of every slot in it).
-inline constexpr int kVerifyMaxT = 64;
+inline constexpr int kVerifyMaxT = 256;
+/// The routed entries (rows x top-k) one window's device plan takes (resident_plan).
+inline constexpr int kResidentPlanEntries = 2048;
 /// Rows of one window of a single sequence (a solo window, a batch window's segment, a commit's kept rows): the
 /// kernels with per-row registers and the GDN window kernels take this many.
 inline constexpr int kVerifySegMaxT = 8;
 /// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
 /// more slots runs several windows (the rows of each are bitwise what they are alone).
 inline constexpr int kMaxBatchSlots = 64;
-/// Rows of a window the device-planned MoE tail (dec_moe) holds: its planners take one entry a thread of a block, kDmCap of
-/// them (kDmCap / 10 rows of the model's 10 routed experts); a batch window of more rows plans its experts on the host.
-inline constexpr int kVerifyDmMaxT = 12;
-/// Rows of a window the device-planned tail holds on one card (no peer card, whose kernel is built for kVerifyDmMaxT): its
-/// planners' kDmCap entries at the model's routed experts, at most this many (8 routed experts: kDmCap / 8).
-inline constexpr int kVerifyDmMaxRows = 16;
+/// Rows a round fills when no device-planned tail is built (every window then plans its experts on the host: past this a
+/// slot takes one row).
+inline constexpr int kVerifyHostPlanRows = 12;
+/// The rows a round packs into one window while its experts are planned on the host (not every expert resident). The host
+/// dispatch's tables hold kVerifyMaxT rows (expert_dispatch.cpp's kMaxWindowRows): a window packed for the zero-doorbell
+/// graph still runs there when an expert leaves VRAM before it runs.
+inline constexpr int kVerifyHostMaxT = 64;
+/// Rows of a window the device-planned MoE tail (dec_moe) holds, on one card and on a peer card alike: its planners take one
+/// entry a thread of a block, kDmCap of them, at the model's routed experts (8 routed experts: kDmCap / 8), at most this
+/// many; a batch window of more rows plans its experts on the host.  A peer's expert groups run in tiles of kDmTileEnt
+/// entries, so its window is as wide as CUDA0's.
+inline constexpr int kVerifyDmMaxRows = 32;
 /// Entries of one expert group the grouped GPU kernels take (s2_expert_grouped.cu): a plan splits an expert that more
 /// rows of a window route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;
 static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
+/// The rows a verifier's windows take for `slots` slots: the shared batch-window rows of a whole draft window a slot, up to
+/// kVerifyMaxT (no slots: a solo verifier, `spec` rows); never fewer than `spec` or 2.
+inline int verify_window_rows(int slots, int spec) {
+    const int r = slots > 0 ? basalt::model::batch_window_rows(slots, kVerifySegMaxT, kVerifyMaxT) : 0;
+    return r > spec ? (r > 2 ? r : 2) : (spec > 2 ? spec : 2);
+}
 static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
@@ -66,6 +81,7 @@ void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, i
 /// `pf` (or null): what the launch also reads into L2 for the next layer while the layer it runs beside waits for a
 /// tier: once *stop holds stop_value with bit 31 (the combine waits for the CPU pool) or bit 30 (for the peers' rows)
 /// and while it still does, if the layer has entries off CUDA0 at all (ids against ptab, that layer's CUDA0 blob table).
+/// The launch waits a bounded time for the combine to start that wait; past it, it reads nothing ahead.
 // record_window fills up to six projections, the FFN read's three 8-bit copies and two router rows; it warns once
 // when a layer has more ranges than this
 constexpr int kLazyPfRanges = 12;
@@ -136,9 +152,12 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream);
 /// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.
 /// Without `skip` (the zero-doorbell graph) an entry whose expert is not in VRAM leaves the plan empty and sets
 /// *plan_err (mapped host memory) to 1, so the host sees it instead of a window on a stale plan.
+/// `tally` (device, optional): the layer's routed-expert counts [n_expert], one added per entry (the expert map's
+/// activity while every expert is resident and the host never sees the routing).
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
+                   long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
+                   uint32_t* tally = nullptr);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
 /// copy_i32_from_mapped unless *skip == value.

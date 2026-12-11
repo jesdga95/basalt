@@ -97,6 +97,34 @@ int main() {
     CHECK(keep_positions(700000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
     CHECK(keep_positions(1048576, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
 
+    // Engram layer ordering: picture rows skip Engram completely (nothing staged or timed); text rows sort & filter by n_run
+    {
+        const std::vector<int> layers = {15, 1, -1, 25};
+        CHECK(engram_layer_order(layers, 40, /*picture_rows=*/true).empty());
+        CHECK(engram_layer_order(layers, 40, /*picture_rows=*/false) == (std::vector<size_t>{1, 0, 3}));
+        CHECK(engram_layer_order(layers, 21, /*picture_rows=*/false) == (std::vector<size_t>{1, 0}));
+        CHECK(engram_layer_order(layers, 10, /*picture_rows=*/false) == (std::vector<size_t>{1}));
+        CHECK(engram_layer_order(layers, 1, /*picture_rows=*/false).empty());
+        CHECK(engram_layer_order({}, 40, /*picture_rows=*/false).empty());
+    }
+
+    // Reopened chunk planning: cap at remaining tokens so short trailing chunks stay beside the warm VRAM tier
+    {
+        CHECK(plan_chunk_tokens(0, 10000, 4096, true) == 10000);
+        CHECK(plan_chunk_tokens(10000, 5904, 4096, true) == 5904);
+        CHECK(plan_chunk_tokens(10000, 1808, 1808, false) == 1808);
+        CHECK(plan_chunk_tokens(4500, 404, 404, false) == 404);
+        CHECK(plan_chunk_tokens(4500, 34, 34, false) == 34);
+        CHECK(plan_chunk_tokens(10000, 0, 4096, true) == 10000);
+        CHECK(plan_chunk_tokens(10000, 0, 404, false) == 404);
+        CHECK(plan_chunk_tokens(596, 4904, 4096, true) == 4904);
+        CHECK(plan_chunk_tokens(596, 4096, 4096, false) == 4096);
+        CHECK(plan_chunk_tokens(4500, 100, 404, false) == 404);
+        CHECK(plan_chunk_tokens(0, 0, 404, false) == 404);
+        CHECK(plan_chunk_tokens(0, 0, 4096, true) == 4096);
+        CHECK(plan_chunk_tokens(1000, 0, 4096, true) == 4096);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

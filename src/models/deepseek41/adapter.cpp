@@ -36,10 +36,10 @@ public:
 
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    // the routing order of the experts and the drafter's ranking of each stage's experts
+    // the routing order of the experts, and the drafter's ranking of each stage's experts (one for every pack)
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "deepseek41-40x384") return {};
-        return {key + ".prof", key + "-dspark.prof"};
+        if (key == "deepseek41-40x384") return {key + ".prof", dspark_ranking_file()};
+        return {dspark_ranking_file()};
     }
 
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<DsModel>(); }
@@ -75,7 +75,7 @@ public:
     /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
     int max_slots() const override { return kMaxRows; }   // one row each of a batch window
     // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
-    int pool_slots(const program::CommonOptions&) const override { return kMaxRows; }
+    bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
