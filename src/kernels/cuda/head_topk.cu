@@ -349,13 +349,15 @@ __global__ __launch_bounds__(kMergeThreads, 2) void final_merge_kernel(const uin
 
 // ---- a few columns: ninfer's fp8_grouped_ksplit_topk_kernel (fp8/kernel/sliced.cuh) over the int8 rows. A producer owns
 // 128 rows, 16 at a time; its 8 warps split K (64 each of a 512-wide group), the CTA sums their partials, and each column
-// keeps its best 16 across the producer's rows.
+// keeps its best 16 across the producer's rows. Bounded for three blocks an SM (at most 80 registers): a drafter's head
+// runs beside the async commit's one-warp blocks, and two producers at more registers no longer fit an SM quarter
+// beside such a warp, so ~10% of the producers ran as a second wave.
 constexpr int kSlicedRows = 128, kSlicedTileRows = 16, kSlicedWarps = 8, kSlicedTileK = 64;
 constexpr int kSlicedBlockK = kSlicedWarps * kSlicedTileK;
 using PairSort = cub::WarpMergeSort<uint64_t, 1, 32>;
 
 template <int Capacity>
-__global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const __nv_bfloat16* __restrict__ hidden, Map map,
+__global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const __nv_bfloat16* __restrict__ hidden, Map map,
                                                                          const uint8_t* __restrict__ weight_codes,
                                                                          const float* __restrict__ row_scales,
                                                                          const int32_t* __restrict__ row_ids, int valid_rows,
@@ -383,7 +385,23 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, lid = lane & 3;
     const int b_row = lane & 7, b_k_offset = ((lane >> 3) & 1) << 3, warp_k0 = warp * kTileK;
     for (int p = tid; p < Capacity * kTop; p += blockDim.x) topk.top_keys[p / kTop][p % kTop] = 0;
+    const auto stage_codes = [&](int row_begin, int group_k0) {
+#pragma unroll
+        for (int row_item = 0; row_item < kRowsPerLoaderWarp; ++row_item) {
+            const int local_row = warp * kRowsPerLoaderWarp + row_item;
+            const int row = max(head_row(row_ids, row_begin + local_row), 0);
+            for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
+                const int swizzled_chunk = chunk ^ (local_row & 7);
+                cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
+                            weight_codes + (int64_t) row * kHidden + group_k0 + chunk * 16);
+            }
+        }
+    };
     __syncthreads();
+    // the codes and row ids are the head's (constant): the first tile's are staged before the producer's rows land (PDL);
+    // the wait comes before the loop, so no later tile's load can be scheduled above it
+    stage_codes((int) blockIdx.x * kSlicedRows, 0);
+    pdl_wait();
 
     for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
         const int row_begin = (int) blockIdx.x * kSlicedRows + row_tile * kRows;
@@ -395,18 +413,6 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
                 const int source = map.row(column < columns ? column : 0);
                 cp_async_ca(&x_shared[warp][column * kTileK + swizzle_xor_64(column, k8 * 8)],
                             hidden + (int64_t) source * kHidden + group_k0 + warp * kTileK + k8 * 8, column < columns ? 16 : 0);
-            }
-        };
-        const auto stage_codes = [&](int group_k0) {
-#pragma unroll
-            for (int row_item = 0; row_item < kRowsPerLoaderWarp; ++row_item) {
-                const int local_row = warp * kRowsPerLoaderWarp + row_item;
-                const int row = max(head_row(row_ids, row_begin + local_row), 0);
-                for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
-                    const int swizzled_chunk = chunk ^ (local_row & 7);
-                    cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
-                                weight_codes + (int64_t) row * kHidden + group_k0 + chunk * 16);
-                }
             }
         };
         // the staged group's planes (i8p.cuh: a 128-value tile keeps its 128 bytes) decoded in place into int8 codes: a
@@ -428,8 +434,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
             *reinterpret_cast<uint4*>(at(32 * b + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
         };
         float accumulators[kTokenMmas][4] = {};
-        stage_codes(0);   // the codes and row ids are the head's (constant): staged before the producer's rows land (PDL)
-        if (row_tile == 0) pdl_wait();
+        if (row_tile > 0) stage_codes(row_begin, 0);
         stage_activation(0);
         cp_commit();
         cp_wait_all();
@@ -462,7 +467,7 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
             if (group_index + 1 < kGroups) {
                 __syncthreads();
                 const int next_k0 = (group_index + 1) * kBlockK;
-                stage_codes(next_k0);
+                stage_codes(row_begin, next_k0);
                 stage_activation(next_k0);
                 cp_commit();
                 cp_wait_all();
