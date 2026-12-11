@@ -31,5 +31,6 @@
   "draft_len_conv": 2.4,
   "draft_len_struct": 6.8,
   "draft_len_prose": 1.6,
-  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "UD-Q8_K_XL base by lukyjay (Apache-2.0) + grafted MTP-1207 drafter head; row uses engine-default drafter; pack: hf.co/Tanju42/Qwen4-35B-A3B-UD-Q8_K_XL-MTP1207-Basalt"
 }
