@@ -169,6 +169,67 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, const cpu::Sw
     return bad;
 }
 
+int check_extremes(Mode mode) {
+    // Sweeps all 16 MXFP4 nibble codes (including -6 and +6) against extreme Q8_0 activations (-127/+127)
+    // to guard the biased +12 vpdpbusd non-saturation boundary against ggml's single-token dot, bit for bit.
+    constexpr int n = 256, rows = 9, T = 8;
+    const bool wide = mode == Mode::Avx512;
+    const size_t stride = ggml_row_size(GGML_TYPE_MXFP4, n), up = stride * (size_t) rows;
+    std::vector<uint8_t> weights(up * 2);
+    for (int r = 0; r < rows * 2; ++r) {
+        uint8_t* rp = weights.data() + (size_t) r * stride;
+        for (int b = 0; b < n / 32; ++b) {
+            uint8_t* blk = rp + (size_t) b * 17;
+            blk[0] = (uint8_t) (125 + ((r + b) & 3));
+            for (int k = 0; k < 16; ++k) {
+                const uint8_t lo = (uint8_t) ((r + b + k) & 0xF);
+                const uint8_t hi = (uint8_t) ((15 - ((r + b + k) & 0xF)) & 0xF);
+                blk[1 + k] = (uint8_t) (lo | (hi << 4));
+            }
+        }
+    }
+    const size_t q8_row = ggml_row_size(GGML_TYPE_Q8_0, n);
+    const uint16_t one_h = 0x3c00u;   // fp16 1.0
+    const int8_t pats[4] = {-127, 127, -126, 126};
+    std::vector<std::vector<uint8_t>> acts(T, std::vector<uint8_t>(q8_row));
+    const void* ap[T];
+    for (int t = 0; t < T; ++t) {
+        for (int b = 0; b < n / 32; ++b) {
+            uint8_t* blk = acts[t].data() + (size_t) b * 34;
+            std::memcpy(blk, &one_h, 2);
+            for (int j = 0; j < 32; ++j) blk[2 + j] = (uint8_t) pats[(t + b + j) & 3];
+        }
+        ap[t] = acts[t].data();
+    }
+    const auto traits = wide ? ggml_get_type_traits_cpu_avx512 : ggml_get_type_traits_cpu_avx2;
+    const auto* dot = traits(GGML_TYPE_MXFP4);
+    const cpu::SwiGlu glu{};
+    std::vector<std::vector<float>> ref_gu(T, std::vector<float>(rows)), ref_dn(T, std::vector<float>(rows));
+    for (int r = 0; r < rows; ++r) {
+        for (int t = 0; t < T; ++t) {
+            float g = 0.f, u = 0.f;
+            dot->vec_dot(n, &g, 0, weights.data() + (size_t) r * stride, 0, ap[t], 0, 1);
+            dot->vec_dot(n, &u, 0, weights.data() + up + (size_t) r * stride, 0, ap[t], 0, 1);
+            ref_gu[t][r] = cpu::swiglu(glu, g, u);
+            ref_dn[t][r] = g;
+        }
+    }
+    int bad = 0;
+    std::vector<std::vector<float>> got(T, std::vector<float>(rows));
+    float* op[T];
+    for (int t = 0; t < T; ++t) op[t] = got[t].data();
+    for (int nt = 1; nt <= T; ++nt) {
+        run_mode(mode, true, weights.data(), stride, up, n, ap, nt, op, 0, rows, glu);
+        for (int t = 0; t < nt; ++t)
+            if (std::memcmp(op[t], ref_gu[t].data(), (size_t) rows * sizeof(float)) != 0) ++bad;
+        run_mode(mode, false, weights.data(), stride, up, n, ap, nt, op, 0, rows);
+        for (int t = 0; t < nt; ++t)
+            if (std::memcmp(op[t], ref_dn[t].data(), (size_t) rows * sizeof(float)) != 0) ++bad;
+    }
+    std::printf("  %-9s extremes n=%d rows=%d: %s\n", mode_name(mode), n, rows, bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int check_dispatch() {
     // Check native_gu_rows and native_down_rows dispatch at both ERNIE-5.5 (2048x2048, SiTU-GLU softcap) and
     // DeepSeek-V4.1-Flash (5120x2304, plain SwiGLU) geometries against ggml's single-token dot, bit for bit.
@@ -332,6 +393,7 @@ int main(int argc, char** argv) {
         bad += check(256, 33, true, false, m, cpu::SwiGlu{0.f, 0.f, 0.f, true});
         bad += check(2048, 37, true, false, m, cpu::SwiGlu{0.f, 4.f, 25.f, false});
         bad += check(2304, 37, false, false, m);
+        bad += check_extremes(m);
     }
     if (cpu::mxfp4_256_fits(0, 64) || cpu::mxfp4_256_fits(64, 0) || cpu::mxfp4_256_fits(-64, 64) ||
         !cpu::mxfp4_256_fits(64, 64))
