@@ -81,8 +81,7 @@ basalt_ship_to_bin(basalt-vision)
 # UTF-8 as the process code page and long paths. Built here directly rather than through the root project's helper,
 # because this project also configures on its own.
 if(MSVC)
-  target_link_options(basalt-vision PRIVATE "/MANIFEST:EMBED"
-                      "/MANIFESTINPUT:${VISION_ROOT}/src/platform/basalt.exe.manifest")
+  target_sources(basalt-vision PRIVATE ${VISION_ROOT}/src/platform/basalt.exe.manifest)
 endif()
 
 if(BUILD_TESTING)
