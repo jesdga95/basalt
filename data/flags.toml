@@ -52,6 +52,9 @@ tokens-file.doc_in = "tokens"
 ple-io.flag = {value = "direct|ram", type = "string", default = "direct", models = ["qwen4exp", "deepseek41", "hy4flash"]}
 ple-io.help = "n-gram table reads. direct (default): 4 KiB SSD\nreads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start"
 ple-io.doc = {type = "`direct`, `ram`", default = "`direct`", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."}
+ple-lock-mib.flag = {value = "N", type = "int", default = -1, models = ["qwen4exp"]}
+ple-lock-mib.help = "with --ple-io ram: the MiB of the table held in RAM from its\nstart (-1, the default: the whole table; 0: no lock); the rest\nstays a file mapping the OS may page out"
+ple-lock-mib.doc = {type = "MiB", default = "`-1`", text = "Qwen4-35B-A3B. With `ple-io ram`, the part of the n-gram table held in RAM from its start: `-1` holds the whole table, `0` holds none of it and lets the OS file cache serve it, and a positive count holds that many MiB (rounded down to a 4 KiB page). Needs `ple-io ram`."}
 ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["qwen4exp"]}
 ple-row-cache.help = "bounded cache of fetched rows, 90 B each (default {default}; 0 = off)"
 ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each."}
