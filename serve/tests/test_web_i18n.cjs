@@ -50,11 +50,11 @@ for (const code of ["es", "ru", "zh"]) {
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
-for (const f of ["app.js", "monitor.js"]) {
+for (const f of ["app.js", "monitor.js", "shell.js", "topbar.js", "share.js", "bench.js"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   for (const m of src.matchAll(/'([a-z][\w]*(?:\.[\w]+)+)'/g)) referenced.add(m[1]);
 }
-for (const f of ["index.html", "monitor.html"]) {
+for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   for (const m of src.matchAll(/data-i18n(?:-[\w-]+)?="([\w.]+)"/g)) referenced.add(m[1]);
 }
@@ -119,14 +119,14 @@ const ctx2 = loadLoader();
 assert.equal(ctx2.textEl.textContent, "Decode");
 assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 
-// both pages load every dictionary before the loader and carry the language picker
-for (const f of ["index.html", "monitor.html"]) {
+// both pages load every dictionary before the loader and carry the top bar
+for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
   assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-ru") > at("i18n-es") && at("i18n-zh") > at("i18n-ru") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
-  assert.ok(src.includes('<div class="ms lang" id="lang"'), `${f}: language picker missing`);
-  assert.ok(!src.includes("<select"), `${f}: the language picker is the shared dropdown, not a native select`);
-  assert.ok(src.indexOf('<script src="web/picker.js"></script>') >= 0 && src.indexOf("web/picker.js") < at("i18n-en"), `${f}: picker.js must precede the dictionaries`);
+  assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
+  assert.ok(!src.includes("<select"), `${f}: the language list is the "..." menu, not a native select`);
+  assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
 }
 
 // selection order: stored choice, else browser language with a dictionary, else English
@@ -170,7 +170,7 @@ assert.equal(chinese.titleEl.attrs.title, "定价与总计");
 console.log("Web i18n dictionaries and loader: passed");
 
 // Visible static text in the pages carries a data-i18n key (its own element), apart from the id and path text the scripts fill in.
-for (const f of ["index.html", "monitor.html"]) {
+for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/<(script|style|head)[\s\S]*?<\/\1>/g, "");
   for (const m of src.matchAll(/<(\w+)([^>]*)>([^<]*[A-Za-z][^<]*)</g)) {
     const text = m[3].trim();

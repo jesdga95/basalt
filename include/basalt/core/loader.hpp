@@ -130,6 +130,10 @@ public:
     /// Whether every byte read so far came around the file cache (a file that would not open that way, or a read that
     /// fell back, says no).
     bool unbuffered() const;
+    /// Whether the loader's live staging buffers are page-locked (false when unallocated or after falling back).
+    bool staging_pinned() const;
+    /// Fault injection for tests: fail pinned staging allocations (`cudaHostAlloc`) to exercise pageable fallback.
+    void set_fail_pinned_staging(bool fail);
 
 private:
     struct Impl;

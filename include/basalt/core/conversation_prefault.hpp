@@ -67,13 +67,16 @@ public:
     // With no destination, pressure or reset discards everything already published.
     size_t close(ConversationSegmentPool* destination = nullptr) {
         Ready* head = ready_.exchange(&closed_);
+        // This job may supplement a compatible reserve retained from an older plan.
+        const size_t destination_limit = destination && !sizes_.empty()
+            ? destination->bytes() + limit_bytes_ : limit_bytes_;
         size_t released = 0;
         while (head && head != &closed_) {
             std::unique_ptr<Ready> entry(head);
             head = entry->next;
             released += entry->buffer.size();
             if (destination) destination->recycle(entry->buffer, sizes_.empty()
-                ? target() * ConversationBuffer::segment_bytes : limit_bytes_, !sizes_.empty());
+                ? target() * ConversationBuffer::segment_bytes : destination_limit, !sizes_.empty());
         }
         if (reservation_) {
             reserved_ -= released;
