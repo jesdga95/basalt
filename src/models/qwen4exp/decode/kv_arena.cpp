@@ -168,4 +168,14 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
     return true;
 }
 
+uint64_t KvArena::unmap_bytes(int64_t cells) const {
+    uint64_t b = 0;
+    for (const Array& a : arrays_) {
+        const uint64_t want = need(a, cells);
+        // the same walk as `unmap`: from the back, while a mapping starts at or above the cut
+        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it) b += it->bytes;
+    }
+    return b;
+}
+
 }  // namespace basalt::core
