@@ -1,0 +1,43 @@
+{
+  "submitter": "giveen",
+  "date": "2026-12-11",
+  "commit": "d1ce850751",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 475,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 46.7
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 8,
+      "power_w": 150,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.8
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 69.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 26554.1,
+  "prefill_64k_tps": 25820.5,
+  "decode_tps": 941.2,
+  "decode_conv_tps": 555.6,
+  "decode_struct_tps": 1295.4,
+  "decode_prose_tps": 477.0,
+  "accept_conv_pct": 64.3,
+  "accept_struct_pct": 94.7,
+  "accept_prose_pct": 62.0,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8"
+}
