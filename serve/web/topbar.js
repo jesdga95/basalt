@@ -87,8 +87,8 @@ const BTBar = (function () {
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null;
-  const ACT = { "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")],
-                "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] };
+  const ACT = () => ({ "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")],
+                       "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] });
 
   function control(path, id) {
     if (pending) return;
@@ -100,7 +100,7 @@ const BTBar = (function () {
         if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
         p.ok = true;           // the next reading of the models list settles it
       })
-      .catch(e => { if (pending === p) pending = null; failed = { text: `${ACT[path][1]}: ${e.message}`, until: Date.now() + 8000 }; render(); });
+      .catch(e => { if (pending === p) pending = null; failed = { path, message: e.message, until: Date.now() + 8000 }; render(); });
   }
   // whether the models list shows the pending action took; a post that answered ok settles at the next reading anyway
   function settle(models) {
@@ -125,7 +125,7 @@ const BTBar = (function () {
     const m = models.find(x => x.status.value === "loaded" && !x.asleep)
       || models.find(x => x.status.value === "loaded" && x.parked_mib == null);
     if (!m) return { hidden: true };
-    if (pending) return { hidden: false, id: m.id, disabled: true, label: pending.path === "v1/unload" ? ACT["v1/unload"][0] : t("topbar.unloadModel"), title: "" };
+    if (pending) return { hidden: false, id: m.id, disabled: true, label: pending.path === "v1/unload" ? ACT()["v1/unload"][0] : t("topbar.unloadModel"), title: "" };
     const busy = live.state === "reading" || live.state === "generating" || live.queued > 0;
     return { hidden: false, id: m.id, disabled: busy, label: t("topbar.unloadModel"), title: busy ? t("models.requestRunningOrQueued") : t("models.unloadTitle", { id: m.id }) };
   }
@@ -137,7 +137,7 @@ const BTBar = (function () {
     if (!m) return { hidden: true };
     const wake = !!m.asleep || live.state === "asleep", act = wake ? "wake" : "sleep";
     const busy = !!pending || live.state === "reading" || live.state === "generating" || live.queued > 0;
-    const label = pending && (pending.path === "sleep" || pending.path === "wake") ? ACT[pending.path][0] : t(wake ? "topbar.wakeModel" : "topbar.sleepModel");
+    const label = pending && (pending.path === "sleep" || pending.path === "wake") ? ACT()[pending.path][0] : t(wake ? "topbar.wakeModel" : "topbar.sleepModel");
     return { hidden: false, act, disabled: busy, label, title: busy && !pending ? t("models.requestRunningOrQueued") : t(wake ? "topbar.wakeTitle" : "topbar.sleepTitle") };
   }
 
@@ -152,7 +152,7 @@ const BTBar = (function () {
     const name = (models.find(m => m.status.value === "loading") || {}).id || eng.model || "";
     if (failed && Date.now() > failed.until) failed = null;
     let word = "", s = "", tip = "", icon = "";
-    if (failed) { word = failed.text.split(":")[0]; s = "offline"; tip = failed.text; }
+    if (failed) { const f = ACT()[failed.path][1]; word = f; s = "offline"; tip = `${f}: ${failed.message}`; }
     else if (pending && pending.path === "v1/load") { word = t("ui.loading"); s = "loading"; }
     else if (up) { word = t("ui.checking"); s = "loading"; tip = t("ui.checkingModelsLine", { checked: up.checked, total: up.total }); }
     else if (weights) { word = isNum(ld.percent) ? `${ld.percent}%` : t("ui.loading"); s = "loading"; }
@@ -215,7 +215,7 @@ const BTBar = (function () {
     return pp(" mdl", rows, t("topbar.models"));
   }
   function morePop(v) {
-    const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lg" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
+    const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lng" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
       + `<span class="tx">${esc(BTI18N.names[c])}</span>${c === BTI18N.lang ? ICO.check : ""}</button>`).join("");
     const u = v.off ? { hidden: true } : unloadView(v.models, v.live);
     let un = "";
@@ -285,7 +285,8 @@ const BTBar = (function () {
     if (el.getAttribute("aria-disabled") === "true" || el.disabled) return;
     if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; confirm = false; clearTimeout(confirmTimer); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp .mi:not(:disabled)"); if (f) f.focus(); } return; }
     if (el.dataset.model) { open = null; render(); control("v1/load", el.dataset.model); return; }
-    if (el.dataset.lang) { BTI18N.setLang(el.dataset.lang); return; }
+    // a language pick closes the menu like any other pick; the switch then redraws the console in place
+    if (el.dataset.lang) { open = null; BTI18N.setLang(el.dataset.lang); render(); return; }
     const a = el.dataset.act;
     if (a === "ask") { confirm = true; clearTimeout(confirmTimer); confirmTimer = setTimeout(() => { confirm = false; render(); }, 3000); render(); const f = top.querySelector('[data-k="u:ok"]'); if (f) f.focus(); }
     else if (a === "unload") {
@@ -331,6 +332,8 @@ const BTBar = (function () {
   }
   // the page the bar marks as current (the shell calls it on every switch)
   function setPage(which) { if (which === page) return; page = which; render(); }
+  // a language switch: the bar redraws from its state (an open menu in place, the focused item keeping focus)
+  BTI18N.onChange(() => { last = ""; render(); });
   // the one state stream for every view: the bar takes each state, then onState(data) hands it to the view on screen (null when
   // the server is locked or offline). Opens it; the returned function opens it again, e.g. once a key is accepted.
   function follow(onState) {
@@ -345,5 +348,5 @@ const BTBar = (function () {
     const m = (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
     return m ? m.id : (M.engine || {}).model || "";
   }
-  return { init, update, setPage, rig, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed }) };
+  return { init, update, setPage, rig, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, unloadView, state: () => ({ pending, failed: failed && { ...failed, text: `${ACT()[failed.path][1]}: ${failed.message}` } }) };
 })();

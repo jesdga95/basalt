@@ -39,6 +39,9 @@ const BTShell = (function () {
     show(name, true);
   }
 
+  // a language switch: the page title is the shell's; each view and the bar redraw themselves from their own subscriptions
+  BTI18N.onChange(() => { if (current) document.title = VIEWS[current].title(); });
+
   function init() {
     BTBar.init(document.getElementById("top"), viewOf(location.pathname));
     BTLock.init(() => { connect(); if (BTViews[current].unlocked) BTViews[current].unlocked(); });
