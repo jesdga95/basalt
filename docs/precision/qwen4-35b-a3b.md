@@ -33,7 +33,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
 | DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
-| KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `q4_0`, `k8v4` and `k8v5` are accepted and not measured on this model |
+| KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `--kv nvfp4-direct` stores the same codes and scales without the rotation; `q4_0`, `k8v4` and `k8v5` are accepted and not measured on this model |
 
 ## Quality against BF16
 
@@ -125,6 +125,10 @@ at 200 W, all experts in VRAM:
 
 Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.04 points against int8: the price of its
 half-size cache. nvfp4 is opt-in for that reason. On quality suite v2 with the published pack the price against int8 is about +0.004 to +0.008 KLD (int8 is nearly free there); its speed is in the [guide](../models/qwen4-35b-a3b.md#kv-cache-formats).
+
+`--kv nvfp4-direct` stores the same E2M1 codes and scales without the FWHT-256 rotation. Teacher-forced on the engine's
+score protocol against the engine's fp16 KV reference (455 positions): top-1 100% in all of int8, nvfp4 and nvfp4-direct,
+KL 0.0118 / 0.0185 / 0.0237 — the direct-vs-rotated gap is the same order as the rotated-vs-int8 one.
 
 ### Written conversations in transformers
 
