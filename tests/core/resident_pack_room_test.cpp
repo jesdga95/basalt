@@ -1,6 +1,7 @@
 // tests/core/resident_pack_room_test.cpp - how many experts of the complement a RAM copy may pack when the adaptive
 // swaps' free places have to live beside them (CPU only: the sizing arithmetic, no GPU, no file, no model).
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/expert_source.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +79,15 @@ int run_resident_pack_room_test() {
     check(ram_tier_pack_bytes(room, room, kSpares, kPlace) == room - kSpares, "the pack is bound by the pinned room");
     check(ram_tier_room(avail, reserve, true) - ram_tier_pack_bytes(room, room, kSpares, kPlace) == kSpares,
           "the pinned room leaves the places beside the pack");
+
+    // The soft mode is sized to what fits, so its complement already does not fit the room: its pack takes the room
+    // whole and the places get only what the packed experts leave, not experts taken out of the pack.
+    check(basalt::core::detail::pack_spare_bytes(true, kSpares) == 0, "the soft mode funds no places from the pack");
+    const uint64_t soft_packed = ram_tier_pack_bytes(kRoom, kRoom,
+                                                     basalt::core::detail::pack_spare_bytes(true, kSpares), kPlace);
+    check(soft_packed == kRoom, "the soft mode keeps the packed experts whole");
+    check(beside(soft_packed) == 0, "the soft mode leaves the places only the pack's leftovers");
+    check(basalt::core::detail::pack_spare_bytes(false, kSpares) == kSpares, "a sized pack funds the places");
 
     std::printf("resident_pack_room_test: %d checks\n", checks);
     return 0;
