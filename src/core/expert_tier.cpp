@@ -1576,19 +1576,23 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
 }
 
 void ExpertTier::finish_cpu() {
+    const bool had_cpu = cpu_batch_active_;
     if (cpu_batch_active_) {
         cpu_batch_active_ = false;
         pool_->finish_split_multi_native();
     }
-    if (!fetch_active_.exchange(false, std::memory_order_acquire)) return;
+    if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
     const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
     const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
     if (q == cudaSuccess || q == cudaErrorNotReady) {
-        // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small
+        // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small.
+        // Only a layer that ran a CPU batch beside the bus measures anything: with every miss on the bus the query says
+        // busy no matter how the split performs.
         const bool bus_busy = (q == cudaErrorNotReady) || peer_busy;
         const int reg = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
         const float cur = bus_share_[reg].load(std::memory_order_relaxed);
-        bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy), std::memory_order_relaxed);
+        const uint32_t obs = bus_obs_[reg].fetch_add(1, std::memory_order_relaxed);
+        bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy, obs), std::memory_order_relaxed);
     }
 }
 
@@ -1863,6 +1867,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // permanent admission behind earns_slot() so burst misses stream through scratch without thrashing warm LRU.
     const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
     int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
+    // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
+    // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
+    if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
