@@ -1776,8 +1776,10 @@ bool GlmForward::run_impl(int seq, const int32_t* tokens, const float* emb_rows,
         logit_rows_ = rows;
     }
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it
-    // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window.
-    if (drafts_ && !mtp_rows(tokens, n_tokens, pos, err)) return false;
+    // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window. An image window carries
+    // embeddings, not token ids, so it has no next-token row to draft from: its rows stay stale (never wrong), and the
+    // text window that follows re-completes them from the last kept hidden.
+    if (drafts_ && tokens && !mtp_rows(tokens, n_tokens, pos, err)) return false;
     return ck(core::window_sync::host_sync(session_.stream()), "the forward pass", err);
 }
 

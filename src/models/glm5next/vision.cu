@@ -250,6 +250,7 @@ __global__ void k_layernorm_gelu_bf16(const float* x, const float* w, const floa
     float tot = 0.f;
     for (int i = 0; i < 8; ++i) tot += red[i];
     const float mean = tot / (float) cols;
+    __syncthreads();   // every warp has read the mean's `red` before the variance overwrites it
 
     float sq = 0.f;
     for (int i = threadIdx.x; i < cols; i += 256) {
