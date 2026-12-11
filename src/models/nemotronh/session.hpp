@@ -9,6 +9,7 @@
 
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/core/expert_tier.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/nemotronh/pack.hpp"
 #include "models/nemotronh/prompt_moe.hpp"
@@ -73,6 +74,9 @@ private:
     bool mlp(int layer, const float* normed, float* out, int T, std::string& err);
     bool moe(int layer, const float* normed, float* out, int T, std::string& err);
     void reset_states();
+    /// The CPU's share of the last decode MoE layer, left running while the host queued what follows: waited for, its
+    /// word raised, its misses promoted.
+    void finish_pending();
     const DevTensor* need(int layer, const char* suffix, std::string& err) const;
 
     NemotronModel& model_;
@@ -110,6 +114,14 @@ private:
     float* h_x_ = nullptr;           // pinned: the experts' activations of a window
     void* h_join_ = nullptr;         // mapped: the word the sum waits on while the pool writes its rows
     void* d_join_ = nullptr;
+    cudaEvent_t ids_ready_ = nullptr;   // a decode MoE layer's picks and latent rows are on the host
+    struct PendingCpu {
+        bool on = false;
+        int layer = -1;
+        core::ExpertTier::Lookup lk;
+        core::JoinWord jw;
+    };
+    std::unique_ptr<PendingCpu> pend_;
     uint32_t join_seq_ = 0;
     // logits and sampling
     int n_vocab_ = 0;

@@ -139,8 +139,10 @@ NemotronSession::NemotronSession(NemotronModel& model, std::string& err) : model
             "the pinned picks", err) ||
         !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_x_), (size_t) T * W * sizeof(float), cudaHostAllocDefault), "the pinned rows", err) ||
         !ck(cudaHostAlloc(&h_join_, 64, cudaHostAllocMapped | cudaHostAllocPortable), "the join word", err) ||
-        !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "the join word's mapping", err))
+        !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "the join word's mapping", err) ||
+        !ck(cudaEventCreateWithFlags(&ids_ready_, cudaEventDisableTiming), "the picks' event", err))
         return;
+    pend_ = std::make_unique<PendingCpu>();
     std::memset(h_join_, 0, 64);
     std::string why;
     if (!open_prompt_path(why)) {
@@ -249,7 +251,9 @@ NemotronSession::~NemotronSession() {
         if (p) cudaFree(p);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_x_) cudaFreeHost(h_x_);
+    if (pend_) finish_pending();
     if (h_join_) cudaFreeHost(h_join_);
+    if (ids_ready_) cudaEventDestroy(ids_ready_);
     pmoe_.reset();
     if (ws_)
         for (void* q : ws_->blocks) cudaFree(q);
@@ -258,6 +262,15 @@ NemotronSession::~NemotronSession() {
     for (void* q : mmq_pad_) cudaFree(q);
     if (h_wids_) cudaFreeHost(h_wids_);
     if (stream_) cudaStreamDestroy(stream_);
+}
+
+void NemotronSession::finish_pending() {
+    if (!pend_ || !pend_->on) return;
+    core::ExpertTier* tier = model_.tier();
+    tier->finish_cpu();
+    pend_->jw.raise();
+    tier->promote(pend_->layer, pend_->lk);
+    pend_->on = false;
 }
 
 void NemotronSession::reset_states() {
@@ -425,17 +438,20 @@ bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std
         if (!proj(lat_down, normed, s->latent, T, W, E, err)) return false;
         lat = s->latent;
     }
-    // the shared expert on the normed row, on the card while the experts are found
+    if (!ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "expert ids", err) ||
+        !ck(cudaMemcpyAsync(h_x_, lat, (size_t) T * W * sizeof(float), cudaMemcpyDeviceToHost, stream_), "expert activation", err) ||
+        !ck(cudaEventRecord(ids_ready_, stream_), "expert ids", err))
+        return false;
+    // the shared expert on the normed row, on the card while the host and the CPU work on the routed experts
     if (sh_up && sh_down) {
         const int SF = g.n_ff_shexp * g.n_shared;
         if (!proj(sh_up, normed, s->up, T, SF, E, err)) return false;
         relu2(s->up, (int64_t) T * SF, stream_);
         if (!proj(sh_down, s->up, s->aux, T, E, SF, err)) return false;
     }
-    if (!ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "expert ids", err) ||
-        !ck(cudaMemcpyAsync(h_x_, lat, (size_t) T * W * sizeof(float), cudaMemcpyDeviceToHost, stream_), "expert activation", err) ||
-        !ck(core::window_sync::host_sync(stream_), "expert ids", err))
-        return false;
+    // the layer before's CPU share ends here: the copies above are queued behind its word
+    finish_pending();
+    if (!ck(cudaEventSynchronize(ids_ready_), "expert ids", err)) return false;
     for (int t0 = 0; t0 < T; t0 += kBlockTokens) {
         const int nt = std::min(kBlockTokens, T - t0);
         tier->pump(layer, 2 + nt);
@@ -513,6 +529,17 @@ bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std
             kernels::wait_flag_ge((const uint32_t*) d_join_, jw.value, stream_);
         }
         weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, W, s->esum + (size_t) t0 * W, stream_);
+        if (cpu && !reading && T <= kBlockTokens) {
+            // the host goes on queueing the layers that follow, all behind the word; the CPU's share ends before the next
+            // wait on the host (finish_pending)
+            pend_->on = true;
+            pend_->layer = layer;
+            pend_->lk = lk;
+            pend_->jw = jw;
+            jw.armed = false;
+            tier->mark_gap(stream_);
+            break;
+        }
         if (cpu) tier->finish_cpu();
         if (reading) {
             if (!tier->await_reads(err)) return false;
@@ -583,17 +610,25 @@ bool NemotronSession::layers(int T, int64_t pos, int logit_rows, std::string& er
             case 'E': ok = moe(l, s->normed, s->mix, T, err); break;
             default: ok = mlp(l, s->normed, s->mix, T, err); break;
         }
-        if (!ok) return false;
+        if (!ok) {
+            finish_pending();
+            return false;
+        }
         kernels::add_scaled(s->x, s->mix, nullptr, (int64_t) T * E, stream_);
     }
     const DevTensor* on = need(-1, "output_norm.weight", err);
     const DevTensor* head = need(-1, "output.weight", err);
-    if (!on || !head) return false;
+    if (!on || !head) {
+        finish_pending();
+        return false;
+    }
     const int rows = std::max(1, std::min(logit_rows, T));
     const float* last = s->x + (size_t) (T - rows) * E;
     kernels::rms_norm_rows(last, (const float*) on->ptr, s->normed, rows, E, g.rms_eps, stream_);
     wide_ = false;   // the head reads a window's rows at most
-    if (!proj(head, s->normed, rows_, rows, g.n_vocab, E, err)) return false;
+    const bool head_ok = proj(head, s->normed, rows_, rows, g.n_vocab, E, err);
+    finish_pending();
+    if (!head_ok) return false;
     logit_rows_ = rows;
     ran_ = true;
     return ck(cudaGetLastError(), "the forward pass", err);
