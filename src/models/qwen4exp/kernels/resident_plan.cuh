@@ -22,7 +22,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
                                                     const uint8_t* cache_base, const unsigned long long* slot_off,
                                                     long long blob, int32_t* __restrict__ pl, long long capx,
                                                     uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err,
-                                                    uint32_t* tally = nullptr) {
+                                                    uint32_t* tally = nullptr, bool allow_dropped = false) {
     __shared__ int32_t s_ids[kResidentPlanEntries];
     __shared__ uint16_t s_rank[kResidentPlanEntries];   // an entry's place among its expert's entries
     __shared__ int32_t s_cnt[kResidentPlanExperts];
@@ -34,6 +34,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
     for (int j = tid; j < n; j += kResidentPlanMax) {
         const int32_t eid = ids[j];
         s_ids[j] = eid;
+        if (allow_dropped && eid == -1) continue;
         if (eid < 0 || eid >= n_expert || res[eid] < 0) atomicOr(&s_bad, 1);
         else if (tally != nullptr) atomicAdd(&tally[eid], 1u);   // the expert map's routed counts
     }
@@ -52,13 +53,14 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         for (int c = 0; c < n; c += 32) {
             const int j = c + tid;
             const int x = j < n ? s_ids[j] : -1;
-            unsigned same = __ballot_sync(0xffffffffu, j < n);   // the lanes of x: ten ballots (match.any is slow)
+            const bool valid = j < n && x >= 0;
+            unsigned same = __ballot_sync(0xffffffffu, valid);   // the lanes of x: ten ballots (match.any is slow)
 #pragma unroll
             for (int bit = 0; bit < 10; ++bit) {
                 const unsigned set = __ballot_sync(0xffffffffu, (x >> bit) & 1);
                 same &= (x >> bit) & 1 ? set : ~set;
             }
-            if (j < n) {
+            if (valid) {
                 const int base = s_cnt[x], r = base + __popc(same & ((1u << tid) - 1u));
                 s_rank[j] = (uint16_t) r;
                 if (r == 0) s_first[x] = j;
@@ -84,15 +86,16 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
     // an exclusive scan over the entries (an expert counted at its first entry), two entries a thread
     __shared__ int32_t s_wg[32], s_we[32];
     __shared__ int32_t s_grp[kResidentPlanExperts], s_ent[kResidentPlanExperts];
-    __shared__ int s_groups;
+    __shared__ int s_groups, s_entries;
     {
         const int lane = tid & 31, warp = tid >> 5;
         int wg[2] = {0, 0}, we[2] = {0, 0}, x[2] = {-1, -1};
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int j = 2 * tid + i;
-            if (j < n && s_first[s_ids[j]] == j) {
-                x[i] = s_ids[j];
+            const int32_t eid = j < n ? s_ids[j] : -1;
+            if (eid >= 0 && s_first[eid] == j) {
+                x[i] = eid;
                 wg[i] = (s_cnt[x[i]] + kGroupMaxEntries - 1) / kGroupMaxEntries;
                 we[i] = s_cnt[x[i]];
             }
@@ -115,7 +118,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
             }
             s_wg[lane] = g - g_in;   // the warps before: exclusive
             s_we[lane] = en - e_in;
-            if (lane == 31) s_groups = g;
+            if (lane == 31) { s_groups = g; s_entries = en; }
         }
         __syncthreads();
         int bg = s_wg[warp] + ig - (wg[0] + wg[1]), be = s_we[warp] + ie - (we[0] + we[1]);
@@ -139,16 +142,19 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         }
     }
     for (int j = tid; j < n; j += kResidentPlanMax) {
-        const int at = s_ent[s_ids[j]] + s_rank[j];
+        const int32_t eid = s_ids[j];
+        if (eid < 0) continue;
+        const int at = s_ent[eid] + s_rank[j];
         dst[at] = j;
         tok[at] = j / k;
     }
     if (tid == 0) {
         const int groups = s_groups;
-        start[groups] = n;
-        start2[0] = n;
+        const int entries = s_entries;
+        start[groups] = entries;
+        start2[0] = entries;
         counts[0] = groups;
-        counts[1] = n;
+        counts[1] = entries;
         counts[2] = 0;
         if (skip != nullptr) {
             __threadfence();

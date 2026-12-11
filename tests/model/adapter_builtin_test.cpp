@@ -156,6 +156,36 @@ int main(int argc, char** argv) {
         check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
                   all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
               "qwen4exp: every lossy flag, bare ones at their defaults, in the warning order");
+        const auto cp_bare = lossy_of(*q, {"--route-coprune"});
+        check(cp_bare.size() == 1 && cp_bare[0].flag == "--route-coprune" &&
+                  cp_bare[0].effect == "--route-coprune 4:0.16:2 prunes low-utility window experts",
+              "qwen4exp bare --route-coprune defaults to safe (4:0.16:2) and is lossy");
+        const auto cp_safe = lossy_of(*q, {"--route-coprune", "safe"});
+        check(cp_safe.size() == 1 && cp_safe[0].effect == "--route-coprune 4:0.16:2 prunes low-utility window experts",
+              "qwen4exp --route-coprune safe preset");
+        const auto cp_custom = lossy_of(*q, {"--route-coprune", "3:0.19:1", "--resident-experts"});
+        check(cp_custom.size() == 1 && cp_custom[0].effect == "--route-coprune 3:0.19:1 prunes low-utility window experts",
+              "qwen4exp --route-coprune custom K:W:P");
+        const auto cp_next = lossy_of(*q, {"--route-coprune", "--resident-experts"});
+        check(cp_next.size() == 1 && cp_next[0].effect == "--route-coprune 4:0.16:2 prunes low-utility window experts",
+              "qwen4exp bare --route-coprune does not swallow the following flag");
+        for (const char* removed_preset : {"balanced", "turbo"}) {
+            const auto o = q->make_options();
+            std::vector<std::string> words = {"basalt", "--route-coprune", removed_preset};
+            std::vector<char*> argv;
+            for (auto& w : words) argv.push_back(w.data());
+            int i = 1;
+            check(take_flag(*q, argv, i, *o) && i == 2,
+                  "qwen4exp --route-coprune does not accept removed named presets");
+        }
+        for (const char* bad_spec : {"10:0.16", "0:0.16", "4:0", "4:1.5", "4:0.16:99", "4"}) {
+            const auto o = q->make_options();
+            std::vector<std::string> words = {"basalt", "--route-coprune", bad_spec};
+            std::vector<char*> argv;
+            for (auto& w : words) argv.push_back(w.data());
+            int i = 1;
+            check(!take_flag(*q, argv, i, *o), "qwen4exp --route-coprune rejects invalid spec");
+        }
     }
     // the routing flags of every mixture-of-experts model: the bare prior is the model's own; the tail skip needs the pack's
     // experts per token, so without a pack it is refused
@@ -174,6 +204,8 @@ int main(int argc, char** argv) {
     }
     check(model::find_flag("--route-prior", "qwen35") == nullptr && model::find_flag("--route-prior", "hy4flash") != nullptr,
           "a dense model does not take the routing flags");
+    check(model::find_flag("--route-coprune", "qwen35") == nullptr && model::find_flag("--route-coprune", "qwen4exp") != nullptr,
+          "a dense model does not take --route-coprune");
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
         const auto tf = e->tool_form();
         check(tf.call_open == "<ernie:tool_call>\n" && tf.call_close == "\n</ernie:tool_call>" &&

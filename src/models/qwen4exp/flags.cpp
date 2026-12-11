@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 
@@ -19,6 +20,28 @@ namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
 constexpr int kTopK = 10;                // the routed experts per token
 constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log probability
+constexpr basalt::kernels::CoPruneSpec kCoPruneSafe{4, 0.16f, 2};
+constexpr int kCoPruneMaxProtect = 16;
+
+bool parse_coprune_spec(const char* s, basalt::kernels::CoPruneSpec& out) {
+    if (std::strcmp(s, "safe") == 0) { out = kCoPruneSafe; return true; }
+    char* e1 = nullptr;
+    const long km = std::strtol(s, &e1, 10);
+    if (e1 == s || *e1 != ':' || km < 1 || km >= kTopK) return false;
+    char* e2 = nullptr;
+    const float wm = std::strtof(e1 + 1, &e2);
+    if (e2 == e1 + 1 || !(wm > 0.0f && wm <= 1.0f)) return false;
+    long prot = kCoPruneSafe.protect;
+    if (*e2 == ':') {
+        char* e3 = nullptr;
+        prot = std::strtol(e2 + 1, &e3, 10);
+        if (e3 == e2 + 1 || *e3 != '\0' || prot < 0 || prot > kCoPruneMaxProtect) return false;
+    } else if (*e2 != '\0') {
+        return false;
+    }
+    out = {(int) km, wm, (int) prot};
+    return true;
+}
 }  // namespace
 
 bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, Options& o, int& code) {
@@ -65,6 +88,24 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::adapt_every: o.adapt_every = (int) value.number; o.adapt_every_given = true; break;
     case Flag::adapt_decay: o.adapt_decay = (float) value.real; o.adapt_decay_set = true; break;
     case Flag::prefill_cpu_share: o.prefill_cpu_share = value.real; break;
+    case Flag::route_coprune: {   // optional single preset (safe) or K:W[:P]
+        o.route_coprune = kCoPruneSafe;
+        if (const char* p = args.peek(); p != nullptr && p[0] != '\0') {
+            const bool is_preset = std::strcmp(p, "safe") == 0;
+            const bool is_numeric = p[0] >= '0' && p[0] <= '9';
+            if (is_preset || is_numeric) {
+                args.take();
+                if (!parse_coprune_spec(p, o.route_coprune)) {
+                    basalt::log::error("basalt",
+                                       "--route-coprune: expected safe or K:W[:P] (K in 1..%d, W in (0, 1], P in 0..%d)",
+                                       kTopK - 1, kCoPruneMaxProtect);
+                    code = 2;
+                    return true;
+                }
+            }
+        }
+        break;
+    }
     case Flag::relaxed_drafting:   // the value is optional: a number in (0, 1] when one follows
         o.relaxed_drafting = kRelaxedDraftingDefault;
         if (args.peek() != nullptr) {
@@ -179,6 +220,11 @@ std::optional<int> finish_flags(Options& o) {
     if (o.relaxed_drafting > 0.0f) {
         std::snprintf(effect, sizeof effect, "--relaxed-drafting %g accepts draft tokens the model would not pick", (double) o.relaxed_drafting);
         o.lossy.push_back({"--relaxed-drafting", effect});
+    }
+    if (o.route_coprune.k_min > 0) {
+        std::snprintf(effect, sizeof effect, "--route-coprune %d:%g:%d prunes low-utility window experts",
+                      o.route_coprune.k_min, (double) o.route_coprune.w_min, o.route_coprune.protect);
+        o.lossy.push_back({"--route-coprune", effect});
     }
     return model::finish_route_flags(o, kTopK, kRoutePriorBare, "basalt");
 }

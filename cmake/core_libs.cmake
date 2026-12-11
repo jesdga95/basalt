@@ -122,6 +122,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/mhc_plain.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/route_tail_skip.cu
+                        src/kernels/cuda/route_coprune.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/ngram/ple_reader.cpp)
