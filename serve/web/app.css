@@ -119,9 +119,9 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi .tx { flex: 1; min-width: 0; display: grid; gap: 3px; }
 .pp .mi .tx > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pp .mi.ld { color: var(--fg); }
-.pp .mi.ld .ic, .pp .mi.lg .ic { color: var(--fg); }
-.pp .mi.lg { min-height: 32px; padding-left: 34px; }
-.pp .mi.lg[aria-checked="true"] { color: var(--fg); }
+.pp .mi.ld .ic, .pp .mi.lng .ic { color: var(--fg); }
+.pp .mi.lng { min-height: 32px; padding-left: 34px; }
+.pp .mi.lng[aria-checked="true"] { color: var(--fg); }
 .pp .mi.un { min-height: 36px; }
 /* the model menu: a model a row, the rows divided; the name over its facts (context | cards | size | inputs, divided by
    short rules) and the state icon centred at the right; an unloaded model's power icon lights on hover */

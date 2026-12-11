@@ -215,7 +215,7 @@ const BTBar = (function () {
     return pp(" mdl", rows, t("topbar.models"));
   }
   function morePop(v) {
-    const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lg" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
+    const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lng" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
       + `<span class="tx">${esc(BTI18N.names[c])}</span>${c === BTI18N.lang ? ICO.check : ""}</button>`).join("");
     const u = v.off ? { hidden: true } : unloadView(v.models, v.live);
     let un = "";
