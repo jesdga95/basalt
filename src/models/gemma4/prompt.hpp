@@ -26,7 +26,7 @@ struct Geometry;
 class PromptPath {
 public:
     ~PromptPath();
-    bool init(const Gemma4Model& m, std::string& err);
+    bool init(const Gemma4Model& m, int card, std::string& err);
     /// [vision] The buffers go back to the driver while a request's pictures are read (no chunk runs then: ENC comes between
     /// calls, each of which syncs its stream), and come back before the next chunk; `unpark` fails when the card no longer
     /// has their room.

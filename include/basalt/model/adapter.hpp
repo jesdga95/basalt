@@ -510,6 +510,8 @@ public:
     virtual const ModelDesc& desc() const = 0;
     /// The context the loaded model runs with, when it sizes that itself (0: the caller's --max-context stands).
     virtual int64_t context() const { return 0; }
+    /// True when this loaded split has both logical parts on the main card for --diag-gpu-same.
+    virtual bool split_on_one_card() const { return false; }
     /// Everything the model will hold is decided and allocated, in the order its sizing depends on (its weights, then what
     /// is sized from the memory left: caches, tiers, prompt stages), and every byte it reads is queued in `reads`; no byte
     /// is placed.  The model makes its req.sessions sessions here, into `sessions`, when what it sizes from the memory left

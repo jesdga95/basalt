@@ -142,7 +142,7 @@ struct Shared {
             return false;
         }
         if (!main && !m.split()) return true;
-        if (!prompt.init(m, err)) return false;
+        if (!prompt.init(m, m.split() && !main ? 1 : 0, err)) return false;
         if (main) {   // vision borrows the first card's prompt buffers, including on a layer split
             owner = &m;
             m.set_prompt(&prompt);

@@ -89,6 +89,7 @@ public:
     int64_t context() const override { return ctx_; }
     std::string gpu_report(int card) const override { return split() ? split_report((size_t) card) : std::string(); }
     bool split() const { return cut_ > 0; }
+    bool split_on_one_card() const override { return split() && card_device(0) == card_device(1); }
     int cut() const { return cut_; }
     int card_of(int layer) const { return split() && layer >= cut_ ? 1 : 0; }
     int card_device(int card) const { return card == 1 && second_ >= 0 ? second_ : device_; }
