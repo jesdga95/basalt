@@ -151,29 +151,6 @@ struct Acc128Store<NT, true> {
     inline __m128 load(int t) const { return _mm_load_ps(buf[t]); }
 };
 
-template<int NT, bool Stack>
-struct ScalarAccStore {
-    float v[NT];
-    inline void zero() {
-        for (int t = 0; t < NT; ++t) v[t] = 0.0f;
-    }
-    inline void add(int t, float delta) { v[t] += delta; }
-    inline float load(int t) const { return v[t]; }
-};
-
-template<int NT>
-struct ScalarAccStore<NT, true> {
-    alignas(32) float buf[NT];
-    inline void zero() {
-        const __m128 z = _mm_setzero_ps();
-        for (int t = 0; t < NT; ++t) _mm_store_ss(buf + t, z);
-    }
-    inline void add(int t, float delta) {
-        _mm_store_ss(buf + t, _mm_add_ss(_mm_load_ss(buf + t), _mm_set_ss(delta)));
-    }
-    inline float load(int t) const { return buf[t]; }
-};
-
 // ---- Q2_K x Q8_K (ggml_vec_dot_q2_K_q8_K)
 // Both q2 in [0..3] and scales in [0..15] are unsigned and share one scale per 16-element half-lane, so q2 * scale
 // fits in [0..45] (uint8). Folding scales into 8 weight vectors via a 4-entry LUT per lane keeps all 8 vectors and
@@ -685,7 +662,8 @@ void q5k_dot(const block_q5_K* x, int nb, const void* const* act, float* res) {
             const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
             const __m128i h1 = _mm_hadd_epi32(prod, prod);
             const __m128i hsum = _mm_hadd_epi32(h1, h1);
-            summs += (-y[i].d * xdmin) * (float) _mm_extract_epi32(hsum, 0);
+            const float dmin = -y[i].d * xdmin;
+            summs += dmin * (float) _mm_extract_epi32(hsum, 0);
 
             const __m128i sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
             const __m256i scales = _mm256_insertf128_si256(_mm256_castsi128_si256(sc128), sc128, 1);
@@ -729,9 +707,8 @@ void q5k_dot(const block_q5_K* x, int nb, const void* const* act, float* res) {
         res[0] = hsum_float_8(acc) + summs;
     } else {
     AccStore<NT, (NT > 2)> acc;
-    ScalarAccStore<NT, (NT > 2)> summs;
+    alignas(32) float summs[NT] = {};
     acc.zero();
-    summs.zero();
     for (int i = 0; i < nb; ++i) {
         float xd, xdmin;
         half_pair(&x[i], xd, xdmin);
@@ -757,7 +734,8 @@ void q5k_dot(const block_q5_K* x, int nb, const void* const* act, float* res) {
             const __m128i prod = _mm_madd_epi16(mins, q8s);
             const __m128i h1 = _mm_hadd_epi32(prod, prod);
             const __m128i hsum = _mm_hadd_epi32(h1, h1);
-            summs.add(t, (-y->d * xdmin) * (float) _mm_extract_epi32(hsum, 0));
+            const float dmin = -y->d * xdmin;
+            summs[t] += dmin * (float) _mm_extract_epi32(hsum, 0);
         }
         alignas(32) int32_t sumi_buf[NT][8];
 
@@ -809,7 +787,7 @@ void q5k_dot(const block_q5_K* x, int nb, const void* const* act, float* res) {
             }
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc.load(t)) + summs.load(t);
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc.load(t)) + summs[t];
     }
 }
 
