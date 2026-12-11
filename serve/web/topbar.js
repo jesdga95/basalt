@@ -74,6 +74,8 @@ const BTBar = (function () {
     eject: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 10.5L8 3.5l4.5 7z"/><path d="M3.5 13.5h9"/></svg>`,
     sleep: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`,
     wake: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M3.4 12.6l1.3-1.3M11.3 4.7l1.3-1.3"/></svg>`,
+    power: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v5.5"/><path d="M4.6 4.2a5 5 0 1 0 6.8 0"/></svg>`,
+    alert: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8v3.8M8 11v.2"/></svg>`,
     globe: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h12"/><path d="M8 2c1.9 1.8 2.6 3.8 2.6 6S9.9 12.2 8 14c-1.9-1.8-2.6-3.8-2.6-6S6.1 3.8 8 2z"/></svg>`,
     dots: `<svg width="16" height="4" viewBox="0 0 16 4" aria-hidden="true"><circle cx="2" cy="2" r="1.5" fill="currentColor"/><circle cx="8" cy="2" r="1.5" fill="currentColor"/><circle cx="14" cy="2" r="1.5" fill="currentColor"/></svg>`,
   };
@@ -192,11 +194,22 @@ const BTBar = (function () {
     const rows = v.models.map(m => {
       const st = m.status.value, go = st === "unloaded" || (st === "failed" && !m.status.error) || (st === "loaded" && !!m.asleep);
       const on = m.id === v.name && st === "loaded" && !m.asleep, ctx = m.context_length ? t("topbar.ctx", { n: kt(m.context_length) }) : "";
-      return `<button type="button" class="mi two${on ? " ld" : ""}" role="menuitemradio" aria-checked="${on}" data-k="m:${esc(m.id)}" data-model="${esc(m.id)}"`
-        + `${go && !v.busy ? "" : " disabled"}${m.status.error ? ` title="${esc(m.status.error)}"` : ""}><span class="tx"><span>${esc(m.id)}</span>`
-        + `<small>${esc([ctx, rowWord(m)].filter(Boolean).join(" · "))}</small></span>${on ? ICO.check : ""}</button>`;
+      // one line: the name, its context, and an icon for its state; an unloaded model shows the power icon, lit on hover
+      const asleep = st === "loaded" && !!m.asleep, k = on ? "on" : asleep ? "zzz" : st === "loading" ? "busy" : st === "failed" ? "err" : st === "loaded" ? "on" : "off";
+      const ic = k === "on" ? ICO.check : k === "zzz" ? ICON.zzz : k === "err" ? ICO.alert : k === "busy" ? `<span class="dots3">…</span>` : ICO.power;
+      const tip = m.status.error || (k === "off" ? t("ui.load") : rowWord(m));
+      // the facts line: context, cards and how they share, KV type, slots, pack size; a value bright, its label dim
+      const c = m.basalt || {}, f = (val, lab) => `<span><b>${esc(val)}</b>${lab ? ` ${esc(lab)}` : ""}</span>`;
+      const facts = [m.context_length ? f(kt(m.context_length), t("topbar.factCtx")) : "",
+        c.gpus ? f(c.gpus > 1 ? `${c.gpus}×` : "1", `${t(c.gpus > 1 ? "topbar.factGpus" : "topbar.factGpu")}${c.gpu_mode ? ` ${c.gpu_mode}` : ""}`) : "",
+        c.kv ? f(c.kv, t("topbar.factKv")) : "", c.slots ? f(String(c.slots), t("topbar.factSlots")) : "",
+        c.pack_bytes ? f(`${Math.round(c.pack_bytes / 1e9)}`, "GB") : "",
+        (m.architecture || {}).input_modalities && m.architecture.input_modalities.includes("image") ? `<span>${esc(t("topbar.factVision"))}</span>` : ""].filter(Boolean).join("");
+      return `<button type="button" class="mi md${on ? " ld" : ""}" data-s="${k}" role="menuitemradio" aria-checked="${on}" data-k="m:${esc(m.id)}" data-model="${esc(m.id)}"`
+        + `${go && !v.busy ? "" : " disabled"} title="${esc(tip)}" aria-label="${esc(`${m.id}, ${tip}`)}"><span class="tx"><span class="nm">${esc(m.id)}</span>`
+        + `${facts ? `<span class="fx">${facts}</span>` : ""}</span><span class="si">${ic}</span></button>`;
     }).join("");
-    return pp("", rows, t("topbar.models"));
+    return pp(" mdl", rows, t("topbar.models"));
   }
   function morePop(v) {
     const langs = Object.keys(BTI18N.names).map(c => `<button type="button" class="mi lg" role="menuitemradio" aria-checked="${c === BTI18N.lang}" data-k="l:${c}" data-lang="${c}">`
