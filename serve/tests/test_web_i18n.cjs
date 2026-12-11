@@ -237,6 +237,51 @@ for (const f of ["index.html"]) {
   assert.equal(ctx.reloads, 0);
 }
 
+// Lock screen: submitting the key works initially and after an in-place language switch (no keep-parameter shadowing).
+{
+  const ctx = loadLoader({ language: "en-US" });
+  const sess = {};
+  const els = {
+    "#key": { value: "", type: "password", focus() {} },
+    "#lk-eye": { innerHTML: "", title: "", setAttribute() {} },
+    ".inp": { classList: { remove() {}, toggle() {} } },
+    ".note": { textContent: "" },
+    "form": { onsubmit: null },
+    "canvas": {},
+  };
+  const lockHost = {
+    hidden: true, innerHTML: "",
+    contains: () => true, replaceChildren() {},
+    querySelector: sel => els[sel] || null,
+  };
+  ctx.sessionStorage = { getItem: k => sess[k] || null, setItem(k, v) { sess[k] = v; } };
+  ctx.location.host = "localhost:8080";
+  ctx.lockTerrain = () => {};
+  ctx.addEventListener = () => {};
+  ctx.document.body = { classList: { add() {}, remove() {} } };
+  ctx.document.getElementById = id => (id === "lock" ? lockHost : null);
+  ctx.document.activeElement = els["#key"];
+  vm.runInNewContext(fs.readFileSync(path.join(webDir, "lock.js"), "utf8") + "\nglobalThis.BTLock = BTLock;", ctx);
+  const got = [];
+  ctx.BTLock.init(k => got.push(k));
+  ctx.BTLock.show(false);
+  assert.ok(lockHost.innerHTML.includes(`>${ctx.BTI18N.t("lock.connect")}<`));
+  els["#key"].value = "  secret-1  ";
+  els.form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(got, ["secret-1"]);
+  assert.equal(ctx.BTLock.key(), "secret-1");
+  assert.equal(sess["basalt.key"], "secret-1");
+
+  els["#key"].value = "secret-2";
+  ctx.BTI18N.setLang("es");
+  assert.ok(lockHost.innerHTML.includes(`>${ctx.BTI18N.t("lock.connect")}<`));
+  assert.equal(els["#key"].value, "secret-2");
+  els.form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(got, ["secret-1", "secret-2"]);
+  assert.equal(ctx.BTLock.key(), "secret-2");
+  assert.equal(sess["basalt.key"], "secret-2");
+}
+
 // No module reloads the page to change language, and every module that draws strings subscribes.
 for (const f of fs.readdirSync(webDir).filter(f => f.endsWith(".js") && f !== "marked.js")) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
