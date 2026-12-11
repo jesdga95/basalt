@@ -143,8 +143,11 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
         }
         else if (name.rfind("blk.", 0) != 0 && name != "token_embd.weight" && name.rfind("assistant.", 0) != 0)
             head += tensor.bytes;
-    s.fixed = {scratch0 + kSessionFixed + (uint64_t) kRows * g.n_vocab * 4 + head + reserve,
-               scratch1 + kSessionFixed + tail + reserve};
+    const TensorRef* embd = pack_.find("token_embd.weight");
+    const uint64_t on_card = embd_vram_ && embd ? embd->bytes : 0;
+    const bool second_reads = planning_->spec >= 2 && g.drafter.present;
+    s.fixed = {scratch0 + kSessionFixed + (uint64_t) kRows * g.n_vocab * 4 + head + reserve + on_card,
+               scratch1 + kSessionFixed + tail + reserve + (second_reads ? on_card : 0)};
     for (const auto& card : cards.cards) s.room.push_back(core::card_free_bytes(card.device));
     return s;
 }
@@ -391,6 +394,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     weight_device_ = device_;
     kv_ = req.kv == "fp8" ? KvType::F8 : KvType::F16;
     const Geometry& g = pack_.geo;
+    const TensorRef* embedding = pack_.find("token_embd.weight");
+    if (!embedding || embedding->type != kTypeBF16 || embedding->bytes != (uint64_t) g.n_vocab * g.n_embd * 2)
+        return {model::Status::Error, "gemma4: token_embd.weight is not BF16 [n_embd][n_vocab]"};
     const TensorRef* first_down = pack_.find("blk.0.ffn_down.weight");
     if (!first_down || first_down->shape.size() != 2)
         return {model::Status::Error, "gemma4: blk.0.ffn_down.weight is missing"};
@@ -402,6 +408,14 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         return {model::Status::Error, "gemma4: an NVFP4 MLP whose widths are not multiples of 256"};
     for (const ExpertLayer& el : pack_.experts) mxfp8_experts_ = mxfp8_experts_ || el.gu_type == kTypeMxfp8;
     if (req.gpus.mode == program::GpuMode::Split) {
+        // The cut must price a VRAM fallback before it chooses the two cards' layers.
+        if (cudaHostAlloc((void**) &embd_host_, embedding->bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+            if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess)
+                return {model::Status::Error, "gemma4: cannot map the split's token embedding"};
+        } else {
+            cudaGetLastError();
+            embd_vram_ = true;
+        }
         planning_ = &req;
         const bool ok = split_open(req.gpus, err);
         planning_ = nullptr;
@@ -428,23 +442,47 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
     // e.g. under WSL2's ~1 GiB pinned budget)
     {
-        const TensorRef* t = pack_.find("token_embd.weight");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
+        const TensorRef* t = embedding;
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
         if (split()) {
-            if (cudaHostAlloc((void**) &embd_host_, t->bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
-                return fail("cannot pin the split's token embedding");
-            if (cudaHostGetDevicePointer((void**) &embd_dev_, embd_host_, 0) != cudaSuccess)
-                return fail("cannot map the token embedding");
-            {
-                core::OnDevice here(card_device(1));
-                if (cudaHostGetDevicePointer((void**) &embd_second_, embd_host_, 0) != cudaSuccess)
-                    return fail("cannot map the token embedding on the second card");
+            if (embd_vram_) {
+                embd_dev_ = (uint16_t*) device_buf(t->bytes);
+                if (!embd_dev_) return fail("cannot place the split's token embedding on the main card");
+                it.dev = embd_dev_;
+                it.device = device_;
+                if (g.drafter.present && req.spec >= 2) {
+                    if (card_device(1) == device_) {
+                        embd_second_ = embd_dev_;   // --diag-gpu-same: both parts run on the same card
+                    } else {
+                        weight_device_ = card_device(1);
+                        {
+                            core::OnDevice here(weight_device_);
+                            embd_second_ = (uint16_t*) device_buf(t->bytes);
+                        }
+                        weight_device_ = device_;
+                        if (!embd_second_) return fail("cannot place the split's token embedding on the drafter's card");
+                        core::LoadItem copy = it;
+                        copy.from = (const uint8_t*) embd_dev_;
+                        copy.from_device = device_;
+                        copy.dev = embd_second_;
+                        copy.device = card_device(1);
+                        copy.count = 0;   // one file read, copied after it lands on the first card
+                        reads.add(copy);
+                    }
+                }
+                basalt::log::warn("basalt gemma4", "cannot pin %llu MiB for the token embedding, kept in VRAM on %s",
+                                  (unsigned long long) (t->bytes >> 20), embd_second_ && embd_second_ != embd_dev_ ? "both cards" : "the main card");
+            } else {
+                if (g.drafter.present && req.spec >= 2) {
+                    core::OnDevice here(card_device(1));
+                    if (cudaHostGetDevicePointer((void**) &embd_second_, embd_host_, 0) != cudaSuccess)
+                        return fail("cannot map the token embedding on the second card");
+                }
+                it.host = reinterpret_cast<uint8_t*>(embd_host_);
             }
-            it.host = reinterpret_cast<uint8_t*>(embd_host_);
         } else {
             core::MappedTable embd;
             if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",

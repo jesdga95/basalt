@@ -107,7 +107,9 @@ card's spare, and vision on or off give the same context.
 The 12B, 26B A4B, and 31B accept `--gpu 0,1 --gpu-mode split`. Without `--gpu-share`, the cut follows the cards' free
 VRAM and moves layers if a card cannot fit its part. `--gpu-share` fixes the proportions instead. `--vram-reserve-mib M`
 plans M MiB of spare VRAM on each card (1,024 MiB by default); a given value of zero is kept. Each card holds its own
-layers and KV caches. The embedding stays in RAM and is mapped to both cards. The first card holds the output head. A
+layers and KV caches. The embedding is normally mapped from pinned RAM on the first card and, when the assistant drafter
+runs, on the second. If pinning fails, its BF16 bytes are kept in VRAM on those same cards, priced before
+the cut, and a split that cannot fit them is refused. The first card holds the output head. A
 prompt chunk or decode window crosses the cut once. A window's final rows return to the first card for the head.
 
 For the 26B A4B, each card runs an expert tier for its layers. Experts that do not fit on their layer's card go to

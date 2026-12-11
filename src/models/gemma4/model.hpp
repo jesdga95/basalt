@@ -204,6 +204,7 @@ private:
     uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
     uint16_t* embd_dev_ = nullptr;
     uint16_t* embd_second_ = nullptr;
+    bool embd_vram_ = false;              ///< pinning failed: price the BF16 embedding on each card that reads it
     Mat head_;
     float* output_norm_ = nullptr;
     float* ones_ = nullptr;
