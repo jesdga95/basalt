@@ -206,6 +206,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 Each idle batch slot keeps its own conversation in RAM outside the `conversation-cache-mib` budget, one image per slot (and up to `conversation-cache-slots` images when the RAM is there), so a host sizing the cache needs the budget plus those images. In all, parked RAM stays under `conversation-cache-mib` plus the larger of `conversation-cache-mib` and one image per batch slot (`max-running` × the largest image): twice the budget when images are small, the budget plus those images when they are not. The `conversation` object of `/metrics` counts both together in `parked` and `bytes`.
 
+In `/metrics`, `conversation.bytes` also includes the retained pageable reuse buffer. In the park log, "of the tier page-locked" reports the current total locked for the whole tier. Linux `Mlocked` and `VmLck` counters measure OS-locked memory and exclude CUDA-registered host buffers such as expert storage.
+
 ## Vision
 
 | Setting | Where | Type, values | Default | What it does |
