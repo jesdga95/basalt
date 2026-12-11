@@ -313,28 +313,28 @@ void check_prompt_kernels() {
     relu2_rows(du, dh, rows, F, nullptr, db, n, nullptr);
     for (size_t i = 0; i < ref.size(); ++i) ref[i] = u[i] > 0 ? (double) u[i] * u[i] : 0.0;
     report("relu2_rows without scales", host(dh, ref.size()), ref, 1e-6);
-    // weighted_sum_map: 6 tokens x 22 picks over a shuffled row block, one pick left out
-    const int T = 6, K = 22, W = 1024, P = T * K;
-    auto rowv = rnd((size_t) P * W), w = rnd((size_t) P, 0.3f);
-    std::vector<int32_t> map(P);
-    for (int i = 0; i < P; ++i) map[i] = (i * 37) % P;
-    map[5] = -1;
-    float *dr = dev(rowv), *dw = dev(w), *dout = dev(std::vector<float>((size_t) T * W));
-    int32_t* dm = nullptr;
-    cudaMalloc((void**) &dm, (size_t) P * 4);
-    cudaMemcpy(dm, map.data(), (size_t) P * 4, cudaMemcpyHostToDevice);
-    weighted_sum_map(dr, dm, dw, T, K, W, dout, nullptr);
-    std::vector<double> sref((size_t) T * W, 0.0);
-    for (int t = 0; t < T; ++t)
-        for (int k = 0; k < K; ++k) {
-            const int m = map[(size_t) t * K + k];
-            if (m < 0) continue;
-            for (int i = 0; i < W; ++i) sref[(size_t) t * W + i] += (double) w[(size_t) t * K + k] * rowv[(size_t) m * W + i];
-        }
-    report("weighted_sum_map 6 tokens x 22 picks", host(dout, sref.size()), sref, 1e-6);
+    // scatter_rows_add: three experts' rows into 6 tokens' sums, an expert's tokens all different, in expert order
+    const int T = 6, K = 3, W = 1024;
+    const int n_rows = 11;
+    const int32_t tok_h[n_rows] = {0, 2, 3, 5, 1, 2, 4, 0, 1, 3, 5};      // experts of 4, 3 and 4 rows
+    const int32_t pair_h[n_rows] = {0, 7, 9, 15, 3, 6, 12, 2, 4, 10, 17};
+    auto rowv = rnd((size_t) n_rows * W), w = rnd((size_t) T * K, 0.3f), base = rnd((size_t) T * W);
+    float *dr = dev(rowv), *dw = dev(w), *dout = dev(base);
+    int32_t *dtok = nullptr, *dpair = nullptr;
+    cudaMalloc((void**) &dtok, sizeof tok_h);
+    cudaMalloc((void**) &dpair, sizeof pair_h);
+    cudaMemcpy(dtok, tok_h, sizeof tok_h, cudaMemcpyHostToDevice);
+    cudaMemcpy(dpair, pair_h, sizeof pair_h, cudaMemcpyHostToDevice);
+    for (const auto& [r0, n] : {std::make_pair(0, 4), std::make_pair(4, 3), std::make_pair(7, 4)})
+        scatter_rows_add(dr + (size_t) r0 * W, dtok + r0, dpair + r0, dw, n, W, dout, nullptr);
+    std::vector<double> sref(base.begin(), base.end());
+    for (int r = 0; r < n_rows; ++r)
+        for (int i = 0; i < W; ++i) sref[(size_t) tok_h[r] * W + i] += (double) w[(size_t) pair_h[r]] * rowv[(size_t) r * W + i];
+    report("scatter_rows_add 3 experts into 6 tokens", host(dout, sref.size()), sref, 1e-6);
+    cudaFree(dtok);
+    cudaFree(dpair);
     for (float* q : {du, dt, dh, dr, dw, dout}) cudaFree(q);
     cudaFree(db);
-    cudaFree(dm);
 }
 }  // namespace
 

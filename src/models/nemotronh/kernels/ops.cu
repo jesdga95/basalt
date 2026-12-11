@@ -212,17 +212,14 @@ __global__ void k_relu2_rows(const float* __restrict__ u, float* __restrict__ h,
     h[r * n_ff + i] = v * v * s_down;
 }
 
-__global__ void k_weighted_sum_map(const float* __restrict__ rows, const int32_t* __restrict__ map,
-                                   const float* __restrict__ w, int K, int n, float* __restrict__ out) {
+__global__ void k_scatter_rows_add(const float* __restrict__ rows, const int32_t* __restrict__ tok,
+                                   const int32_t* __restrict__ pair, const float* __restrict__ w, int n,
+                                   float* __restrict__ out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int t = blockIdx.y;
-    float s = 0.f;
-    for (int k = 0; k < K; ++k) {
-        const int32_t m = map[(size_t) t * K + k];
-        if (m >= 0) s = fmaf(w[(size_t) t * K + k], rows[(size_t) m * n + i], s);
-    }
-    out[(size_t) t * n + i] = s;
+    const int r = blockIdx.y;
+    float* o = out + (size_t) tok[r] * n + i;
+    *o = fmaf(w[pair[r]], rows[(size_t) r * n + i], *o);
 }
 
 struct PutWords {
@@ -300,10 +297,13 @@ void relu2_rows(const float* u, float* h, int64_t rows, int n_ff, const float* t
     k_relu2_rows<<<dim3((unsigned) ((n_ff + 255) / 256), (unsigned) rows), 256, 0, stream>>>(u, h, n_ff, tails, bounds, n);
 }
 
-void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
+void scatter_rows_add(const float* rows, const int32_t* tok, const int32_t* pair, const float* w, int n_rows, int n, float* out,
                       cudaStream_t stream) {
-    if (n_tokens <= 0) return;
-    k_weighted_sum_map<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens), 256, 0, stream>>>(rows, map, w, K, n, out);
+    for (int r0 = 0; r0 < n_rows; r0 += 65535) {   // grid.y
+        const int nr = n_rows - r0 < 65535 ? n_rows - r0 : 65535;
+        k_scatter_rows_add<<<dim3((unsigned) ((n + 255) / 256), (unsigned) nr), 256, 0, stream>>>(rows + (size_t) r0 * n, tok + r0,
+                                                                                                    pair + r0, w, n, out);
+    }
 }
 
 }  // namespace basalt::models::nemotronh

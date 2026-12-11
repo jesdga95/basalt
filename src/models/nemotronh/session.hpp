@@ -1,9 +1,10 @@
 // src/models/nemotronh/session.hpp - one nemotronh conversation: the Mamba-2 states and conv histories, the attention
 // layers' fp16 KV cache, the window scratch, and the forward pass a request runs through.
 //
-// A window is at most kMaxWindow tokens: the decode products (native_mmvq) take that many columns. A prompt is read in
-// chunks of up to kPromptChunk tokens through the MMQ products, its experts grouped by expert (prompt_moe.hpp), and its
-// last tokens, or the whole prompt where the pack's formats have no MMQ product, in windows of kMaxWindow. The Mamba-2 state and the conv history only move forward, so a read at position 0 starts them
+// A window is at most kMaxWindow tokens: the decode products (native_mmvq) take that many columns. A prompt is read a
+// layer at a time over spans of up to kPromptSpan tokens: the dense parts in chunks of kPromptChunk rows through the MMQ
+// products, the experts of a layer staged once for the span (prompt_moe.hpp). Its last tokens, or the whole prompt where
+// the pack's formats have no MMQ product, are read in windows of kMaxWindow. The Mamba-2 state and the conv history only move forward, so a read at position 0 starts them
 // over: the engine keeps one session across conversations. The session keeps no checkpoints of them.
 #pragma once
 
@@ -29,6 +30,7 @@ struct DevTensor;
 /// The widest window the pass runs, and the widest prompt chunk.
 constexpr int kMaxWindow = 8;
 constexpr int kPromptChunk = 512;
+constexpr int kPromptSpan = 16384;
 /// The fewest tokens a prompt chunk takes: below it the chunk's staging of nearly every expert costs more than windows.
 constexpr int kPromptMin = 64;
 
@@ -59,8 +61,14 @@ private:
     struct Scratch;
     /// The model over `T` tokens at positions pos .. pos + T - 1; the last `logit_rows` rows' logits land in `rows_`.
     bool run(const int32_t* tokens, int T, int64_t pos, int logit_rows, std::string& err);
-    /// The model over a prompt chunk of `T` <= kPromptChunk tokens; the last row's logits land in `rows_`.
-    bool run_prompt(const int32_t* tokens, int T, int64_t pos, std::string& err);
+    /// The model over a prompt span of `T` <= kPromptSpan tokens, a layer at a time; the last row's logits land in `rows_`.
+    bool run_span(const int32_t* tokens, int T, int64_t pos, std::string& err);
+    /// One layer's mixer (Mamba-2, attention, or the dense MLP) over the span's residual `X` [T][E], in chunks.
+    bool span_mixer(int layer, char kind, int index, float* X, int T, int64_t pos, std::string& err);
+    /// One MoE layer over the span's residual: the router, latent and shared expert in chunks, the routed experts once.
+    bool span_moe(int layer, float* X, int T, std::string& err);
+    /// The MTP block over the span the main stack just read (its cache cells pos - 1 .. pos + T - 2).
+    bool mtp_span(const int32_t* tokens, int T, int64_t pos, std::string& err);
     /// The layers and the head of a pass whose embeddings are in cur_->x.
     bool layers(int T, int64_t pos, int logit_rows, std::string& err);
     bool alloc_scratch(Scratch& s, int T, std::string& err);
@@ -68,7 +76,6 @@ private:
     /// y[T][N] = x[T][K] . w through the MMQ products (a prompt chunk).
     bool wide_proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err);
     const void* mmq_weight(const DevTensor& w, int K, std::string& err);
-    bool moe_wide(int layer, const float* normed, float* out, int T, std::string& err);
     bool embed(const int32_t* tokens, int T, float* out, std::string& err);
     /// y[T][N] = x[T][K] . w, `w` the pack tensor [K] x N (GGUF order), packed; `q8_ready`: x is already in dq8_.
     bool proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err, bool q8_ready = false);
@@ -81,7 +88,7 @@ private:
     /// position) and the embedding of `next[r]` (the token after it); with `logits`, the last row's head into mlogits_.
     bool mtp_rows(const float* hid, const int32_t* next, int Tm, int64_t cell0, bool logits, std::string& err);
     /// Rows T0 .. T - 1 of the pass's residual, normed by the final norm, into the ring at positions pos + T0 ...
-    void keep_hidden(int T0, int T, int64_t pos);
+    void keep_hidden(const float* X, int T0, int T, int64_t pos);
     /// The prompt rows a chunk or window just read, through the MTP block (its cache cells p - 1 .. p + T - 2).
     bool mtp_prompt(const int32_t* tokens, int T, int64_t pos, std::string& err);
     void reset_states();
@@ -111,7 +118,14 @@ private:
     void* wxq_ = nullptr;            // a chunk's activations quantized for MMQ
     int32_t* wbounds_ = nullptr;     // {0, T}
     int32_t* wids_ = nullptr;        // the identity row map
-    int32_t* h_wids_ = nullptr;      // pinned: a chunk's router picks
+    int32_t* h_wids_ = nullptr;      // pinned: a span's router picks
+    // a prompt span read a layer at a time
+    float* sx_ = nullptr;            // [span][E]: the main stack's residual
+    float* sx2_ = nullptr;           // [span][E]: the MTP block's
+    float* slat_ = nullptr;          // [span][width]: a MoE layer's latent rows
+    float* sesum_ = nullptr;         // [span][width]: and its experts' sums
+    int32_t* sids_ = nullptr;        // [span][n_used]: its picks
+    float* sw_ = nullptr;            // [span][n_used]: and their weights
     int32_t wbounds_host_[2] = {0, 0};
     std::vector<int64_t> mmq_tiles_;
     std::vector<const void*> mmq_src_;

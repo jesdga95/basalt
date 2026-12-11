@@ -242,6 +242,24 @@ bool NemotronSession::open_prompt_path(std::string& err) {
             if (std::find(mmq_tiles_.begin(), mmq_tiles_.end(), tile) == mmq_tiles_.end()) mmq_tiles_.push_back(tile);
         }
     }
+    if (mtp_) {
+        const int L0 = g.n_layers, L1 = g.n_layers + 1;
+        const std::pair<int, std::pair<const char*, int>> more[] = {
+            {L0, {"nextn.eh_proj.weight", g.n_embd}}, {L0, {"attn_q.weight", g.n_head * g.head_dim}},
+            {L0, {"attn_k.weight", g.n_head_kv * g.head_dim}}, {L0, {"attn_v.weight", g.n_head_kv * g.head_dim}},
+            {L0, {"attn_output.weight", g.n_embd}}, {L1, {"ffn_latent_down.weight", g.expert_width()}},
+            {L1, {"ffn_latent_up.weight", g.n_embd}}, {L1, {"ffn_up_shexp.weight", g.n_ff_shexp * g.n_shared}},
+            {L1, {"ffn_down_shexp.weight", g.n_embd}}};
+        for (const auto& [l, nr] : more) {
+            const DevTensor* t = model_.tensor(l, nr.first);
+            if (!t || !mmq::supported(t->type) || !mmq::fits(t->type, nr.second)) {
+                err = "blk." + std::to_string(l) + "." + nr.first + " has no MMQ product";
+                return false;
+            }
+            const int64_t tile = ((int64_t) t->type << 32) | (uint32_t) nr.second;
+            if (std::find(mmq_tiles_.begin(), mmq_tiles_.end(), tile) == mmq_tiles_.end()) mmq_tiles_.push_back(tile);
+        }
+    }
     ws_ = std::make_unique<Scratch>();
     if (!alloc_scratch(*ws_, kPromptChunk, err)) return false;
     mmq_ = std::make_unique<mmq::Context>();
@@ -249,9 +267,17 @@ bool NemotronSession::open_prompt_path(std::string& err) {
     if (!ck(cudaMalloc(&wxq_, mmq::q8_bytes(kPromptChunk, max_input(g))), "the prompt chunk's activations", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&wbounds_), 2 * sizeof(int32_t)), "the prompt chunk's bounds", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&wids_), (kPromptChunk + 512) * sizeof(int32_t)), "the prompt chunk's rows", err) ||
-        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_wids_), (size_t) kPromptChunk * std::max(g.n_used, 1) * sizeof(int32_t),
-                          cudaHostAllocDefault), "the prompt chunk's pinned picks", err) ||
-        !pmoe_->init(kPromptChunk, err))
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_wids_), (size_t) kPromptSpan * std::max(g.n_used, 1) * sizeof(int32_t),
+                          cudaHostAllocDefault), "the prompt span's pinned picks", err) ||
+        !pmoe_->init(kPromptSpan, err))
+        return false;
+    const size_t S = kPromptSpan, E = (size_t) g.n_embd, W = (size_t) g.expert_width(), K = (size_t) std::max(g.n_used, 1);
+    if (!ck(cudaMalloc(reinterpret_cast<void**>(&sx_), S * E * sizeof(float)), "the prompt span", err) ||
+        (mtp_ && !ck(cudaMalloc(reinterpret_cast<void**>(&sx2_), S * E * sizeof(float)), "the prompt span", err)) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&slat_), S * W * sizeof(float)), "the prompt span", err) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&sesum_), S * W * sizeof(float)), "the prompt span", err) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&sids_), S * K * sizeof(int32_t)), "the prompt span", err) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&sw_), S * K * sizeof(float)), "the prompt span", err))
         return false;
     mmq::iota(wids_, kPromptChunk + 512, stream_);
     // every tile a chunk's projections take, readied now: their modules then count before the expert tier is sized
@@ -276,7 +302,7 @@ NemotronSession::~NemotronSession() {
     pmoe_.reset();
     if (ws_)
         for (void* q : ws_->blocks) cudaFree(q);
-    for (void* q : {wxq_, (void*) wbounds_, (void*) wids_})
+    for (void* q : {wxq_, (void*) wbounds_, (void*) wids_, (void*) sx_, (void*) sx2_, (void*) slat_, (void*) sesum_, (void*) sids_, (void*) sw_})
         if (q) cudaFree(q);
     for (void* q : mmq_pad_) cudaFree(q);
     if (h_wids_) cudaFreeHost(h_wids_);
@@ -431,7 +457,6 @@ bool NemotronSession::mlp(int layer, const float* normed, float* out, int T, std
 }
 
 bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std::string& err) {
-    if (wide_) return moe_wide(layer, normed, out, T, err);
     const Geometry& g = g_;
     const int E = g.n_embd, W = g.expert_width(), K = g.n_used;
     core::ExpertTier* tier = model_.tier();
@@ -603,22 +628,153 @@ bool NemotronSession::run(const int32_t* tokens, int T, int64_t pos, int logit_r
     return layers(T, pos, logit_rows, err);
 }
 
-bool NemotronSession::run_prompt(const int32_t* tokens, int T, int64_t pos, std::string& err) {
-    if (!ws_ || T <= 0 || T > kPromptChunk) {
-        err = "nemotronh: a prompt chunk of " + std::to_string(T) + " tokens without a prompt path for it";
+bool NemotronSession::run_span(const int32_t* tokens, int T, int64_t pos, std::string& err) {
+    const Geometry& g = g_;
+    const int E = g.n_embd;
+    if (!ws_ || T <= 0 || T > kPromptSpan) {
+        err = "nemotronh: a prompt span of " + std::to_string(T) + " tokens without a prompt path for it";
         return false;
     }
     if (pos < 0 || (uint64_t) pos + (uint64_t) T > context_) {
-        err = "nemotronh: the chunk reaches position " + std::to_string(pos + T) + ", past the " + std::to_string(context_) +
+        err = "nemotronh: the span reaches position " + std::to_string(pos + T) + ", past the " + std::to_string(context_) +
               "-token cache";
         return false;
     }
     cur_ = ws_.get();
     wide_ = true;
-    const bool ok = embed(tokens, T, cur_->x, err) && layers(T, pos, 1, err);
+    bool ok = embed(tokens, T, sx_, err);
+    for (int l = 0; ok && l < g.n_layers; ++l) {
+        const char k = g.kind(l);
+        ok = k == 'E' ? span_moe(l, sx_, T, err)
+                      : span_mixer(l, k, k == 'M' ? mamba_index_[(size_t) l] : k == '*' ? attn_index_[(size_t) l] : -1, sx_, T, pos, err);
+    }
+    if (ok) {
+        const DevTensor *on = need(-1, "output_norm.weight", err), *head = need(-1, "output.weight", err);
+        ok = on && head;
+        if (ok) {
+            kernels::rms_norm_rows(sx_ + (size_t) (T - 1) * E, (const float*) on->ptr, ws_->normed, 1, E, g.rms_eps, stream_);
+            wide_ = false;   // the head reads one row
+            ok = proj(head, ws_->normed, rows_, 1, g.n_vocab, E, err);
+            wide_ = true;
+        }
+    }
+    if (ok) {
+        logit_rows_ = 1;
+        ran_ = true;
+        // the MTP block reads the ring's row before the span, which the span's own rows may overwrite
+        if (mtp_) ok = mtp_span(tokens, T, pos, err);
+        if (ok && mtp_) keep_hidden(sx_, 0, T, pos);
+    }
     cur_ = s_.get();
     wide_ = false;
-    return ok;
+    return ok && ck(cudaGetLastError(), "the prompt span", err);
+}
+
+bool NemotronSession::span_mixer(int layer, char kind, int index, float* X, int T, int64_t pos, std::string& err) {
+    const Geometry& g = g_;
+    const int E = g.n_embd;
+    const DevTensor* nw = need(layer, "attn_norm.weight", err);
+    if (!nw) return false;
+    for (int off = 0; off < T; off += kPromptChunk) {
+        const int n = std::min(kPromptChunk, T - off);
+        float* x = X + (size_t) off * E;
+        kernels::rms_norm_rows(x, (const float*) nw->ptr, ws_->normed, n, E, g.rms_eps, stream_);
+        const bool ok = kind == 'M'   ? mamba(layer, index, ws_->normed, ws_->mix, n, err)
+                        : kind == '*' ? attention(layer, index, ws_->normed, ws_->mix, n, pos + off, err)
+                                      : mlp(layer, ws_->normed, ws_->mix, n, err);
+        if (!ok) return false;
+        kernels::add_scaled(x, ws_->mix, nullptr, (int64_t) n * E, stream_);
+    }
+    return true;
+}
+
+bool NemotronSession::span_moe(int layer, float* X, int T, std::string& err) {
+    const Geometry& g = g_;
+    const int E = g.n_embd, W = g.expert_width(), K = g.n_used;
+    const DevTensor *nw = need(layer, "attn_norm.weight", err), *gate = need(layer, "ffn_gate_inp.weight", err),
+                    *bias = need(layer, "exp_probs_b.bias", err);
+    const DevTensor *sh_up = g.n_shared > 0 ? need(layer, "ffn_up_shexp.weight", err) : nullptr;
+    const DevTensor *sh_down = g.n_shared > 0 ? need(layer, "ffn_down_shexp.weight", err) : nullptr;
+    const DevTensor *lat_down = g.latent > 0 ? need(layer, "ffn_latent_down.weight", err) : nullptr;
+    const DevTensor *lat_up = g.latent > 0 ? need(layer, "ffn_latent_up.weight", err) : nullptr;
+    if (!err.empty()) return false;
+    kernels::RouterArgs ra;
+    ra.n_expert = g.n_expert;
+    ra.n_embd = E;
+    ra.k = K;
+    ra.weight_scale = g.expert_scale;
+    ra.gate = kernels::RouterGate::Sigmoid;
+    // the router, the latent rows and the shared expert, a chunk at a time; the shared expert's output joins the
+    // residual now, the routed experts' once they have run over the whole span
+    for (int off = 0; off < T; off += kPromptChunk) {
+        const int n = std::min(kPromptChunk, T - off);
+        float* x = X + (size_t) off * E;
+        kernels::rms_norm_rows(x, (const float*) nw->ptr, ws_->normed, n, E, g.rms_eps, stream_);
+        kernels::router(ws_->normed, (const float*) gate->ptr, (const float*) bias->ptr, n, ra, ws_->rlogits, sids_ + (size_t) off * K,
+                        sw_ + (size_t) off * K, stream_);
+        if (lat_down) {
+            if (!wide_proj(lat_down, ws_->normed, slat_ + (size_t) off * W, n, W, E, err)) return false;
+        } else if (!ck(cudaMemcpyAsync(slat_ + (size_t) off * W, ws_->normed, (size_t) n * E * sizeof(float), cudaMemcpyDeviceToDevice,
+                                       stream_), "the experts' rows", err)) {
+            return false;
+        }
+        if (sh_up && sh_down) {
+            const int SF = g.n_ff_shexp * g.n_shared;
+            if (!wide_proj(sh_up, ws_->normed, ws_->up, n, SF, E, err)) return false;
+            relu2(ws_->up, (int64_t) n * SF, stream_);
+            if (!wide_proj(sh_down, ws_->up, ws_->aux, n, E, SF, err)) return false;
+            kernels::add_scaled(x, ws_->aux, nullptr, (int64_t) n * E, stream_);
+        }
+    }
+    if (!ck(cudaMemcpyAsync(h_wids_, sids_, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "expert ids", err) ||
+        !ck(cudaStreamSynchronize(stream_), "expert ids", err))
+        return false;
+    if (!pmoe_->routed(layer, T, slat_, h_wids_, sw_, sesum_, err)) return false;
+    for (int off = 0; off < T; off += kPromptChunk) {
+        const int n = std::min(kPromptChunk, T - off);
+        float* x = X + (size_t) off * E;
+        if (lat_up) {
+            if (!wide_proj(lat_up, sesum_ + (size_t) off * W, ws_->mix, n, E, W, err)) return false;
+            kernels::add_scaled(x, ws_->mix, nullptr, (int64_t) n * E, stream_);
+        } else {
+            kernels::add_scaled(x, sesum_ + (size_t) off * W, nullptr, (int64_t) n * E, stream_);
+        }
+    }
+    return true;
+}
+
+bool NemotronSession::mtp_span(const int32_t* tokens, int T, int64_t pos, std::string& err) {
+    // cell c reads the hidden state at c and the token at c + 1: this span covers cells pos - 1 .. pos + T - 2
+    const Geometry& g = g_;
+    const int E = g.n_embd, L0 = g.n_layers, L1 = g.n_layers + 1;
+    const DevTensor *on = need(-1, "output_norm.weight", err), *eh = need(L0, "nextn.eh_proj.weight", err),
+                    *en = need(L0, "nextn.enorm.weight", err), *hn = need(L0, "nextn.hnorm.weight", err);
+    if (!err.empty()) return false;
+    const int first = pos > 0 ? 0 : 1;
+    const int Tm = T - first;
+    const int64_t cell0 = pos - 1 + first;
+    for (int off = 0; off < Tm; off += kPromptChunk) {
+        const int n = std::min(kPromptChunk, Tm - off);
+        const int64_t c0 = cell0 + off;
+        // the rows' hidden states: the ring's for the cell before the span, the span's own after it
+        int lead = 0;
+        if (c0 == pos - 1) {
+            cudaMemcpyAsync(mh_, hring_ + (size_t) ((pos - 1) % kRing) * E, E * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+            lead = 1;
+        }
+        if (n > lead)
+            kernels::rms_norm_rows(sx_ + (size_t) (c0 + lead - pos) * E, (const float*) on->ptr, mh_ + (size_t) lead * E, n - lead, E,
+                                   g.rms_eps, stream_);
+        if (!embed(tokens + (c0 + 1 - pos), n, mx_, err)) return false;
+        kernels::rms_norm_rows(mx_, (const float*) en->ptr, me_, n, E, g.rms_eps, stream_);
+        cudaMemcpy2DAsync(mcat_, 2 * E * sizeof(float), me_, E * sizeof(float), E * sizeof(float), n, cudaMemcpyDeviceToDevice, stream_);
+        kernels::rms_norm_rows(mh_, (const float*) hn->ptr, me_, n, E, g.rms_eps, stream_);
+        cudaMemcpy2DAsync(mcat_ + E, 2 * E * sizeof(float), me_, E * sizeof(float), E * sizeof(float), n, cudaMemcpyDeviceToDevice, stream_);
+        if (!wide_proj(eh, mcat_, sx2_ + (size_t) off * E, n, E, 2 * E, err)) return false;
+    }
+    if (Tm > 0 && (!span_mixer(L0, '*', mtp_attn_, sx2_, Tm, cell0, err) || !span_moe(L1, sx2_, Tm, err))) return false;
+    mtp_next_ = pos + T - 1;
+    return true;
 }
 
 bool NemotronSession::layers(int T, int64_t pos, int logit_rows, std::string& err) {
@@ -688,7 +844,7 @@ model::Result NemotronSession::decode_window(const model::DecodeRequest& r) {
     snap_rows_ = false;
     if (!ran) return {model::Status::Error, err};
     if (mtp_) {
-        keep_hidden(0, r.n_tokens, r.pos);
+        keep_hidden(cur_->x, 0, r.n_tokens, r.pos);
         last_pos0_ = r.pos;
         last_T_ = r.n_tokens;
         last_tokens_.assign(r.tokens, r.tokens + r.n_tokens);
@@ -748,21 +904,12 @@ model::Result NemotronSession::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     for (int done = 0; done < r.n_tokens;) {
         const int left = r.n_tokens - done;
-        // chunks through the prompt path while kPromptMin tokens or more are left, the rest in windows
-        const bool chunk = ws_ && left >= kPromptMin;
-        const int piece = chunk ? std::min(kPromptChunk, left) : std::min(kMaxWindow, left);
-        const bool ok = chunk ? run_prompt(r.tokens + done, piece, r.pos + done, err) : run(r.tokens + done, piece, r.pos + done, 1, err);
+        // spans through the prompt path while kPromptMin tokens or more are left, the rest in windows
+        const bool span = ws_ && left >= kPromptMin;
+        const int piece = span ? std::min(kPromptSpan, left) : std::min(kMaxWindow, left);
+        const bool ok = span ? run_span(r.tokens + done, piece, r.pos + done, err) : run(r.tokens + done, piece, r.pos + done, 1, err);
         if (!ok) return {model::Status::Error, err};
-        if (mtp_) {
-            if (chunk) {
-                cur_ = ws_.get();
-                wide_ = true;
-            }
-            const bool mok = mtp_prompt(r.tokens + done, piece, r.pos + done, err);
-            cur_ = s_.get();
-            wide_ = false;
-            if (!mok) return {model::Status::Error, err};
-        }
+        if (mtp_ && !span && !mtp_prompt(r.tokens + done, piece, r.pos + done, err)) return {model::Status::Error, err};
         done += piece;
         if (r.progress) r.progress(done);
         if (r.stop && r.stop()) return {};
@@ -821,47 +968,6 @@ bool NemotronSession::wide_proj(const DevTensor* w, const float* x, float* y, in
     q.dst = y;
     q.ld_dst = N;
     mmq_->run(q, stream_);
-    return true;
-}
-
-bool NemotronSession::moe_wide(int layer, const float* normed, float* out, int T, std::string& err) {
-    const Geometry& g = g_;
-    const int E = g.n_embd, W = g.expert_width(), K = g.n_used;
-    const DevTensor *gate = need(layer, "ffn_gate_inp.weight", err), *bias = need(layer, "exp_probs_b.bias", err);
-    const DevTensor *sh_up = g.n_shared > 0 ? need(layer, "ffn_up_shexp.weight", err) : nullptr;
-    const DevTensor *sh_down = g.n_shared > 0 ? need(layer, "ffn_down_shexp.weight", err) : nullptr;
-    const DevTensor *lat_down = g.latent > 0 ? need(layer, "ffn_latent_down.weight", err) : nullptr;
-    const DevTensor *lat_up = g.latent > 0 ? need(layer, "ffn_latent_up.weight", err) : nullptr;
-    if (!err.empty()) return false;
-    Scratch* s = cur_;
-    kernels::RouterArgs ra;
-    ra.n_expert = g.n_expert;
-    ra.n_embd = E;
-    ra.k = K;
-    ra.weight_scale = g.expert_scale;
-    ra.gate = kernels::RouterGate::Sigmoid;
-    kernels::router(normed, (const float*) gate->ptr, (const float*) bias->ptr, T, ra, s->rlogits, s->rids, s->rweights, stream_);
-    if (!ck(cudaMemcpyAsync(h_wids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "expert ids", err))
-        return false;
-    const float* lat = normed;
-    if (lat_down) {
-        if (!wide_proj(lat_down, normed, s->latent, T, W, E, err)) return false;
-        lat = s->latent;
-    }
-    if (sh_up && sh_down) {
-        const int SF = g.n_ff_shexp * g.n_shared;
-        if (!wide_proj(sh_up, normed, s->up, T, SF, E, err)) return false;
-        relu2(s->up, (int64_t) T * SF, stream_);
-        if (!wide_proj(sh_down, s->up, s->aux, T, E, SF, err)) return false;
-    }
-    if (!ck(cudaStreamSynchronize(stream_), "expert ids", err)) return false;
-    if (!pmoe_->routed(layer, T, lat, h_wids_, s->rweights, s->esum, err)) return false;
-    if (lat_up) {
-        if (!wide_proj(lat_up, s->esum, out, T, E, W, err)) return false;
-    } else if (!ck(cudaMemcpyAsync(out, s->esum, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToDevice, stream_), "the expert sum", err)) {
-        return false;
-    }
-    if (sh_up && sh_down) kernels::add_scaled(out, s->aux, nullptr, (int64_t) T * E, stream_);
     return true;
 }
 
@@ -934,12 +1040,12 @@ model::Result NemotronSession::row_logprobs(int row0, int n, const int32_t* pick
     return {};
 }
 
-void NemotronSession::keep_hidden(int T0, int T, int64_t pos) {
+void NemotronSession::keep_hidden(const float* X, int T0, int T, int64_t pos) {
     const Geometry& g = g_;
     const DevTensor* on = model_.tensor("output_norm.weight");
     const int E = g.n_embd;
     for (int i = std::max(T0, T - kRing); i < T; ++i)
-        kernels::rms_norm_rows(cur_->x + (size_t) i * E, (const float*) on->ptr, hring_ + (size_t) ((pos + i) % kRing) * E, 1, E,
+        kernels::rms_norm_rows(X + (size_t) i * E, (const float*) on->ptr, hring_ + (size_t) ((pos + i) % kRing) * E, 1, E,
                                g.rms_eps, stream_);
 }
 
@@ -990,7 +1096,7 @@ bool NemotronSession::mtp_prompt(const int32_t* tokens, int T, int64_t pos, std:
     if (pos > 0)
         cudaMemcpyAsync(mh_, hring_ + (size_t) ((pos - 1) % kRing) * E, E * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
     if (T > 1) kernels::rms_norm_rows(cur_->x, (const float*) on->ptr, mh_ + (size_t) (pos > 0 ? 1 : 0) * E, T - 1, E, g.rms_eps, stream_);
-    keep_hidden(0, T, pos);
+    keep_hidden(cur_->x, 0, T, pos);
     if (Tm > 0 && !mtp_rows(mh_, tokens + first, Tm, pos - 1 + first, false, err)) return false;
     mtp_next_ = pos + T - 1;
     return true;

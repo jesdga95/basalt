@@ -157,7 +157,7 @@ int main() {
         cudaFree(w); cudaFree(out); cudaFree(x);
     }
     {
-        // a prompt chunk of 512 tokens: 11264 picks, their relu^2 rows over 8 experts' launch and the weighted sum
+        // a prompt span's relu^2 rows over 8 experts' launch, and one expert's rows into the span's sums
         const int T = 512, P = T * TOPK, F = 2688;
         float* u = d_alloc((size_t) T * F * 4);
         float* h = d_alloc((size_t) T * F * 4);
@@ -171,21 +171,27 @@ int main() {
         cudaMemset(tails, 0, 16 * 8);
         double us = microseconds_per_call([&] { n::relu2_rows(u, h, T, F, tails, bounds, 8, 0); }, kIters);
         report("relu2_rows", "512 rows x 2688, 8 experts", us, 2.0 * T * F * 4.0);
-        float* rows = d_alloc((size_t) P * W * 4);
-        int32_t* map = nullptr;
-        cudaMalloc((void**) &map, (size_t) P * 4);
-        std::vector<int32_t> mh((size_t) P);
-        for (int i = 0; i < P; ++i) mh[(size_t) i] = i;   // every pick its own row, as a chunk's map is
-        cudaMemcpy(map, mh.data(), (size_t) P * 4, cudaMemcpyHostToDevice);
+        // one expert's rows of a 16384-token span (about 700) into the span's sums
+        const int R = 704, ST = 16384;
+        float* rows = d_alloc((size_t) R * W * 4);
         float* w = d_alloc((size_t) P * 4);
-        float* out = d_alloc((size_t) T * W * 4);
-        cudaMemset(rows, 0, (size_t) P * W * 4);
+        float* out = d_alloc((size_t) ST * W * 4);
+        int32_t *tok = nullptr, *pair = nullptr;
+        cudaMalloc((void**) &tok, (size_t) R * 4);
+        cudaMalloc((void**) &pair, (size_t) R * 4);
+        std::vector<int32_t> th((size_t) R);
+        for (int i = 0; i < R; ++i) th[(size_t) i] = i * 23;   // spread over the span, all different
+        cudaMemcpy(tok, th.data(), (size_t) R * 4, cudaMemcpyHostToDevice);
+        cudaMemset(pair, 0, (size_t) R * 4);
+        cudaMemset(rows, 0, (size_t) R * W * 4);
         cudaMemset(w, 0, (size_t) P * 4);
-        us = microseconds_per_call([&] { n::weighted_sum_map(rows, map, w, T, TOPK, W, out, 0); }, kIters);
-        report("weighted_sum_map", "512 tok x 22 x 1024", us, ((double) P * W + 2.0 * P + (double) T * W) * 4.0);
+        cudaMemset(out, 0, (size_t) ST * W * 4);
+        us = microseconds_per_call([&] { n::scatter_rows_add(rows, tok, pair, w, R, W, out, 0); }, kIters);
+        report("scatter_rows", "704 rows x 1024", us, 3.0 * R * W * 4.0);
+        cudaFree(tok);
+        cudaFree(pair);
         for (float* p : {u, h, tails, rows, w, out}) cudaFree(p);
         cudaFree(bounds);
-        cudaFree(map);
     }
     return 0;
 }

@@ -1,10 +1,10 @@
 // src/models/nemotronh/prompt_moe.cpp - see prompt_moe.hpp.
 //
-// One layer: the host groups the chunk's pairs by expert, then stages the experts kPromptStageExperts at a time on a copy
+// One layer: the host groups the span's pairs by expert, then stages the experts kPromptStageExperts at a time on a copy
 // stream - a set's copies run while the set before it multiplies - and the products of each set run over all of its
-// rows. A staged expert's NVFP4 scale tail is copied out beside it and the bytes after its down rows are zeroed: the down
-// product reads the last row on to the next 256 values, and the activations there are zeros, so zeroed weights keep the
-// products finite.
+// rows, each expert's rows then added into their tokens' sums. A staged expert's NVFP4 scale tail is copied out beside it
+// and the bytes after its down rows are zeroed: the down product reads the last row on to the next 256 values, and the
+// activations there are zeros, so zeroed weights keep the products finite.
 #include "models/nemotronh/prompt_moe.hpp"
 
 #include "basalt/core/expert_tier.hpp"
@@ -73,10 +73,10 @@ PromptMoe::~PromptMoe() {
         if (s.copied) cudaEventDestroy(s.copied);
         if (s.done) cudaEventDestroy(s.done);
     }
-    for (void* q : {(void*) rows_, (void*) map_, (void*) ident_, (void*) tok_, (void*) u_, (void*) h_, xq_tok_, xq1_, xq2_})
+    for (void* q : {(void*) rows_, (void*) pair_, (void*) ident_, (void*) tok_, (void*) u_, (void*) h_, xq_tok_, xq1_, xq2_})
         if (q) cudaFree(q);
     if (tok_pin_) cudaFreeHost(tok_pin_);
-    if (map_pin_) cudaFreeHost(map_pin_);
+    if (pair_pin_) cudaFreeHost(pair_pin_);
     if (host_done_) cudaEventDestroy(host_done_);
     if (copy_) cudaStreamDestroy(copy_);
 }
@@ -90,10 +90,10 @@ bool PromptMoe::init(int tokens, std::string& err) {
     bool ok = cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
               cudaEventCreateWithFlags(&host_done_, cudaEventDisableTiming) == cudaSuccess &&
               cudaHostAlloc((void**) &tok_pin_, (size_t) P * 4, cudaHostAllocDefault) == cudaSuccess &&
-              cudaHostAlloc((void**) &map_pin_, (size_t) P * 4, cudaHostAllocDefault) == cudaSuccess &&
-              cudaMalloc((void**) &rows_, (size_t) P * W * 4) == cudaSuccess &&
-              cudaMalloc((void**) &map_, (size_t) P * 4) == cudaSuccess &&
-              cudaMalloc((void**) &ident_, (size_t) (P + kIdentTile) * 4) == cudaSuccess &&
+              cudaHostAlloc((void**) &pair_pin_, (size_t) P * 4, cudaHostAllocDefault) == cudaSuccess &&
+              cudaMalloc((void**) &rows_, (size_t) T * W * 4) == cudaSuccess &&
+              cudaMalloc((void**) &pair_, (size_t) P * 4) == cudaSuccess &&
+              cudaMalloc((void**) &ident_, (size_t) (T + kIdentTile) * 4) == cudaSuccess &&
               cudaMalloc((void**) &tok_, (size_t) P * 4) == cudaSuccess &&
               cudaMalloc((void**) &u_, (size_t) T * F * 4) == cudaSuccess &&
               cudaMalloc((void**) &h_, (size_t) T * F * 4) == cudaSuccess &&
@@ -116,7 +116,7 @@ bool PromptMoe::init(int tokens, std::string& err) {
         err = "nemotronh: out of device memory for the prompt path's experts";
         return false;
     }
-    mmq::iota(ident_, P + kIdentTile, stream_);
+    mmq::iota(ident_, T + kIdentTile, stream_);
     // every tile the products may pick: a tile readied at its first launch would wait for the copies queued on the card
     std::vector<std::pair<int, int64_t>> tiles;
     for (const ExpertLayer& e : p.experts) {
@@ -189,7 +189,7 @@ void PromptMoe::products(int layer, int T, const Stage& s, int nb, int64_t pos, 
     d.n = nb;
     d.xq = xq2_;
     d.bounds = s.bounds;
-    d.ids = ident_ + pos;
+    d.ids = ident_;   // the launch's rows from rows_'s first
     d.total_rows = rows;
     d.max_rows = max_rows;
     d.dst = rows_;
@@ -212,6 +212,10 @@ bool PromptMoe::routed(int layer, int T, const float* x, const int32_t* ids, con
         }
     // the pinned maps of the last layer are uploaded before they are written again
     cudaEventSynchronize(host_done_);
+    if (cudaMemsetAsync(out, 0, (size_t) T * W * sizeof(float), stream_) != cudaSuccess) {
+        err = "nemotronh prompt: clearing the experts' sums failed";
+        return false;
+    }
     start_.assign((size_t) NE + 1, 0);
     for (int i = 0; i < P; ++i) ++start_[(size_t) ids[i] + 1];
     for (int e = 0; e < NE; ++e) start_[(size_t) e + 1] += start_[(size_t) e];
@@ -226,12 +230,12 @@ bool PromptMoe::routed(int layer, int T, const float* x, const int32_t* ids, con
     for (int e : experts)
         for (int32_t i = start_[(size_t) e]; i < start_[(size_t) e + 1]; ++i) {
             tok_pin_[at] = pairs_[(size_t) i] / K;
-            map_pin_[pairs_[(size_t) i]] = (int32_t) at;
+            pair_pin_[at] = pairs_[(size_t) i];
             ++at;
         }
     const ExpertLayer& el = m_.pack().experts[(size_t) layer];
     if (cudaMemcpyAsync(tok_, tok_pin_, (size_t) P * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
-        cudaMemcpyAsync(map_, map_pin_, (size_t) P * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        cudaMemcpyAsync(pair_, pair_pin_, (size_t) P * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
         err = "nemotronh prompt: the row maps' upload failed";
         return false;
     }
@@ -260,10 +264,14 @@ bool PromptMoe::routed(int layer, int T, const float* x, const int32_t* ids, con
         cudaStreamWaitEvent(stream_, s.copied, 0);
         products(layer, T, s, nb, pos, rows, max_rows);
         cudaEventRecord(s.done, stream_);
+        // each expert's rows into their tokens' sums, the experts in order: one expert's tokens are all different
+        for (int q = 0; q < nb; ++q) {
+            const int64_t r0 = s.host[q], n = s.host[q + 1] - s.host[q];
+            scatter_rows_add(rows_ + (size_t) r0 * W, tok_ + pos + r0, pair_ + pos + r0, w, (int) n, (int) W, out, stream_);
+        }
         b0 += (size_t) nb;
         pos += rows;
     }
-    weighted_sum_map(rows_, map_, w, T, K, (int) W, out, stream_);
     if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
         err = std::string("nemotronh prompt: ") + cudaGetErrorString(ce);
         return false;

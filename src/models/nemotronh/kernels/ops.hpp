@@ -87,8 +87,9 @@ void put_words(const void* src, void* dst, int n_words, cudaStream_t stream);
 void relu2_rows(const float* u, float* h, int64_t rows, int n_ff, const float* tails, const int32_t* bounds, int n,
                 cudaStream_t stream);
 
-/// out[t][i] = sum over k < K of w[t * K + k] * rows[map[t * K + k]][i], K ascending (`rows` n floats apart).
-void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
+/// out[tok[r]][i] += w[pair[r]] * rows[r][i] for r < n_rows: one expert's rows of a prompt span, whose tokens are all
+/// different (`rows` and `out` n floats apart).
+void scatter_rows_add(const float* rows, const int32_t* tok, const int32_t* pair, const float* w, int n_rows, int n, float* out,
                       cudaStream_t stream);
 
 }  // namespace basalt::models::nemotronh

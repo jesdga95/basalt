@@ -19,10 +19,11 @@ Where Nemotron 3 rounds. Guide: [Nemotron 3](../models/nemotron-3.md). Method: t
 - The Mamba-2 conv, scan and gated norm run in F32; the scan state is F32 and accumulates over the conversation.
 - The attention cache is FP16; scores and the softmax are F32.
 - The expert sum adds the experts' rows in F32 in a fixed order.
-- A prompt chunk's products (the projections and the experts) run on MMQ: the activations are rounded to q8_1 and
+- A prompt span's products (the projections and the experts) run on MMQ: the activations are rounded to q8_1 and
   the products accumulate on int8 tensor cores; the NVFP4 experts' FP32 scales are applied around relu^2
-  (relu(s_up u)^2 s_down) before the down product's q8_1 rounding. A chunk's rows therefore differ from the same
-  tokens read in windows by rounding; the expert sum takes a token's picks in k order through a row map.
+  (relu(s_up u)^2 s_down) before the down product's q8_1 rounding. A span's rows therefore differ from the same
+  tokens read in windows by rounding. A span's routed experts are summed per token in expert order, not k order,
+  and the shared expert joins the residual before them.
 
 ## Drafting
 
@@ -42,6 +43,6 @@ the NVFP4 pack:
 | 28 tokens, English | windows | 7 | 7 | 0.00001 | 0.999999 |
 | 33 tokens, code | windows | 40 | 40 | 0.0081 | 0.999999 |
 | 29 tokens, Italian | windows | 40 | 40 | 0.0051 | 0.99995 |
-| 1,775 tokens | three 512-token chunks, the rest in windows | 16 | 16 | 0.0028 | 0.99985 |
+| 1,775 tokens | one span | 16 | 16 | 0.0061 | 0.99985 |
 
 The prompt's token ids equal the release tokenizer's in every case.
