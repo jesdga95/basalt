@@ -8,6 +8,7 @@
 //     build/native_expert_parity --synthetic nvfp4/nvfp4      NVFP4: the CPU tier and the GPU's generic kernels
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .basalt
 //     build/native_expert_parity --gemma4                     Gemma 4's NVFP4 and MXFP8 GELU experts, CPU and GPU
+//     build/native_expert_parity --nemotronh                  Nemotron-H's ungated relu2 experts (NVFP4, IQ4_XS/IQ4_NL)
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
@@ -2041,6 +2042,142 @@ int check_gemma4(cudaStream_t s) {
     return failures;
 }
 
+// Nemotron-H's experts at Nemotron 3 Super's geometry (1024 wide, the latent width, 2688 inner), not gated: [up | down]
+// blobs, h = relu(u)^2. NVFP4 (the tail {s_up, s_up, s_down, 0}) and the heretic pack's IQ4_XS up with IQ4_NL down, each
+// three ways as check_gemma4 does: a double expert on ggml's to_float weights, the CPU tier and the GPU's grouped kernels.
+int check_nemotronh(cudaStream_t s) {
+    namespace K = basalt::kernels;
+    constexpr int64_t NE = 1024, NF = 2688;
+    constexpr int NTOK = 3;
+    int failures = 0;
+    for (const auto [up_type, d_type] : {std::pair<int, int>{GGML_TYPE_NVFP4, GGML_TYPE_NVFP4}, {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}}) {
+        const char* name = up_type == GGML_TYPE_NVFP4 ? "nvfp4/nvfp4" : "iq4_xs/iq4_nl";
+        cpu::NativeFmt f;
+        std::string err;
+        if (!cpu::native_fmt(up_type, d_type, NE, NF, f, err)) {
+            std::printf("nemotronh %s: %s  FAIL\n", name, err.c_str());
+            ++failures;
+            continue;
+        }
+        cpu::native_fmt_ungated(f);
+        K::NativeExpertLayout L = K::native_expert_layout_ungated(up_type, d_type, NE, NF);
+        if (L.bytes != f.bytes || L.up_off != f.up_off || L.down_off != f.down_off || L.d_row != f.d_row || !L.relu2) {
+            std::printf("nemotronh %s: gpu layout %zu B differs from the CPU's %zu B  FAIL\n", name, L.bytes, f.bytes);
+            ++failures;
+            continue;
+        }
+        std::vector<uint8_t> blob(f.bytes, 0);
+        std::mt19937 rng(41 + up_type);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        const bool nv = up_type == GGML_TYPE_NVFP4;
+        const float su = nv ? 4e-5f : 1.f, sd = nv ? 9e-5f : 1.f;
+        auto quant = [&](int type, float scale, int64_t rows, int64_t cols, size_t row_bytes, uint8_t* dst) {
+            std::vector<float> w((size_t) cols);
+            for (int64_t r = 0; r < rows; ++r) {
+                const float rs = 0.05f * (0.5f + (float) (r % 7) / 7.0f) / scale;
+                for (auto& v : w) v = rs * nd(rng);
+                ggml_quantize_chunk((ggml_type) type, w.data(), dst + (size_t) r * row_bytes, 0, 1, cols);
+            }
+        };
+        quant(up_type, su, NF, NE, f.gu_row, blob.data());
+        quant(d_type, sd, NE, NF, f.d_row, blob.data() + f.down_off);
+        float sc_u = 1.f, sc_d = 1.f;
+        if (f.tail) {
+            const float tail[4] = {su, su, sd, 0.f};
+            std::memcpy(blob.data() + f.bytes - f.tail, tail, sizeof tail);
+            sc_u = su;
+            sc_d = sd;
+        }
+        std::vector<float> U((size_t) NF * NE), D((size_t) NE * NF);
+        for (int64_t r = 0; r < NF; ++r) ggml_get_type_traits((ggml_type) up_type)->to_float(blob.data() + r * f.gu_row, U.data() + r * NE, NE);
+        for (int64_t r = 0; r < NE; ++r)
+            ggml_get_type_traits((ggml_type) d_type)->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * NF, NF);
+        std::vector<float> x((size_t) NTOK * NE);
+        for (auto& v : x) v = nd(rng);
+        std::vector<float> ref((size_t) NTOK * NE);
+        for (int t = 0; t < NTOK; ++t) {
+            std::vector<double> h((size_t) NF, 0.0);
+            for (int64_t r = 0; r < NF; ++r) {
+                double u = 0;
+                for (int64_t i = 0; i < NE; ++i) u += (double) U[r * NE + i] * x[t * NE + i];
+                u = std::max(u * sc_u, 0.0);
+                h[(size_t) r] = u * u;
+            }
+            for (int64_t r = 0; r < NE; ++r) {
+                double o = 0;
+                for (int64_t i = 0; i < NF; ++i) o += (double) D[r * NF + i] * h[(size_t) i];
+                ref[t * NE + r] = (float) (o * sc_d);
+            }
+        }
+        std::vector<float> got_c((size_t) NTOK * NE);
+        {
+            std::vector<std::vector<uint8_t>> act(NTOK, std::vector<uint8_t>(cpu::kNativeActBytes)), hq(NTOK, std::vector<uint8_t>(cpu::kNativeHBytes));
+            std::vector<std::vector<float>> ff(NTOK, std::vector<float>((size_t) cpu::kNativeMaxFF, 0.f));
+            const void* ap[NTOK];
+            const void* hp[NTOK];
+            float* fp[NTOK];
+            float* op[NTOK];
+            for (int t = 0; t < NTOK; ++t) {
+                cpu::native_quant_act(f, x.data() + t * NE, act[t].data());
+                ap[t] = act[t].data();
+                hp[t] = hq[t].data();
+                fp[t] = ff[t].data();
+                op[t] = got_c.data() + t * NE;
+            }
+            cpu::native_gu_rows(f, blob.data(), ap, NTOK, fp, 0, (int) NF);
+            for (int t = 0; t < NTOK; ++t) cpu::native_quant_h(f, ff[t].data(), hq[t].data());
+            cpu::native_down_rows(f, blob.data(), hp, NTOK, op, 0, (int) NE);
+        }
+        std::vector<float> got_g((size_t) NTOK * NE);
+        {
+            const size_t scr_bytes = K::native_expert_scratch_bytes(NTOK, NF);
+            uint8_t *dblob, *dxq, *dscr;
+            float *dx, *dout;
+            unsigned long long* dptr;
+            int32_t *dstart, *dn, *didx;
+            cudaMalloc((void**) &dblob, blob.size());
+            cudaMalloc((void**) &dx, x.size() * 4);
+            cudaMalloc((void**) &dxq, (size_t) NTOK * NE / 32 * 36);
+            cudaMalloc((void**) &dscr, scr_bytes);
+            cudaMalloc((void**) &dout, (size_t) NTOK * NE * 4);
+            cudaMalloc((void**) &dptr, 8);
+            cudaMalloc((void**) &dstart, 12);
+            cudaMalloc((void**) &dn, 4);
+            cudaMalloc((void**) &didx, NTOK * 4);
+            cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+            const unsigned long long p = (unsigned long long) dblob;
+            const int32_t st[3] = {0, NTOK, NTOK}, one = 1, idx[NTOK] = {0, 1, 2};
+            cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
+            cudaMemcpy(dstart, st, 12, cudaMemcpyHostToDevice);
+            cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(didx, idx, NTOK * 4, cudaMemcpyHostToDevice);
+            cudaMemset(dscr, 0, scr_bytes);
+            K::quantize_q8_1_rows(dx, NTOK, NE, dxq, s);
+            K::native_expert_grouped(L, dptr, dstart, dn, didx, didx, 1, NTOK, dxq, dscr, dout, s);
+            cudaStreamSynchronize(s);
+            cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
+            const cudaError_t ce = cudaGetLastError();
+            for (void* q : {(void*) dblob, (void*) dx, (void*) dxq, (void*) dscr, (void*) dout, (void*) dptr, (void*) dstart,
+                            (void*) dn, (void*) didx})
+                cudaFree(q);
+            if (ce != cudaSuccess) {
+                std::printf("nemotronh %s: gpu %s  FAIL\n", name, cudaGetErrorString(ce));
+                ++failures;
+                continue;
+            }
+        }
+        const double ec = rel(got_c, ref), eg = rel(got_g, ref), ecg = rel(got_c, got_g);
+        // each path against the reference: its activation rounding, doubled by the square; the paths against each other:
+        // the same input rounding (NVFP4: both q8 per 32 values) or ggml's Q8_K for the i-quants on the CPU
+        const bool ok = ec < 5e-2 && eg < 5e-2 && ecg < (nv ? 1e-3 : 5e-2);
+        std::printf("nemotronh %s relu2 %lldx%lld: cpu vs ref rel %.2e, gpu vs ref %.2e, cpu vs gpu %.2e  %s\n", name,
+                    (long long) NE, (long long) NF, ec, eg, ecg, ok ? "ok" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2053,6 +2190,7 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --mxfp4 [GU]   (MXFP4 down at the deepseek41 geometry, CPU tier only)\n"
                              "       native_expert_parity --experts experts.bin|MODEL.basalt [layer ...]   (NVFP4)\n"
                              "       native_expert_parity --gemma4   (NVFP4 and MXFP8 GELU experts at Gemma 4's geometry)\n"
+                             "       native_expert_parity --nemotronh   (ungated relu2 experts at Nemotron 3 Super's geometry)\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --q8k-quant\n"
                              "       native_expert_parity --bf16-embd\n"
@@ -2071,6 +2209,8 @@ int main(int argc, char** argv) {
         failures += check_q8k_quant();
     } else if (mode == "--gemma4") {
         failures += check_gemma4(gpu());
+    } else if (mode == "--nemotronh") {
+        failures += check_nemotronh(gpu());
     } else if (mode == "--mxfp4") {
         const int gu = argc > 2 ? type_of(argv[2]) : type_of("iq2_XXS");
         if (gu < 0) { std::printf("%s: not a gate type name\n", argc > 2 ? argv[2] : "?"); return 2; }
