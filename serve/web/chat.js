@@ -145,6 +145,7 @@ function chatSnapshot(v) {
 }
 const SALTY_PROMPT = [
   "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
+  "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
   "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the live config.",
   "If the tools do not show it, say you do not know.",
@@ -367,7 +368,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
       patch(S.msgs.length ? turns().map(msgHtml) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
       if (follow && near) log.scrollTop = log.scrollHeight;
-      usage();
+      usage(); buddy();
     });
   }
   const key = () => get("basalt.key") || "";
@@ -406,6 +407,17 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   const saltyTokens = chatTokens(SALTY_PROMPT) + chatTokens(JSON.stringify(SALTY_TOOLS));
   const kfmt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}K` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
+  // Salty the ninja, at the drawer's foot while Salty is on and the chat is empty: a tip, the next one on a click; the first
+  // message sends him away (he fades out)
+  const TIPS = ["chat.buddyHello", "chat.buddyTipSlow", "chat.buddyTipKv", "chat.buddyTipReads"];
+  let tip = 0;
+  function buddy() {
+    const b = root.querySelector(".buddy"), show = on() && !S.msgs.length;
+    b.classList.toggle("gone", !show); root.classList.toggle("buddy-on", show);
+    const bub = b.querySelector(".bub"), text = t(TIPS[tip]);
+    if (bub.textContent !== text) bub.textContent = text;
+  }
+  function nextTip() { tip = (tip + 1) % TIPS.length; buddy(); }
   function usage() {
     const el = root && root.querySelector(".cu"); if (!el) return;
     const max = chatSnapshotInput(BTBar.snapshot(), null, "").ctx;
@@ -416,6 +428,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
   const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock()));
   function chrome() {
+    buddy();                                          // Salty switched on or off: the ninja comes and goes with it
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
     th.title = tl; th.setAttribute("aria-label", tl);
     th.setAttribute("aria-pressed", String(S.think));
@@ -515,6 +528,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       + `<button type="button" class="x nw" data-new aria-label="${chatEsc(t("chat.newChat"))}" title="${chatEsc(t("chat.newChat"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close aria-label="${chatEsc(t("chat.close"))}" title="${chatEsc(t("chat.close"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
+      + `<div class="buddy gone"><div class="bub"></div><button type="button" class="nin" data-buddy aria-label="Salty"><img src="web/salty.png" alt="" width="72" height="72"></button></div>`
       + `<div class="cin"><div class="cbox"><textarea rows="1" aria-label="${chatEsc(t("chat.message"))}" placeholder="${chatEsc(t("chat.placeholder"))}"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span>${chatEsc(t("chat.thinking"))}</span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.48 9.21L22.11 10.72L22.11 13.76L19.48 15.27L16.85 13.76L16.85 10.72Z M15.74 15.69L18.37 17.20L18.37 20.24L15.74 21.75L13.12 20.24L13.12 17.20Z M8.26 15.69L10.88 17.20L10.88 20.24L8.26 21.75L5.63 20.24L5.63 17.20Z M4.52 9.21L7.15 10.72L7.15 13.76L4.52 15.27L1.89 13.76L1.89 10.72Z M8.26 2.73L10.88 4.24L10.88 7.28L8.26 8.79L5.63 7.28L5.63 4.24Z M15.74 2.73L18.37 4.24L18.37 7.28L15.74 8.79L13.12 7.28L13.12 4.24Z" stroke-linejoin="round"/><path d="M12.00 9.21L14.62 10.72L14.62 13.76L12.00 15.27L9.38 13.76L9.38 10.72Z" fill="currentColor" stroke-linejoin="round"/></svg><span>Salty</span></button><span class="grow"></span><span class="cu" title="${chatEsc(t("chat.ctxUse"))}"></span></div>`;
     document.body.append(root);
     log = root.querySelector(".clog"); ta = root.querySelector("textarea");
@@ -527,6 +541,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const b = e.target.closest("button");
       if (!b) return;
       if (b.hasAttribute("data-send")) send();
+      else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
       else if (b.hasAttribute("data-new")) newChat();
       else if (b.hasAttribute("data-think")) { S.think = !S.think; save(); chrome(); }
