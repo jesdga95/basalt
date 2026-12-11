@@ -120,14 +120,16 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
     s.layer.resize((size_t) g.n_layers);
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = layer_cache_bytes(g, l, want, kv_);
-        // the routed experts are not counted here: each card's tier holds what its room leaves (homes) and the rest in
-        // RAM, so the cut follows the layers' own bytes and the tier places the experts after it
         const std::string prefix = "blk." + std::to_string(l) + ".";
         auto it = pack_.tensors.lower_bound(prefix);
         while (it != pack_.tensors.end() && it->first.rfind(prefix, 0) == 0) {
             bytes += it->second.bytes;
             ++it;
         }
+        // each MoE layer's routed experts live on the card that runs the layer; count their VRAM so the cut
+        // sees the real GPU memory per card and the balances across cards match the expert spread
+        if ((size_t) l < pack_.experts.size())
+            bytes += (uint64_t) g.n_expert * ((pack_.experts[(size_t) l].blob_bytes + 255) / 256 * 256);
         s.layer[(size_t) l] = bytes;
     }
     uint64_t head = 0, tail = 0;

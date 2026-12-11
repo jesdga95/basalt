@@ -64,8 +64,8 @@ The `gemma4` architecture (code in `src/models/gemma4`):
 - **Decode:** the projections and the head read their FP8 (or the MLP's NVFP4) weights once per window of up to 16 rows;
   the experts run grouped by expert; the attention splits each row's keys in chunks by its own position, each chunk on the
   fp16 tensor cores (the query as two fp16 terms, so the scores keep its fp32 precision), then merges them, so a row's
-  result does not depend on the rows beside it (batch windows and drafting give plain decoding's tokens). Precision:
-  [Gemma 4](../precision/gemma4.md).
+  result does not depend on the rows beside it while every routed expert stays on its card. When some experts run on
+  the CPU, solo and batched windows can differ in their last bits. Precision: [Gemma 4](../precision/gemma4.md).
 
 ## Memory
 
@@ -86,7 +86,7 @@ Served on one card, every pack backs its slots' caches from the KV pool ([contin
 the pool keeps room for one conversation of the whole context, the 26B A4B's expert tier takes what that leaves, and its
 batch windows hold 16 rows a slot up to 64 while every expert is on the card (16 when some are in RAM, whose prompt chunks read
 between the windows). One request runs at a time unless `--max-running N` asks for up to 64. With
-`--no-kv-pool` the `--max-running N` slots (up to 16 for the 26B A4B) each take their own caches. What fits beside the weights
+`--kv-pool off` the `--max-running N` slots (up to 16 for the 26B A4B) each take their own caches. What fits beside the weights
 (one slot, the drafter loaded, vision on for the 26B A4B and the 31B, as the engine plans it at start):
 
 | Model | Card | Weights on the card | fp16 caches | `--kv fp8` |
@@ -104,18 +104,33 @@ card's spare, and vision on or off give the same context.
 
 ## Cards
 
-The 12B, 26B A4B, and 31B accept `--gpu 0,1 --gpu-mode split`. The cut follows the cards' available VRAM or `--gpu-share`:
-each card holds its layers and KV caches. For the 26B A4B, each card runs its own expert tier over the layers it holds:
-every expert of a layer the card has room for is a home there, the rest go to page-locked RAM (and, when the RAM budget is
-short, the pack file), as they do on one card. `--expert-cache` caps the homes and `--resident-budget-gib`
-(`--resident-cpu-experts`) sizes the RAM tier, so the split no longer needs every expert on the cards. The first card holds
-the embedding and output head; a prompt chunk or decode window crosses the cut once, and a decode window's final rows
-return to the first card for the head. Split runs one session unless `--max-running N` asks for more, and then up to N
-slots share each card's KV pool and read their prompt chunks between the decode windows (a split's prefill and its batch
-forward share both cards' scratch and streams). Each card backs its layers' caches from that card's own KV pool, so a
-short conversation maps only what it uses. With an explicit `--spec N` of at least 2, the assistant drafter runs on the
-second card beside the last layers it reads and every slot keeps its own drafts (automatic drafting stays off). With
-`--vision dynamic`, the image encoder runs on the first card; each picture's embeddings cross the split once during prefill.
+The 12B, 26B A4B, and 31B accept `--gpu 0,1 --gpu-mode split`. Without `--gpu-share`, the cut follows the cards' free
+VRAM and moves layers if a card cannot fit its part. `--gpu-share` fixes the proportions instead. `--vram-reserve-mib M`
+plans M MiB of spare VRAM on each card (1,024 MiB by default); a given value of zero is kept. Each card holds its own
+layers and KV caches. The embedding stays in RAM and is mapped to both cards. The first card holds the output head. A
+prompt chunk or decode window crosses the cut once. A window's final rows return to the first card for the head.
+
+For the 26B A4B, each card runs an expert tier for its layers. Experts that do not fit on their layer's card go to
+page-locked RAM and then, if RAM is short, the pack file. `--expert-cache` caps the homes and `--resident-budget-gib`
+(`--resident-cpu-experts`) sizes the RAM tier. A split can run with experts in RAM.
+
+A split requires the KV pool; `--kv-pool off` is refused. Each card backs its layers' caches from its own pool, so a
+short conversation maps only the cache it uses. One slot runs by default. `--max-running N` requests up to 64 slots, but
+the engine makes fewer if either pool cannot keep room for one conversation of the full context. Extra requests queue.
+If a card's pool cannot back a running slot's next window, the engine preempts the newest slot. It saves that slot's
+cache in RAM and resumes it when room returns. Prompt chunks read between decode windows because both cards' scratch and
+streams are shared.
+
+With a pack that includes the assistant drafter, an explicit `--spec N` of at least 2 runs it on the second card beside
+the last layers it reads. Each slot keeps its own drafts. Automatic drafting stays off. With `--vision dynamic`, the
+encoder's weights stay in page-locked RAM, not VRAM. The first card streams them into temporary VRAM while it encodes
+an image. Each picture's embeddings cross the split once during prefill.
+
+For example, a split with up to four running requests and fp8 KV uses:
+
+```
+basalt serve PACK --gpu 0,1 --gpu-mode split --max-running 4 --kv fp8 --max-context 8192
+```
 
 ## Chat
 
