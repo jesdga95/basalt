@@ -9,6 +9,7 @@
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/flags.hpp"
@@ -114,20 +115,25 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     return o;
 }
 
+// The pack's weight bytes of each layer (its blk.N tensors), the one figure the split's plan and the server's weight map share.
+std::vector<uint64_t> layer_weights(const GgufFile& gg, int n_layers) {
+    std::vector<uint64_t> layer((size_t) n_layers, 0);
+    for (const TensorInfo& t : gg.tensors()) {
+        if (!t.name.starts_with("blk.")) continue;
+        const int il = std::atoi(t.name.c_str() + 4);
+        if (il >= 0 && il < n_layers) layer[(size_t) il] += weight_bytes(t);
+    }
+    return layer;
+}
+
 // What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: what that device has
 // free now, less the reserve on the main card and a margin on every card.
 model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd,
                            const std::vector<int>& devices, int reserve_mib) {
-    std::vector<uint64_t> layer((size_t) g.n_layers, 0);
+    const std::vector<uint64_t> layer = layer_weights(gg, g.n_layers);
     uint64_t main_weights = 0;
-    for (const TensorInfo& t : gg.tensors()) {
-        if (t.name.starts_with("blk.")) {
-            const int il = std::atoi(t.name.c_str() + 4);
-            if (il >= 0 && il < g.n_layers) layer[(size_t) il] += weight_bytes(t);
-        } else if (on_card(t.name, o, 0, 0)) {
-            main_weights += weight_bytes(t);
-        }
-    }
+    for (const TensorInfo& t : gg.tensors())
+        if (!t.name.starts_with("blk.") && on_card(t.name, o, 0, 0)) main_weights += weight_bytes(t);
     constexpr uint64_t kMargin = 512ull << 20;
     const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
     model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) devices.size());
@@ -150,6 +156,10 @@ public:
             cudaFree(b.base);
         }
         if (embd_) cudaFreeHost(embd_);
+        if (embd_dev_) {
+            const core::OnDevice on(embd_dev_id_);
+            cudaFree(embd_dev_);
+        }
         if (experts_dev_) cudaFree(experts_dev_);
     }
 
@@ -241,12 +251,42 @@ private:
             err = "qwen35moe: one card and the pack's MTP drafter only";
             return false;
         }
+        plan_file_ = plan_.file(path);
         if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
         dense::BlockDrafter bd_meta;
         if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
         if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
+        dense::Weights w;
+        const int H = g.n_embd;
+        // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
+        // budget) is already reflected in card 0's live free VRAM when split/peer room is measured.
+        const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
+        if (!te) return false;
+        const uint64_t embd_bytes = tensor_payload_bytes(*te);
+        core::LoadItem embd_it;
+        embd_it.file = plan_file_;
+        embd_it.off = gg.data_start() + te->offset;
+        embd_it.bytes = embd_bytes;
+        core::MappedTable embd;
+        {
+            int main_dev = 0;
+            if (!req.gpus.cards.empty()) main_dev = req.gpus.cards[0].device;
+            else (void) cudaGetDevice(&main_dev);
+            const core::OnDevice on(main_dev);
+            auto alloc_embd = [&](uint64_t b) -> void* {
+                void* p = nullptr;
+                if (cudaMalloc(&p, b) != cudaSuccess) return nullptr;
+                embd_dev_ = p;
+                return p;
+            };
+            if (!core::alloc_mapped_or_vram(embd_bytes, embd_it, "basalt qwen35", "the token embedding", alloc_embd, embd, err))
+                return false;
+        }
+        embd_ = embd.host;
+        embd_dev_id_ = embd.device;
+        plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
+        w.embd = static_cast<const uint16_t*>(embd.dev);
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
-        plan_file_ = plan_.file(path);
         stage_file_ = stage_plan_.file(path);
         // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
         const bool many = bounds_.size() > 2;
@@ -268,30 +308,6 @@ private:
         }
         // the prompt split's copy of the last layers: its card's block reserved now, its weights read in the start's pass
         if (split_at_ == 0 && req.gpus.cards.size() > 1 && !plan_stage(gg, g, req.gpus, err)) return false;
-        dense::Weights w;
-        const int H = g.n_embd;
-        // the token embedding stays in page-locked host memory; the kernels read the rows they need
-        const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
-        if (!te) return false;
-        if (cudaHostAlloc(&embd_, tensor_payload_bytes(*te), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-            err = "out of page-locked memory for the token embedding";
-            return false;
-        }
-        {   // read into the page-locked host memory with the rest
-            core::LoadItem it;
-            it.file = plan_file_;
-            it.off = gg.data_start() + te->offset;
-            it.bytes = tensor_payload_bytes(*te);
-            it.host = (uint8_t*) embd_;
-            plan_.add(it);   // (the token embedding is host memory: never the stage's)
-        }
-        void* dev_embd = nullptr;
-        if (cudaHostGetDevicePointer(&dev_embd, embd_, 0) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "cannot map page-locked memory for the token embedding";
-            return false;
-        }
-        w.embd = (const uint16_t*) dev_embd;
         w.out_norm = floats(gg, "output_norm.weight", H, err);
         if (!w.out_norm || !linear(gg, "output", g.n_vocab, H, w.head, err)) return false;
         const int AQ = g.n_head * g.head_dim, KV = g.n_kv * g.head_dim;
@@ -371,15 +387,16 @@ private:
         }
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
-        basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in page-locked RAM; "
-                          "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) tensor_payload_bytes(*te) / 1073741824.0,
-                          (double) free_b / 1073741824.0);
+        basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in %s; "
+                          "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) embd_bytes / 1073741824.0,
+                          embd_ ? "page-locked RAM" : "VRAM", (double) free_b / 1073741824.0);
         if (split_at_ > 0 && !many)
             basalt::log::info("basalt qwen35", "layer split: %.2f GiB of layers %d-%d on CUDA%d", (double) peer_bytes_ / 1073741824.0, split_at_,
                               g.n_layers - 1, req.gpus.cards[1].device);
-        o.host_embedding_bytes = tensor_payload_bytes(*te);
-        o.gpu_weight_bytes = dev_bytes_ + peer_bytes_;
+        o.host_embedding_bytes = embd_ ? embd_bytes : 0;
+        o.gpu_weight_bytes = dev_bytes_ + peer_bytes_ + (embd_dev_ ? embd_bytes : 0);
         o.layer_end = split_at_;
+        o.layer_bytes = layer_weights(gg, g.n_layers);
         if (o.vision) {
             core::ModelFile file;
             core::ModelSources srcs;
@@ -835,6 +852,8 @@ private:
     size_t n_tensors_ = 0;
     uint64_t dev_bytes_ = 0;
     void* embd_ = nullptr;
+    void* embd_dev_ = nullptr;
+    int embd_dev_id_ = -1;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
     uint64_t layer_bytes_ = 0;           // one layer's

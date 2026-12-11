@@ -209,11 +209,21 @@ static void test_text_unions() {
         CHECK(call_ok(g, head + "nope\nline 2 <b>" + tail));
         CHECK(!pre(g, head + "a</parameter>\n<parameter=q>"));      // the closing tag still ends the value
     }
+    // A finite union of text choices uses the same raw literals as a string enum, not free text.
+    for (const char* form : {
+             R"({"anyOf":[{"type":"string","enum":["pending","completed"]},{"type":"string","const":"deleted"}]})",
+             R"({"oneOf":[{"enum":["pending","completed"]},{"const":"deleted"}]})"}) {
+        auto choices = tool(form);
+        CHECK(choices && call_ok(choices, head + "pending" + tail) && call_ok(choices, head + "deleted" + tail) &&
+              !call_ok(choices, head + "\"deleted\"" + tail) && !call_ok(choices, head + "other" + tail));
+    }
     // not a plain string: stays the JSON value
     for (const char* form : {R"({"anyOf":[{"type":"string"},{"type":"integer"}]})",
                              R"({"anyOf":[{"type":"integer"},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string","enum":["a","b"]},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]})",
+                             R"({"anyOf":[{"const":7},{"const":"notes/x.txt"}]})",
+                             R"({"oneOf":[{"const":"notes/x.txt"},{"enum":["notes/x.txt","x"]}]})",
                              R"({"allOf":[{"type":"string"},{"minLength":1}]})"}) {
         auto g = tool(form);
         CHECK(g);
@@ -957,6 +967,17 @@ static void test_open_parameters() {
     CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + tail));
     CHECK(declared_open && call_ok(declared_open, head + par("mode", "x") + par("detail", "all of it") + tail));
     CHECK(declared_open && !pre(declared_open, head + par("detail", "early")));
+    auto boolean_open = tool(R"({"type":"object","properties":{"include_bearing":{"type":"boolean"},
+        "reserved":false,"extra-name":{"type":"integer"}},"additionalProperties":true})");
+    CHECK(boolean_open && call_ok(boolean_open, head + par("include_bearing", "true") + tail));
+    CHECK(boolean_open && !call_ok(boolean_open, head + par("include_bearing", "True") + tail));
+    CHECK(boolean_open && !call_ok(boolean_open, head + par("include_bearing", "1") + tail));
+    CHECK(boolean_open && !call_ok(boolean_open, head + par("reserved", "anything") + tail));
+    CHECK(boolean_open && call_ok(boolean_open, head + par("extra-name", "3") + tail));
+    CHECK(boolean_open && !call_ok(boolean_open, head + par("extra-name", "three") + tail));
+    CHECK(boolean_open && call_ok(boolean_open, head + par("include", "True") + tail));
+    CHECK(boolean_open && call_ok(boolean_open, head + par("include_bearing2", "1") + tail));
+    CHECK(boolean_open && call_ok(boolean_open, head + par("include_bearings-extra", "free form") + tail));
     // a schema for additionalProperties types the values it takes
     auto typed = tool(R"({"type":"object","additionalProperties":{"type":"integer"}})");
     CHECK(typed && call_ok(typed, head + par("start", "3") + par("count", "10") + tail));

@@ -112,6 +112,8 @@ public:
 
     /// Adds a rule (the name is made safe; an existing rule with other content gets a numeric suffix); returns the name.
     std::string add_rule(const std::string& name, const std::string& rule);
+    /// Adds an XML tool parameter name rule that excludes the schema's declared names.
+    std::string add_extra_parameter_name(const std::string& name, const JsonValue* properties);
     /// Adds the rules for a schema under `name` ("" for the root) and returns the rule name.
     std::string add_schema(const std::string& name, const SchemaNode& schema);
     /// Excludes `tag` (a tool parameter's closing delimiter) from JSON string terminals emitted by subsequent

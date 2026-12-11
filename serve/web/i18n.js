@@ -8,8 +8,8 @@
 
    The locale is the one stored in localStorage under basalt-lang, else
    the browser's language when a dictionary exists for it, else English.
-   The #lang dropdown in the page header (one option per dictionary,
-   named by its name field) stores the choice and reloads the page.
+   The top bar's "..." menu (topbar.js) lists one language per dictionary,
+   named by its name field; BTI18N.setLang stores the choice and reloads.
 
    Static labels opt in with data-i18n (text) or data-i18n-title /
    data-i18n-placeholder / data-i18n-aria-label (attributes). Dynamic
@@ -44,30 +44,17 @@
     num: function (v, digits) {
       return new Intl.NumberFormat(this.tag, { minimumFractionDigits: digits || 0, maximumFractionDigits: digits || 0 }).format(v);
     },
-    date: function (ts, opts) { return new Date(ts).toLocaleDateString(this.tag, opts); }
+    date: function (ts, opts) { return new Date(ts).toLocaleDateString(this.tag, opts); },
+    // the language list of the top bar's menu: one entry per loaded dictionary, named by the dictionary itself
+    names: Object.keys(tags).filter(function (c) { return locales[c]; }).reduce(function (o, c) { o[c] = locales[c].name; return o; }, {}),
+    setLang: function (code) {
+      if (!locales[code]) return;
+      localStorage.setItem('basalt-lang', code);
+      location.reload();
+    }
   };
 
-  // the language picker: one option per loaded dictionary, named by the dictionary itself
-  function buildPicker(root) {
-    var picker = window.BTPicker.mount(root, { onPick: function (opt) {
-      localStorage.setItem('basalt-lang', opt.dataset.v);
-      location.reload();
-    } });
-    picker.label.textContent = locales[lang].name;
-    Object.keys(tags).filter(function (c) { return locales[c]; }).forEach(function (c) {
-      var b = document.createElement('button'), n = document.createElement('b'), mark = document.createElement('span');
-      b.type = 'button'; b.className = 'opt'; b.dataset.v = c; b.setAttribute('role', 'menuitemradio');
-      b.setAttribute('aria-checked', String(c === lang));
-      n.textContent = locales[c].name;
-      if (c === lang) mark.textContent = '\u2713';
-      b.append(n, mark);
-      picker.pop.append(b);
-    });
-  }
-
   function applyStatic() {
-    var root = document.getElementById('lang');
-    if (root) buildPicker(root);
     document.querySelectorAll('[data-i18n]').forEach(function (el) {
       if (el.childNodes.length === 1 && el.firstChild.nodeType === 3) {
         el.textContent = window.BTI18N.t(el.getAttribute('data-i18n'));

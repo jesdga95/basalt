@@ -162,7 +162,6 @@ int Engine::init_verify() {
     }
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
-    ver.set_main_priority(o.batch > 0);   // beside a prompt read the slots' windows must win the SMs
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
@@ -275,10 +274,6 @@ int Engine::capture_windows() {
         }
     }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
-    // the tiers' placement at READY, which PROBE adapt puts back
-    res_at_start = host_res;
-    peer_at_start = peer.valid() ? peer.residency() : std::vector<int32_t>();
-    prof_rank_start = prof_rank;
     std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds
     basalt::core::LoadProgress::complete();   // the weights bar ends before the engine says ready
 

@@ -8,6 +8,7 @@
 // segment's attention reading and writing its own session's caches.
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_map.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -525,7 +526,20 @@ public:
         core::ExpertTier* t = m_.tier();
         return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
                        " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-                 : kv + " " + program::spill_words({});
+                 : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
+                       " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
+                       program::spill_words({});   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
+    }
+
+    // A dense pack's weights as the server's map: each layer's projection bytes, all on the one card (a pack with routed
+    // experts has none: its tier is the expert map's business).
+    bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
+        const std::vector<uint64_t>& bytes = m_.layer_bytes();
+        if (m_.tier() != nullptr || bytes.empty()) return false;
+        total = 0;
+        for (const uint64_t b : bytes) total += (int64_t) b;
+        core::weight_map_build(bytes, std::vector<uint8_t>(bytes.size(), (uint8_t) core::ExpertHome::Vram), homes, routed);
+        return true;
     }
 
     // SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the

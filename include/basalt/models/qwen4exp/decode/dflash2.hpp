@@ -220,7 +220,7 @@ private:
     float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
-    const int8_t* i8_codes_ = nullptr;
+    const uint8_t* i8_planes_ = nullptr;   // the int8 head as bit planes (NativeHead::i8p)
     const float* i8_scales_ = nullptr;
     // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;

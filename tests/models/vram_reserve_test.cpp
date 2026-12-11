@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
     constexpr int kFloor = 128;   // the platform floor on Linux
     // what each model resolves an unset value to, one card
     struct Want { const VramReserveDefault* d; int mib; int split; };
-    const Want want[] = {{&kQwen4expReserve, 700, 700}, {&kGemma4Reserve, 1024, 1024}, {&kInkling2Reserve, 1024, 1024},
+    const Want want[] = {{&kQwen4expReserve, 700, 700}, {&kQwen4A3bReserve, 544, 544}, {&kGemma4Reserve, 1024, 1024}, {&kInkling2Reserve, 1024, 1024},
                          {&kHy4flashReserve, 1536, 512}, {&kGlm5nextReserve, 0, 0}, {&kDeepseek41Reserve, 0, 0},
                          {&kErnie55Reserve, 0, 0}, {&kQwen35Reserve, 0, 0}};
     for (const Want& w : want) {
@@ -38,6 +38,9 @@ int main(int argc, char** argv) {
     check(resolve_vram_reserve(false, 0, kGlm5nextReserve.mib, 512 + 900).mib == 512 + 900, "glm5next: unset takes its floor, 512 + the pass");
     check(resolve_vram_reserve(true, 0, kGlm5nextReserve.mib, 512 + 900).how == How::Raised, "glm5next: a given 0 is raised to its floor");
     check(kQwen4expSmallCardReserveMib == 300 && kQwen4expSmallCardReserveMib < kQwen4expReserve.mib, "qwen4exp: small-card reserve 300");
+    check(resolve_vram_reserve(false, 0, kQwen4A3bReserve.mib, kFloor).mib == 544, "qwen4exp-a3b: the default clears the platform floor");
+    check(resolve_vram_reserve(false, 0, kQwen4A3bReserve.mib, 256).mib == 544, "qwen4exp-a3b: and the paging drivers' floor");
+    check(kQwen4expSmallCardReserveMib < kQwen4A3bReserve.mib, "qwen4exp-a3b: the small-card reserve is below it");
     for (const VramReserveDefault* d : kVramReserveDefaults)
         check(d->covers && *d->covers, std::string(d->arch) + ": says what its reserve covers");
 
@@ -67,6 +70,9 @@ int main(int argc, char** argv) {
         check(kQwen4expReserve.mib == 700 && std::string(kQwen4expReserve.docs).find("700") != std::string::npos &&
               std::string(kQwen4expReserve.docs).find(std::to_string(kQwen4expSmallCardReserveMib)) != std::string::npos,
               "docs: Flash-Next's 700 and 300 are the table's");
+        check(std::string(kQwen4A3bReserve.docs).find(std::to_string(kQwen4A3bReserve.mib)) != std::string::npos &&
+              std::string(kQwen4A3bReserve.docs).find(std::to_string(kQwen4expReserve.mib)) != std::string::npos,
+              "docs: Qwen4-35B-A3B's 544 and the paging drivers' 700 are the table's");
         check(std::string(kHy4flashReserve.docs).find(std::to_string(kHy4flashReserve.mib)) != std::string::npos &&
               std::string(kHy4flashReserve.docs).find(std::to_string(kHy4flashReserve.split_card_mib)) != std::string::npos,
               "docs: Hy4-flash's one-card and split values are the table's");
