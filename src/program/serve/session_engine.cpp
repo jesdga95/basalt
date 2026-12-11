@@ -65,8 +65,11 @@ int SessionRuntime::init_before_input() {
     }
     {
         auto sv = std::make_shared<basalt::program::ScriptVocab>();
+        auto dv = o.drift_guard.enabled ? std::make_shared<basalt::program::DriftGuardVocab>() : nullptr;
+        const auto& tf = basalt::program::grammar::tool_form();
         if (vocab_ && vocab_->vocab) {
             sv->build(*vocab_->vocab);
+            if (dv) dv->build(*vocab_->vocab, tf.call_open, tf.call_close);
         } else {
             std::vector<uint8_t> vj, tj;
             std::string serr;
@@ -79,9 +82,18 @@ int SessionRuntime::init_before_input() {
                                                             std::string_view((const char*) tj.data(), tj.size()),
                                                             (size_t) n_vocab, ends, bytes, markers, serr)) {
                 sv->build(bytes, ends);
+                if (dv) dv->build(bytes, ends, tf.call_open, tf.call_close);
             }
         }
         if (!sv->empty()) script_vocab = std::move(sv);
+        if (dv && !dv->empty()) {
+            basalt::log::info("basalt serve", "drift-guard: D_max=%g gamma=%g red_zone=%zu/%zu (%.1f%%)",
+                              (double) o.drift_guard.d_max, (double) o.drift_guard.gamma,
+                              dv->red_count(), dv->size(), 100.0 * (double) dv->red_count() / (double) dv->size());
+            drift_vocab = std::move(dv);
+        } else if (o.drift_guard.enabled) {
+            basalt::log::warn("basalt serve", "drift-guard is off: pack vocabulary unavailable for Red-Zone mask");
+        }
     }
     return 0;
 }

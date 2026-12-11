@@ -290,6 +290,12 @@ basalt_embed_manifest(script_guard_test)
 basalt_cpu_test(NAME script_guard_test COMMAND script_guard_test)
 set_tests_properties(script_guard_test PROPERTIES TIMEOUT 60)
 
+add_executable(drift_guard_test tests/program/drift_guard_test.cpp)
+target_link_libraries(drift_guard_test PRIVATE grammar warnings)
+basalt_embed_manifest(drift_guard_test)
+basalt_cpu_test(NAME drift_guard_test COMMAND drift_guard_test)
+set_tests_properties(drift_guard_test PROPERTIES TIMEOUT 60)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(pinned_shared_test tests/core/pinned_shared_test.cpp)
   target_link_libraries(pinned_shared_test PRIVATE core ${_gpu_runtime_target})

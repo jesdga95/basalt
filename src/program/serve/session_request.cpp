@@ -132,6 +132,13 @@ bool SessionRequest::run_window(int T, int e0, int&) {
 
 int SessionRequest::accept_drafts(int T) {
     if (tree_acc_ >= 0) return tree_acc_;
+    if (drift_guard.active() && runtime_.drift_vocab && T > 1) {
+        return drift_guard.accept_window(
+            runtime_.drift_vocab.get(), window.data(), outv.data(), T,
+            [&](int row, int32_t draft_id, int top, float* lp) {
+                return rt_.session().row_logprobs(row, 1, &draft_id, top, lp).ok();
+            });
+    }
     int a = 0;
     while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
     return a;
