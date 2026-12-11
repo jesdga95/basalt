@@ -2051,6 +2051,7 @@ Flow SessionRequest::read_to(int64_t to) {
         return prompt_yield_queue(runtime_.in_lines, yield_slot);
     };
     const auto park_prompt = [&](int64_t chunk_rows) {
+        rt_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host; the copy below reads it
         BSlot& sl = rt_.bs[(size_t) yield_slot];
         sl.ids.assign(ids32.begin(), ids32.begin() + at);
         sl.cached = true;
