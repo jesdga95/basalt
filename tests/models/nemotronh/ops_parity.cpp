@@ -1,6 +1,7 @@
 // tests/models/nemotronh/ops_parity.cpp - the nemotronh kernels against double CPU references at Nemotron 3 Super's geometry:
 // the Mamba-2 conv and its history, the selective scan (a window, and the same window one token at a time, which must give
 // the same state), the gated group norm, the 128-wide attention over an fp16 cache, relu^2 and the expert sum.
+#include "basalt/kernels/router.hpp"
 #include "models/nemotronh/kernels/ops.hpp"
 
 #include <cuda_fp16.h>
@@ -222,6 +223,62 @@ void check_relu2_and_sum() {
     cudaFree(dout);
 }
 
+
+void check_router() {
+    const int T = 3, NE = 512, E = 4096, K = 22;
+    const float scale = 5.f;
+    auto x = rnd((size_t) T * E), w = rnd((size_t) NE * E, 0.02f), bias = rnd(NE, 0.05f);
+    float *dx = dev(x), *dw = dev(w), *db = dev(bias), *dl = dev(std::vector<float>((size_t) T * NE));
+    float* dwt = dev(std::vector<float>((size_t) T * K));
+    int32_t* did = nullptr;
+    cudaMalloc((void**) &did, (size_t) T * K * 4);
+    basalt::kernels::RouterArgs ra;
+    ra.n_expert = NE;
+    ra.n_embd = E;
+    ra.k = K;
+    ra.weight_scale = scale;
+    ra.gate = basalt::kernels::RouterGate::Sigmoid;
+    basalt::kernels::router(dx, dw, db, T, ra, dl, did, dwt, nullptr);
+    std::vector<int32_t> ids((size_t) T * K);
+    cudaDeviceSynchronize();
+    cudaMemcpy(ids.data(), did, ids.size() * 4, cudaMemcpyDeviceToHost);
+    const auto wts = host(dwt, (size_t) T * K);
+    int wrong = 0;
+    std::vector<double> ref_w((size_t) T * K);
+    std::vector<float> got_w((size_t) T * K);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> sg(NE), ch(NE);
+        for (int e = 0; e < NE; ++e) {
+            double l = 0;
+            for (int i = 0; i < E; ++i) l += (double) x[(size_t) t * E + i] * w[(size_t) e * E + i];
+            sg[e] = 1.0 / (1.0 + std::exp(-l));
+            ch[e] = sg[e] + bias[e];
+        }
+        std::vector<int> order(NE);
+        for (int e = 0; e < NE; ++e) order[e] = e;
+        std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) { return ch[a] > ch[b] || (ch[a] == ch[b] && a < b); });
+        double sum = 0;
+        for (int r = 0; r < K; ++r) sum += sg[order[r]];
+        for (int r = 0; r < K; ++r) {
+            const int e = order[r];
+            int at = -1;
+            for (int j = 0; j < K; ++j)
+                if (ids[(size_t) t * K + j] == e) at = j;
+            if (at < 0) {
+                ++wrong;
+                continue;
+            }
+            ref_w[(size_t) t * K + r] = sg[e] / sum * scale;
+            got_w[(size_t) t * K + r] = wts[(size_t) t * K + at];
+        }
+    }
+    std::printf("%-44s %d of %d picks differ\n", "router 512 experts top-22: the picks", wrong, T * K);
+    failures += wrong != 0;
+    report("router 512 experts top-22: the weights", got_w, ref_w, 1e-5);
+    for (float* p : {dx, dw, db, dl, dwt}) cudaFree(p);
+    cudaFree(did);
+}
+
 }  // namespace
 
 int main() {
@@ -230,6 +287,7 @@ int main() {
     check_norm();
     check_attn();
     check_relu2_and_sum();
+    check_router();
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::printf("cuda: %s  FAIL\n", cudaGetErrorString(e));
