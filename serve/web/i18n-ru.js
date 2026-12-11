@@ -106,7 +106,7 @@ window.BASALT_LOCALES.ru = {
   "hardware.trafficOut": "Трафик исходящий",
   "hardware.expertsHeld": "Экспертов в VRAM",
   "hardware.throttling": "Троттлинг",
-  "hardware.throttleNone": "нет",
+  "hardware.throttleNone": "Нет",
   "hardware.noGpuReadings": "Нет данных о GPU.",
   "hardware.experts": "Эксперты",
   "hardware.other": "Прочее",

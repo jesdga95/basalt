@@ -106,7 +106,7 @@ window.BASALT_LOCALES.en = {
   "hardware.trafficOut": "Traffic out",
   "hardware.expertsHeld": "Experts held",
   "hardware.throttling": "Throttling",
-  "hardware.throttleNone": "N/A",
+  "hardware.throttleNone": "None",
   "hardware.noGpuReadings": "No GPU readings.",
   "hardware.experts": "Experts",
   "hardware.other": "Other",
