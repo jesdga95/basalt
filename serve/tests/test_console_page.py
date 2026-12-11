@@ -80,6 +80,7 @@ NODE = shutil.which("node")
 # app.js run in node over a stub DOM, returning what its pane builders draw for the inputs on stdin
 HARNESS = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
+const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");   // the view's code at the top level, as the page contract reads it
 const el = () => new Proxy(function () {}, {
   get: (t, k) => k === "classList" ? { toggle() {}, add() {}, remove() {} } : ["style", "dataset"].includes(k) ? {}
     : k === "querySelectorAll" ? () => [] : k === "querySelector" ? () => null : typeof k === "symbol" ? undefined : el(),
@@ -105,7 +106,7 @@ ctx.BTI18N = {
   tag: "en-US", lang: "en",
 };
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[2], "utf8")) + `
   globalThis.out = {
     slot: Object.values(slotSections(input.slot, [], input.reqs, "full")).join(""),
     card: slotCard(input.slot, [], input.reqs, 100, "full", { draft: true, hit: true, cols: "1fr" }),
@@ -203,7 +204,7 @@ ctx.fetch = (path, opts) => {           // the page's polls never answer; each p
   if (!opts || opts.method !== "POST") return new Promise(() => {});
   posts.push(path); return new Promise(res => { answer = res; });
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[2], "utf8")) + `
   const models = (a, b) => [{ id: "A", status: { value: a } }, { id: "B", status: { value: b } }];
   const idle = { state: "idle", queued: 0 };
   const settleAll = async () => { for (let i = 0; i < 20; i++) await null; };     // let the post's answer run through
@@ -253,6 +254,7 @@ class LoadControls(unittest.TestCase):
     def test_asleep_and_parked_models(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
+const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");   // the view's code at the top level, as the page contract reads it
 function makeEl(tag = "div") {
   const classes = new Set(), attrs = {};
   const node = {
@@ -336,7 +338,8 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[3], "utf8")) + `
+  start();                                                   // shown: draws, and the log stream opens
   const idle = { state: "idle", queued: 0 }, loading = { state: "loading", queued: 0 }, asleep = { state: "asleep", queued: 0 };
   const parkedAndActive = [
     { id: "A", status: { value: "loaded" }, asleep: true, parked_mib: 3000 },
@@ -375,7 +378,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   ];
   out.unloadOnlyParked = BTBar.unloadView(onlyParked, idle);
   M = { live: { state: "asleep", queued: 0, slots: { total: 1, active: 0 } }, engine: { model: "A" }, models: onlyParked };
-  draw();
+  BTBar.update(M); draw();                                    // the shell hands each state to the bar, then to the view
   out.onlyParkedHeroEmpty = $(".hero").classList.contains("empty");
   out.onlyParkedState = hdr.innerHTML;
   const idleAsleep = [
@@ -431,6 +434,7 @@ class LogStreamAndLevels(unittest.TestCase):
     def test_empty_log_frames_and_err_level_handling(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder, TextEncoder } = require("util");
+const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");   // the view's code at the top level, as the page contract reads it
 function makeEl(tag = "div") {
   const classes = new Set();
   const node = {
@@ -523,7 +527,8 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[3], "utf8")) + `
+  start();                                                   // shown: the log stream opens
   const flush = async () => { for (let i = 0; i < 20; i++) await null; };
   globalThis.run = async () => {
     const out = {};
@@ -606,6 +611,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             self.skipTest("needs node")
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
+const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");   // the view's code at the top level, as the page contract reads it
 const els = new Map();
 const makeEl = () => {
   const n = {
@@ -648,13 +654,12 @@ ctx.BTI18N = {
   date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
   tag: "en-US", lang: "en",
 };
-vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + "const BTLock = { init(h) { globalThis.submitKey = h; }, show() {}, hide() {} };" + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + fs.readFileSync(process.argv[3], "utf8") + `
+vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + "const BTLock = { key: () => \"k1\", show() {}, hide() {} };" + "\n" + fs.readFileSync(process.argv[2], "utf8") + "\n" + unwrap(fs.readFileSync(process.argv[3], "utf8")) + `
   setTab("hw");
-  submitKey("k1");
   const GiB = 1024 ** 3;
   drawHw({ gpus: [], cpu: 25, cpu_ccd: [42.4, null, 0], ram_used: 60 * GiB, ram_total: 64 * GiB,
     ram_parts: { experts: 20 * GiB, other: 40 * GiB, page_cache: 16 * GiB } }, { gpus: [], cpu_name: "Test" }, { gpus: [] }, {});
-  globalThis.out = { tab, apiKey, hwHtml: $("#p-hw").innerHTML };`, ctx);
+  globalThis.out = { tab, apiKey: apiKey(), hwHtml: $("#p-hw").innerHTML };`, ctx);
 process.stdout.write(JSON.stringify(ctx.out));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:

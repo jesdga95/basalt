@@ -18,7 +18,6 @@
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/conv_cache.hpp"
-#include "basalt/program/probe_rates.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
@@ -198,36 +197,6 @@ public:
     int64_t preempted_total_ = 0;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
-    void probe_command(const std::string& line, std::string& e) override {
-        basalt::program::ProbeEnv env;
-        if (const basalt::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }
-        if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K: a live value for the next requests
-            std::istringstream kvs(line.substr(10));
-            for (std::string kv; kvs >> kv;) {
-                const int v = kv.rfind("workers=", 0) == 0 ? std::atoi(kv.c_str() + 8) : -1;
-                if (v >= 1) env.pool->set_active_workers(v);
-                else if (const basalt::model::Result r = session().probe_command("PROBE set " + kv); !r.ok()) e = r.message;
-            }
-            if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
-        } else if (line == "PROBE rates") {
-            basalt::program::probe_rates(env, stdout, e);
-        } else if (const basalt::model::Result r = session().probe_command(line); !r.ok()) {
-            e = r.message;
-        } else if (line == "PROBE adapt" || line.rfind("PROBE adapt ", 0) == 0) {
-            // the experts sit as at READY again: a request after this reads its whole prompt, as after a load (the
-            // slots are idle: the command is refused while any decodes)
-            shed_park_pool();
-            ckd_finish();
-            live.clear();
-            live_imgs.clear();
-            live_ok = false;
-            checks.clear();
-            for (BSlot& sl : bs)
-                if (!sl.active) sl.cached = false;
-            (void) conversations->take_reuse(&session());
-            while (conversations->size() > 0) (void) conversations->take(0);
-        }
-    }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override {
         char* end = nullptr;

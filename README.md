@@ -36,7 +36,7 @@ To build from source:
 ```sh
 git clone https://github.com/jesdga95/basalt && cd basalt
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
-cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
+cmake --build build                     # bin/basalt, bin/basalt-bench, bin/basalt-vision
                                         # Windows: from an x64 VS 2022 prompt, an Arm64 machine from an Arm64 one
                                         # ([platforms](docs/platforms.md#building-on-windows))
                                         # Ninja runs one compile a CPU thread; another generator: [building](docs/building.md#the-generator)
@@ -111,10 +111,11 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 
 ## Documentation
 
+- **About:** [what Basalt is and who makes it](docs/about.md).
 - **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
+  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
 - **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
   [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
   [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md),

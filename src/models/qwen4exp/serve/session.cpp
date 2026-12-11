@@ -686,8 +686,6 @@ basalt::core::DecodeHostTiming::AdaptStats Session::decode_adapt_stats() const {
 
 // ---- the engine's facts
 
-Result Session::probe_env(basalt::program::ProbeEnv& env) { return e_.probe_env(env); }
-
 Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     std::string err;
     if (!e_.sleep_cache(low, expert_slots, err)) return {Status::Error, err};
