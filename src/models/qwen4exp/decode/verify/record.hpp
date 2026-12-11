@@ -80,6 +80,7 @@ struct Verifier::WindowRecorder {
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
     void flush_comb();
+    int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 

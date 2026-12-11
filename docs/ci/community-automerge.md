@@ -64,16 +64,13 @@ A comment that starts with `/ask`, from the same author as `/review`, runs the s
 
 `tools/code_review.py --ask` makes one request: the question, the pull request's title and description, the diff (the files the question names by path or file name come first, then the rest in order) and the changed files whole, within the size of one review request. The model answers in plain markdown, cites `file:line`, says what is missing when the material does not answer, and has no verdict and no findings. It runs nothing, so an example output (a payload, a log line) is built from the code and tests and labeled as constructed. Files that did not fit are named under the answer. The answer is posted as text with links, images, HTML and `@` mentions neutralized, cut at 8,000 characters, under the marker `<!-- basalt-code-ask -->` and a footer naming the model. Unlike `/review`, `/ask` does not approve the pull request's waiting CI runs. Each `/ask` stands alone: earlier comments are not given to the model.
 
-## Community table sync
+## Community snapshot sync
 
-`community-sync.yml` runs on every push to `main` that touches `docs/community/runs/**` or `docs/community/preset.json`, and by hand (`workflow_dispatch`). It runs `tools/community_sync.py`, which rebuilds the Cloudflare D1 table the landing page's `/api/runs` reads: all runs are deleted and every run file inserted again, so the table never drifts from the files.
+`community-sync.yml` runs on every push to `main` that touches `docs/community/runs/**` or `docs/community/preset.json`, and by hand (`workflow_dispatch`). It runs `tools/community_sync.py`, which validates the run files and writes the whole list, `{"preset", "runs"}` ordered by date and then id, to the R2 object `basalt-community/runs.json`. The landing page's Worker serves that object as `/api/runs`. It is rebuilt from the files every time, so it never drifts from them.
 
-- Setup (once): secret `CLOUDFLARE_D1_TOKEN` (a token that may edit D1), variables `CLOUDFLARE_ACCOUNT_ID` and `COMMUNITY_D1_ID` (the `basalt-community` database). A missing value fails the run by name; there is no fallback.
-- Tables, made by the script when missing: `runs(gen, id, model, data)` with the row's JSON in `data`, and `meta(key, value)` holding the preset and the live generation. A change of the row format needs no migration.
-- No half-filled table: the new rows go in under the next generation number, which no reader selects, and one `UPDATE` of `meta.gen` makes them live. The REST endpoint does not document its multi-statement requests as transactions, and a table rename cannot replace a table in one statement, so the flip is a single statement instead. The generation before the live one is deleted by the next run. A failed run leaves the live table as it was.
-- Limits, from the D1 limits page: 100 bound parameters per query (so a few rows per INSERT), 100 KB per statement, 30 seconds per request. A request carries a bounded number of statements and bytes.
-- The landing Worker reads with `SELECT data FROM runs WHERE gen = (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'gen')`.
-
+- Setup (once): secrets `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, the S3 credentials of an R2 token with Object Read & Write on the `basalt-community` bucket only (a bucket-scoped token is refused by Cloudflare's REST API, so the script writes through R2's S3 API and signs the request itself), variable `CLOUDFLARE_ACCOUNT_ID`. A missing value fails the run by name; there is no fallback.
+- No half-written list: an object put replaces the old object whole, so a reader gets the old list or the new one. Invalid run files stop the run before anything is written.
+- The runs used to be mirrored into a D1 table that the Worker queried on every page view. D1 bills every row a query reads, and the list is all of them, so that was replaced by the single object.
 ## Tests
 
-`tools/test_community_gate.py` (gate with fixture files, the mode rule, workflow structure), `tools/test_community_sync.py` (the table sync) and `tools/test_llm_review.py` (client against a local HTTP server, verdict parsing, review chunking) run in the CI lint job.
+`tools/test_community_gate.py` (gate with fixture files, the mode rule, workflow structure), `tools/test_community_sync.py` (the snapshot sync) and `tools/test_llm_review.py` (client against a local HTTP server, verdict parsing, review chunking) run in the CI lint job.

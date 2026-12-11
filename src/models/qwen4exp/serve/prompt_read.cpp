@@ -74,7 +74,7 @@ bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / rt_.g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
         if (assign) rt_.host_res[(size_t) i] = slot;
@@ -142,7 +142,7 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     LoanReturn& job = loan_return_;
     if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.adapt_swaps == 0 ||
         o.batch > 1 || o.no_pool || o.diag_fixed_experts ||
-        turns || pipe_on || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
+        turns || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
         d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
         srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
         return false;
@@ -209,7 +209,7 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
         for (size_t i = first; i < last; ++i) {
             const auto& [expert, slot] = job.state.entries[i];
             if (!xcache.fill_slot(slot, blobs[i], job.stream, job.copy_error,
-                                  (int64_t) layout.blob_bytes(expert / g.n_expert)))
+                                  (int64_t) layout.blob_size(expert / g.n_expert, expert % g.n_expert)))
                 break;
         }
         if (!job.copy_error.empty()) break;

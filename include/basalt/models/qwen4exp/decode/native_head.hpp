@@ -22,18 +22,18 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     /// Allocates the head and queues its rows' read in `reads` (the caller's pass places them): the pack's head_i8
-    /// section (int8 rows rounded once from the BF16 head, the head's only form: weights() stays null) when it has one,
-    /// else output.weight's GGUF blocks.
+    /// section (int8 rows rounded once from the BF16 head, the head's only form: weights() stays null; finish() holds
+    /// them as bit planes) when it has one, else output.weight's GGUF blocks.
     bool load(const std::vector<std::string>& shards, const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads,
               std::string& err);
-    /// Once the rows have landed: the forms some kernels read are made from them (a Q8_0 head's bit planes, a Q6_K
-    /// head's 2-bit copy).
+    /// Once the rows have landed: the forms some kernels read are made from them (an int8 or Q8_0 head's bit planes, a
+    /// Q6_K head's 2-bit copy).
     bool finish(std::string& err);
     /// The bytes `load` uploads, from the headers only.
     static bool plan_bytes(const std::vector<std::string>& shards, const ModelFile& mf, uint64_t& out, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
-    bool loaded() const { return weights_ != nullptr || i8_ != nullptr; }
+    bool loaded() const { return weights_ != nullptr || i8p_ != nullptr; }
     /// The GGUF blocks, for the verify window's multi-column head (null for an int8 head).
     const void* weights() const { return weights_; }
     int type() const { return type_; }
@@ -46,9 +46,12 @@ public:
     bool planes() const { return planes_; }
     /// finish() rewrites this head into bit planes: what sizing before finish counts with.
     bool planes_planned() const;
-    /// The pack's row-scaled int8 head for the W8A8 verify head (prefill/i8_gemm.hpp's plane): codes [n_out][n_in]
-    /// then FP32 row scales; null without the pack's head_i8 section.
-    const void* i8() const { return i8_; }
+    /// The pack's row-scaled int8 head (W8A8) held as bit planes (kernels/i8p.cuh: the int8 rows rewritten in place by
+    /// finish(), then the FP32 row scales), which every kernel of this head reads (i8p_head.hpp, head_topk.hpp); null
+    /// without the pack's head_i8 section.
+    const void* i8p() const { return i8p_; }
+    /// Whether the verify window's two-stage head reads this head (a Q8_0 head in bit planes, or the int8 head).
+    bool screened() const { return planes_planned() || i8p_ != nullptr; }
 
 private:
     bool load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);
@@ -59,7 +62,7 @@ private:
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
     bool planes_ = false;
-    void* i8_ = nullptr;
+    void* i8p_ = nullptr;
 };
 
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row
