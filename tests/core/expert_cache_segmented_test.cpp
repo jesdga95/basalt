@@ -7,8 +7,10 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -23,6 +25,18 @@ size_t free_vram() {
     return f;
 }
 
+// Drivers that charge allocations against a system commit limit may retire released virtual memory asynchronously.
+size_t wait_for_freed(size_t before, size_t want, size_t tol) {
+    size_t best = 0;
+    for (int i = 0; i <= 160; ++i) {
+        const size_t cur = free_vram();
+        const size_t freed = cur > before ? cur - before : 0;
+        if (freed > best) best = freed;
+        if (freed + tol >= want) return freed;
+        if (i < 160) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return best;
+}
 // slot i holds the byte (i * 7 + 1) everywhere
 bool fill(basalt::core::ExpertCache& c, int64_t from, int64_t to, int64_t blob) {
     std::vector<uint8_t> b((size_t) blob);
@@ -75,8 +89,9 @@ int main() {
         if (c.slots() != 32 || c.mapped_bytes() != 32ll << 20 || c.bytes() != 32ll << 20)
             return fail("shrunk sizes");
         if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
-        const size_t freed = free_vram() - before;
-        if (freed + (8u << 20) < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (WDDM rounds a little)
+        const size_t tol = basalt::platform::available_commit().has_value() ? (24u << 20) : (8u << 20);
+        const size_t freed = wait_for_freed(before, (size_t) (64ll << 20), tol);
+        if (freed + tol < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (plus system commit jitter if polled)
             std::fprintf(stderr, "freed %zu bytes\n", freed);
             return fail("VRAM not given back");
         }

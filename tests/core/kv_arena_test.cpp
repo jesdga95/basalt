@@ -6,8 +6,10 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -20,6 +22,18 @@ size_t free_vram() {
     size_t f = 0, t = 0;
     basalt::core::gpu_mem_info(&f, &t);
     return f;
+}
+
+// Drivers that charge allocations against a system commit limit may retire released virtual memory asynchronously.
+size_t wait_for_freed(size_t before, size_t want, size_t tol) {
+    size_t freed = 0;
+    for (int i = 0; i <= 160; ++i) {
+        const size_t cur = free_vram();
+        freed = cur > before ? cur - before : 0;
+        if (freed + tol >= want) return freed;
+        if (i < 160) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return freed;
 }
 
 // every byte of the first `bytes` of `p` equals `v`
@@ -65,7 +79,9 @@ int main() {
     const size_t before = free_vram();
     const uint64_t add = a.grow_bytes(200000);
     if (add == 0 || !a.map(200000, err) || a.cells() < 200000) return fail("map more", err);
-    if (before - free_vram() + (4u << 20) < add) return fail("VRAM taken");
+    const size_t tol = basalt::platform::available_commit().has_value() ? (16u << 20) : (4u << 20);
+    const size_t taken_after = free_vram();
+    if (before < taken_after || before - taken_after + tol < add) return fail("VRAM taken");
     for (size_t i = 0; i < page_bytes.size(); ++i) {
         if (a.array(i) != base[i]) return fail("address moved");
         const uint64_t b0 = (uint64_t) c0 / kPage * page_bytes[i], b1 = (uint64_t) 200000 / kPage * page_bytes[i];
@@ -75,7 +91,7 @@ int main() {
     // give back down to 10000: the VRAM back, the first cells as they were
     const size_t mid = free_vram();
     if (!a.unmap(10000, err) || a.cells() != c0) return fail("unmap", err);
-    if (free_vram() - mid + (4u << 20) < add) return fail("VRAM not given back");
+    if (wait_for_freed(mid, (size_t) add, tol) + tol < add) return fail("VRAM not given back");
     for (size_t i = 0; i < page_bytes.size(); ++i)
         if (!all(a.array(i), (uint64_t) c0 / kPage * page_bytes[i], (uint8_t) (i + 1))) return fail("kept after unmap");
     // to nothing, then the whole context

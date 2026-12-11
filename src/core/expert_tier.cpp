@@ -158,13 +158,33 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             copies = (int) std::min<int64_t>(copies, cap_per_layer_);
         }
     }
-    // On a unified-memory GPU (integrated without a separate NVML carve-out), GPU VRAM and host RAM draw from one
-    // physical pool: main_homes is not allocated yet, so subtract its planned bytes and full-context prompt reserve
-    // before sizing the RAM tier, and keep homes on the GPU rather than duplicating every expert into copies-only.
+    // On a unified-memory GPU (integrated without a separate NVML carve-out, or spanning a shared segment beyond it),
+    // GPU VRAM and host RAM draw from one physical pool: main_homes is not allocated yet, so subtract its planned bytes
+    // and full-context prompt reserve before sizing the RAM tier, and keep homes on the GPU rather than duplicating
+    // every expert into copies-only.
     // Subtract only the excess of vram_floor over ram_reserve here since ram_tier_room subtracts ram_reserve itself.
-    const uint64_t unified_gpu_reserve = reserve.homes + (unified ? vram_floor - ram_reserve : 0);
+    const uint64_t vram_excess = (unified && vram_floor > ram_reserve) ? (vram_floor - ram_reserve) : 0;
+    const uint64_t unified_gpu_reserve = reserve.homes + vram_excess;
+    auto pool_avail_of = [](uint64_t host_avail, std::optional<uint64_t> commit) -> uint64_t {
+        size_t own_free = 0, own_total = 0;
+        if (!core::nvml_device_memory(own_free, own_total))
+            return commit.has_value() ? std::min(host_avail, *commit) : host_avail;
+        uint64_t shared_host_avail = host_avail;
+        size_t rt_free = 0, rt_total = 0;
+        if (cudaMemGetInfo(&rt_free, &rt_total) == cudaSuccess) {
+            const uint64_t shared_cap = rt_total > own_total ? (uint64_t) rt_total - (uint64_t) own_total : 0;
+            shared_host_avail = std::min<uint64_t>(host_avail, shared_cap);
+        } else {
+            (void) cudaGetLastError();
+        }
+        return core::unified_pool_available(shared_host_avail, std::min(own_free, own_total), commit);
+    };
     auto ram_avail_for = [&](uint64_t host_avail, int homes) -> uint64_t {
-        return unified ? core::policy::unified_ram_available(host_avail, homes, one_each, unified_gpu_reserve) : host_avail;
+        if (!unified) return host_avail;
+        const auto commit = platform::available_commit();
+        const uint64_t host_usable = commit.has_value() ? std::min(host_avail, *commit) : host_avail;
+        return std::min(host_usable, core::policy::unified_ram_available(pool_avail_of(host_avail, commit), homes,
+                                                                         one_each, unified_gpu_reserve));
     };
     // places per layer above the reserve, less the spare each layer keeps, in `bytes` of RAM.
     // For v8 per-expert layers:
@@ -221,9 +241,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         (any_per_expert && slice_room >= compact_ram_total)
             ? (uint64_t) n_expert_ + 1 + (slice_room - compact_ram_total) / one_each_ram
             : slice_room / one_each_ram;
-    // (a model that keeps its homes, or a unified-memory GPU where copies-only would duplicate every expert in the same
-    // DRAM, reads ram_cap as 0 so plan_homes keeps the main card's homes)
-    const int ram_cap = (unified || s_.keep_homes) ? 0
+    // (a model that keeps its homes, or a unified-memory GPU without an explicit --diag-tier-ram where copies-only
+    // would duplicate every expert in the same DRAM, reads ram_cap as 0 so plan_homes keeps the main card's homes)
+    const int ram_cap = s_.keep_homes ? 0
+                        : s_.diag_tier_ram >= 0 ? -1
+                        : unified ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
@@ -262,8 +284,22 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 if (s_.resident_budget > 0)
                     want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
             }
+            const auto commit = platform::available_commit();
+            const uint64_t host_usable = commit.has_value() ? std::min(avail, *commit) : avail;
+            const uint64_t pool_avail = pool_avail_of(avail, commit);
+            if (pool_avail > host_usable) {
+                // Dedicated carve-out bytes cannot back the host RAM tier, so never carve more than host RAM and
+                // commit headroom can hold.
+                const uint64_t room = core::ram_tier_room(host_usable, tier_reserve, true);
+                const int dev_homes = std::min(n_expert_, main_homes + peer_slots);
+                if (room == 0 || !any_per_expert || room < cold_ram_bytes(dev_homes)) {
+                    const uint64_t host_places = room / one_each_ram;
+                    const int host_cap = host_places > 0 ? (int) std::min<uint64_t>(host_places - 1, (uint64_t) left) : 0;
+                    want_ram = std::min(want_ram, host_cap);
+                }
+            }
             const int carve = core::policy::unified_carve_homes(
-                avail, main_homes, one_each, one_each_ram, unified_gpu_reserve, tier_reserve, want_ram, min_main);
+                pool_avail, main_homes, one_each, one_each_ram, unified_gpu_reserve, tier_reserve, want_ram, min_main);
             main_homes -= carve;
         }
         ram_slots = ram_in();
