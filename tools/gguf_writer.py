@@ -142,8 +142,7 @@ class GGUFWriter:
                "f32": "<f", "bool": "<?", "u64": "<Q", "i64": "<q", "f64": "<d"}[type_name]
         return struct.pack(fmt, v)
 
-    def write(self, path) -> pathlib.Path:
-        path = pathlib.Path(path)
+    def to_bytes(self) -> bytes:
         body = bytearray()
         body += struct.pack("<I", GGUF_MAGIC)
         body += struct.pack("<I", 3)                       # GGUF v3
@@ -173,7 +172,11 @@ class GGUFWriter:
             pad = (-len(t.data)) % self.alignment
             body += b"\0" * pad
 
-        path.write_bytes(bytes(body))
+        return bytes(body)
+
+    def write(self, path) -> pathlib.Path:
+        path = pathlib.Path(path)
+        path.write_bytes(self.to_bytes())
         return path
 
 

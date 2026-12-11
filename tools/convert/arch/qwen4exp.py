@@ -39,6 +39,8 @@ NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
 class Qwen4Exp(Arch):
     name = "qwen4exp"
     form_table = FORM
+    # the vision encoder reads the projector's matrices as BF16/F32, llama.cpp writes them as F16 (pack_vision)
+    vision_projector_types = True
     # the PLE table comes from the `gguf` section, never the dense pool
     not_in_dense = frozenset({"per_layer_token_embd.weight"})
     sampling_kv = {"general.sampling.temp": 1.0, "general.sampling.top_p": 0.95, "general.sampling.top_k": 20}
