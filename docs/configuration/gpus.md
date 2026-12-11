@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor`, `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `pool` (server); `tensor` parses but every model refuses it | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
