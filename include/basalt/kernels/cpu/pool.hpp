@@ -203,8 +203,8 @@ public:
     static constexpr int kTuneBlocks = 8;
     /// The count `run` (0-based, pairs since the start) runs with: `low` or `high`, 0 once the measurement is over.
     static int tune_count(int run, int low, int high);
-    /// The count kept from each count's time per byte: the fewer workers when within kTuneMargin of all of them, the
-    /// probe's own worker pick rule, so a tie leaves the cores to the rest of the process.
+    /// The count kept from each count's time per byte: the fewer workers when within kTuneMargin of all of them, so
+    /// a tie leaves the cores to the rest of the process.
     static constexpr double kTuneMargin = 0.02;
     static int tune_pick(int low, int high, double low_time, double high_time);
 
