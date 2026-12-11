@@ -249,6 +249,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
+            PdlScope pc(pdl);   // after the experts' last kernel
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else
