@@ -16,4 +16,15 @@ cudaError_t regions_gather(const std::vector<DeviceRegion>& regions, uint8_t* ds
 /// The bytes back to back in `src` (device memory) into the regions, queued on `stream`.
 cudaError_t regions_scatter(const std::vector<DeviceRegion>& regions, const uint8_t* src, cudaStream_t stream);
 
+/// One device-accessible span copy (`src` -> `dst`, `bytes` long).
+struct SpanCopy {
+    void* dst = nullptr;
+    const void* src = nullptr;
+    uint64_t bytes = 0;
+};
+
+/// Copies each span in `copies[0..count)` via SM 16-byte loads/stores on `stream` (both endpoints device-accessible).
+/// Batches up to 64 spans per launch and spreads blocks across them so even a single multi-MiB span saturates the bus.
+cudaError_t copy_spans_sm(const SpanCopy* copies, int count, cudaStream_t stream);
+
 }  // namespace basalt::core
