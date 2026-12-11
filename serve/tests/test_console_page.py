@@ -350,7 +350,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   out.unloadDuringSwap = BTBar.unloadView(parkedAndActive, loading);
   const handlers = {}, hdr = { innerHTML: "", addEventListener(k, f) { handlers[k] = f; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [] };
   const click = dataset => handlers.click({ target: { closest: () => ({ dataset, getAttribute: () => null, disabled: false }), }, });
-  const rowsOf = h => [...h.matchAll(/<button type="button" class="[^"]*" role="menuitemradio" aria-checked="(\\w+)" data-k="[^"]*" data-model="(\\w+)"( disabled)?[^>]*><span class="tx"><span>\\w+<\\/span><small>([^<]*)<\\/small>/g)]
+  const rowsOf = h => [...h.matchAll(/<button type="button" class="[^"]*" data-s="\\w+" role="menuitemradio" aria-checked="(\\w+)" data-k="[^"]*" data-model="(\\w+)"( disabled)? title="[^"]*" aria-label="\\w+, ([^"]*)">/g)]
     .map(m => ({ id: m[2], checked: m[1], disabled: !!m[3], word: m[4] }));
   BTBar.init(hdr, "console");
   BTBar.update({ live: idle, engine: { model: "B" }, models: parkedAndActive });

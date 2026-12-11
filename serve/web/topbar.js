@@ -76,6 +76,8 @@ const BTBar = (function () {
     wake: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M3.4 12.6l1.3-1.3M11.3 4.7l1.3-1.3"/></svg>`,
     power: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v5.5"/><path d="M4.6 4.2a5 5 0 1 0 6.8 0"/></svg>`,
     alert: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8v3.8M8 11v.2"/></svg>`,
+    eye: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1.5"/><circle cx="8.5" cy="10" r="1.5"/><path d="m4 17 5-4 4 3 3-2.5 4 3.5"/></svg>`,   // the landing page's Images icon
+    film: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="1.5"/><path d="m16 10.5 5-3v9l-5-3z"/></svg>`,   // and its Video icon
     globe: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h12"/><path d="M8 2c1.9 1.8 2.6 3.8 2.6 6S9.9 12.2 8 14c-1.9-1.8-2.6-3.8-2.6-6S6.1 3.8 8 2z"/></svg>`,
     dots: `<svg width="16" height="4" viewBox="0 0 16 4" aria-hidden="true"><circle cx="2" cy="2" r="1.5" fill="currentColor"/><circle cx="8" cy="2" r="1.5" fill="currentColor"/><circle cx="14" cy="2" r="1.5" fill="currentColor"/></svg>`,
   };
@@ -188,6 +190,7 @@ const BTBar = (function () {
   }
 
   /* ---- markup ---- */
+  const ROW_ICON = { loading: "busy", failed: "err", loaded: "on" };   // a model row's state icon by its status (else the power icon)
   const pp = (cls, body, label) => `<div class="pp${cls}" role="menu" aria-label="${esc(label)}">${body}</div>`;
   function modelPop(v) {
     if (!v.models.length) return "";
@@ -195,18 +198,18 @@ const BTBar = (function () {
       const st = m.status.value, go = st === "unloaded" || (st === "failed" && !m.status.error) || (st === "loaded" && !!m.asleep);
       const on = m.id === v.name && st === "loaded" && !m.asleep, ctx = m.context_length ? t("topbar.ctx", { n: kt(m.context_length) }) : "";
       // one line: the name, its context, and an icon for its state; an unloaded model shows the power icon, lit on hover
-      const asleep = st === "loaded" && !!m.asleep, k = on ? "on" : asleep ? "zzz" : st === "loading" ? "busy" : st === "failed" ? "err" : st === "loaded" ? "on" : "off";
+      const asleep = st === "loaded" && !!m.asleep, k = on ? "on" : asleep ? "zzz" : ROW_ICON[st] || "off";
       const ic = k === "on" ? ICO.check : k === "zzz" ? ICON.zzz : k === "err" ? ICO.alert : k === "busy" ? `<span class="dots3">…</span>` : ICO.power;
       const tip = m.status.error || (k === "off" ? t("ui.load") : rowWord(m));
-      // the facts line: context, cards and how they share, KV type, slots, pack size; a value bright, its label dim
-      const c = m.basalt || {}, f = (val, lab) => `<span><b>${esc(val)}</b>${lab ? ` ${esc(lab)}` : ""}</span>`;
-      const facts = [m.context_length ? f(kt(m.context_length), t("topbar.factCtx")) : "",
-        c.gpus ? f(c.gpus > 1 ? `${c.gpus}×` : "1", `${t(c.gpus > 1 ? "topbar.factGpus" : "topbar.factGpu")}${c.gpu_mode ? ` ${c.gpu_mode}` : ""}`) : "",
-        c.kv ? f(c.kv, t("topbar.factKv")) : "", c.slots ? f(String(c.slots), t("topbar.factSlots")) : "",
-        c.pack_bytes ? f(`${Math.round(c.pack_bytes / 1e9)}`, "GB") : "",
-        (m.architecture || {}).input_modalities && m.architecture.input_modalities.includes("image") ? `<span>${esc(t("topbar.factVision"))}</span>` : ""].filter(Boolean).join("");
+      // the facts line, short: context, cards, then an icon for each input beyond text;
+      // the KV type and slots go in the row's tooltip
+      const c = m.basalt || {}, ins = [...((m.architecture || {}).input_modalities || []), ...(c.video ? ["video"] : [])], f = (val, lab) => `<span><b>${esc(val)}</b>${lab ? ` ${esc(lab)}` : ""}</span>`;
+      const facts = [m.context_length ? f(kt(m.context_length), "") : "",
+        c.gpus ? f(String(c.gpus), t(c.gpus > 1 ? "topbar.factGpus" : "topbar.factGpu")) : "",
+        ins.includes("image") || ins.includes("video") ? `<span class="mo">${ins.includes("image") ? `<i title="${esc(t("topbar.factVision"))}">${ICO.eye}</i>` : ""}${ins.includes("video") ? `<i title="${esc(t("topbar.factVideo"))}">${ICO.film}</i>` : ""}</span>` : ""].filter(Boolean).join("");
+      const more = [c.kv ? `${t("topbar.factKv")} ${c.kv}` : "", c.slots ? `${c.slots} ${t("topbar.factSlots")}` : ""].filter(Boolean).join(" · ");
       return `<button type="button" class="mi md${on ? " ld" : ""}" data-s="${k}" role="menuitemradio" aria-checked="${on}" data-k="m:${esc(m.id)}" data-model="${esc(m.id)}"`
-        + `${go && !v.busy ? "" : " disabled"} title="${esc(tip)}" aria-label="${esc(`${m.id}, ${tip}`)}"><span class="tx"><span class="nm">${esc(m.id)}</span>`
+        + `${go && !v.busy ? "" : " disabled"} title="${esc([m.id, tip, more].filter(Boolean).join("\n"))}" aria-label="${esc(`${m.id}, ${tip}`)}"><span class="tx"><span class="nm">${esc(m.id)}</span>`
         + `${facts ? `<span class="fx">${facts}</span>` : ""}</span><span class="si">${ic}</span></button>`;
     }).join("");
     return pp(" mdl", rows, t("topbar.models"));
