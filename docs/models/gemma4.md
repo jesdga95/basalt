@@ -114,7 +114,9 @@ prompt chunk or decode window crosses the cut once. A window's final rows return
 
 For the 26B A4B, each card runs an expert tier for its layers. Experts that do not fit on their layer's card go to
 page-locked RAM and then, if RAM is short, the pack file. `--expert-cache` caps the homes and `--resident-budget-gib`
-(`--resident-cpu-experts`) sizes the RAM tier. A split can run with experts in RAM.
+(`--resident-cpu-experts`) sizes the RAM tier. The cut first prices every expert on its layer's card; if that does not fit,
+it retries with the tier's minimum GPU homes and two layers' staging room on each card. A split can run with experts in RAM
+without changing a cut that already fits every expert.
 
 A split requires the KV pool; `--kv-pool off` is refused. Each card backs its layers' caches from its own pool, so a
 short conversation maps only the cache it uses. One slot runs by default. `--max-running N` requests up to 64 slots, but

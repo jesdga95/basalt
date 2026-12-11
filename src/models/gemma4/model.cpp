@@ -149,6 +149,18 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
     s.fixed = {scratch0 + kSessionFixed + (uint64_t) kRows * g.n_vocab * 4 + head + reserve + on_card,
                scratch1 + kSessionFixed + tail + reserve + (second_reads ? on_card : 0)};
     for (const auto& card : cards.cards) s.room.push_back(core::card_free_bytes(card.device));
+    if (g.moe() && !cards.diag_same && !model::split_cut(cards, s).error.empty()) {
+        // Try again with only the homes a tier needs to start. Its staging of the other experts in two layers is
+        // charged to both cards. A cut that fits every expert keeps its original placement and decode speed.
+        uint64_t largest_slot = 0;
+        for (size_t l = 0; l < pack_.experts.size(); ++l) {
+            const uint64_t slot = (pack_.experts[l].blob_bytes + 255) / 256 * 256;
+            largest_slot = std::max(largest_slot, slot);
+            s.layer[l] -= (uint64_t) (g.n_expert - 1) * slot;
+        }
+        const uint64_t staging = 2 * (uint64_t) (g.n_expert - 1) * largest_slot;
+        for (uint64_t& fixed : s.fixed) fixed += staging;
+    }
     return s;
 }
 
