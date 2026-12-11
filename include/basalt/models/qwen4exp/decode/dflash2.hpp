@@ -146,6 +146,9 @@ public:
     /// first call syncs `s`.
     int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
 
+    /// Releases captured batched draft CUDA graphs so they can be recaptured on subsequent drafts.
+    void destroy_batch_graphs();
+
     double ms_draft = 0;
     int64_t rounds = 0;
 
@@ -170,7 +173,6 @@ private:
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr);
     void emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s);
-    void destroy_batch_graphs();
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
