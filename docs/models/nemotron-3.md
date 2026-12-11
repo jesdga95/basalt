@@ -45,7 +45,12 @@ caches and the window scratch stay on the main card.
 
 - One card (`--gpu-mode` peer and split are refused) and one slot: the Mamba-2 state and conv history belong to
   one sequence.
-- A window is at most 8 tokens; a prompt is read 8 tokens at a time through the decode products.
+- A window is at most 8 tokens. A prompt is read in chunks of up to 512 tokens through the MMQ products: each
+  chunk's picks are grouped by expert, and each expert it routes to is copied to the card once and multiplied over
+  all of its rows. A rest of fewer than 64 tokens, and every prompt of a pack whose formats have no MMQ product,
+  is read in windows through the decode products.
+- The default `--vram-reserve-mib` is 3 GiB: the expert arena is sized after the session and the prompt path are on
+  the card, and an arena that does not map opens again with 512 MiB more reserve.
 - No drafting.
 - The Mamba-2 state only moves forward, so the session keeps no checkpoints: a request that does not continue the
   last one reads its prompt from the start. Parking a conversation and the prompt cache do not apply.

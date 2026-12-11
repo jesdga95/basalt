@@ -279,6 +279,55 @@ void check_router() {
     cudaFree(did);
 }
 
+
+void check_prompt_kernels() {
+    // relu2_rows over three experts' rows with their NVFP4 scales, and without scales
+    const int F = 2688, n = 3;
+    const int32_t bounds_h[n + 1] = {0, 5, 6, 13};
+    const int rows = bounds_h[n];
+    auto u = rnd((size_t) rows * F);
+    std::vector<float> tails = {0.5f, 0.5f, 2.f, 0.f, 1.5f, 1.5f, 0.25f, 0.f, 0.75f, 0.75f, 3.f, 0.f};
+    float *du = dev(u), *dt = dev(tails), *dh = dev(std::vector<float>((size_t) rows * F));
+    int32_t* db = nullptr;
+    cudaMalloc((void**) &db, sizeof bounds_h);
+    cudaMemcpy(db, bounds_h, sizeof bounds_h, cudaMemcpyHostToDevice);
+    relu2_rows(du, dh, rows, F, dt, db, n, nullptr);
+    std::vector<double> ref((size_t) rows * F);
+    for (int r = 0; r < rows; ++r) {
+        int q = 0;
+        while (q + 1 < n && r >= bounds_h[q + 1]) ++q;
+        for (int i = 0; i < F; ++i) {
+            const double v = std::max(0.0, (double) tails[4 * q] * u[(size_t) r * F + i]);
+            ref[(size_t) r * F + i] = v * v * tails[4 * q + 2];
+        }
+    }
+    report("relu2_rows 13 rows x 2688, 3 experts' scales", host(dh, ref.size()), ref, 1e-6);
+    relu2_rows(du, dh, rows, F, nullptr, db, n, nullptr);
+    for (size_t i = 0; i < ref.size(); ++i) ref[i] = u[i] > 0 ? (double) u[i] * u[i] : 0.0;
+    report("relu2_rows without scales", host(dh, ref.size()), ref, 1e-6);
+    // weighted_sum_map: 6 tokens x 22 picks over a shuffled row block, one pick left out
+    const int T = 6, K = 22, W = 1024, P = T * K;
+    auto rowv = rnd((size_t) P * W), w = rnd((size_t) P, 0.3f);
+    std::vector<int32_t> map(P);
+    for (int i = 0; i < P; ++i) map[i] = (i * 37) % P;
+    map[5] = -1;
+    float *dr = dev(rowv), *dw = dev(w), *dout = dev(std::vector<float>((size_t) T * W));
+    int32_t* dm = nullptr;
+    cudaMalloc((void**) &dm, (size_t) P * 4);
+    cudaMemcpy(dm, map.data(), (size_t) P * 4, cudaMemcpyHostToDevice);
+    weighted_sum_map(dr, dm, dw, T, K, W, dout, nullptr);
+    std::vector<double> sref((size_t) T * W, 0.0);
+    for (int t = 0; t < T; ++t)
+        for (int k = 0; k < K; ++k) {
+            const int m = map[(size_t) t * K + k];
+            if (m < 0) continue;
+            for (int i = 0; i < W; ++i) sref[(size_t) t * W + i] += (double) w[(size_t) t * K + k] * rowv[(size_t) m * W + i];
+        }
+    report("weighted_sum_map 6 tokens x 22 picks", host(dout, sref.size()), sref, 1e-6);
+    for (float* q : {du, dt, dh, dr, dw, dout}) cudaFree(q);
+    cudaFree(db);
+    cudaFree(dm);
+}
 }  // namespace
 
 int main() {
@@ -288,6 +337,7 @@ int main() {
     check_attn();
     check_relu2_and_sum();
     check_router();
+    check_prompt_kernels();
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::printf("cuda: %s  FAIL\n", cudaGetErrorString(e));

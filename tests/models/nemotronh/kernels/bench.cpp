@@ -156,5 +156,36 @@ int main() {
         for (float* p : hs) cudaFree(p);
         cudaFree(w); cudaFree(out); cudaFree(x);
     }
+    {
+        // a prompt chunk of 512 tokens: 11264 picks, their relu^2 rows over 8 experts' launch and the weighted sum
+        const int T = 512, P = T * TOPK, F = 2688;
+        float* u = d_alloc((size_t) T * F * 4);
+        float* h = d_alloc((size_t) T * F * 4);
+        float* tails = d_alloc(16 * 8);
+        int32_t* bounds = nullptr;
+        cudaMalloc((void**) &bounds, 9 * 4);
+        int32_t bh[9];
+        for (int q = 0; q <= 8; ++q) bh[q] = q * T / 8;
+        cudaMemcpy(bounds, bh, sizeof bh, cudaMemcpyHostToDevice);
+        cudaMemset(u, 0, (size_t) T * F * 4);
+        cudaMemset(tails, 0, 16 * 8);
+        double us = microseconds_per_call([&] { n::relu2_rows(u, h, T, F, tails, bounds, 8, 0); }, kIters);
+        report("relu2_rows", "512 rows x 2688, 8 experts", us, 2.0 * T * F * 4.0);
+        float* rows = d_alloc((size_t) P * W * 4);
+        int32_t* map = nullptr;
+        cudaMalloc((void**) &map, (size_t) P * 4);
+        std::vector<int32_t> mh((size_t) P);
+        for (int i = 0; i < P; ++i) mh[(size_t) i] = i;   // every pick its own row, as a chunk's map is
+        cudaMemcpy(map, mh.data(), (size_t) P * 4, cudaMemcpyHostToDevice);
+        float* w = d_alloc((size_t) P * 4);
+        float* out = d_alloc((size_t) T * W * 4);
+        cudaMemset(rows, 0, (size_t) P * W * 4);
+        cudaMemset(w, 0, (size_t) P * 4);
+        us = microseconds_per_call([&] { n::weighted_sum_map(rows, map, w, T, TOPK, W, out, 0); }, kIters);
+        report("weighted_sum_map", "512 tok x 22 x 1024", us, ((double) P * W + 2.0 * P + (double) T * W) * 4.0);
+        for (float* p : {u, h, tails, rows, w, out}) cudaFree(p);
+        cudaFree(bounds);
+        cudaFree(map);
+    }
     return 0;
 }

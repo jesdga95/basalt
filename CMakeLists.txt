@@ -714,9 +714,10 @@ if(BASALT_MODEL_NEMOTRONH)
 # expert tier; the Mamba-2 scan, its conv and gated norm, and the 128-wide attention are the model's own kernels.
 add_library(model_nemotronh STATIC src/models/nemotronh/adapter.cpp src/models/nemotronh/pack.cpp
                                    src/models/nemotronh/model.cpp src/models/nemotronh/session.cpp
+                                   src/models/nemotronh/prompt_moe.cpp
                                    src/models/nemotronh/kernels/ops.cu)
 target_include_directories(model_nemotronh PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_nemotronh PUBLIC model tokenizer core kernels expert_tier ${_gpu_runtime_target} warnings)
+target_link_libraries(model_nemotronh PUBLIC model tokenizer core kernels expert_tier mmq ${_gpu_runtime_target} warnings)
 if(BUILD_TESTING)
   # the Mamba-2 conv, scan and gated norm, the attention and the expert sum against double CPU references (GPU)
   add_executable(nemotronh_ops_parity tests/models/nemotronh/ops_parity.cpp)

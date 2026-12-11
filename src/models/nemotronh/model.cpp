@@ -173,10 +173,10 @@ core::ExpertTierSpec NemotronModel::tier_spec() const {
 
 bool NemotronModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     if (tier_ || pack_.experts.empty()) return true;
-    const uint64_t scratch = window_scratch_bytes(geo(), kMaxWindow);
-    const int own_mib = (int) (scratch >> 20);
+    // the session (its caches, the window scratch, the prompt path and its MMQ tiles) is on the card already: the tier
+    // plans around what is left, beside the kernel modules still to load
     const program::VramReserve reserve = program::resolve_vram_reserve(req_.vram_reserve_given, req_.vram_reserve_mib,
-                                                                       models::kNemotronhReserve.mib, kScratchReserveMib + own_mib);
+                                                                       models::kNemotronhReserve.mib, kScratchReserveMib);
     program::log_vram_reserve("basalt nemotronh", reserve);
     req_.vram_reserve_mib = reserve.mib;
     const int W = geo().expert_width();
@@ -191,9 +191,9 @@ bool NemotronModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
         return false;
     }
     core::ExpertTier::Reserve r;
-    r.copies = cache_bytes_ + kModuleRoom;
-    r.homes = cache_bytes_ + scratch + kModuleRoom;
-    r.beside_homes = scratch;
+    r.copies = kModuleRoom;
+    r.homes = kModuleRoom;
+    r.beside_homes = 0;
     r.modules = kModuleRoom;
     // The free VRAM the driver reports can exceed what the arena's segments then map: an arena that does not map
     // opens again with a larger reserve.
@@ -224,9 +224,9 @@ model::Result NemotronModel::plan(const model::LoadRequest& req, core::LoadPlan&
     req_ = req;
     req_.sessions = 1;
     cache_bytes_ = state_bytes(g, (uint64_t) context_);
-    if (!ensure_tier(reads, err)) return {model::Status::Error, "nemotronh: " + err};
     std::unique_ptr<model::ModelSession> s = make_session(*this, err);
     if (!s) return {model::Status::Error, err};
+    if (!ensure_tier(reads, err)) return {model::Status::Error, "nemotronh: " + err};
     sessions.push_back(std::move(s));
     return {};
 }

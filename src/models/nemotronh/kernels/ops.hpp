@@ -77,4 +77,16 @@ constexpr int kPlanWords = (int) (sizeof(ExpertPlan) / 4);
 /// dst[0..n_words) = src[0..n_words) for `src` in host memory, the words riding in the kernel's parameters.
 void put_words(const void* src, void* dst, int n_words, cudaStream_t stream);
 
+// ---- a prompt chunk's experts -------------------------------------------------------------------------------------
+
+/// h[r][i] = max(s_up u[r][i], 0)^2 s_down over `rows` rows of n_ff values. Without `tails` the scales are 1; with them
+/// row r belongs to expert q where bounds[q] <= r < bounds[q + 1] (q < n), whose NVFP4 FP32 scales are the 16 bytes at
+/// tails + 16 q: {s_up, s_up, s_down, 0}.
+void relu2_rows(const float* u, float* h, int64_t rows, int n_ff, const float* tails, const int32_t* bounds, int n,
+                cudaStream_t stream);
+
+/// out[t][i] = sum over k < K of w[t * K + k] * rows[map[t * K + k]][i], K ascending (`rows` n floats apart).
+void weighted_sum_map(const float* rows, const int32_t* map, const float* w, int n_tokens, int K, int n, float* out,
+                      cudaStream_t stream);
+
 }  // namespace basalt::models::nemotronh
