@@ -26,4 +26,8 @@ bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1,
 void q80_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                    void* stream);
 
+/// Q8_0 blocks (34 bytes: fp16 scale, 32 codes) requantized to Q4_0 blocks (18 bytes), `n_blocks` of them in order:
+/// the draft layer's Q4 proposal head (NInfer's optimized proposal head) made from the main head's rows at load.
+void q80_to_q40(const void* q80, void* q40, int64_t n_blocks, void* stream);
+
 }  // namespace basalt::kernels

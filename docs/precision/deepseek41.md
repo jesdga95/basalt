@@ -19,12 +19,13 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 |---|---|---|
 | Routed experts (UD-IQ1_M) | IQ1_S, IQ2_XXS or IQ2_XS gate/up; IQ1_S, IQ2_XXS, IQ2_S or IQ2_XS down | q8_1 activations (GPU), Q8_K (CPU); fp32 scales |
 | Routed experts (UD-Q2_K_XL) | IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS gate/up; IQ2_XXS, IQ3_XXS, IQ3_S or MXFP4 down | q8_1 activations (GPU), Q8_K (CPU; MXFP4: Q8_0); fp32 scales |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw) | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
 | Attention and shared-expert projections | Q6_K, Q5_K or Q8_0 | q8_1 (decode); fp16 block-scaled int8 mma (prompt) |
 | Engram table | IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
 | Norms, router, hyper-connections | F32 | fp32 |
-| Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded exactly; fp32 scores, softmax and accumulation |
-| Compressed rows | E2M1, an E4M3 scale per 16 values (`--kv fp16`: fp16) | decoded exactly; fp32 scores, softmax and accumulation |
+| Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
+| Compressed rows | E2M1, an E4M3 scale per 16 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
 | Indexer keys and queries | E2M1, a power-of-two scale per 32 values (`--kv fp16`: fp16 keys, fp32 queries) | fp32 scores |
 | Output head | Q6_K | fp32 logits |
 
@@ -47,6 +48,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 - **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
+- **STQ `v8` GPU modes:** Supported on single GPU and multi-GPU `--gpu-mode split`; `--gpu-mode peer` is refused because peer kernels take `q8_1` activations and uniform per-layer strides.
 
 ## Prompt path
 
@@ -59,7 +61,7 @@ Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against deco
 | Attention projections | about 2e-3 relative RMS per layer |
 | Compressed rows | the same packed rows as decode (bitwise on random inputs); selected ids identical |
 | Sparse attention | fp16 tensor cores over the decoded rows (exact in fp16), 2.1e-4 relative RMS against fp32; bitwise independent of token count |
-| Router logits | 3.5e-4 relative RMS against llama.cpp's batched path |
+| Router logits | `f32_rows_dot` tiled FP32 kernel for chunks >= 256 tokens (1.6e-5 max abs vs double ref; 10-chunk KLD 0.25891 vs 0.26042, PPL 1.8583 vs 1.8688); 3.5e-4 relative RMS against llama.cpp's batched path |
 
 With a second card, each layer's experts split between the cards, both on MMQ. An expert gives the same bits on either card for
 the same launch, but MMQ's stream-k split depends on how many experts share a launch, so moving experts between launches moves the
@@ -122,13 +124,21 @@ on one:
 | UD-IQ2_XXS (published, fp16 caches) | 3.1074 | 0.2408 | 0.0408 | 2.53 | 85.15% |
 | GSQ-RCO IQ2_XXS (tested, not shipped) | 3.6353 | 0.4311 | 0.0894 | 4.39 | 79.97% |
 | UD-Q2_K_XL (converted, not published) | 2.7356 | 0.1501 | 0.0201 | 1.76 | 88.42% |
+| [STQ-1.75bpw-Q8Trunk](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) (1.750 bpw, 121.0 GiB active) | 2.8691 | 0.2153 | 0.0304 | 2.59 | 86.23% |
+| [STQ-FullLoopCoda](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) (2.139 bpw avg, 145.6 GiB active) | 2.7332 | 0.1518 | 0.0202 | 1.79 | 88.56% |
 
 The UD-Q2_K_XL row is one RTX PRO 6000 Blackwell Max-Q at 300 W with 121 GiB of RAM (homes main card 153, RAM 159, file 72).
+The STQ rows are two RTX 5070 Ti 16 GB cards at 300 W each with 183 GiB of RAM (`--gpu-mode split --kv fp8`, 0% spill).
 
 The cache roundings cost nothing measurable: the same run with `--kv fp16` scores PPL 3.0387, KLD 0.2777, top-1 83.97%.
 
 The Engram projection as one MMQ GEMM and the indexer scores on the tensor cores change the prompt's rounding, not its quality
 (the same rows with and without: PPL 3.0520 and 3.0492, KLD 0.2800 and 0.2791, top-1 83.81% and 83.87%).
+
+Decode sparse MQA on FP16 tensor cores (`--kv fp8` and `--kv fp16`) likewise preserves quality against the scalar FP32 kernel
+(40 chunks / 10,200 rows at `ppl_t=4` with pinned placement: PPL 3.1531 vs 3.1546, KLD 0.25867 vs 0.25980, top-1 84.42% vs 84.47%).
+
+Quantizing STQ CPU activations directly to `q15` (bit-exact across scalar, AVX2, AVX2-VNNI and AVX-512) and batching resident small STQ experts in prefill likewise stay within noise against the previous Q8_0 CPU path (100 chunks / 25,500 rows on STQ-1.75bpw-Q8Trunk, one RTX 5070 Ti at 300 W, `--expert-cache 520 --reproducible`, 27% CPU picks: PPL 2.8699 vs 2.8682, KLD 0.21620 vs 0.21561, paired by chunk +0.00060 with 95% CI -0.00054 to +0.00174; top-1 86.21% vs 86.22%, -0.01 points with 95% CI -0.17 to +0.15).
 
 Prompt skip cannot be scored this way (512-token chunks). On a 64K prompt, the 200 tokens after it match `--no-prompt-skip` closely
 (KL mean 6.2e-4 between the two runs).

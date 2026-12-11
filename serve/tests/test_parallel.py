@@ -346,6 +346,33 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([6700, 0, 0], 6750), 0)
         self.assertEqual(e.pick_slot([1000, 0, 0], 1050), 1)        # below the minimum: the empty slot keeps slot 0's chat
         self.assertEqual(e.pick_slot([7000, 0, 6700], 7050), 0)     # a continuation still outranks a shared head
+        # A live session-owned slot holding another conversation is not clobbered by a shared head when an unowned slot is free.
+        e.claim_slot(0, "s1")
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 1)
+
+    def test_a_cancelled_slot_reuses_its_checkpoint(self):
+        e = self.engine(3)
+        e.slot_held = [400, 0, 400]                 # below SHARED_HEAD_MIN: slot 0 ended cancelled, slot 2 ended normally
+        e.slot_cancelled = [True, False, False]
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([350, 0, 0], 380), 0)          # cancelled slot reuses its checkpoint even below 1024
+        self.assertEqual(e.pick_slot([0, 0, 350], 380), 1)          # live non-cancelled slot below 1024 is still protected
+        # On a tie at >= SHARED_HEAD_MIN, a cancelled slot is reused ahead of a live idle slot.
+        e.slot_held = [7000, 0, 7000]
+        e.slot_cancelled = [True, False, False]
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([6700, 0, 6700], 6750), 0)
+        # Session-owned cancelled slot is reused ahead of an unowned empty slot (both below and above SHARED_HEAD_MIN).
+        e.claim_slot(0, "s1")
+        e.slot_held = [400, 0, 0]
+        e.slot_cancelled = [True, False, False]
+        self.assertEqual(e.pick_slot([350, 0, 0], 380, "s1"), 0)
+        e.slot_held = [7000, 0, 0]
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 0)
+        # Non-cancelled early BSTOP (e.g. stop string or budget wrap-up) must not flag the slot as cancelled.
+        e.slot_cancelled = [False, False, False]
+        e._hold(0, 400, cancelled=False)
+        self.assertFalse(e.slot_cancelled[0])
 
 
 class ParallelService(unittest.TestCase):
@@ -744,6 +771,26 @@ class ParallelService(unittest.TestCase):
         self.assertIn("exited (code 1)", note)
         self.assertIn("verify batch: layer 34 never rang (graph finished)", note)
 
+    def test_closing_inside_a_window_keeps_the_childs_prefix(self):
+        self.start(2, continuous=True, slot_cache=True, multi=8)
+        e = self.engine
+        prompt = list(b"first turn")
+        reply = e.generate(prompt, 32, {}, threading.Event(), session="a")
+        try:
+            self.assertEqual([next(reply), next(reply)], list(b"ok"))
+        finally:
+            reply.close()
+        slot = next(b for b, owner in e.slot_owner.items() if owner == "a")
+        host = e.slot_held[slot]  # PMATCH also refreshes the host's idle-slot counts.
+        handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
+        try:
+            with e.ctl:
+                match = e._meet(handle, e.gen)
+        finally:
+            e._send(f"PFREE {handle}")
+        self.assertEqual(match[slot], len(prompt) + len(b"ok, done."))
+        self.assertEqual(host, match[slot])
+
     def test_stop_strings_in_a_batch_slot(self):
         """A stop string cuts the answer with slots too, and the slot is freed for the next request."""
         self.start(2)
@@ -812,6 +859,8 @@ class ParallelService(unittest.TestCase):
         self.assertIn("tg=55", lines[0])
         self.assertIn(" dl=2.9 ", lines[0])
         self.assertEqual(self.svc.history[-1]["draft_len"], 2.89)
+        timings, = self.timed_chats(["only LONGREPLY"])
+        self.assertEqual((timings["decode_window_tokens"], timings["decode_windows"]), (55, 19))
 
     def test_dl_is_the_engines_windows_in_the_slots(self):
         # two requests decoding together: each one's windows are its own, over its solo and slot runs
@@ -824,11 +873,25 @@ class ParallelService(unittest.TestCase):
             self.assertTrue(2.5 <= dl <= 3.5, l)       # 3 tokens a window, the odd ones out at a run's ends
         self.assertTrue(all(2.5 <= h["draft_len"] <= 3.5 for h in self.svc.history), self.svc.history)
 
+    def test_raw_completion_records_its_decode_windows(self):
+        self.start(2, multi=3, counts=True, windows=True)
+        req = urllib.request.Request(self.base + "/v1/completions",
+                                     data=json.dumps({"prompt": "only LONGREPLY", "max_tokens": 200}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            tokens = json.load(response)["usage"]["completion_tokens"]
+        timings = self.svc.last_timings
+        self.assertEqual(timings["decode_window_tokens"], tokens)
+        # The fake sends 54 text tokens and a stop token, three per window.
+        self.assertEqual((tokens, timings["decode_windows"]), (54, 19))
+
     def test_no_windows_from_the_engine_no_dl(self):
         self.start(2, multi=3, counts=True)
         lines = self.done_lines(["first LONGREPLY", "second LONGREPLY"])
         self.assertEqual(len(lines), 2, lines)
         self.assertTrue(all(" dl=" not in l and " acc=" in l for l in lines), lines)
+        self.assertNotIn("decode_windows", self.svc.last_timings)
+        self.assertNotIn("decode_window_tokens", self.svc.last_timings)
 
     def test_windows_of_a_request_in_several_runs_add_up(self):
         e = ProcessEngine("missing-executable", [], lazy=True)
@@ -1192,12 +1255,17 @@ class ParallelService(unittest.TestCase):
         self.check_counts(got[1:], 1)
 
     def test_timings_of_a_request_that_returns_from_a_slot_to_solo_sum_all_parts(self):
-        self.start(2, counts=True, slot_cache=True)
+        self.start(2, counts=True, slot_cache=True, windows=True)
         got = self.timed_chats(["blocker LONGREPLY", "second one"], gap=0.1, max_tokens=400)
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]
         self.assertEqual(kinds, ["GEN", "BGEN", "BGEN", "GEN"], kinds)    # solo, a slot (and the other's), solo again
         self.check_counts(got[:1], 1)
         self.check_counts(got[1:], 1)
+        history = {r["output_tokens"]: r for r in self.svc.history}
+        for timings in got:
+            tokens = timings["predicted_n"]
+            self.assertEqual(timings["decode_window_tokens"], tokens)
+            self.assertEqual(round(tokens / timings["decode_windows"], 2), history[tokens]["draft_len"])
 
     def test_the_prompt_time_of_a_request_that_moves_between_solo_and_slots_is_its_read_not_the_last_run(self):
         """A request that goes solo -> slot -> solo again reads its prompt once; the runs after the first re-read one
@@ -1527,7 +1595,7 @@ class RestartRaces(unittest.TestCase):
         t = threading.Thread(target=send_bdone)
         t.start()
         cancel = threading.Event()
-        f = e._release_slot_when_done(0, stream=42, wait_s=0.02, cancel=cancel)
+        f = e._release_slot_when_done(0, prompt_size=32, wait_s=0.02, cancel=cancel)
         t.join(5)
         self.assertIsNotNone(f)
         self.assertFalse(e.slot_busy[0])

@@ -160,6 +160,10 @@ public:
     bool shrink(int64_t keep_bytes, std::string& err);
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
+    /// The largest segment start below `pos` among the segments mapped now (the last mapped segment's own
+    /// start when `pos` is the mapped end), or -1 when there is none.  The same `seg_off_[i] < pos` rule
+    /// `shrink` selects with.  Read-only.
+    int64_t seg_start_below(int64_t pos) const;
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
@@ -203,7 +207,8 @@ public:
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
 
-    /// The device address of one slot.
+    /// The device address of one slot, or null at or past the live count: a shrunk tail keeps its addresses
+    /// but holds no segments (the caller evicts those slots first - see `set_segment_bytes`).
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
 

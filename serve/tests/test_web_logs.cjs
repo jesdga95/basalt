@@ -57,7 +57,28 @@ const ctx = {
   AbortController: class { constructor() { this.signal = { aborted: false }; } abort() { this.signal.aborted = true; } },
   TextDecoder, createLogParser,
 };
-vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8") + `
+// app.js, lock.js and topbar.js (which it needs: the stream, the best-read rule, the bar) run as one script. app.js is a view
+// (its code sits between the registration line and the final return); the test runs that code at the top level to reach its functions.
+const unwrap = src => src.replace(/^\(globalThis\.BTViews[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n");
+const page = () => ["topbar.js", "lock.js", "app.js"].map(f => { const src = fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8"); return f === "app.js" ? unwrap(src) : src; }).join("\n");
+// app.js resolves UI strings through BTI18N; give the vm the English dictionary.
+{
+  const enCtx = { window: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/i18n-en.js"), "utf8"), enCtx);
+  const en = enCtx.window.BASALT_LOCALES.en;
+  ctx.BTI18N = {
+    t: (key, params) => {
+      let s = en.strings[key] || key;
+      if (params) s = s.replace(/\{(\w+)\}/g, (m, k) => params[k] != null ? params[k] : m);
+      return s;
+    },
+    stateLabel: s => en.states[s] || ((s || "idle").charAt(0).toUpperCase() + (s || "idle").slice(1)),
+    num: (v, d) => v.toLocaleString("en-US", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
+    date: (ts, opts) => new Date(ts).toLocaleDateString("en-US", opts),
+    tag: "en-US", lang: "en",
+  };
+}
+vm.runInNewContext(page() + `
   clearLog("No log lines yet.");
   append([]);
   append(null);
@@ -83,9 +104,27 @@ const restrictedCtx = {
     setItem() { throw new Error("SecurityError"); },
   },
 };
-vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8") + `
+vm.runInNewContext(page() + `
   setTab("logs");
   globalThis.restrictedTab = tab;`, restrictedCtx);
 assert.equal(restrictedCtx.restrictedTab, "logs");
+
+// A dictionary string with markup characters shows escaped wherever it goes into html.
+{
+  const hostile = { ...ctx, makeEl, BTI18N: { ...ctx.BTI18N, t: key => `<img src=x onerror=${key}>&"`, stateLabel: () => "<b>state</b>" } };
+  vm.runInNewContext(page() + `
+    drawTotals({ requests: 1, prompt: 2, output: 3, reused: 0, prompt_ms: 0, decode_ms: 0, since: 1 });
+    globalThis.hostileTotals = $("#totals").innerHTML;
+    globalThis.hostileSession = sessionList({ requests: 1, prompt: 2, output: 3, reused: 0, written: 3, prompt_ms: 1, decode_ms: 1, since: 1 });
+    globalThis.hostileQueue = queuePane({ queued: 0, queue: [] });
+    $("#tabs").children.push(makeEl());
+    $("#tabs").lastElementChild = $("#tabs").children[0];
+    drawTabs({ queued: 1 }, [], [], 1, []);
+    globalThis.hostileTabs = $("#tabs").innerHTML;`, hostile);
+  for (const [name, out] of [["totals", hostile.hostileTotals], ["session", hostile.hostileSession], ["queue", hostile.hostileQueue], ["tabs", hostile.hostileTabs]]) {
+    assert.ok(out && !out.includes("<img"), `${name}: dictionary markup reached html unescaped: ${out}`);
+    assert.ok(out.includes("&lt;img src=x onerror="), `${name}: dictionary text missing from html`);
+  }
+}
 
 console.log("Log SSE parser and web log handler: passed");

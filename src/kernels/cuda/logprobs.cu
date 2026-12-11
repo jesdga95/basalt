@@ -86,8 +86,7 @@ __device__ void chunk_stage(const float* __restrict__ logits, int n_vocab, int t
 
 // row `row`: the chunks merged in order, then the top entries among their candidates
 __device__ void merge_stage(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ picks, int top,
-                            float* __restrict__ out, const float* __restrict__ scratch, const int32_t* __restrict__ ids,
-                            int row, int tid) {
+                            float* __restrict__ out, const float* __restrict__ scratch, int row, int tid) {
     __shared__ float s_v[kWarps];
     __shared__ int s_i[kWarps];
     __shared__ double s_lse;
@@ -148,9 +147,8 @@ __device__ void merge_stage(const float* __restrict__ logits, int n_vocab, const
         }
         block_best(bv, bi, s_v, s_i, tid);
         if (tid == 0) {
-            const int id = bi >= n_vocab ? -1 : ids != nullptr ? ids[bi] : bi;
-            const bool real = id >= 0;
-            reinterpret_cast<int*>(o)[2 + 2 * j] = real ? id : -1;
+            const bool real = bi < n_vocab;
+            reinterpret_cast<int*>(o)[2 + 2 * j] = real ? bi : -1;
             if (!real) {
                 o[3 + 2 * j] = -INFINITY;
             } else if (isfinite(mx)) {
@@ -173,21 +171,20 @@ __global__ void __launch_bounds__(kThreads) chunk_kernel(const float* __restrict
 
 __global__ void __launch_bounds__(kThreads) merge_kernel(const float* __restrict__ logits, int n_vocab,
                                                          const int32_t* __restrict__ picks, int top,
-                                                         float* __restrict__ out, const float* __restrict__ scratch,
-                                                         const int32_t* __restrict__ ids) {
-    merge_stage(logits, n_vocab, picks, top, out, scratch, ids, (int) blockIdx.x, (int) threadIdx.x);
+                                                         float* __restrict__ out, const float* __restrict__ scratch) {
+    merge_stage(logits, n_vocab, picks, top, out, scratch, (int) blockIdx.x, (int) threadIdx.x);
 }
 
 }  // namespace
 
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
-                  void* stream, const int32_t* ids) {
+                  void* stream) {
     if (n_rows <= 0 || n_vocab <= 0 || n_vocab > kMaxVocab) return;
     top = top < 0 ? 0 : top > kLogprobMaxTop ? kLogprobMaxTop : top;
     const cudaStream_t st = (cudaStream_t) stream;
     chunk_kernel<<<dim3((unsigned) row_logprobs_chunks(n_vocab), (unsigned) n_rows), kThreads, 0, st>>>(logits, n_vocab, top,
                                                                                                         scratch);
-    merge_kernel<<<n_rows, kThreads, 0, st>>>(logits, n_vocab, picks, top, out, scratch, ids);
+    merge_kernel<<<n_rows, kThreads, 0, st>>>(logits, n_vocab, picks, top, out, scratch);
 }
 
 }  // namespace basalt::kernels

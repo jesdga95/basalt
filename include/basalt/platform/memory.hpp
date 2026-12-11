@@ -47,6 +47,23 @@ void advise_hugepages(void* p, uint64_t bytes);
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);
 
+/// Whether the huge-page hint is held back from (all or part of) a region that is about to be filled (the defrag
+/// policy would stall the fill): what is not hinted fills on base pages, and `collapse_hugepages` gives it its huge
+/// pages afterwards.
+bool hugepage_hint_withheld();
+
+/// What `collapse_hugepages` did.
+enum class Collapse {
+    Done,        ///< the range's 2 MiB parts were collapsed into huge pages (MADV_COLLAPSE)
+    Deferred,    ///< MADV_COLLAPSE is not available: the range is marked MADV_HUGEPAGE for khugepaged to collapse
+    Unavailable  ///< no transparent huge pages here (not Linux, THP off) or the kernel refused
+};
+
+/// Collapses the 2 MiB-aligned part of [p, p + bytes), a filled anonymous region, into transparent huge pages once
+/// its fill is done, so the fill itself never waits on compaction. Blocks while the kernel compacts: call it from a
+/// thread the load does not wait for. Pages the kernel cannot move (pinned for the GPU) stay as they are.
+Collapse collapse_hugepages(void* p, uint64_t bytes);
+
 /// The transparent-hugepage mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/{defrag,enabled}
 /// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
 /// names none.
@@ -129,8 +146,9 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
                 uint32_t node_mask = 0, bool shared_mapping = false);
 
-// Portable registrations consume each WDDM adapter's non-local budget. Host VMM instead backs the CPU tier
-// without registering the same pages on every adapter; other platforms keep their existing allocation path.
+// Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
+// dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
+// CPU tier without registering the same pages on every adapter; other platforms keep their existing allocation path.
 #if defined(_WIN32)
 inline constexpr bool kBoundHostRegistration = true;
 inline constexpr bool kPreferHostVmm = true;
@@ -194,6 +212,10 @@ uint64_t available_memory();
 /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
 /// fails.
 uint64_t pinnable_memory();
+/// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
+/// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
+/// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
+std::string commit_headroom_note();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
@@ -210,7 +232,7 @@ inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
-/// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
+/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
 void start_memory_watchdog(uint64_t floor_bytes);
 /// Tells the watchdog the load builds a resident RAM copy of the experts (`resident`) and how big it is so far, so
 /// its error names the copy's cap instead of the resident mode.
@@ -335,6 +357,10 @@ void release_free_heap();
 /// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
 void ram_guard_reclaim_view(const void* base, uint64_t bytes);
+
+/// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
+/// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
+void ram_guard_reclaim_now();
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`

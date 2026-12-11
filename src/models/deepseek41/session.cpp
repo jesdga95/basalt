@@ -5,6 +5,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
@@ -47,6 +49,7 @@ namespace basalt::models::deepseek41 {
 namespace {
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
+constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
 
 #define DS_CUDA(call)                                                                                   \
     do {                                                                                                \
@@ -55,7 +58,6 @@ constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs d
     } while (0)
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
-constexpr int kBatchRows = kMaxRows;   // rows of a batch window: the sessions' windows side by side
 
 // The window rows every session's windows share on one card (DsModel::window_rows): windows run one at a time, each to
 // its end, so the layers' rows, the router's and the head's live once a card, sized for a batch window, and a session
@@ -215,8 +217,8 @@ public:
             return false;
         }
         if (split_ && !wr.h_handoff &&
-            (!wr.host(wr.h_handoff, (size_t) kBatchRows * kHcMult * g_.n_embd) || !wr.host(wr.h_coef, (size_t) kBatchRows * kHcCoef) ||
-             (drafter_ && !wr.host(wr.h_feat, feat_layers_.size() * kBatchRows * g_.n_embd)))) {
+            (!wr.host(wr.h_handoff, (size_t) m_.batch_rows() * kHcMult * g_.n_embd) || !wr.host(wr.h_coef, (size_t) m_.batch_rows() * kHcCoef) ||
+             (drafter_ && !wr.host(wr.h_feat, feat_layers_.size() * m_.batch_rows() * g_.n_embd)))) {
             err = "out of pinned memory for the split hand-off";
             return false;
         }
@@ -263,7 +265,7 @@ public:
         if (!shared) {
             auto w = std::make_shared<WindowRows>();
             w->dev = cs_[(size_t) card].dev;
-            constexpr int B = kBatchRows;
+            const int B = m_.batch_rows();
             bool ok = w->buf(w->x, 4 * n * B) && w->buf(w->x2, 4 * n * B) && w->buf(w->cur, n * B) && w->buf(w->normed, n * B) &&
                       w->buf(w->attn_out, n * B) && w->buf(w->moe_out, n * B) && w->buf(w->sh_out, n * B) &&
                       w->buf(w->ffn_sum, n * B) && w->buf(w->coef_a, kHcCoef * B) && w->buf(w->coef_f[0], kHcCoef * B) &&
@@ -355,9 +357,8 @@ public:
         drafter_ = m_.shared_drafter().lock();
         if (!drafter_) {
             // the ranking that says which experts each stage keeps ships beside the expert profiles
-            const std::string ranking = m_.tiers().profile_dir.empty() ? std::string()
-                : m_.tiers().profile_dir + "/deepseek41-" + std::to_string(g_.n_layers) + "x" + std::to_string(g_.n_expert) + "-dspark.prof";
-            drafter_ = DsparkDrafter::create(m_, drafter_dev_, ranking, m_.tiers().draft_experts, m_.sessions(), err);
+            drafter_ = DsparkDrafter::create(m_, drafter_dev_, dspark_ranking_path(m_.tiers().profile_dir), m_.tiers().draft_experts,
+                                             m_.sessions(), err);
             if (!drafter_) return false;
             m_.shared_drafter() = drafter_;
             basalt::log::info("basalt deepseek41", "drafter on GPU %d: %.2f GiB, %s, windows of at most %d tokens (--spec 0: off)", drafter_dev_,
@@ -400,9 +401,7 @@ public:
         const int cap = std::min(max_window() - 1, kDsparkBlock);
         if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
         DsparkDrawMeta dm{};
-        const bool narrow = has_sampling_ &&
-                            kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
-        const bool use_drawn = narrow && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
+        const bool use_drawn = has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
         if (use_drawn) {
             dm.pos = pos;
             dm.seed = sampling_.seed;
@@ -426,17 +425,75 @@ public:
         return {};
     }
 
-    // The sessions share one drafter, which runs one block at a time: each session's block runs and is read in turn, and
-    // its draft_end takes the drafts it holds.
+    // All sessions share the model's drafter: flush every slot's features, overlap each slot's window commit and row-0
+    // prefetch, and run the drafter in batched GPU passes. Each session's draft_end returns the drafts stored in held_.
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override {
+        if (count <= 0) return {};
         if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
+        std::vector<Session*> ss((size_t) count);
+        DsparkDrafter* d0 = nullptr;
         for (int i = 0; i < count; ++i) {
             Session* s = dynamic_cast<Session*>(peers[i]);
             if (s == nullptr) return {model::Status::Error, "deepseek41: a draft batch of sessions of another model"};
-            if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
-            std::string err;
-            if (!s->drafter_->draft_end(s->held_, err)) return {model::Status::Error, err};
-            s->holding_ = true;
+            if (!s->drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+            if (i == 0) d0 = s->drafter_.get();
+            ss[(size_t) i] = s;
+        }
+        bool shared_drafter = d0 != nullptr;
+        for (int i = 1; i < count && shared_drafter; ++i) shared_drafter = ss[(size_t) i]->drafter_.get() == d0;
+        if (!shared_drafter) {
+            for (int i = 0; i < count; ++i) {
+                if (model::Result r = ss[(size_t) i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
+                std::string err;
+                if (!ss[(size_t) i]->drafter_->draft_end(ss[(size_t) i]->held_, err)) return {model::Status::Error, err};
+                ss[(size_t) i]->holding_ = true;
+            }
+            return {};
+        }
+        std::vector<DsparkBatchItem> items((size_t) count);
+        std::vector<DsparkDrawMeta> dms((size_t) count);
+        std::vector<DsparkDraft> drafts((size_t) count);
+        std::string err;
+        for (int i = 0; i < count; ++i) {
+            Session* s = ss[(size_t) i];
+            s->holding_ = false;
+            s->last_drawn_.drawn = false;
+            const int cap = std::min(s->max_window() - 1, kDsparkBlock);
+            if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
+            const bool use_drawn =
+                s->has_sampling_ && !s->sampling_.greedy && s->sampling_.temperature > 0.0f && s->sampling_.draw_drafts;
+            if (use_drawn) {
+                DsparkDrawMeta& dm = dms[(size_t) i];
+                dm.pos = pos[i];
+                dm.seed = s->sampling_.seed;
+                dm.top_k = s->sampling_.top_k;
+                dm.min_keep = s->sampling_.min_keep;
+                dm.temperature = s->sampling_.temperature;
+                dm.top_p = s->sampling_.top_p;
+                dm.min_p = s->sampling_.min_p;
+            }
+            if (!s->flush_features(pos[i], err)) return {model::Status::Error, err};
+            DsparkBatchItem& it = items[(size_t) i];
+            it.window = s->dwin_;
+            it.anchor = anchors[i];
+            it.pos = pos[i];
+            it.n_out = std::clamp(n[i], 1, cap);
+            it.draw = use_drawn ? &dms[(size_t) i] : nullptr;
+        }
+        for (int i = 0; i < count; ++i) {
+            Session* s = ss[(size_t) i];
+            const int c_end = s->split_ && s->split_pipe_overlap_ ? 1 : s->nc_;
+            for (int c = 0; c < c_end; ++c) {
+                ToCard there(*s, c);
+                s->op_[(size_t) c]->commit_window(pos[i], s->stream_);
+                s->op_[(size_t) c]->end_window();
+            }
+            s->prepare_row0(anchors[i], pos[i]);
+        }
+        if (!d0->draft_batch(items.data(), count, drafts.data(), err)) return {model::Status::Error, err};
+        for (int i = 0; i < count; ++i) {
+            ss[(size_t) i]->held_ = drafts[(size_t) i];
+            ss[(size_t) i]->holding_ = true;
         }
         return {};
     }
@@ -514,12 +571,15 @@ public:
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
             std::string err;
             const int batched = r.n_tokens;
-            // a read closed between chunks for the windows opens again as it was planned
-            const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
+            // a read closed between chunks for the windows reopens for its remaining tokens, so a short
+            // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
+            const int prev_plan = reopen_plan_;
+            const int plan_tokens = prefillp::plan_chunk_tokens(reopen_plan_, r.total_tokens, r.n_tokens, r.more);
             reopen_plan_ = 0;
-            // a final short tail (< kStepTailTokens) after a yield boundary runs decode windows on the whole tier
-            // instead of lending the tier and reopening a wide prompt workspace just for a handful of tokens
-            if (!prefill_ && !r.more && r.n_tokens < kStepTailTokens && plan_tokens >= kLendTierTokens) {
+            // a final short tail after a yield boundary runs decode windows on the whole tier
+            // instead of reopening a prompt workspace just for a handful of tokens
+            const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
+            if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
                 if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                     in_prompt_ = false;
@@ -534,9 +594,9 @@ public:
                 // the caches take their memory before the prompt workspaces do
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
-                    // a long context's caches left no room: a short prompt/tail (< kStepTailTokens) runs decode windows
+                    // a long context's caches left no room: a short prompt/tail runs decode windows
                     // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                    if (r.n_tokens < kStepTailTokens) {
+                    if (r.n_tokens < step_tail) {
                         if (short_prompt_) {
                             short_prompt_ = false;
                             if (!r.more) in_prompt_ = false;
@@ -668,18 +728,6 @@ public:
         return {};
     }
 
-    model::Result probe_env(program::ProbeEnv& env) override {
-        std::string e;
-        for (int c = 0; c < nc_; ++c) {
-            core::OnDevice here(cs_[(size_t) c].dev);
-            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-            if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
-            cudaStreamSynchronize(stream_on(c));
-            t->probe_env(env);
-        }
-        return {};
-    }
-
     // a read of a few thousand tokens streams every expert over the bus
     int64_t disk_min_tokens() const override { return 2048; }
 
@@ -708,24 +756,35 @@ public:
         return out;
     }
 
+    double off_card_expert_share() const override {
+        const int64_t total = (int64_t) g_.n_layers * (int64_t) g_.n_expert;
+        if (total <= 0) return 0.0;
+        std::string e;
+        int64_t on_card = 0;
+        for (int c = 0; c < nc_; ++c) {
+            const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t != nullptr) on_card += t->gpu_slots();
+        }
+        return std::clamp((double) (total - on_card) / (double) total, 0.0, 1.0);
+    }
+
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         std::string e;
         bool any = false;
-        total = 0;
-        homes.clear();
-        routed.clear();
+        std::vector<uint8_t> pair_home;
+        std::vector<uint32_t> lookups;
         for (int c = 0; c < nc_; ++c) {
             core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
             if (t == nullptr) continue;
-            int64_t c_total = 0;
-            std::vector<uint8_t> c_homes;
-            std::vector<uint32_t> c_routed;
-            t->expert_map(c_total, c_homes, c_routed);
-            total += c_total;
-            homes.insert(homes.end(), c_homes.begin(), c_homes.end());
-            routed.insert(routed.end(), c_routed.begin(), c_routed.end());
+            std::vector<uint8_t> c_home;
+            std::vector<uint32_t> c_look;
+            t->expert_pairs(c_home, c_look);
+            pair_home.insert(pair_home.end(), c_home.begin(), c_home.end());
+            lookups.insert(lookups.end(), c_look.begin(), c_look.end());
             any = true;
         }
+        total = (int64_t) pair_home.size();
+        core::expert_map_build(pair_home, lookups, homes, routed);   // one map over the tiers' pairs in layer order
         return any;
     }
 
@@ -746,9 +805,12 @@ public:
             spill.bytes += t->spill().bytes;
             any = true;
         }
-        return any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
-                         " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
-                   : kv;
+        // the caches grow with the conversation: a whole context's bytes beyond what the load reported
+        const std::string room = m_.context_room() > 0
+            ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
+        return (any ? "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
+                          " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill)
+                    : kv) + room;
     }
 
     size_t cells_bytes(int64_t positions) const override {
@@ -818,13 +880,15 @@ public:
         return {};
     }
 
-    model::Result resample_row(int row, const float* bias, int32_t& token) override {
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override {
         ToCard hc(*this, head_);   // the logits and draws live with the head card
         const cudaStream_t st = stream_;
         std::string e;
-        if (!device_bias(d_mask_, bias, e)) return {model::Status::Error, e};
+        if (allow_mask && !device_mask(d_mask_, allow_mask, e)) return {model::Status::Error, e};
+        if (bias && !device_bias(d_resample_bias_, bias, e)) return {model::Status::Error, e};
         kernels::SamplerParams sp = sampling_;
-        sp.logit_bias = d_mask_;
+        sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+        sp.allow_mask = allow_mask ? d_mask_ : nullptr;
         sp.counter += (uint64_t) row;
         sp.n_drawn = 0;
         sp.drafts = nullptr;
@@ -1007,7 +1071,7 @@ public:
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
             size_t free_b = 0, total_b = 0;
-            if (t && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+            if (t && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
         }
         return want;
     }
@@ -1043,11 +1107,12 @@ public:
     // its Engram reads and history, its drafter rows, logits and draws; the attention (with the compressor and the
     // indexer) and the Engram run per segment over its own state, as its solo window of that many rows would, the rest
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
-    // (batch_captured false). A batch window holds kBatchRows rows, a segment at most a session's own window (kMaxT).
-    int batch_rows() const override { return kBatchRows; }
-    // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: the engine shapes
-    // the rounds by what they measured (groups, and drafts only where they pay)
+    // (batch_captured false). A batch window holds DsModel::batch_rows() rows, a segment at most a session's own window (kMaxT).
+    int batch_rows() const override { return m_.batch_rows(); }
+    // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: with routed_experts()
+    // the engine fits a single-window cost model (DraftCost) and prices each draft row against it instead of splitting rounds
     bool measured_rounds() const override { return true; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
 
 protected:
@@ -1384,12 +1449,14 @@ private:
     void tap_features() {
         if (!drafter_) return;
         prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
+            const int card = m_.card_of(il);
+            if (il == feat_first_on_[(size_t) card] && card == drafter_card_) drafter_->after_staging(st);
             const int slot = drafter_->feature_slot(il);
             if (slot < 0) return;
             tap_rows_ = std::min(T, kDsparkWindow);
             const size_t n = (size_t) g_.n_embd;
             dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
-                           dfeat_on(m_.card_of(il)) + (size_t) slot * n, drafter_->feature_floats(), st);
+                           dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);
         };
         prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
             staged_ = false;
@@ -1400,8 +1467,8 @@ private:
         };
     }
 
-    // The features of the last rows before `upto` (the accepted ones) go to the drafter: every slot read from the
-    // card whose target layer tapped it, into the host rows in the drafter's whole-row layout.
+    // The features of the last rows before `upto` (the accepted ones) go to the drafter: on a single card holding the
+    // drafter, project directly from device memory without a host roundtrip; otherwise read each card's slots to host.
     bool flush_features(int64_t upto, std::string& err) {
         if (!drafter_ || !feat_n_) return true;
         const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
@@ -1412,6 +1479,9 @@ private:
             if (!err.empty()) return false;
         }
         if (!q) return true;
+        if (!split_ && drafter_->device() == cs_[0].dev) {
+            return drafter_->inject_device(dwin_, feat_pos0_, q, dfeat_, stream_, err);
+        }
         const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
         if (!split_) {
             if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
@@ -1457,6 +1527,19 @@ private:
         return true;
     }
 
+    bool device_mask(uint32_t*& dev, const uint32_t* host, std::string& err) {
+        ToCard hc(*this, head_);   // the mask rides the head card's stream into its draw
+        const size_t bytes = (((size_t) g_.n_vocab + 31u) / 32u) * sizeof(uint32_t);
+        if (dev == nullptr) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess) { err = "out of device memory for a grammar mask"; return false; }
+            allocs_.push_back(v);
+            dev = (uint32_t*) v;
+        }
+        if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) { err = "the grammar mask upload failed"; return false; }
+        return true;
+    }
+
     // How the next pick is drawn: the shared sampler when the request samples, biases or penalizes, else the argmax.
     bool prepare_draw(const model::DecodeRequest& r, std::string& err) {
         history_len_ = 0;
@@ -1487,7 +1570,7 @@ private:
         const bool have_drawn = last_drawn_.drawn && r.tokens != nullptr && last_drawn_.pos == r.pos &&
                                 last_drawn_.anchor == r.tokens[0];
         last_drawn_.drawn = false;   // single-use: never pair an older proposal with a later window
-        if (narrow && r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
+        if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sampling_.greedy &&
             sampling_.temperature > 0.0f && sampling_.draw_drafts && have_drawn) {
             const int lim = std::min(r.n_tokens - 1, std::min(last_drawn_.n, kDsparkBlock));
             while (drawn_n < lim && last_drawn_.token[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
@@ -1987,14 +2070,14 @@ private:
                      coef_a_, mix_st_);
             DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
             if (!wpos[card]) {   // the rows' positions on this card, once a window
-                int32_t p[kBatchRows];
+                int32_t p[kMaxRows];
                 for (int i = 0; i < v.n; ++i)
                     for (int t = 0; t < rows(i); ++t) p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t);
                 wpos[card] = op_[card]->window_positions(p, R, st);
             }
             {
-                LayerOps* segs[kBatchRows];
-                int r0[kBatchRows], nr[kBatchRows];
+                LayerOps* segs[kMaxRows];
+                int r0[kMaxRows], nr[kMaxRows];
                 for (int i = 0; i < v.n; ++i) {
                     segs[i] = seg(i)->op_[card].get();
                     r0[i] = (int) row0(i);
@@ -2502,7 +2585,8 @@ private:
     bool has_sampling_ = false, draw_kernel_ = false, bias_on_ = false;
     int history_len_ = 0;
     float* d_bias_ = nullptr;
-    float* d_mask_ = nullptr;
+    float* d_resample_bias_ = nullptr;
+    uint32_t* d_mask_ = nullptr;
     int32_t* d_hist_ = nullptr;
     DrawnPack* h_drawn_ = nullptr;   // pinned staging for drawn drafts (per session, uploaded to head_ on sample stream)
     DrawnPack* d_drawn_ = nullptr;   // head_-card device copy of DrawnPack (freed with head_ allocs_)

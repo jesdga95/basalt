@@ -193,6 +193,69 @@ void unit_tests() {
         inc.sync(nullptr, 0);
         check(inc.size() == 0, "sync to empty clears history");
     }
+    {   // an admission can copy the solo index only for the exact prompt and first pick
+        const std::vector<int32_t> prompt = {15, 16, 17, 18, 19, 20, 21, 22, 23, 77, 78, 79,
+                                             80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91,
+                                             15, 16, 17, 18, 19, 20, 21};
+        const int32_t pick = 22;
+        SuffixDrafter solo(3, 64, 32768);
+        solo.sync(prompt.data(), prompt.size());
+        solo.append(pick);
+        int32_t draft[8] = {};
+        check(solo.propose(8, draft) == 8 && draft[0] == 23 && solo.last_match() >= 8,
+              "admission fixture has a long suffix match");
+
+        // The old slot can have grown larger tables than the prepared index.
+        std::vector<int32_t> old(10000);
+        for (size_t i = 0; i < old.size(); ++i) old[i] = 1000 + (int32_t) i;
+        SuffixDrafter slot(3, 64, 32768);
+        SuffixDrafter reference(3, 64, 32768);
+        const auto start_slot = [&] {
+            slot.sync(old.data(), old.size());
+            reference.sync(old.data(), old.size());
+        };
+        const auto init_slot = [&](const std::vector<int32_t>& live, int32_t first, bool reused, const char* what) {
+            check(slot.sync_and_append(live.data(), live.size(), first, &solo) == reused, what);
+            reference.sync(live.data(), live.size());
+            reference.append(first);
+            check(slot.size() == reference.size() && slot.last_match() == 0, "admission leaves fresh match state");
+        };
+        const auto compare = [&] {
+            int32_t a[8] = {}, b[8] = {};
+            const int na = slot.propose(8, a), nb = reference.propose(8, b);
+            check(na == nb && slot.last_match() == reference.last_match() &&
+                  std::memcmp(a, b, (size_t) na * sizeof(int32_t)) == 0, "admission matches sync plus append");
+        };
+
+        start_slot();
+        init_slot(prompt, pick, true, "exact history reuses the prepared index");
+        compare();
+        slot.append(23);
+        reference.append(23);
+        compare();
+        check(solo.size() == prompt.size() + 1 && solo.last_match() >= 8, "reuse leaves the solo index warm and independent");
+
+        std::vector<int32_t> changed = prompt;
+        changed[3] = 999;   // same size and tail
+        start_slot();
+        init_slot(changed, pick, false, "an interior token mismatch rejects reuse");
+        compare();
+
+        start_slot();
+        init_slot(prompt, 999, false, "a different first pick rejects reuse");
+        compare();
+
+        changed = prompt;
+        changed.pop_back();
+        start_slot();
+        init_slot(changed, pick, false, "a different prompt length rejects reuse");
+        compare();
+
+        slot.sync(prompt.data(), prompt.size() - 1);
+        reference.sync(prompt.data(), prompt.size() - 1);
+        init_slot(prompt, pick, false, "a matching slot prefix extends without copying tables");
+        compare();
+    }
     {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3
         SuffixDrafter d(1, 2, 1024);
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 10, 11, 12};

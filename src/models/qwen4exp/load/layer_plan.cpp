@@ -10,7 +10,7 @@ int layer_plan(Context& context) {
     auto& split_at = *context.split_at;
     auto& split_devs = *context.split_devs;
     auto& multi_gpu = *context.multi_gpu;
-    auto& pipe_want = *context.pipe_want;
+    auto& pipe_batch_want = *context.pipe_batch_want;
     auto& kPairMibLater = *context.kPairMibLater;
     auto& err = *context.err;
     auto& g = *context.g;
@@ -47,7 +47,7 @@ int layer_plan(Context& context) {
         if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess)
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_want ? kPairMibLater : 0) : 0) +
+        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_batch_want ? kPairMibLater : 0) : 0) +
                                  extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
@@ -61,8 +61,11 @@ int layer_plan(Context& context) {
         in.native_shards = &o.native_shards;
         in.skip = &skip;
         in.g = &g;
+        in.dense_i8 = context.dense_i8;
         in.k = K;
-        in.max_context = o.max_context;
+        // the cut counts each session at the elastic KV's base cells when that is on (approximate: the rest is the tail)
+        const int64_t kv_cells = elastic_kv_floor(context);
+        in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
             return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
         };
@@ -98,7 +101,7 @@ int layer_plan(Context& context) {
     // out and they are staged, copied and dropped right after the load.  A split keeps their bf16 form on every card, and
     // so does its reference with both stages on CUDA0 (--diag-gpu-same), so that the two read a prompt alike.
     std::set<std::string> hc8_names;
-    if (basalt::kernels::hc8_only() && !multi_gpu && !*context.split_same) {
+    if (basalt::kernels::hc8_only() && !basalt::core::hc_fp8_loaded() && !multi_gpu && !*context.split_same) {
         for_each_index_name(pack_files.index, [&](const std::string& n) {
             const bool blk = n.rfind("blk.", 0) == 0 &&
                              (n.ends_with(".hc_attn_down.weight") || n.ends_with(".hc_attn_up.weight") ||
@@ -113,7 +116,6 @@ int layer_plan(Context& context) {
     }
 
     context.pf_borrow = &pf_borrow;
-    context.kWindowMib = &kWindowMib;
     context.stage_room = stage_room;
     context.skip_base = &skip_base;
     context.stage_trim = &stage_trim;
