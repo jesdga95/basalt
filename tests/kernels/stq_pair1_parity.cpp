@@ -731,7 +731,7 @@ static int bench_stq_rows() {
     std::uniform_real_distribution<float> ux(-1.f, 1.f);
     for (float& v : x) v = ux(rng);
     std::printf("bench stq_rows n=%d (%dx%d), %d experts, median of 15 runs\n", kN, BH, BF, kExperts);
-    for (const int nt : {1, 2, 3, 4, 6, 8}) {
+    for (const int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
         std::vector<std::vector<float>> ff((size_t) nt, std::vector<float>((size_t) BF));
         std::vector<float> out((size_t) nt * BH);
         const float* xp[cpu::kExl3MaxTokens];
