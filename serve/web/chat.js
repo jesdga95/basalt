@@ -164,20 +164,30 @@ const chatTools = on => on ? SALTY_TOOLS : undefined;
 // message, then every turn in OpenAI format; a call without all its results (a stopped round) is sent as plain text.
 function chatMessages(msgs, on) {
   const out = on ? [{ role: "system", content: SALTY_PROMPT }] : [];
+  let allowedToolIds = null;
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
-    if (m.role === "user") out.push({ role: "user", content: m.content });
-    else if (m.role === "assistant") {
+    if (m.role === "user") {
+      allowedToolIds = null;
+      out.push({ role: "user", content: m.content });
+    } else if (m.role === "assistant") {
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
       const got = new Set(); for (let j = i + 1; j < msgs.length && msgs[j].role === "tool"; j++) got.add(msgs[j].tool_call_id);
-      if (on && calls.length && calls.every(c => got.has(c.id)))
+      if (on && calls.length && calls.every(c => got.has(c.id))) {
         out.push({ role: "assistant", content: m.content || "", tool_calls: calls.map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) });
-      else if (calls.length && !m.content) continue;
-      else out.push({ role: "assistant", content: m.content || "" });
-    } else if (m.role === "tool" && on) {
-      const prev = out[out.length - 1], mine = msgs.slice(0, i).reverse().find(x => x.role === "assistant");
-      if (mine && mine.tool_calls && mine.tool_calls.some(c => c.id === m.tool_call_id) && prev && (prev.tool_calls || prev.role === "tool"))
+        allowedToolIds = new Set(calls.map(c => c.id));
+      } else {
+        allowedToolIds = null;
+        if (calls.length && !m.content) continue;
+        out.push({ role: "assistant", content: m.content || "" });
+      }
+    } else if (m.role === "tool") {
+      if (on && allowedToolIds && allowedToolIds.has(m.tool_call_id)) {
         out.push({ role: "tool", tool_call_id: m.tool_call_id, content: m.content });
+        allowedToolIds.delete(m.tool_call_id);
+      }
+    } else {
+      allowedToolIds = null;
     }
   }
   return out;
@@ -290,10 +300,64 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // three small hexagons in a wave: the one progress mark for a live step (the word stays for screen readers)
   const HEXRUN = () => `<span class="hx" role="img" aria-label="${chatEsc(t("chat.tsRunning"))}">`
     + `<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 .8l3.6 2.1v4.2L5 9.2 1.4 7.1V2.9z"/></svg>`.repeat(3) + `</span>`;
-  function msgHtml(g) {
+  const turnCache = new WeakMap();
+  const localeSig = () => `${BTI18N.lang || ""}\0${BTI18N.tag || ""}\0${t("chat.copyCode")}\0${t("chat.thinking")}\0${t("chat.worked")}\0${t("chat.stopped")}\0${t("chat.tvState")}\0${t("chat.tvSearch")}\0${t("chat.tvRead")}\0${t("chat.tsError")}\0${t("chat.statTokens", { n: "0" })}\0${t("chat.statRate", { n: "0" })}\0${t("chat.statTtft", { n: "0" })}`;
+  function turnSnapshot(g, loc) {
     const first = S.msgs[g[0]];
+    if (g.length === 1 && first.role === "user") {
+      return { user: true, idx: g[0], content: first.content, loc, numFn: BTI18N.num };
+    }
+    const lastIdx = g[g.length - 1], items = [];
+    for (let k = 0; k < g.length; k++) {
+      const i = g[k], m = S.msgs[i], st = m.stats, calls = Array.isArray(m.tool_calls) ? m.tool_calls : null;
+      let csnap = null;
+      if (calls && calls.length) {
+        csnap = [];
+        for (let ci = 0; ci < calls.length; ci++) {
+          const c = calls[ci];
+          const ri = S.msgs.findIndex((x, j) => j > i && x.role === "tool" && x.tool_call_id === c.id);
+          if (ri < 0 || ri > lastIdx) return null;
+          const res = S.msgs[ri];
+          csnap.push({ id: c.id, name: c.function && c.function.name, args: c.function && c.function.arguments, ri, res, resOpen: !!res.open, resContent: res.content });
+        }
+      }
+      items.push({
+        i, m, role: m.role, content: m.content, reasoning: m.reasoning, toolCallId: m.tool_call_id,
+        open: !!m.open, wopen: !!m.wopen, error: m.error, stopped: !!m.stopped,
+        hasStats: !!st, stTokens: st ? st.tokens : undefined, stRate: st ? st.rate : undefined, stTtft: st ? st.ttft : undefined,
+        calls: csnap,
+      });
+    }
+    return { user: false, loc, numFn: BTI18N.num, items };
+  }
+  function turnMatches(snap, g, loc) {
+    if (snap.loc !== loc || snap.numFn !== BTI18N.num) return false;
+    const first = S.msgs[g[0]];
+    if (snap.user) return g.length === 1 && first.role === "user" && snap.idx === g[0] && snap.content === first.content;
+    const items = snap.items;
+    if (items.length !== g.length) return false;
+    for (let k = 0; k < items.length; k++) {
+      const s = items[k], i = g[k], m = S.msgs[i];
+      if (s.i !== i || s.m !== m || s.role !== m.role || s.content !== m.content || s.reasoning !== m.reasoning || s.toolCallId !== m.tool_call_id
+        || s.open !== !!m.open || s.wopen !== !!m.wopen || s.error !== m.error || s.stopped !== !!m.stopped) return false;
+      const st = m.stats;
+      if (s.hasStats !== !!st || (st && (s.stTokens !== st.tokens || s.stRate !== st.rate || s.stTtft !== st.ttft))) return false;
+      const calls = Array.isArray(m.tool_calls) ? m.tool_calls : null;
+      const clen = calls ? calls.length : 0;
+      if ((s.calls ? s.calls.length : 0) !== clen) return false;
+      if (clen) {
+        for (let ci = 0; ci < clen; ci++) {
+          const c = calls[ci], cs = s.calls[ci], res = S.msgs[cs.ri];
+          if (c.id !== cs.id || (c.function && c.function.name) !== cs.name || (c.function && c.function.arguments) !== cs.args
+            || !res || res !== cs.res || res.role !== "tool" || res.tool_call_id !== c.id
+            || cs.resOpen !== !!res.open || cs.resContent !== res.content) return false;
+        }
+      }
+    }
+    return true;
+  }
+  function renderTurn(g, first, lastIdx, live) {
     if (first.role === "user") return `<div class="cm u"><div class="bb">${chatRender(first.content, t("chat.copyCode"))}</div></div>`;
-    const lastIdx = g[g.length - 1], live = streaming && lastIdx === S.msgs.length - 1;
     const asst = g.filter(i => S.msgs[i].role === "assistant");
     const tooled = asst.some(i => (S.msgs[i].tool_calls || []).length);
     // the answer is the body of the last round that called no tools; with tools, everything before it folds into one Working block
@@ -343,6 +407,22 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (!live && tail) st = statLine(tail.stats);
     return `<div class="cm a">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
   }
+  function msgHtml(g, loc) {
+    const first = S.msgs[g[0]];
+    const lastIdx = g[g.length - 1], live = first.role !== "user" && streaming && lastIdx === S.msgs.length - 1;
+    if (live) turnCache.delete(first);
+    else if (loc !== undefined) {
+      const hit = turnCache.get(first);
+      if (hit && turnMatches(hit.snap, g, loc)) return hit.html;
+    }
+    const html = renderTurn(g, first, lastIdx, live);
+    if (!live && loc !== undefined) {
+      const snap = turnSnapshot(g, loc);
+      if (snap) turnCache.set(first, { snap, html });
+      else turnCache.delete(first);
+    }
+    return html;
+  }
   function turns() {
     const out = [];
     S.msgs.forEach((m, i) => { if (m.role === "user" || !out.length || S.msgs[out[out.length - 1][0]].role === "user") out.push([i]); else out[out.length - 1].push(i); });
@@ -366,12 +446,13 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
       const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-      patch(S.msgs.length ? turns().map(msgHtml) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
+      const loc = S.msgs.length ? localeSig() : "";
+      patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
       if (follow && near) log.scrollTop = log.scrollHeight;
       usage(); buddy();
     });
   }
-  const key = () => get("basalt.key") || "";
+  const key = () => (typeof BTLock !== "undefined" && BTLock ? BTLock.key() : get("basalt.key")) || "";
   const auth = () => key() ? { Authorization: `Bearer ${key()}` } : {};
   // Salty needs the docs the server ships: without them its toggle is off and says why
   let docsErr = "";
