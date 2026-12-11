@@ -49,7 +49,7 @@ def nvfp4_values(codes, scales, s2):
     return v * np.repeat(N.E4M3[scales], 16, axis=1) * np.float32(s2)
 
 
-def make_checkpoint(root: pathlib.Path, rng, omni=False, bf16_experts=False):
+def make_checkpoint(root: pathlib.Path, rng, omni=False, bf16_experts=False, mtp=False):
     root.mkdir(parents=True)
     text = {"model_type": "nemotron_h", "architectures": ["NemotronHForCausalLM"], "hybrid_override_pattern": PATTERN,
             "num_hidden_layers": len(PATTERN), "hidden_size": H, "vocab_size": VOCAB, "max_position_embeddings": 4096,
@@ -59,6 +59,8 @@ def make_checkpoint(root: pathlib.Path, rng, omni=False, bf16_experts=False):
             "moe_intermediate_size": FF, "moe_latent_size": LATENT, "moe_shared_expert_intermediate_size": SH_FF,
             "n_shared_experts": 1, "norm_topk_prob": True, "routed_scaling_factor": 5.0, "n_group": 1, "topk_group": 1,
             "intermediate_size": FF}
+    if mtp:
+        text.update({"num_nextn_predict_layers": 1, "mtp_hybrid_override_pattern": "*E"})
     cfg = {"model_type": "nemotron_h_omni", "llm_config": text} if omni else text
     (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     (root / "generation_config.json").write_text(json.dumps({"temperature": 1.0, "top_p": 0.95}), encoding="utf-8")
@@ -133,7 +135,28 @@ def make_checkpoint(root: pathlib.Path, rng, omni=False, bf16_experts=False):
                     experts[(l, e)] = (nvfp4(q + "up_proj.weight", FF, LATENT), nvfp4(q + "down_proj.weight", LATENT, FF))
                     for r in ("up_proj", "down_proj"):
                         t[P + q + r + ".input_scale"] = ("F32", np.array([1.0], dtype="<f4").reshape(()))
-    bf16("mtp.layers.0.mixer.q_proj.weight", (NH * HD, H))      # the drafter is not written
+    if mtp:   # the MTP block: attention behind eh_proj, then a MoE of BF16 experts and the shared head's norm
+        q = "mtp.layers.0."
+        bf16(q + "eh_proj.weight", (H, 2 * H))
+        for n in ("enorm", "hnorm", "norm"):
+            bf16(q + n + ".weight", (H,))
+        for n, rows in (("q_proj", NH * HD), ("k_proj", NKV * HD), ("v_proj", NKV * HD)):
+            bf16(q + f"mixer.{n}.weight", (rows, H))
+        bf16(q + "mixer.o_proj.weight", (H, NH * HD))
+        q = "mtp.layers.1."
+        bf16(q + "norm.weight", (H,))
+        bf16(q + "final_layernorm.weight", (H,))
+        t[P + q + "mixer.gate.weight"] = ("BF16", f32_to_bf16(rng.normal(0, 0.1, (N_EXP, H))).reshape(N_EXP, H))
+        t[P + q + "mixer.gate.e_score_correction_bias"] = ("F32", rng.normal(0, 0.1, N_EXP).astype("<f4"))
+        bf16(q + "mixer.fc1_latent_proj.weight", (LATENT, H))
+        bf16(q + "mixer.fc2_latent_proj.weight", (H, LATENT))
+        bf16(q + "mixer.shared_experts.up_proj.weight", (SH_FF, H))
+        bf16(q + "mixer.shared_experts.down_proj.weight", (H, SH_FF))
+        for e in range(N_EXP):
+            bf16(q + f"mixer.experts.{e}.up_proj.weight", (FF, LATENT))
+            bf16(q + f"mixer.experts.{e}.down_proj.weight", (LATENT, FF))
+    else:
+        bf16("mtp.layers.0.mixer.q_proj.weight", (NH * HD, H))      # a config without next-n layers: not written
     write_safetensors(root / "model-00001-of-00001.safetensors", t)
     return ref, experts
 
@@ -221,6 +244,48 @@ class NemotronHCheckpointTest(unittest.TestCase):
             self.assertEqual(e["type"], "BF16")
             e, _ = tensor(mf, meta, "blk.1.ffn_gate_inp.weight")
             self.assertEqual((e["type"], e["shape"]), ("F32", [H, N_EXP]))
+
+    @needs_regex
+    def test_the_mtp_block_follows_the_main_stack(self):
+        rng = np.random.default_rng(13)
+        with tempfile.TemporaryDirectory() as td:
+            root, out = pathlib.Path(td) / "ckpt", pathlib.Path(td) / "mini-mtp.basalt"
+            ref, _ = make_checkpoint(root, rng, mtp=True)
+            proc = run_convert(root, out)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            mf = ModelFile(str(out))
+            meta = json.loads(mf.read("meta"))
+            kv = meta["gguf_kv"]
+            n = len(PATTERN)
+            # the main stack is unchanged; the block's layers follow it under the next-n names
+            self.assertEqual(kv["nemotron_h_moe.block_count"], n)
+            self.assertEqual((kv["nemotron_h_moe.nextn_predict_layers"], kv["nemotron_h_moe.nextn_layer_kinds"]), (1, "*E"))
+            self.assertEqual(meta["geometry"]["nextn_layer_kinds"], "*E")
+            for name, src in ((f"blk.{n}.nextn.eh_proj.weight", "mtp.layers.0.eh_proj.weight"),
+                              (f"blk.{n}.attn_q.weight", "mtp.layers.0.mixer.q_proj.weight"),
+                              (f"blk.{n + 1}.ffn_latent_down.weight", "mtp.layers.1.mixer.fc1_latent_proj.weight"),
+                              (f"blk.{n + 1}.ffn_down_shexp.weight", "mtp.layers.1.mixer.shared_experts.down_proj.weight")):
+                e, raw = tensor(mf, meta, name)
+                rows, cols = ref[src].shape
+                self.assertEqual((e["type"], e["shape"]), ("Q8_0", [cols, rows]), name)
+                self.assertEqual(raw, S.q8_0(ref[src].reshape(-1)), name)
+            for name, src in ((f"blk.{n}.nextn.enorm.weight", "mtp.layers.0.enorm.weight"),
+                              (f"blk.{n}.nextn.hnorm.weight", "mtp.layers.0.hnorm.weight"),
+                              (f"blk.{n}.attn_norm.weight", "mtp.layers.0.norm.weight"),
+                              (f"blk.{n + 1}.attn_norm.weight", "mtp.layers.1.norm.weight"),
+                              (f"blk.{n + 1}.nextn.shared_head_norm.weight", "mtp.layers.1.final_layernorm.weight")):
+                e, raw = tensor(mf, meta, name)
+                self.assertEqual((e["type"], e["shape"]), ("F32", [H]), name)
+                np.testing.assert_allclose(np.frombuffer(raw, "<f4"), ref[src], rtol=1e-6, err_msg=name)
+            # the block's BF16 experts, rounded once to NVFP4 after the main stack's
+            ex = N.Experts(N.Checkpoint(root), PATTERN, "*E")
+            lines = [ln for ln in mf.read("experts.layout").decode().splitlines() if not ln.startswith("#")]
+            self.assertEqual(lines[-1], f"{n + 1} 40 40 {2 * N_EXP * ex.blob} {ex.blob}")
+            blobs = mf.read("experts")
+            up_b = FF * S.nvfp4_row_bytes(LATENT)
+            codes, sc, s2 = C.nvfp4_quantize(ref["mtp.layers.1.mixer.experts.2.up_proj.weight"])
+            b = blobs[2 * N_EXP * ex.blob + 2 * ex.blob:][:up_b]
+            self.assertEqual(b, C.nvfp4_rows(codes, sc).tobytes())
 
     @needs_regex
     def test_omni_layout_and_bf16_experts(self):

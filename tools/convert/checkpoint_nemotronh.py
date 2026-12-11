@@ -117,6 +117,17 @@ def _req(d: dict, key: str):
     return d[key]
 
 
+def mtp_pattern(text: dict) -> str:
+    """The MTP layers' kinds after the main stack ('' without them)."""
+    n = int(text.get("num_nextn_predict_layers") or 0)
+    if n <= 0:
+        return ""
+    p = str(text.get("mtp_hybrid_override_pattern") or "")
+    if not p or set(p) - set("ME*-"):
+        raise S.ConvertError(f"config: mtp_hybrid_override_pattern {p!r} with {n} next-n layer(s)")
+    return p
+
+
 def pattern(text: dict) -> str:
     p = str(_req(text, "hybrid_override_pattern"))
     if len(p) != int(_req(text, "num_hidden_layers")) or set(p) - set("ME*-"):
@@ -195,6 +206,13 @@ LAYER = {
     "mixer.up_proj.weight": ("ffn_up.weight", "Q8_0"),
     "mixer.down_proj.weight": ("ffn_down.weight", "Q8_0"),
 }
+# the MTP block's own tensors, after `mtp.layers.N.`, the GGUF name after `blk.(n_layers + N).` (llama.cpp's next-n names)
+NEXTN = {
+    "eh_proj.weight": ("nextn.eh_proj.weight", "Q8_0"),
+    "enorm.weight": ("nextn.enorm.weight", "F32"),
+    "hnorm.weight": ("nextn.hnorm.weight", "F32"),
+    "final_layernorm.weight": ("nextn.shared_head_norm.weight", "F32"),
+}
 GLOBAL = {
     "backbone.embeddings.weight": ("token_embd.weight", "BF16"),
     "backbone.norm_f.weight": ("output_norm.weight", "F32"),
@@ -209,15 +227,30 @@ class Plan:
         self.ck = ck
         tx = ck.text
         self.kinds = pattern(tx)
+        self.mtp_kinds = mtp_pattern(tx)
         self.groups = int(_req(tx, "n_groups"))
         self.tensors: dict[str, Tensor] = {}
         unknown = []
         for full in ck.order:
             k = full[len(ck.prefix):]
-            if k.startswith("mtp.") or EXPERT_RE.search(k) or k.endswith(QUANT_SIDE):
+            if EXPERT_RE.search(k) or k.endswith(QUANT_SIDE):
                 continue
             if k in GLOBAL:
                 self._add(GLOBAL[k][0], GLOBAL[k][1], k)
+                continue
+            m = re.match(r"mtp\.layers\.(\d+)\.(.+)$", k)
+            if m:
+                if not self.mtp_kinds:
+                    continue
+                blk = len(self.kinds) + int(m.group(1))
+                if m.group(2) in NEXTN:
+                    gname, form = NEXTN[m.group(2)]
+                elif m.group(2) in LAYER:
+                    gname, form = LAYER[m.group(2)]
+                else:
+                    unknown.append(k)
+                    continue
+                self._add(f"blk.{blk}.{gname}", form, k)
                 continue
             m = re.match(r"backbone\.layers\.(\d+)\.(.+)$", k)
             if not m or m.group(2) not in LAYER:
@@ -253,7 +286,11 @@ class Plan:
 
     def _check(self):
         need = ["token_embd.weight", "output_norm.weight", "output.weight"]
-        for l, k in enumerate(self.kinds):
+        n = len(self.kinds)
+        if self.mtp_kinds:
+            need += [f"blk.{n}.nextn.eh_proj.weight", f"blk.{n}.nextn.enorm.weight", f"blk.{n}.nextn.hnorm.weight",
+                     f"blk.{n + len(self.mtp_kinds) - 1}.nextn.shared_head_norm.weight"]
+        for l, k in enumerate(self.kinds + self.mtp_kinds):
             need.append(f"blk.{l}.attn_norm.weight")
             if k == "M":
                 need += [f"blk.{l}.{s}" for s in ("ssm_in.weight", "ssm_out.weight", "ssm_conv1d.weight", "ssm_conv1d.bias",
@@ -298,9 +335,10 @@ class Plan:
 class Experts:
     """The `experts` section: per MoE layer, n_routed_experts blobs [up | down] in NVFP4 with their FP32 tail."""
 
-    def __init__(self, ck: Checkpoint, kinds: str):
+    def __init__(self, ck: Checkpoint, kinds: str, mtp_kinds: str = ""):
         tx = ck.text
         self.ck = ck
+        self.n_main = len(kinds)
         self.n_expert = int(_req(tx, "n_routed_experts"))
         self.ff = int(_req(tx, "moe_intermediate_size"))
         self.width = int(tx.get("moe_latent_size") or _req(tx, "hidden_size"))
@@ -309,14 +347,17 @@ class Experts:
         raw = up_b + down_b + 16
         self.blob = -(-raw // BLOB_ALIGN) * BLOB_ALIGN
         self.layers, offset = [], 0
-        for l, k in enumerate(kinds):
+        for l, k in enumerate(kinds + mtp_kinds):
             if k != "E":
                 continue
             self.layers.append((l, offset))
             offset += self.blob * self.n_expert
         self.total = offset
-        p0 = f"backbone.layers.{self.layers[0][0]}.mixer.experts.0.up_proj."
-        self.nvfp4 = ck.entry(p0 + "weight")[2] == "U8"
+        self.nvfp4 = ck.entry(self._prefix(self.layers[0][0]) + "mixer.experts.0.up_proj.weight")[2] == "U8"
+
+    def _prefix(self, l: int) -> str:
+        """The checkpoint names of pack layer `l`: the main stack's, or the MTP block's after it."""
+        return f"backbone.layers.{l}." if l < self.n_main else f"mtp.layers.{l - self.n_main}."
 
     def layout_text(self) -> bytes:
         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.n_expert}, total {self.total}); "
@@ -326,9 +367,9 @@ class Experts:
     def _spec(self, l: int, e: int):
         out = []
         for role, rows, cols in (("up_proj", self.ff, self.width), ("down_proj", self.width, self.ff)):
-            p = f"backbone.layers.{l}.mixer.experts.{e}.{role}."
+            p = f"{self._prefix(l)}mixer.experts.{e}.{role}."
             wp, woff, dt, shape, wn = self.ck.entry(p + "weight")
-            if self.nvfp4:
+            if dt == "U8":
                 if dt != "U8" or shape != [rows, cols // 2]:
                     raise S.ConvertError(f"{p}weight: {dt} {shape}, expected U8 {[rows, cols // 2]}")
                 sp, soff, _, sshape, sn = self.ck.entry(p + "weight_scale")
@@ -433,7 +474,7 @@ def tokenizer_kv(ck: Checkpoint) -> dict:
     return kv
 
 
-def model_kv(ck: Checkpoint, name: str, kinds: str) -> dict:
+def model_kv(ck: Checkpoint, name: str, kinds: str, mtp_kinds: str = "") -> dict:
     tx = ck.text
     moe = "E" in kinds
     P = ("nemotron_h_moe" if moe else "nemotron_h") + "."
@@ -485,6 +526,9 @@ def model_kv(ck: Checkpoint, name: str, kinds: str) -> dict:
         })
         if tx.get("moe_latent_size"):
             kv[P + "moe_latent_size"] = int(tx["moe_latent_size"])
+    if mtp_kinds:   # the MTP block, after the main stack's block_count layers
+        kv[P + "nextn_predict_layers"] = int(_req(tx, "num_nextn_predict_layers"))
+        kv[P + "nextn_layer_kinds"] = mtp_kinds
     kv.update(tokenizer_kv(ck))
     return kv
 
@@ -508,9 +552,9 @@ def build(a, Job, fingerprint, die) -> None:
         ck = Checkpoint(a.checkpoint)
         plan = Plan(ck)
         kinds = plan.kinds
-        experts = Experts(ck, kinds) if "E" in kinds else None
+        experts = Experts(ck, kinds, plan.mtp_kinds) if "E" in kinds else None
         name = a.name or ck.dir.name
-        kv = model_kv(ck, name, kinds)
+        kv = model_kv(ck, name, kinds, plan.mtp_kinds)
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -538,6 +582,8 @@ def build(a, Job, fingerprint, die) -> None:
             P = kv["general.architecture"] + "."
             geometry = {k[len(P):]: v for k, v in kv.items() if k.startswith(P)}
             geometry["layer_kinds"] = kinds
+            if plan.mtp_kinds:
+                geometry["nextn_layer_kinds"] = plan.mtp_kinds
             meta = {
                 "format": "basalt", "version": 2, "name": name, "arch": ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
@@ -551,8 +597,9 @@ def build(a, Job, fingerprint, die) -> None:
                     "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
                     "experts": ("Model Optimizer NVFP4 up / down codes and UE4M3 scales moved bit for bit into type 40, "
                                 "FP32 tail {s_up, s_up, s_down, 0} from weight_scale_2" if experts is not None and experts.nvfp4 else
-                                "BF16 up / down rounded once to NVFP4 (type 40), FP32 tail {s_up, s_up, s_down, 0}"),
-                    "not_written": "the MTP layers and the vision tower",
+                                "BF16 up / down rounded once to NVFP4 (type 40), FP32 tail {s_up, s_up, s_down, 0}") +
+                               ("; the MTP block's BF16 experts rounded once to NVFP4" if plan.mtp_kinds else ""),
+                    "not_written": "the vision tower",
                     "transforms": {k: METHODS[k] for k in sorted({t.how for t in plan.tensors.values()})},
                 },
             }
