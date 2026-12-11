@@ -54,6 +54,12 @@ public:
         : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
           sessions_(std::move(started.sessions)) {}
 
+    /// Joins the split-pipeline worker before any member is destroyed. Its stage 1 runs against the raw
+    /// ModelSession* of sessions_ (make_job captures slot_session's pointers at launch), and every exit
+    /// from execute() — run_requests' error return, an unwinding exception — destroys the members before
+    /// ~Runtime's own stop_split_pipeline would join it: a use-after-free window on the error path.
+    ~SessionRuntime() override { stop_split_pipeline(); }
+
     int init_before_input() override {
         if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot
             basalt::log::error("basalt serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
