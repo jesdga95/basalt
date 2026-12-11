@@ -448,6 +448,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
             ra.mode = 1;
+            if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
         if (!glue_on) dec_moe_route(ra, cs);
     } else if (route_planned) {

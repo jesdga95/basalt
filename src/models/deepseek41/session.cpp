@@ -728,18 +728,6 @@ public:
         return {};
     }
 
-    model::Result probe_env(program::ProbeEnv& env) override {
-        std::string e;
-        for (int c = 0; c < nc_; ++c) {
-            core::OnDevice here(cs_[(size_t) c].dev);
-            core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
-            if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
-            cudaStreamSynchronize(stream_on(c));
-            t->probe_env(env);
-        }
-        return {};
-    }
-
     // a read of a few thousand tokens streams every expert over the bus
     int64_t disk_min_tokens() const override { return 2048; }
 

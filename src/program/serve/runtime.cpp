@@ -126,18 +126,23 @@ void Runtime::set_park_prefault_target(int64_t positions, bool exact, int slot) 
         // One reserve across all slots. Its complete plan is charged before the producer starts;
         // the worker never reads mutable cache or slot accounting.
         if (park_prefault_ || conversations->segment_pool().bytes()) {
-            // A short request keeps a useful larger reserve. A substantially longer
-            // prompt replaces a warmup's plan before its first expensive read starts.
+            // Keep a useful reserve for nearby positions. A consumed reserve has
+            // neither a producer nor ready bytes, so repeated parks replenish it.
             if (park_prefault_pos_ >= 0 && positions <= park_prefault_pos_ + 256) return;
-            shed_park_pool();
+            finish_park_prefault(true);
         }
         if (!check_park_pool_ram()) return;
+        auto sizes = conversations->segment_pool().retain_for(slot_session(slot).park_prefault_sizes(positions));
+        report_park_pool();
+        if (sizes.empty()) {
+            park_prefault_pos_ = positions;
+            return;
+        }
         const size_t cap = (size_t) o.conversation_cache_prefault_mib << 20;
         const size_t outstanding = conversations->prefault_bytes();
         size_t limit = cap - std::min(cap, outstanding);
         if (conversations->enabled()) limit = std::min(limit, conversations->prefault_room());
         if (limit == 0) return;
-        auto sizes = slot_session(slot).park_prefault_sizes(positions);
         for (size_t& n : sizes) n += std::min<size_t>(65536, basalt::core::ConversationBuffer::segment_bytes - n);
         size_t held = 0;
         sizes.erase(std::remove_if(sizes.begin(), sizes.end(), [&](size_t n) {
