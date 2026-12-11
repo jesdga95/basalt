@@ -189,11 +189,17 @@ function drawHero(live, hist, reqs, best, slots, total) {
 const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
 const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
 let mapKey = "";
-const MAP_COLS = 36, MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
+const MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
+const MAP_SHAPES = [72, 64, 48, 36, 32, 24, 18, 16, 12];   // column counts that make a full block of 576
+let mapCols = 36;   // the drawn block's columns: each row is a band of layers, top to bottom
 function mapLayout(N, W, H, g = 2, pad = 0) {
-  if (N === MAP_CELLS) {   // the full 36 x 16 block, as large as the panel allows (pad: columns kept free on the left)
-    const r = N / MAP_COLS, wW = W / (MAP_COLS + .5 + pad) - g, wH = ((H - r * g * .87) / (r * .75 + .25)) / 1.1547, w = Math.max(3, Math.min(wW, wH));
-    return { c: MAP_COLS, r, w, h: w * 1.1547 };
+  if (N === MAP_CELLS) {   // a full block in the shape whose cells come out largest for the panel (pad: columns kept free on the left)
+    let best = null;
+    for (const c of MAP_SHAPES) {
+      const r = N / c, wW = W / (c + .5 + pad) - g, wH = ((H - r * g * .87) / (r * .75 + .25)) / 1.1547, w = Math.max(3, Math.min(wW, wH));
+      if (!best || w > best.w + .01 || (Math.abs(w - best.w) <= .01 && c === 36)) best = { c, r, w, h: w * 1.1547 };
+    }
+    return best;
   }
   let best = null;
   for (let c = 8; c <= 90; c++) {
@@ -209,6 +215,7 @@ function buildMap(N, pad = 0) {
   if (key === mapKey) return true;
   mapKey = key;
   const { c, r, w, h } = mapLayout(N, W, H, 2, pad), g = 2, sx = w + g, sy = h * .75 + g * .87;
+  mapCols = c;
   const usedW = c * sx + sx / 2 - g, usedH = r * sy + h * .25, ox = (W - usedW + pad * sx) / 2, oy = (H - usedH) / 2;
   const pts = (cx, cy) => [0, 1, 2, 3, 4, 5].map(k => { const a = Math.PI / 3 * k - Math.PI / 2; return `${(cx + Math.cos(a) * h / 2).toFixed(1)},${(cy + Math.sin(a) * h / 2).toFixed(1)}`; }).join(" ");
   let p = "";
@@ -311,7 +318,7 @@ function actHex(g, x, y, R) {
 function sweepFrame(dt) {
   // the forward pass a row at a time: each row a band of layers, top to bottom; the row being read lights whole, the ones
   // above fade behind it. One pass shown per sweep, quicker as decode is (log scale)
-  const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, sw = XA.sweep, rows = Math.ceil(n / MAP_COLS);
+  const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, sw = XA.sweep, rows = Math.ceil(n / mapCols);
   g.clearRect(0, 0, XA.W, XA.H);
   const period = clamp(3.4 - .5 * Math.log2(Math.max(1, sw.tps) / 25), 1.6, 3.4);
   const row0 = Math.floor(sw.pos) % rows;
@@ -319,7 +326,7 @@ function sweepFrame(dt) {
   const row = Math.floor(sw.pos) % rows, band = sw.prefill ? 3 : 1, down = 1 - Math.exp(-dt / (period / rows * 3.2));   // a trail of a few rows
   let busy = sw.on;
   for (let i = 0; i < n; i++) {
-    let d = row - Math.floor(i / MAP_COLS); if (d < 0) d += rows;
+    let d = row - Math.floor(i / mapCols); if (d < 0) d += rows;
     const t = sw.on && d < band ? 1 : 0;
     let h = XA.heat[i]; h = t > h ? t : h + (t - h) * down; XA.heat[i] = h;
     if (h > .01) busy = true;
@@ -432,7 +439,7 @@ function drawWeights(eng, wmap) {
   const slots = M.slots || [], on = slots.some(s => s.is_processing), prefill = slots.some(s => s.is_processing && s.state === "prefill");
   const live = M.live || {}, tps = num(live.tok_s) && live.tok_s > 0 ? live.tok_s : 60;
   // a row is slow where most of its slices live in RAM or on the SSD
-  const slow = Array.from({ length: Math.ceil(wmap.tier.length / MAP_COLS) }, (_, r) => wmap.tier.slice(r * MAP_COLS, (r + 1) * MAP_COLS).filter(t => t >= 2).length * 2 > MAP_COLS);
+  const slow = Array.from({ length: Math.ceil(wmap.tier.length / mapCols) }, (_, r) => wmap.tier.slice(r * mapCols, (r + 1) * mapCols).filter(t => t >= 2).length * 2 > mapCols);
   if (!XA.sweep) XA.sweep = { pos: 0 };
   Object.assign(XA.sweep, { on, prefill, tps, slow });
   XA.rate = null; XA.rip = [];
