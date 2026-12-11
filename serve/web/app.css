@@ -2,6 +2,7 @@
 @font-face { font-family: "Geist Mono"; font-weight: 100 900; font-display: swap; src: url(../fonts/geist-mono-latin-wght.woff2) format("woff2"); }
 
 :root {
+  --vw: 1vw; --vh: 1vh;   /* one percent of the screen's height, also under the zoom steps for very wide windows (see the end) */
   --basalt-950: #090B0D; --basalt-900: #0C0F12; --basalt-800: #12161A; --basalt-700: #1E252B; --basalt-500: #56616C; --basalt-300: #9AA4AD;
   --ember: #F2662B; --ember-hot: #FFB547; --ember-deep: #B8401A;
   --olivine: #A3B84B; --sulfur: #E9C341; --garnet: #D93A5B; --glass: #6E9CC9;
@@ -37,7 +38,7 @@
 
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 400 14px/1.5 var(--font-sans); height: 100vh; display: flex; flex-direction: column; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 400 14px/1.5 var(--font-sans); height: calc(100 * var(--vh)); display: flex; flex-direction: column; }
 button, input { font: inherit; color: inherit; }
 button { background: none; border: 0; padding: 0; cursor: pointer; }
 :focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
@@ -100,7 +101,7 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .btn.sm { min-height: 28px; padding: 0 12px; }
 .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 /* the one popover: near-black, hairline border, 6px radius, a deep tight shadow, 8px under its trigger */
-.pp { position: absolute; top: calc(100% + 8px); left: 0; z-index: 40; width: 300px; max-width: calc(100vw - 24px); padding: 8px 0; background: #090B0D; border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 18px 36px -10px rgba(0, 0, 0, .85); text-align: left; }
+.pp { position: absolute; top: calc(100% + 8px); left: 0; z-index: 40; width: 300px; max-width: calc(calc(100 * var(--vw)) - 24px); padding: 8px 0; background: #090B0D; border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 18px 36px -10px rgba(0, 0, 0, .85); text-align: left; }
 .pp.r { left: auto; right: 0; }
 .pp.sm { width: auto; min-width: 180px; white-space: nowrap; }
 .pp .hr { height: 1px; margin: 8px 14px; background: var(--line-soft); }
@@ -139,7 +140,7 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 .lock { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #090B0D; }
 .lock .lk { position: relative; flex: 1; display: grid; place-items: center; overflow: hidden; }
 .lock canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-.lock form { position: relative; width: 620px; max-width: calc(100vw - 48px); margin-top: -40px; text-align: center; }
+.lock form { position: relative; width: 620px; max-width: calc(calc(100 * var(--vw)) - 48px); margin-top: -40px; text-align: center; }
 .lock .k { display: flex; justify-content: center; align-items: center; gap: 8px; font: 500 12px/1 var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--fg-3); }
 .lock h1 { margin: 18px 0 14px; font: 600 44px/1.1 var(--font-sans); letter-spacing: -.035em; color: var(--fg); }
 .lock p { max-width: 520px; margin: 0 auto 36px; font-size: 16px; line-height: 1.55; color: var(--fg-2); }
@@ -162,9 +163,9 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 
 /* ---------- the hero: decode | prefill | experts. Two focal points: the decode number and the expert map ---------- */
 /* the hero takes the height the panel leaves, and scales with the window: figures, gaps, charts and the expert map */
-.hero { --fs-hero: clamp(56px, min(7.5vh, 5.2vw), 128px); --hgap: clamp(16px, 2.4vh, 34px);
+.hero { --fs-hero: clamp(56px, min(calc(7.5 * var(--vh)), calc(5.2 * var(--vw))), 128px); --hgap: clamp(16px, calc(2.4 * var(--vh)), 34px);
         flex: 1 0 auto; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(380px, 30%); grid-template-rows: auto auto minmax(0, 1fr);
-        column-gap: clamp(48px, 4.5vw, 96px); padding: clamp(24px, 3.2vh, 48px) 0 clamp(20px, 2.8vh, 40px); }
+        column-gap: clamp(48px, calc(4.5 * var(--vw)), 96px); padding: clamp(24px, calc(3.2 * var(--vh)), 48px) 0 clamp(20px, calc(2.8 * var(--vh)), 40px); }
 /* the three columns share three rows (title, figures, chart or map): titles start level, the figure blocks end level, the charts and
    the map start level */
 .col.dec, .col.pc, .col.exp { grid-row: 1 / 4; display: grid; grid-template-rows: subgrid; }
@@ -221,7 +222,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .sw.ram::before { background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 10'%3E%3Cpolygon points='4.5,.6 8.4,2.8 8.4,7.2 4.5,9.4 .6,7.2 .6,2.8' fill='%2312161A' stroke='%23A4AEB8' stroke-width='1.1'/%3E%3C/svg%3E"); clip-path: none; }
 
 /* ---------- the panel: tabs over a fixed-height body; its tables and the log scroll inside it ---------- */
-.panel { flex: none; height: clamp(360px, 40vh, 520px); display: flex; flex-direction: column; }   /* one height for every tab and state, capped: the hero takes the rest */
+.panel { flex: none; height: clamp(360px, calc(40 * var(--vh)), 520px); display: flex; flex-direction: column; }   /* one height for every tab and state, capped: the hero takes the rest */
 .tabs { flex: none; display: flex; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); }
 #tabs { display: flex; gap: 2px; }
 .tabs button[data-t] { position: relative; display: flex; align-items: baseline; gap: 8px; padding: 13px 14px 12px; font: 500 var(--fs-ui)/1 var(--font-sans); color: var(--fg-2); white-space: nowrap; transition: color .15s; }
@@ -265,7 +266,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 }
 .rq-side.chart { display: flex; flex-direction: column; overflow: hidden; }
 .rq-side.chart .cx-hist { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-.rq-side.chart .cx-chart { flex: none; height: clamp(110px, 16vh, 240px); }   /* the chart grows a little with the window; the rest is calm space */
+.rq-side.chart .cx-chart { flex: none; height: clamp(110px, calc(16 * var(--vh)), 240px); }   /* the chart grows a little with the window; the rest is calm space */
 /* the narrow chart column: the count goes under the title and a legend entry never splits */
 .rq-side.chart h3 { flex-wrap: wrap; row-gap: 6px; }
 .rq-side.chart .lg { flex-wrap: wrap; row-gap: 4px; }
@@ -434,7 +435,7 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .gpu .vb { display: flex; flex-direction: column; gap: 8px; }
 .hw { height: 100%; align-content: start; display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 56px; }
 .hw-g, .hw-s { min-height: 0; }
-.hw-s { display: flex; flex-direction: column; gap: clamp(12px, 2.4vh, 26px); }
+.hw-s { display: flex; flex-direction: column; gap: clamp(12px, calc(2.4 * var(--vh)), 26px); }
 .hw-s .blk { display: flex; flex-direction: column; gap: 8px; }
 .hw-s > * { flex: none; }
 .ccd { display: grid; grid-template-columns: 52px 1fr 40px; align-items: center; gap: 10px; font: 400 var(--fs-meta)/1 var(--font-mono); color: var(--fg-3); }
@@ -454,7 +455,7 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .hw .gpu { gap: 12px; }
 .hw .gch { gap: 10px; }
 .hw .sb-met { gap: 6px; }
-.hw .sb-ch { height: clamp(40px, 6vh, 90px); }   /* a deliberate chart height, a little taller on a big window */
+.hw .sb-ch { height: clamp(40px, calc(6 * var(--vh)), 90px); }   /* a deliberate chart height, a little taller on a big window */
 /* Slots: two columns past 4 */
 .sl2 { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; height: 100%; }
 /* the slot rows fill the panel: they share its height, and the sparkline takes the width the numbers leave */
@@ -500,7 +501,7 @@ a.tot { color: inherit; text-decoration: none; }
 /* ---------- smaller windows: the page scrolls, the panel keeps a fixed height ---------- */
 @media (max-width: 1000px) { .top { gap: 14px; padding: 0 16px; } .top .nav { gap: 14px; } .top .dd > .t { padding: 0 6px; } }
 @media (max-height: 760px), (max-width: 1180px) {
-  body { height: auto; min-height: 100vh; }
+  body { height: auto; min-height: calc(100 * var(--vh)); }
   .panel { flex: none; height: 380px; }
   .hero { flex: none; }
   .tail { position: sticky; bottom: 0; }
@@ -571,7 +572,7 @@ a.tot { color: inherit; text-decoration: none; }
 
 /* ---------- pricing and totals: the dialog the totals line opens ---------- */
 .tot:hover, .tot:hover b { color: var(--fg); }
-.price { width: min(480px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--fg);
+.price { width: min(480px, calc(calc(100 * var(--vw)) - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--fg);
   box-shadow: 0 28px 72px rgba(0, 0, 0, .6); }
 .price::backdrop { background: rgba(8, 10, 12, .6); backdrop-filter: blur(3px); }
 .price form { display: flex; flex-direction: column; }
@@ -626,7 +627,7 @@ a.tot { color: inherit; text-decoration: none; }
 .support-alt a:hover { color: var(--accent); text-decoration-color: var(--accent-line); }
 
 /* ---------- the request monitor page: a list of requests beside one read as a transcript ---------- */
-.mon { flex: 1; min-height: 0; height: calc(100vh - var(--head) - var(--foot)); display: grid; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); column-gap: 40px; }
+.mon { flex: 1; min-height: 0; height: calc(calc(100 * var(--vh)) - var(--head) - var(--foot)); display: grid; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); column-gap: 40px; }
 .mon-idx { min-height: 0; display: flex; flex-direction: column; gap: 14px; padding-top: 22px; border-right: 1px solid var(--line-soft); padding-right: 16px; }
 .mon-idx input { flex: none; width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font: 400 13px/1.2 var(--font-mono); }
 .mon-idx input:focus { outline: none; border-color: var(--basalt-500); }
@@ -735,7 +736,7 @@ a.tot { color: inherit; text-decoration: none; }
 
 /* ---------- the Share dialog (share.js): the card over a dimmed, blurred page; its controls are DOM over the canvas ---------- */
 .scrim { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: rgba(8, 10, 12, .82); backdrop-filter: blur(6px); }
-.shr { width: min(860px, 62vw); outline: none; }
+.shr { width: min(860px, calc(62 * var(--vw))); outline: none; }
 .shr .cv { position: relative; }
 .shr canvas { display: block; width: 100%; height: auto; outline: 1px solid rgba(255, 255, 255, .07); }
 .shr .sc1 { position: absolute; top: 0; right: 0; width: 22%; height: 20%; background: radial-gradient(ellipse at 100% 0, rgba(8, 10, 12, .85), rgba(8, 10, 12, 0) 70%); pointer-events: none; }
@@ -746,13 +747,13 @@ a.tot { color: inherit; text-decoration: none; }
 .shr .bs { position: absolute; right: 16px; bottom: 10px; display: flex; gap: 10px; }
 .shr .bs .btn { background: #090B0D; }
 .shr .note { margin: 12px 0 0; min-height: 18px; text-align: center; font: 400 12.5px/1.4 var(--font-sans); color: var(--fg-3); }
-@media (max-width: 900px) { .shr { width: min(860px, calc(100vw - 40px)); } .shr .bs { right: 8px; bottom: 8px; gap: 6px; } .shr .bs .btn { padding: 0 10px; } }
+@media (max-width: 900px) { .shr { width: min(860px, calc(calc(100 * var(--vw)) - 40px)); } .shr .bs { right: 8px; bottom: 8px; gap: 6px; } .shr .bs .btn { padding: 0 10px; } }
 .mon-tb { display: flex; align-items: baseline; gap: 12px; }
 
 /* ---- the chat drawer (chat.js): a right sidebar under the top bar, over the page ---- */
 .top .nav .chatnav { font: 500 14px/1 var(--font-sans); color: var(--fg-3); padding: 8px 0; }
 .top .nav .chatnav:hover, .top .nav .chatnav[aria-expanded="true"] { color: var(--fg); }
-#chat { position: fixed; z-index: 15; top: 60px; right: 0; bottom: var(--foot); width: 420px; max-width: 100vw; display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 36px -14px rgba(0, 0, 0, .85); }
+#chat { position: fixed; z-index: 15; top: 60px; right: 0; bottom: var(--foot); width: 420px; max-width: calc(100 * var(--vw)); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 36px -14px rgba(0, 0, 0, .85); }
 #chat { transform: translateX(100%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
 #chat.open { transform: none; visibility: visible; transition: transform .2s ease; }
 @media (prefers-reduced-motion: reduce) { #chat, #chat.open { transition: none; } }
@@ -851,7 +852,7 @@ a.tot { color: inherit; text-decoration: none; }
 #chat .btn.q { border-color: var(--line); color: var(--fg-2); }
 
 /* ---------- the Bench panel (bench.js): the fixtures as rows over the dimmed page; the result swaps to the card above ---------- */
-.bnp { width: min(520px, calc(100vw - 40px)); padding: 20px 22px 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; outline: none; box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
+.bnp { width: min(520px, calc(calc(100 * var(--vw)) - 40px)); padding: 20px 22px 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; outline: none; box-shadow: 0 24px 60px rgba(0, 0, 0, .5); }
 .bnp .bh { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 .bnp h2 { margin: 0; font: 600 18px/1.2 var(--font-sans); color: var(--fg); }
 .bnp .xb { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--fg-3); margin-right: -8px; }
@@ -870,3 +871,7 @@ a.tot { color: inherit; text-decoration: none; }
 .bnp .bf { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 16px; min-height: 32px; }
 .bnp .bs { margin: 0; font: 400 12.5px/1.4 var(--font-sans); color: var(--fg-3); }
 .shr .bs .btn.q { background: #090B0D; }
+/* very wide windows (a 4K screen at 100%): the whole console scales up, so it lays out as a 1920-2560 px window would */
+@media (min-width: 2600px) { :root { zoom: 1.33; --vw: calc(1vw / 1.33); --vh: calc(1vh / 1.33); } }
+@media (min-width: 3200px) { :root { zoom: 1.6; --vw: calc(1vw / 1.6); --vh: calc(1vh / 1.6); } }
+@media (min-width: 3600px) { :root { zoom: 2; --vw: calc(1vw / 2); --vh: calc(1vh / 2); } }
