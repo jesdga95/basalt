@@ -164,7 +164,7 @@ assert.equal(russian.BTI18N.stateLabel("queued"), "Очередь");
 assert.equal(russian.titleEl.attrs.title, "Цены и итоги");
 const chinese = loadLoader({ language: "zh-CN" });
 assert.equal(chinese.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
-  "自 S 起：P 提示词 token（U 复用），R 读取中，G 生成中");
+  "自 S 起：P 提示词 token（U 复用），读取 R，生成 G");
 assert.equal(chinese.BTI18N.stateLabel("queued"), "排队");
 assert.equal(chinese.titleEl.attrs.title, "定价与总计");
 
