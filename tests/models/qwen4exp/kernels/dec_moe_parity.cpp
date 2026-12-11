@@ -129,6 +129,26 @@ std::vector<uint8_t> nvfp4_blobs(const K::NativeExpertLayout& L, int nx, std::mt
     return b;
 }
 
+// NX synthetic MXFP8 expert blobs (132-byte blocks: 4 UE8M0 scale bytes, 128 finite E4M3 codes, no tail).
+std::vector<uint8_t> mxfp8_blobs(const K::NativeExpertLayout& L, int nx, std::mt19937& rng) {
+    std::vector<uint8_t> b((size_t) nx * L.bytes);
+    std::uniform_int_distribution<int> byte(0, 255);
+    constexpr size_t bs = 132;
+    for (int x = 0; x < nx; ++x) {
+        uint8_t* p = b.data() + (size_t) x * L.bytes;
+        for (size_t o = 0; o + bs <= L.bytes; o += bs) {
+            for (int j = 0; j < 4; ++j)
+                p[o + j] = (x % 3 == 2 && rng() % 8 == 0) ? 0x00 : (uint8_t) (114 + (rng() % 7));
+            for (size_t j = 4; j < bs; ++j) {
+                uint8_t c = (uint8_t) byte(rng);
+                if ((c & 0x7Fu) == 0x7Fu) c &= 0xFEu;   // keep E4M3 codes finite
+                p[o + j] = c;
+            }
+        }
+    }
+    return b;
+}
+
 // NX synthetic blobs of the K-quant, Q5_0 / Q8_0 and i-quant formats (Q4_K / Q5_K / Q8_0 / IQ gate/up, Q5_1 / Q5_0 / Q8_0
 // down): random bytes, then finite small fp16 block scales (the first two halves of a Q4_K / Q5_K / Q5_1 block, the
 // first half of the others; IQ3_S / IQ4_XS keep d in the block's first two bytes)
@@ -567,6 +587,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
+                     "       dec_moe_parity --a3b-mxfp8 [--bench]\n"
                      "       dec_moe_parity --kq [--bench]\n");
         return 2;
     }
@@ -588,10 +609,12 @@ int main(int argc, char** argv) {
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
     const bool a3b_kq = std::strcmp(argv[1], "--a3b-kq") == 0;
-    const bool a3b = a3b_kq || std::strcmp(argv[1], "--a3b") == 0;
-    const bool nvfp4 = (a3b && !a3b_kq) || std::strcmp(argv[1], "--nvfp4") == 0, kq = a3b_kq || std::strcmp(argv[1], "--kq") == 0;
+    const bool a3b_mx8 = std::strcmp(argv[1], "--a3b-mxfp8") == 0;
+    const bool a3b = a3b_kq || a3b_mx8 || std::strcmp(argv[1], "--a3b") == 0;
+    const bool nvfp4 = (a3b && !a3b_kq && !a3b_mx8) || std::strcmp(argv[1], "--nvfp4") == 0;
+    const bool kq = a3b_kq || std::strcmp(argv[1], "--kq") == 0;
     if (a3b) { H = 2048; FF = 512; NE = 256; KK = 8; MT = K::kDmCap / 8; stress_n = 0; }
-    const bool synth = nvfp4 || kq;
+    const bool synth = nvfp4 || a3b_mx8 || kq;
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
     int ndev = 0;
@@ -602,6 +625,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int, int>> fmt(64, {-1, -1});
     std::vector<int> auto_layers;
     if (nvfp4) { fmt[0] = {40, 40}; auto_layers.push_back(0); layers.clear(); }
+    if (a3b_mx8) { fmt[0] = {46, 46}; auto_layers.push_back(0); layers.clear(); }
     if (a3b_kq) {   // the pairs of Unsloth's Qwen4-35B-A3B Q4_K_M / Q4_K_XL / Q6_K / Q8_0 files
         fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
         auto_layers = {0, 1, 2, 3, 4, 5}; stress_n = 0;
@@ -655,8 +679,9 @@ int main(int argc, char** argv) {
         if (!tail_ok || (!a3b && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
-        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
-                                                                    : std::vector<uint8_t>((size_t) NX * L.bytes);
+        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : a3b_mx8 ? mxfp8_blobs(L, NX, rng)
+                                                                     : kq ? kq_blobs(L, NX, rng)
+                                                                     : std::vector<uint8_t>((size_t) NX * L.bytes);
         for (int x = 0; !synth && x < NX; ++x) {
             const basalt::GgufFile& gguf = *gguf_p;
             const auto* tg = gguf.find("blk." + std::to_string(l) + ".ffn_gate_exps.weight");

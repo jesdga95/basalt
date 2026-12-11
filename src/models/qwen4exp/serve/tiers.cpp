@@ -64,9 +64,9 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
         uint64_t off = 0;
-        uint8_t* dst = src.spare_take(s.layer, off);
+        uint8_t* dst = src.spare_take(s.layer, off, s.out);
         if (dst == nullptr) continue;
-        if (!copy_back(s.layer, slot, dst)) {
+        if (!copy_back(s.layer, s.out, slot, dst)) {
             basalt::log::error("basalt serve", "adaptive spare copy failed at layer %d slot %d (%s)",
                                (int) s.layer, (int) slot, cudaGetErrorString(cudaPeekAtLastError()));
             (void) wait();
@@ -212,13 +212,28 @@ bool Engine::adapt() {
     rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
     auto& swaps = ranked_swaps_;
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
-    const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
+    {
+        const auto& lay_sw = basalt::kernels::cpu::expert_layout();
+        swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
+            if (!lay_sw.has_per_expert(s.layer)) return false;
+            const int stn = multi_gpu ? stage_of(s.layer) : 0;
+            const basalt::core::ExpertCache& c = stn > 0 ? stages[(size_t) stn - 1]->cache : xcache;
+            const uint64_t* soff = c.slot_offsets();
+            if (soff == nullptr) return false;
+            const int32_t sl = host_res[(size_t) s.layer * g.n_expert + s.out];
+            if (sl < 0) return true;
+            const uint64_t cap = (sl + 1 < c.full_slots() ? soff[sl + 1] : (uint64_t) c.full_bytes()) - soff[sl];
+            return lay_sw.blob_size(s.layer, s.in) > cap;
+        }), swaps.end());
+    }
+    const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
         const int stn = multi_gpu ? stage_of(layer) : 0;
         GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
+        const basalt::core::ExpertCache& c = gs ? gs->cache : xcache;
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
         staged_on.push_back(gs ? gs->dev : -1);
-        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer);
-        if (cudaMemcpyAsync(dst, gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), bytes,
+        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
+        if (cudaMemcpyAsync(dst, c.device_slot(slot), bytes,
                             cudaMemcpyDeviceToHost, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) return false;
         if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
         return true;
@@ -243,7 +258,7 @@ bool Engine::adapt() {
         const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
         GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
-        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(s.layer);
+        const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in);
         if (slot < 0 || b == nullptr ||
             cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b, bytes,
                             cudaMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
@@ -346,13 +361,18 @@ bool Engine::xq_round() {
         }
         const int32_t slot = host_res[(size_t) s.lout * g.n_expert + s.out];
         if (slot < 0) return true;
+        if (lay.has_per_expert(s.layer) && xcache.slot_offsets() != nullptr) {
+            const uint64_t* soff = xcache.slot_offsets();
+            const uint64_t cap = (slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot];
+            if (lay.blob_size(s.layer, s.in) > cap) return true;
+        }
         const bool xchg = src.complement_ready() && (p2p || src.has_resident(s.layer, s.in)) &&
                           !src.has_resident(s.lout, s.out);
         uint64_t off = 0;
         if (xchg) {
-            uint8_t* dst = src.spare_take(s.lout, off);
+            uint8_t* dst = src.spare_take(s.lout, off, s.out);
             if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
-            const size_t bytes = (size_t) lay.blob_bytes(s.lout);
+            const size_t bytes = (size_t) lay.blob_size(s.lout, s.out);
             if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
                                 cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                 basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
@@ -457,7 +477,7 @@ bool Engine::xq_advance(bool wait) {
                     return false;
                 }
                 if (timing)
-                    adapt_in_bytes.fetch_add((uint64_t) basalt::kernels::cpu::expert_layout().blob_bytes(x.layer),
+                    adapt_in_bytes.fetch_add((uint64_t) basalt::kernels::cpu::expert_layout().blob_size(x.layer, x.in),
                                              std::memory_order_relaxed);
                 p2p = true;
                 continue;
@@ -500,7 +520,7 @@ bool Engine::xq_advance(bool wait) {
                     const uint32_t idx = ord[k];
                     const XSwap& x = xq[idx];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
-                    const size_t bytes = (size_t) lay2.blob_bytes(x.layer);
+                    const size_t bytes = (size_t) lay2.blob_size(x.layer, x.in);
                     if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
                                                         cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
                         xq_copy_ok[idx] = 0;
@@ -636,9 +656,10 @@ int Engine::init_tiers() {
     peer_excl = o.peer_exclusive && peer.valid() && src.complement_ready();
     // the rounds rank over all layers when at most one peer tier holds experts (not exclusively) and every layer's
     // blobs are one size (a slot then takes any layer's expert)
-    xq_across = xpeers.empty() && !peer_excl;
+    xq_across = xpeers.empty() && !peer_excl && !basalt::kernels::cpu::expert_layout().has_per_expert(0);
     for (int64_t l = 1; xq_across && l < g.n_layers; ++l)
-        xq_across = basalt::kernels::cpu::expert_layout().blob_bytes(l) == basalt::kernels::cpu::expert_layout().blob_bytes(0);
+        xq_across = !basalt::kernels::cpu::expert_layout().has_per_expert(l) &&
+                    basalt::kernels::cpu::expert_layout().blob_bytes(l) == basalt::kernels::cpu::expert_layout().blob_bytes(0);
 
     xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap

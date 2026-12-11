@@ -26,6 +26,26 @@ is dequantized and rounded to NVFP4 once.
 
 EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published: [model file](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack), [precision](../precision/exl3.md).
 
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw directly from BF16 while keeping the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) ([precision](../precision/qwen4-35b-a3b.md#stq-packs)):
+
+| Pack | Routed experts avg bpw | Experts VRAM | File size | Target GPU tier |
+|---|---:|---:|---:|---|
+| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.39 GiB | 26.56 GiB | 16 GB |
+| `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.75 | 10.46 GiB | 25.62 GiB | 12 GB |
+| `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.50 | 9.52 GiB | 24.68 GiB | 8 GB |
+
+Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (default on NVMe), host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
+
+EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start):
+
+```sh
+bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv nvfp4 --max-context 262144 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv nvfp4 --max-context 131072 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv nvfp4 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+```
+
 ## Architecture
 
 40 layers (30 gated delta-net, 10 QSA sparse attention with an indexer), hidden size 2,048, 16 attention heads (2 KV heads of
@@ -130,9 +150,10 @@ much faster than the MTP on structured output (nearly every draft kept, over 7 t
 
 ## Speed
 
-Decode windows run the routed experts with 16-bit activations when every expert is on the card; with experts spilled (an expert
-cache, the CPU pool) they read them with 8-bit activations (q8_1, one scale per 32 values), which measures the same on
-quality suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads of 1,024 tokens or more run them as
+Decode windows run the experts on the card with 16-bit activations on the tensor-core tiles, with or without experts spilled,
+and a peer card runs its experts on the same tiles. The experts the CPU computes, and the main card's share beside a peer or
+a layer split while experts spill, read 8-bit activations (q8_1, one scale per 32 values), which measures the same on quality
+suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads of 1,024 tokens or more run them as
 FP4 products. With experts spilled, batched output is not bitwise the solo output: a row's expert can run on the card in a
 wide window and on the CPU alone ([continuous batching](../architecture/continuous.md)).
 

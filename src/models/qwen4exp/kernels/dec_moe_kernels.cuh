@@ -117,8 +117,12 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         void* xq = plan ? a.xq : a.xq_pub;
         if (i < nv) {   // n_embd is a multiple of 256: whole warps
             const float xi = a.x[i];
-            if (plan || npeers > 0 || a.rows) q8_1_store(xi, (block_q8_1*) xq, i);
+            if (plan || ((npeers > 0 || a.rows) && !a.xh)) q8_1_store(xi, (block_q8_1*) xq, i);
             if (pub && s_ncpu > 0) a.x_m[i] = xi;
+            // the peers' f16 rows: the first eight values of a 16-value group write its pairs (v_j, v_{j+8})
+            if (pub && a.xh && (npeers > 0 || a.rows) && (i & 15) < 8)
+                ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] =
+                    pack_half2(xi, a.x[i + 8]);
         }
         if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
             __shared__ float s_gp[kDmThreads / 32];
@@ -134,7 +138,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
                 a.sh_part[blockIdx.x - 1] = gs;
             }
         }
-        if (pub && (npeers > 0 || a.rows)) {
+        if (pub && !a.xh && (npeers > 0 || a.rows)) {
             __syncthreads();
             // this block's 8 q8_1 blocks (288 bytes) to mapped memory, 16 bytes per thread
             const long long b0 = (long long) (blockIdx.x - 1) * (kDmThreads / 32);

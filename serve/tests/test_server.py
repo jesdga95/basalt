@@ -1067,7 +1067,8 @@ class ClientShapes(unittest.TestCase):
                 raise BrokenPipeError("the encoder is gone")
 
         v = Vision.__new__(Vision)
-        v.dir, v.lock, v.cache, v.cache_bytes, v.pinned = Path(tempfile.mkdtemp(prefix="basalt-vision-test-")), threading.Lock(), {}, 0, {}
+        v._init_workdir("basalt-vision")
+        v.lock, v.cache, v.cache_bytes, v.pinned = threading.Lock(), {}, 0, {}
         v.proc = mock.Mock(stdin=Gone())
         with self.assertRaisesRegex(ValueError, "the vision encoder stopped"):
             v.encode([b"png"])

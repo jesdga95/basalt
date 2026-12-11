@@ -19,17 +19,17 @@
 <script defer src="web/logs.js"></script>
 <script defer src="web/topbar.js"></script>
 <script defer src="web/share.js"></script>
+<script defer src="web/bench.js"></script>
+<script defer src="web/lock.js"></script>
+<script defer src="web/marked.js"></script>
+<script defer src="web/chat.js"></script>
 <script defer src="web/monitor.js"></script>
 </head>
 <body>
 
 <header class="top" id="top"></header>
 
-<form class="auth" id="auth" hidden>
-  <label for="key" data-i18n="static.monitor.apiKey">API key</label>
-  <input id="key" type="password" autocomplete="off" placeholder="Required by this server" data-i18n-placeholder="static.monitor.apiKeyPlaceholder">
-  <button data-i18n="static.monitor.connect">Connect</button>
-</form>
+<div class="lock" id="lock" hidden></div>
 
 <main>
   <div class="mon">

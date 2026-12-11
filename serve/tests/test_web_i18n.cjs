@@ -50,7 +50,7 @@ for (const code of ["es", "ru", "zh"]) {
 
 // Every key the code and pages reference must exist in the dictionary.
 const referenced = new Set();
-for (const f of ["app.js", "monitor.js", "topbar.js", "share.js"]) {
+for (const f of ["app.js", "monitor.js", "topbar.js", "share.js", "bench.js"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   for (const m of src.matchAll(/'([a-z][\w]*(?:\.[\w]+)+)'/g)) referenced.add(m[1]);
 }

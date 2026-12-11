@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -240,6 +241,12 @@ class BackgroundChecks(unittest.TestCase):
     def test_a_pack_without_its_tokenizer_fails_at_the_start(self):
         cfg = {"tokenizer": {"vocab.json": b"{}"}, "items": [], "start_lines": []}
         with self.assertRaisesRegex(server.ModelError, "tokenizer missing: merges.txt, token_type.json"):
+            server.build_model(self.a(), cfg, None, False, set())
+
+    def test_a_python_without_regex_fails_at_the_start(self):
+        cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
+        with mock.patch.dict(sys.modules, {"regex": None}), self.assertRaisesRegex(server.ModelError, "package regex"):
+            sys.modules.pop("tokenizer", None)
             server.build_model(self.a(), cfg, None, False, set())
 
     def test_no_model_plan_without_an_engine_to_ask(self):

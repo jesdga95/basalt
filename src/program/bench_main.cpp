@@ -1841,7 +1841,13 @@ int main(int argc, char** argv) {
         const std::string dir = o.community_dir.empty() ? std::string(BASALT_BENCH_SOURCE_DIR) + "/docs/community" : o.community_dir;
         std::string why;
         basalt::program::CommunityEdit edit;
-        const bool added = basalt::program::community_write_run(dir, crow, why, &edit);
+        bool added = false;
+        std::error_code dir_ec;
+        // a release build names the checkout of the machine that built it: never create that path here
+        if (o.community_dir.empty() && !fs::is_directory(dir, dir_ec))
+            why = "the checkout this build came from is not on this machine; give --community-dir DIR";
+        else
+            added = basalt::program::community_write_run(dir, crow, why, &edit);
         std::printf("\nCOMMUNITY ROW:\n%s\n", (added ? edit.row_text : community_row).c_str());
         std::fflush(stdout);
         if (added && edit.replaced) {

@@ -5,7 +5,9 @@
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/log.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/file.hpp"
@@ -870,6 +872,185 @@ void cards_first(const TestFile& f) {
     basalt::platform::free_aligned(h);
 }
 
+// Forced pinned-memory failure exercises both fallback paths end to end:
+// (1) Loader::staging falls back from pinned to aligned pageable staging, logs one warning, remembers the failure until
+//     release_staging(), and delivers exact bytes (including a conversion item);
+// (2) alloc_mapped_or_vram falls back to VRAM on the current device with a warning and loads cleanly via the Loader.
+void pinned_fallback(const TestFile& f) {
+    auto always_fail_pin = [](void**, size_t, unsigned int) { return cudaErrorMemoryAllocation; };
+    {   // host-only double failure: pin fails and VRAM allocator returns null
+        LoadItem it;
+        it.bytes = 2u << 20;
+        MappedTable out;
+        std::string err;
+        const bool ok = alloc_mapped_or_vram(
+            it.bytes, it, "basalt test", "the token embedding", [](uint64_t) -> void* { return nullptr; }, out, err,
+            always_fail_pin);
+        check(!ok && !err.empty() && out.host == nullptr && out.dev == nullptr && !out.in_vram(),
+              "mapped fallback: both pin and VRAM failure reports an error");
+    }
+    if (!has_device()) return;
+
+    int cur_dev = 0;
+    (void) cudaGetDevice(&cur_dev);
+    std::string err;
+
+    constexpr uint64_t kRawLen = (5u << 20) + 123, kConvIn = 2u << 20, kConvOut = 4u << 20, kBigLen = (9u << 20) + 77;
+    void *d_raw = nullptr, *d_conv = nullptr, *d_big = nullptr;
+    if (cudaMalloc(&d_raw, kRawLen) != cudaSuccess || cudaMalloc(&d_conv, kConvOut) != cudaSuccess ||
+        cudaMalloc(&d_big, kBigLen) != cudaSuccess) {
+        check(false, "pinned fallback: device buffers");
+        cudaFree(d_raw);
+        cudaFree(d_conv);
+        cudaFree(d_big);
+        return;
+    }
+
+    const std::string path = (std::filesystem::current_path() / "loader_test_fallback.txt").string();
+    const std::string after = (std::filesystem::current_path() / "loader_test_bar.txt.after").string();
+    std::fflush(stderr);
+    check(std::freopen(path.c_str(), "w", stderr) != nullptr, "pinned fallback: capture warnings");
+
+    {   // Loader pageable staging fallback, sticky until release_staging(), then recovers to pinned
+        LoadPlan plan1;
+        const int file1 = plan1.file(f.path);
+        LoadItem raw;
+        raw.file = file1;
+        raw.off = 4099;
+        raw.bytes = kRawLen;
+        raw.dev = d_raw;
+        raw.device = cur_dev;
+        plan1.add(raw);
+        LoadItem conv;
+        conv.file = file1;
+        conv.off = 8192;
+        conv.bytes = kConvIn;
+        conv.dev = d_conv;
+        conv.device = cur_dev;
+        conv.conv = Conv::WidenF16;
+        plan1.add(conv);
+
+        LoadPlan plan2;
+        LoadItem big;
+        big.file = plan2.file(f.path);
+        big.off = 12345;
+        big.bytes = kBigLen;
+        big.dev = d_big;
+        big.device = cur_dev;
+        plan2.add(big);
+
+        Loader loader(2);
+        loader.set_fail_pinned_staging(true);
+        check(loader.run(plan1, err) && !loader.staging_pinned(),
+              "pinned fallback: first run completes via pageable staging");
+        std::vector<uint8_t> raw_back(kRawLen), conv_back(kConvOut), big_back(kBigLen);
+        check(cudaMemcpy(raw_back.data(), d_raw, kRawLen, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  std::memcmp(raw_back.data(), f.bytes.data() + raw.off, kRawLen) == 0,
+              "pinned fallback: raw copy bytes match");
+        bool conv_ok = cudaMemcpy(conv_back.data(), d_conv, kConvOut, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (uint64_t i = 0; i < kConvIn / 2 && conv_ok; ++i) {
+            uint16_t h;
+            std::memcpy(&h, f.bytes.data() + conv.off + i * 2, 2);
+            const float v = basalt::kernels::f32_from_f16(h);
+            conv_ok = std::memcmp(conv_back.data() + i * 4, &v, 4) == 0;
+        }
+        check(conv_ok, "pinned fallback: widened conversion bytes match");
+
+        // Re-enable pinning before plan2: pinned_unavailable must stay sticky (no re-probe or second warning)
+        // until release_staging() resets it.
+        loader.set_fail_pinned_staging(false);
+        check(loader.run(plan2, err) && !loader.staging_pinned(),
+              "pinned fallback: later run stays pageable until release_staging");
+        check(cudaMemcpy(big_back.data(), d_big, kBigLen, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  std::memcmp(big_back.data(), f.bytes.data() + big.off, kBigLen) == 0,
+              "pinned fallback: second run bytes match");
+
+        // release_staging() clears pinned_unavailable so a later run returns to pinned staging
+        loader.release_staging();
+        check(!loader.staging_pinned(), "pinned fallback: release_staging clears live staging");
+        check(loader.run(plan1, err) && loader.staging_pinned(),
+              "pinned fallback: returns to pinned staging after release_staging");
+        cudaFree(d_raw);
+        cudaFree(d_conv);
+        cudaFree(d_big);
+    }
+
+    {   // Shared embedding helper: VRAM fallback stacked with pageable Loader staging, plus normal pinned path
+        constexpr uint64_t kEmbdBytes = 2u << 20;
+        constexpr uint64_t kOff = 16384 + 3;
+        LoadPlan vram_plan;
+        LoadItem it;
+        it.file = vram_plan.file(f.path);
+        it.off = kOff;
+        it.bytes = kEmbdBytes;
+        MappedTable embd;
+        auto alloc_vram = [](uint64_t b) -> void* {
+            void* p = nullptr;
+            return cudaMalloc(&p, b) == cudaSuccess ? p : nullptr;
+        };
+        check(alloc_mapped_or_vram(kEmbdBytes, it, "basalt test", "the token embedding", alloc_vram, embd, err,
+                                   always_fail_pin),
+              "mapped fallback: VRAM fallback succeeds");
+        check(embd.in_vram() && embd.host == nullptr && embd.dev != nullptr && embd.device == cur_dev &&
+                  it.dev == embd.dev && it.device == cur_dev && it.host == nullptr,
+              "mapped fallback: populates device destination on current card");
+        if (embd.dev != nullptr) {
+            vram_plan.add(it);
+            Loader loader(1);
+            loader.set_fail_pinned_staging(true);
+            check(loader.run(vram_plan, err) && !loader.staging_pinned(),
+                  "mapped fallback: VRAM embedding loads cleanly through pageable staging");
+            std::vector<uint8_t> back(kEmbdBytes);
+            check(cudaMemcpy(back.data(), embd.dev, kEmbdBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      std::memcmp(back.data(), f.bytes.data() + kOff, kEmbdBytes) == 0,
+                  "mapped fallback: VRAM embedding bytes match");
+            cudaFree(embd.dev);
+        }
+
+        // Normal pinned path
+        LoadPlan pin_plan;
+        LoadItem pit;
+        pit.file = pin_plan.file(f.path);
+        pit.off = kOff;
+        pit.bytes = kEmbdBytes;
+        MappedTable pinned_embd;
+        check(alloc_mapped_or_vram(kEmbdBytes, pit, "basalt test", "the token embedding", alloc_vram, pinned_embd, err),
+              "mapped fallback: normal pinned path succeeds");
+        check(!pinned_embd.in_vram() && pinned_embd.host != nullptr && pinned_embd.dev != nullptr &&
+                  pit.host == static_cast<uint8_t*>(pinned_embd.host) && pit.dev == nullptr,
+              "mapped fallback: normal pinned path sets host destination");
+        if (pinned_embd.host != nullptr) {
+            pin_plan.add(pit);
+            Loader pin_loader(1);
+            check(pin_loader.run(pin_plan, err) &&
+                      std::memcmp(pinned_embd.host, f.bytes.data() + kOff, kEmbdBytes) == 0,
+                  "mapped fallback: normal pinned embedding bytes match");
+            cudaFreeHost(pinned_embd.host);
+        } else if (pinned_embd.dev != nullptr) {
+            cudaFree(pinned_embd.dev);
+        }
+    }
+
+    std::fflush(stderr);
+    check(std::freopen(after.c_str(), "w", stderr) != nullptr, "pinned fallback: release warning file");
+    std::ifstream in(path);
+    int loader_warns = 0, embd_warns = 0;
+    for (std::string line; std::getline(in, line);) {
+        basalt::log::Parsed p;
+        if (!basalt::log::parse(line, p) || p.level != basalt::log::Level::warning) continue;
+        if (p.tag == "basalt loader" && p.text.find("cannot pin ") != std::string::npos &&
+            p.text.find("falling back to pageable staging") != std::string::npos)
+            ++loader_warns;
+        if (p.tag == "basalt test" && p.text.find("cannot pin 2 MiB for the token embedding, kept in VRAM instead") != std::string::npos)
+            ++embd_warns;
+    }
+    in.close();
+    check(loader_warns == 2, "pinned fallback: loader warned once per fallback loader (no repeat on second run)");
+    check(embd_warns == 1, "pinned fallback: mapped helper logged one VRAM fallback warning");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -890,6 +1071,7 @@ int main() {
     steps(f);
     descriptor(f);
     device(f);
+    pinned_fallback(f);
     cards_first(f);
     std::printf("loader_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
