@@ -208,6 +208,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<int32_t>& out_ = w.out;
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
+    else if (sl.drift_guard.active() && drift_vocab && T > 1)
+        a = sl.drift_guard.accept_window(
+            drift_vocab.get(), win_.data(), out_.data(), T,
+            [&](int row, int32_t draft_id, int top, float* lp) {
+                return s.row_logprobs(row, 1, &draft_id, top, lp).ok();
+            });
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)

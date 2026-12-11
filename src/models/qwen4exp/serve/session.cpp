@@ -289,6 +289,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             const float* rows = Rw + (size_t) s.r0_ * HCN;
             int32_t picks[MR] = {};
             for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
+            for (int r = 0; r < s.kept_ - 1 && r + 1 < s.rows_; ++r) picks[r] = ch.in[s.r0_ + r + 1];
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
             rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
             s.n_dr_ = 0;
@@ -405,6 +406,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         const float* rows = Rw + (size_t) s.r0_ * HCN;
         int32_t picks[MR] = {};
         for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
+        for (int r = 0; r < s.kept_ - 1 && r + 1 < s.rows_; ++r) picks[r] = ch.in[s.r0_ + r + 1];
         if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;

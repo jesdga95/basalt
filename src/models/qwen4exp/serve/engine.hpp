@@ -441,6 +441,7 @@ private:
         basalt::core::Verifier* v0{nullptr};
         basalt::core::Verifier* v1{nullptr};
         int32_t out[basalt::kernels::kVerifyMaxT] = {};
+        int32_t in[basalt::kernels::kVerifyMaxT] = {};
         int rows{};
         int segs{};
         bool commit_open{};
@@ -667,6 +668,7 @@ private:
     int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
+    int32_t solo_in[basalt::kernels::kVerifySegMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};

@@ -13,7 +13,9 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 namespace basalt::program::cli {
@@ -128,6 +130,22 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (v == "ban-cjk") o.script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
             else if (v == "off") o.script_filter = basalt::program::CommonOptions::ScriptFilter::off;
             else { basalt::log::error("basalt", "--script-filter: auto, ban-cjk or off"); return 2; }
+        }
+        else if (a == "--drift-guard") {
+            o.drift_guard = basalt::program::DriftGuardConfig::preset_d30();
+            if (i + 1 < argc) {
+                const char* nx = argv[i + 1];
+                const bool is_word = std::strcmp(nx, "off") == 0 || std::strcmp(nx, "default") == 0 ||
+                                     std::strcmp(nx, "d30") == 0 || std::strcmp(nx, "d55") == 0;
+                const bool is_num = nx[0] >= '0' && nx[0] <= '9';
+                if (is_word || is_num) {
+                    ++i;
+                    if (!basalt::program::DriftGuardConfig::parse_spec(nx, o.drift_guard)) {
+                        basalt::log::error("basalt", "--drift-guard: expected off, default, d30, d55, or D_max in (0, 16]");
+                        return 2;
+                    }
+                }
+            }
         }
         else if (a == "--more-samplers") {
             const std::string v = next("--more-samplers");
@@ -291,6 +309,13 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         basalt::log::error("basalt", "--kv-pool off takes --max-running 2 or more; with one slot leave it out (the default pool "
                                      "backs the slot's KV as its conversation grows)");
         return 2;
+    }
+    if (o.drift_guard.enabled) {
+        char effect[160];
+        std::snprintf(effect, sizeof effect,
+                      "--drift-guard D_max=%g relaxes greedy draft acceptance under a bounded deficit ledger",
+                      (double) o.drift_guard.d_max);
+        o.lossy.push_back({"--drift-guard", effect});
     }
     if (!o.lossy.empty()) {
         basalt::log::warn("basalt", "lossy flags enabled, these flags will affect the accuracy of the served model");
