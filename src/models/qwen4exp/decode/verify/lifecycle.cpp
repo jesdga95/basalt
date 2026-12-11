@@ -179,6 +179,7 @@ Verifier::~Verifier() {
     if (link_st_) cudaFree(link_st_);
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
+    if (coprune_counts_) cudaFree(coprune_counts_);
     if (tally_) {
         tally_drop(tally_);
         cudaFree(tally_);
@@ -577,6 +578,27 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     if (!dm_init(err)) return false;
+    if (route_coprune_.k_min > 0) {
+        if (g.dense()) {
+            basalt::log::info("basalt verify", "route-coprune is off: dense model has no routed experts");
+            route_coprune_ = {};
+        } else if (route_coprune_.k_min >= (int) ss.k) {
+            basalt::log::info("basalt verify", "route-coprune is off: k_min %d must be less than %lld routed experts",
+                              route_coprune_.k_min, (long long) ss.k);
+            route_coprune_ = {};
+        } else if (!all_resident_ && dm_ == nullptr) {
+            basalt::log::info("basalt verify",
+                              "route-coprune is off: it needs all-resident VRAM or the device-planned MoE tail");
+            route_coprune_ = {};
+        } else if (cudaMalloc((void**) &coprune_counts_, 4 * sizeof(unsigned long long)) != cudaSuccess ||
+                   cudaMemset(coprune_counts_, 0, 4 * sizeof(unsigned long long)) != cudaSuccess) {
+            cudaGetLastError();
+            if (coprune_counts_) cudaFree(coprune_counts_);
+            coprune_counts_ = nullptr;
+            err = "verify: route-coprune counter buffer";
+            return false;
+        }
+    }
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");

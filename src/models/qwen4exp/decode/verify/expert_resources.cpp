@@ -318,14 +318,29 @@ void Verifier::dm_free() {
 }
 
 std::vector<std::string> Verifier::route_report() const {
-    if (dm_ == nullptr || dm_->route_counts == nullptr) return {};
+    const bool has_dm = dm_ != nullptr && dm_->route_counts != nullptr;
+    const bool has_cp = coprune_counts_ != nullptr && route_coprune_.k_min > 0;
+    if (!has_dm && !has_cp) return {};
     const OnDevice on(device_);
-    unsigned long long c[8] = {};
-    if (basalt::core::device_copy(c, dm_->route_counts, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        cudaGetLastError();
-        return {};
+    std::vector<std::string> out;
+    if (has_dm) {
+        unsigned long long c[8] = {};
+        if (basalt::core::device_copy(c, dm_->route_counts, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
+            out = ::basalt::core::route_report(c, route_tail_skip_, route_prior_);
+        else
+            cudaGetLastError();
     }
-    return ::basalt::core::route_report(c, route_tail_skip_, route_prior_);
+    if (has_cp) {
+        unsigned long long c[4] = {};
+        if (basalt::core::device_copy(c, coprune_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::string line = ::basalt::core::coprune_report(c, route_coprune_.k_min, route_coprune_.w_min,
+                                                              route_coprune_.protect);
+            if (!line.empty()) out.push_back(std::move(line));
+        } else {
+            cudaGetLastError();
+        }
+    }
+    return out;
 }
 
 }  // namespace basalt::core

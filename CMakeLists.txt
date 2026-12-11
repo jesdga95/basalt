@@ -979,6 +979,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/mhc_plain.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/route_tail_skip.cu
+                        src/kernels/cuda/route_coprune.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/ngram/ple_reader.cpp)
@@ -1488,6 +1489,17 @@ target_include_directories(route_tail_skip_parity PRIVATE ${_gpu_include_directo
 target_link_libraries(route_tail_skip_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME route_tail_skip_parity COMMAND route_tail_skip_parity)
 set_tests_properties(route_tail_skip_parity PROPERTIES SKIP_RETURN_CODE 77)
+
+# core-anchored window-coherent MoE pruning: CPU reference invariants and GPU parity / microbench
+add_executable(route_coprune_test tests/kernels/route_coprune_test.cpp)
+target_include_directories(route_coprune_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(route_coprune_test PRIVATE warnings)
+basalt_cpu_test(NAME route_coprune_test COMMAND route_coprune_test)
+add_executable(route_coprune_parity tests/kernels/route_coprune_parity.cpp)
+target_include_directories(route_coprune_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(route_coprune_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME route_coprune_parity COMMAND route_coprune_parity)
+set_tests_properties(route_coprune_parity PROPERTIES SKIP_RETURN_CODE 77)
 if(BASALT_BUILD_BENCH)
   add_executable(dense_window_bench tests/kernels/dense_window_bench.cpp)
   target_link_libraries(dense_window_bench PRIVATE kernels mmq ${_gpu_runtime_target})
