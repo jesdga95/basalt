@@ -29,18 +29,24 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                       int64_t active_blocks = -1,    ///< > 0 launches only this many blocks (the
                                                      ///< batch's largest n_bid + 1; not for a captured graph)
-                      bool skip_identity = false);   ///< nothing written when every query's selection is the identity
+                      bool skip_identity = false,    ///< nothing written when every query's selection is the identity
                                                      ///< (n_kv <= width: the top-k reads no score)
+                      const uint8_t* pooled_fp8 = nullptr);  ///< the pooled keys as plain E4M3 codes (--indexer-fp8);
+                                                             ///< non-null switches every reader off the FP32 rows - the
+                                                             ///< codes decode first, the arithmetic below is unchanged
 
 /// qsa_block_scores for a 256-wide indexer head (Qwen4-MoE): the same scores, a lane holding eight dimensions; qsa_block_scores
 /// and qsa_block_scores_seg call it for that geometry.
 void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           const uint8_t* pooled_fp8 = nullptr);  ///< non-null: the pooled keys as plain E4M3 codes,
+                                                                  ///< `pooled_stride` bytes apart (--indexer-fp8)
 
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                         const uint8_t* pooled_fp8 = nullptr);
 
 /// The same scores in BF16 MMA (adapted from NInfer's indexer scorer; the prompt path's): BF16 operands, FP32
 /// accumulation, so a near-tie can select differently from the FP32 scorers; the tail block n_bid is the warp kernel's
@@ -48,7 +54,8 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
 /// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
 bool qsa_block_scores_bf16_ready(const QsaShapes& s);
 bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           const uint8_t* pooled_fp8 = nullptr);
 
 /// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
 /// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition
@@ -61,6 +68,54 @@ uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
 bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
                          int64_t active_blocks);
+
+/// ---- THE SELECTION WATCH (BASALT_QSA_WATCH_BLOCK): an env-gated diagnostic for the needle-selection
+/// question - where a watched block ranks in each QSA layer's selection, and by how much it makes or misses
+/// the cut.  With `BASALT_QSA_WATCH_BLOCK=<block>` set, every decode selection (and the prompt path's last
+/// row) launches a one-CTA kernel beside the top-k that reads the same scores, steps and ids and writes one
+/// row per (layer, window row) into mapped pinned host memory; nothing else changes - no numerics, no
+/// layout, and no kernel at all when the variable is unset.  The host reads the rows in
+/// `qsa_watch_flush`, which the window's end calls after its stream sync.
+///
+/// The watch row of one selection call.  `rank` counts the completed blocks with a higher score than the
+/// watched block's (`tied_below`: equal-score blocks at a lower index, which the tie rule ranks ahead) -
+/// the block makes the cut when `4 * rank + 4 * (tied_below + 1)` fits the `width`-cell budget, and
+/// `watch_sel` says whether it actually did.  `cut_score` is the lowest full-block score among the selected
+/// cells' blocks, i.e. the selection's threshold in score terms.
+struct QsaWatchOut {
+    float watch_score;   ///< the watched block's score of this row, as the scorer wrote it
+    float cut_score;     ///< the lowest full-block score among the selected cells' blocks
+    int32_t rank;        ///< completed blocks ranked ahead of the watched block
+    int32_t tied_below;  ///< equal-score blocks at a lower index (the tie rule ranks them ahead)
+    int32_t sel_blocks;  ///< distinct full blocks among the selected cells
+    int32_t watch_sel;   ///< 1 when the watched block's cells are among the selection
+    int32_t n_bid;       ///< the row's completed blocks
+    int32_t n_kv;        ///< the row's cached cells
+    int32_t width;       ///< the row's selection width in cells
+    int32_t pos;         ///< the row's position
+    int32_t layer;       ///< the QSA layer's index in the model
+    int32_t row;         ///< the row's index within the call
+};
+
+/// Whether the watch is on (the env var parsed and the mapped rows allocated once).  Call it once before
+/// any graph capture runs - `Verifier::init`, the prefill layer, the first decode layer - the allocation
+/// must not happen inside one.
+bool qsa_watch_on();
+/// The watched block, or -1 when the watch is off.
+int64_t qsa_watch_block();
+/// The watch row of `nq` selection rows into the mapped rows `[slot0, slot0 + nq)` of `layer`.  Env-gated:
+/// returns immediately when the watch is off.  `scores` is `[nq, max_blocks]` as the scorer wrote it,
+/// `ids` `[nq, cap]` as the selection wrote it; both stay untouched.
+void qsa_block_watch(int64_t layer, int64_t slot0, const float* scores, const int32_t* steps, const int32_t* ids,
+                     int64_t nq, int64_t max_blocks, int64_t cap, void* stream);
+/// The watch row slot of the prompt path's last row (the watch leaves the window rows `[0, 31)` to the
+/// decode calls of up to 31 rows).
+inline constexpr int64_t kQsaWatchPrefillSlot = 31;
+/// Logs the watch rows the finished window's decode calls wrote: rows `[0, rows)` of every layer that has
+/// any (the QSA layers; the others stay zero).  `tag` names the caller in the lines.  One line per layer
+/// (the last row of the call), or every row when `BASALT_QSA_WATCH_SCORES=1`; the prompt path's last-row
+/// rows go out once, at the first decode flush.  No-op when the watch is off.
+void qsa_watch_flush(int rows, const char* tag);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -90,10 +145,11 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks);
 /// Once per layer and chunk, after the indexer appends and before the calls: the norms of the pooled keys [0, n_blocks).
 bool qsa_two_pass_keys(const float* pooled, int64_t pooled_stride, int64_t n_blocks, int64_t nq_cap, int64_t max_blocks, void* scratch,
-                       uint64_t scratch_bytes, void* stream);
+                       uint64_t scratch_bytes, void* stream, const uint8_t* pooled_fp8 = nullptr);
 bool qsa_block_scores_two_pass(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
-                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks);
+                               void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
+                               const uint8_t* pooled_fp8 = nullptr);
 /// A check right after a two-pass call and its qsa_block_topk, against the 3xTF32 row and ids of the same queries
 /// (ref_scores from qsa_block_scores_tc, ref_ids from qsa_block_topk on them): counts the queries whose ids differ,
 /// the scored-again blocks whose score is not the 3xTF32 one bit for bit, and the kept blocks whose single-pass score

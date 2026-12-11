@@ -153,6 +153,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, ckv);
             if (kv_fused) {   // the rows' K norm + RoPE and appends in one launch
                 QsaDecKvPost kp;
+                kp.kv_rot = st_.kv_rot;   // explicit: int8/fp16 rows are unrotated, q4 rows carry the Hadamard
                 kp.kcur = kcur_; kp.vcur = vcur_; kp.pos_k = pos; kp.pos_stride = (int) NH;
                 kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = step;
                 kp.k_q = st_.k_q; kp.v_q = st_.v_q; kp.k_scale = st_.k_scale; kp.v_scale = st_.v_scale;

@@ -208,7 +208,9 @@ struct QsaState {
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;
     uint16_t* v_scale = nullptr;
-    /// Q4_0 / NVFP4 KV with Walsh-Hadamard rotation (qsa_set_kv_q4 / qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head
+    /// Q4_0 / NVFP4 KV (qsa_set_kv_q4 / qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head. With the rotation
+    /// (`kv_rot`) the codes hold Hadamard-transformed K/V; nvfp4-direct (`qsa_set_kv_fp4_rot(false)`) stores the
+    /// post-RoPE values as they are - the unrotated domain the official engines' nvfp4 KV runs this model in.
     bool kv_q4 = false;
     bool kv_fp4 = false;
     uint8_t* k_q4 = nullptr;
@@ -223,7 +225,8 @@ struct QsaState {
     uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: for Q4_0, and for k8v5
+    /// back: for Q4_0, and for k8v5. False for nvfp4-direct: its codes are unrotated, so the queries and the output
+    /// stay in the model's own space (and the gated merge is valid again, the gate reading the unrotated output).
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
@@ -251,6 +254,13 @@ struct QsaState {
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
+    /// The pooled keys as plain E4M3 codes, one byte per value and no scale (`--indexer-fp8`, the official
+    /// engines' indexer cache: vLLM's indexer_kv_dtype fp8, SGLang's fp8_e4m3).  Exactly one of this and
+    /// `idx_pooled` is set - a branch on `idx_fp8`, never a reinterpret of one buffer as the other.  The raw
+    /// tail and the spare key above stay FP32 either way (the official ring is bf16 and ~18 KiB a layer).
+    /// `idx_pooled_fp8` rows sit `idx_pooled_stride` bytes apart, the same numbers as the float stride.
+    bool idx_fp8 = false;
+    uint8_t* idx_pooled_fp8 = nullptr;  ///< (max_cells/idx_block + 2, idx_dim) E4M3 codes (idx_fp8 true)
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -295,8 +305,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
-/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
-/// in whole blocks) must fit at once, with room to spare.
+/// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x the
+/// selection width in whole blocks) must fit at once, with room to spare.  The width follows the budget,
+/// so --indexer-fp8 doubles this floor.
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
@@ -336,12 +347,35 @@ bool qsa_kv_int8();
 void qsa_set_kv_q4(bool enabled);
 /// Store K/V as NVFP4 (E2M1 + E4M3/16) after a Hadamard rotation (`--kv nvfp4`): 576 B per cell.
 void qsa_set_kv_fp4(bool enabled);
+/// Keep the NVFP4 codes unrotated (`--kv nvfp4-direct`, with qsa_set_kv_fp4): the post-RoPE values quantized as
+/// they are - the domain the official engines' nvfp4 KV runs this model in (vLLM's `--kv-cache-dtype nvfp4`,
+/// SGLang's `fp4_e4m3_block16`). Same 576 B
+/// per cell; the queries and the attention output stay unrotated, so the gated merge applies again.
+void qsa_set_kv_fp4_rot(bool enabled);
+bool qsa_kv_fp4_rot();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
+/// Store the QSA indexer's POOLED keys as plain E4M3 codes, one byte per value and no scale (`--indexer-fp8`;
+/// vLLM's `--attention-config.indexer_kv_dtype fp8`, SGLang's `--qsa-indexer-dtype fp8_e4m3`): the pooled key
+/// is a post-RMSNorm, post-RoPE value, so there is no scale to store - the format's dynamic range holds it as
+/// it is.  A quarter of the FP32 rows' bytes.  The raw tail, the spare key and the block position stay FP32 /
+/// int32; the scores decode the codes and run the FP32 arithmetic unchanged.  Set before sizing and
+/// initializing the session (and the drafter), like the KV-format globals; default off, and the off path is
+/// bit for bit what ran before.
+void qsa_set_indexer_fp8(bool enabled);
+bool qsa_indexer_fp8();
+/// The decode/verify selection budget: the pack's `attention.indexer.top_k`, doubled under
+/// `--indexer-fp8`.  The codes' E4M3 rounding moves marginal deep-context block selections (a few percent
+/// of score noise against a ~512-block cut), so the budget - not the storage, which stays the official
+/// unscaled E4M3 - is what compensates; the fp32 path keeps the pack's own value bit for bit.  The
+/// decode-side shapes fills take this (qsa_shapes, the verify and drafter helpers, stage_token); the
+/// geometry's raw field and the prompt path keep the pack's own 2,048 - the prompt's fast partitioned
+/// select takes exactly that (qsa_topk_part.cu) and declines a wider budget onto the generic top-k.
+int64_t qsa_idx_top_k_budget(int64_t pack_top_k);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
 inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it

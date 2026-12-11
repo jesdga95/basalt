@@ -54,11 +54,13 @@ struct Fixture {
     }
     Fixture(int fmt, int mode) {
         auto& st = state;
-        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
+        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4 || fmt==4 || fmt==6;
+        st.kv_fp4 = fmt==4 || fmt==6; st.kv_rot = fmt==4; st.kv_hybrid = fmt==3;
         st.kv_k8v5 = fmt==5;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
-        const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
+        const size_t per = (fmt==kKvQ4 || fmt==4 || fmt==6) ? kv_q4_bytes_per_head((int)g.head_dim)
+                                                            : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
         sizes = {rows*per, rows*per, fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0,
                  fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0, (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
@@ -72,7 +74,7 @@ struct Fixture {
                      (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
             alloc(st.k_q80,sizes[0]); alloc(st.v_q51,sizes[1]);
             sources[0]=st.k_q80; sources[1]=st.v_q51;
-        } else if (fmt==kKvQ4) {
+        } else if (fmt==kKvQ4 || fmt==4 || fmt==6) {
             alloc(st.k_q4,slot_rows*per); alloc(st.v_q4,slot_rows*per);
             if (mode) {alloc(st.host.k_q4,sizes[0],true); alloc(st.host.v_q4,sizes[1],true);}
             sources[0]=mode?st.host.k_q4:st.k_q4; sources[1]=mode?st.host.v_q4:st.v_q4;
@@ -522,7 +524,7 @@ int main() {
     ring_pages();
     grouped_streams(false);
     grouped_streams(true);
-    for (int fmt : std::array<int,5>{kKvF16,kKvInt8,kKvQ4,3,5}) for (int mode : {0,1,2}) {
+    for (int fmt : std::array<int,7>{kKvF16,kKvInt8,kKvQ4,4,3,5,6}) for (int mode : {0,1,2}) {
         if ((fmt==3 || fmt==5) && mode!=0) continue;
         Fixture f(fmt,mode);
         if (fmt==3 || fmt==5) {
@@ -581,10 +583,11 @@ int main() {
             if (mode==2 && upto>0) {
                 const auto s=qsa_real_shapes();
                 const int64_t b1=(upto+s.page_size-1)/s.page_size,b0=std::max<int64_t>(0,b1-f.state.n_slots);
-                const size_t block=kv_block_bytes(s,fmt)/2;
+                const size_t block=kv_block_bytes(s,fmt==4||fmt==6 ? kKvQ4 : fmt)/2;   // both nvfp4 layouts move as kKvQ4
                 // Codes and scales are separate in INT8; check code bytes here.
                 const size_t code_block=fmt==kKvInt8 ? s.page_size*s.n_head_kv*s.head_dim : block;
-                const void* slots=fmt==kKvQ4?(void*)f.state.k_q4:fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;
+                const void* slots=(fmt==kKvQ4 || fmt==4 || fmt==6)?(void*)f.state.k_q4
+                                  :fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;
                 std::vector<uint8_t> got(code_block);
                 for (int64_t page=b0;page<b1;++page) {
                     cuda_check(cudaMemcpy(got.data(),(const uint8_t*)slots+(page%f.state.n_slots)*code_block,code_block,cudaMemcpyDeviceToHost));
@@ -606,13 +609,52 @@ int main() {
                 check(!conversation_kv_restore(rotated,f.state,f.g,upto,index,err),"rotated image into an unrotated state rejected");
                 check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"unrotated image still restores");
             }
+            if (fmt==4 || fmt==6) {
+                // Rotated nvfp4 (format 4) and nvfp4-direct (format 6) hold the same bytes in different
+                // quantization domains: a state of one never eats the other's image, in either direction
+                f.state.kv_rot = fmt==6;
+                ConversationKv flipped;
+                check(conversation_kv_save(flipped,f.state,f.g,upto,index,err),"save the other nvfp4 layout");
+                check(!conversation_kv_restore(a,f.state,f.g,upto,index,err),"one layout's image into the other's state rejected");
+                f.state.kv_rot = fmt==4;
+                check(!conversation_kv_restore(flipped,f.state,f.g,upto,index,err),"the other layout's image rejected in turn");
+                check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"the state's own image still restores");
+            }
+            {
+                // the FP8 indexer (--indexer-fp8, the format's +64) is one-byte E4M3 codes where the default
+                // holds FP32 rows: an image of the other storage is refused in either direction, like a
+                // rotated KV's, and its own payload roundtrips byte for byte.  The fp8 pool gets its own
+                // quarter-sized allocation (the fp32 one unplugged), so a stride bug lands outside the rows
+                // instead of hiding in the fp32 buffer's slack.
+                f.state.idx_fp8 = true;
+                uint8_t* fp8_pool = nullptr;
+                const size_t fp8_bytes = (size_t) f.state.idx_pooled_rows * f.g.idx_key_dim;
+                cuda_check(cudaMalloc((void**) &fp8_pool, fp8_bytes));
+                cuda_check(cudaMemset(fp8_pool, 0, fp8_bytes));
+                float* fp32_pool = f.state.idx_pooled;
+                f.state.idx_pooled_fp8 = fp8_pool;
+                f.state.idx_pooled = nullptr;
+                ConversationKv coded;
+                check(conversation_kv_save(coded,f.state,f.g,upto,index,err),"save an fp8-indexer image");
+                check(!conversation_kv_restore(a,f.state,f.g,upto,index,err),"an fp32 image into an fp8-indexer state rejected");
+                check(conversation_kv_restore(coded,f.state,f.g,upto,index,err),"the fp8-indexer state restores its own image");
+                ConversationKv read_back;
+                check(conversation_kv_save(read_back,f.state,f.g,upto,index,err),"read back the fp8-indexer restore");
+                check(equal(coded,read_back),"fp8-indexer A/B/A byte-exact");
+                f.state.idx_fp8 = false;
+                f.state.idx_pooled_fp8 = nullptr;
+                f.state.idx_pooled = fp32_pool;
+                cuda_check(cudaFree(fp8_pool));
+                check(!conversation_kv_restore(coded,f.state,f.g,upto,index,err),"an fp8-indexer image into an fp32 state rejected");
+            }
+
             if (!a.k.empty()) {
                 bad=a; bad.k.pop_back();
                 check(!conversation_kv_restore(bad,f.state,f.g,upto,index,err),"reject malformed payload");
             }
         }
     }
-    for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
+    for (int fmt : std::array<int,5>{kKvF16,kKvInt8,kKvQ4,4,6}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) {
         full_session(3,0,experts);

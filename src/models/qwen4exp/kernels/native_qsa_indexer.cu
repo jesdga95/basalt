@@ -21,11 +21,14 @@
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/log.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -85,6 +88,26 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
         case kA3bShape: q4_flash::native_qsa_indexer_append_batch(raw, n, p0, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream); break;
         default: q4_flash::native_qsa_indexer_append_batch(raw, n, p0, pos_base, gamma, epsilon, b, s, max_cells, scaling, stream);
     }
+}
+
+namespace {
+// The restore paths' spare row: one thread per dim, each coding `dead[d]` exactly as the append that wrote
+// the row did (kv4_e4m3_code - the same intrinsic, so the codes agree bit for bit with the appended ones).
+__global__ void indexer_spare_codes_kernel(const float* __restrict__ dead, uint8_t* __restrict__ row, int n) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d < n) row[d] = (uint8_t) kv4_e4m3_code(dead[d]);
+}
+}  // namespace
+
+void native_qsa_indexer_spare_codes(const float* dead, uint8_t* pooled_fp8_row, int64_t idx_dim, void* stream) {
+    if (dead == nullptr || pooled_fp8_row == nullptr || idx_dim < 1 || idx_dim > 65535 * 256) {
+        basalt::log::error("basalt", "native_qsa_indexer_spare_codes: bad arguments");
+        std::exit(1);   // the kernels' own "unsupported geometry" convention
+    }
+    indexer_spare_codes_kernel<<<(unsigned) ((idx_dim + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        dead, pooled_fp8_row, (int) idx_dim);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "native_qsa_indexer_spare_codes: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 }  // namespace basalt::kernels
