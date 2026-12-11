@@ -561,7 +561,7 @@ class ProcessEngine:
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
             self.admitting = 0
-            self.wait_lens: list[list[int]] = []        # their prompt lengths
+            self.wait_lens: list[list[int]] = []        # their prompt lengths, each with 1 for a read that gave way
             self.ctl_epoch = 0                          # times ctl was taken
             self.ctl = threading.Lock()                 # one admission or solo request at a time
             self.admission = AdmissionQueue()           # requests waiting for a free slot
@@ -1457,9 +1457,15 @@ class ProcessEngine:
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
-        already waiting go first."""
-        entry = [plen]
+        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
+        way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
+        entry = [plen, int(after_epoch is not None)]
+
+        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
+            return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+
+        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
+            return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -1471,15 +1477,15 @@ class ProcessEngine:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
-                    if self.alive() and not shorter:
+                        behind = shorter() or gave_way()
+                    if self.alive() and not behind:
                         acquired = True
                         break
-                    self.ctl.release()                  # died or restarting while acquiring, or a shorter one goes first
+                    self.ctl.release()                  # died or restarting while acquiring, or another goes first
                     turn = False
                 if not turn:
                     with self.slot_cv:
