@@ -78,9 +78,10 @@ function loadLoader({ stored, language } = {}) {
     getAttribute: () => "static.main.pricingAndTotals",
     setAttribute(k, v) { this.attrs[k] = v; },
   };
-  const ctx = { console };
+  const ctx = { console, reloads: 0, saved: {} };
   ctx.window = ctx;
-  ctx.localStorage = { getItem: k => (k === "basalt-lang" && stored) || null, setItem() {} };
+  ctx.location = { reload() { ctx.reloads++; } };
+  ctx.localStorage = { getItem: k => (k === "basalt-lang" && stored) || null, setItem(k, v) { ctx.saved[k] = v; } };
   ctx.navigator = { language };
   ctx.document = {
     documentElement: {},
@@ -178,3 +179,70 @@ for (const f of ["index.html"]) {
     assert.fail(`${f}: static text without data-i18n: <${m[1]}> ${text}`);
   }
 }
+
+// Switching language happens in place: no reload, the stored choice, <html lang>, the data-i18n markup and one signal to subscribers.
+{
+  const ctx = loadLoader({ language: "en-US" });
+  const seen = [];
+  const off = ctx.BTI18N.onChange(code => seen.push([code, ctx.BTI18N.t("totals.pricingAndTotals"), ctx.BTI18N.tag]));
+  ctx.BTI18N.setLang("es");
+  assert.equal(ctx.reloads, 0, "setLang must not reload the page");
+  assert.equal(ctx.saved["basalt-lang"], "es");
+  assert.equal(ctx.BTI18N.lang, "es");
+  assert.equal(ctx.BTI18N.tag, "es-ES");
+  assert.equal(ctx.document.documentElement.lang, "es");
+  assert.equal(ctx.BTI18N.t("totals.pricingAndTotals"), "Precios y totales");
+  assert.equal(ctx.BTI18N.stateLabel("queued"), "En cola");
+  assert.equal(ctx.BTI18N.num(1234567), "1.234.567");   // number formatting follows the locale
+  assert.equal(ctx.titleEl.attrs.title, "Precios y totales", "data-i18n attributes are re-applied");
+  // subscribers run after the dictionary, <html lang> and the markup are switched, once per switch
+  assert.deepEqual(seen, [["es", "Precios y totales", "es-ES"]]);
+  ctx.BTI18N.setLang("es");                  // the same language: nothing to do
+  ctx.BTI18N.setLang("xx");                  // no such dictionary: ignored
+  assert.equal(seen.length, 1);
+  assert.equal(ctx.BTI18N.lang, "es");
+  ctx.BTI18N.setLang("ru");
+  assert.equal(seen.length, 2);
+  assert.equal(ctx.BTI18N.stateLabel("queued"), "Очередь");
+  off();
+  ctx.BTI18N.setLang("zh");
+  assert.equal(seen.length, 2, "an unsubscribed listener is not called");
+  assert.equal(ctx.reloads, 0);
+  // a subscriber that throws does not stop the others
+  let reached = false;
+  ctx.BTI18N.onChange(() => { throw new Error("boom"); });
+  ctx.BTI18N.onChange(() => { reached = true; });
+  const real = console.error; console.error = () => {};
+  ctx.BTI18N.setLang("en");
+  console.error = real;
+  assert.ok(reached);
+}
+
+// A module that draws from its own state redraws in the new language on the signal: the top bar, over the real loader.
+{
+  const ctx = loadLoader({ language: "en-US" });
+  const bar = { innerHTML: "", addEventListener() {}, contains: () => false };
+  ctx.document.addEventListener = () => {};
+  ctx.document.activeElement = null;
+  ctx.CSS = { escape: x => x };
+  ctx.BTLock = { key: () => "" };
+  vm.runInNewContext(fs.readFileSync(path.join(webDir, "topbar.js"), "utf8") + "\nglobalThis.BTBar = BTBar;", ctx);
+  ctx.BTBar.init(bar, "console");
+  ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [] });
+  assert.ok(bar.innerHTML.includes(">Console<") && bar.innerHTML.includes(">Requests<"), bar.innerHTML);
+  ctx.BTI18N.setLang("es");
+  assert.ok(!bar.innerHTML.includes(">Console<"), "the bar redrew on the language signal");
+  assert.ok(bar.innerHTML.includes(`>${ctx.BTI18N.t("topbar.console")}<`) && bar.innerHTML.includes(`aria-label="${ctx.BTI18N.t("topbar.menu")}"`), bar.innerHTML);
+  assert.notEqual(ctx.BTI18N.t("topbar.console"), "Console");
+  assert.equal(ctx.reloads, 0);
+}
+
+// No module reloads the page to change language, and every module that draws strings subscribes.
+for (const f of fs.readdirSync(webDir).filter(f => f.endsWith(".js") && f !== "marked.js")) {
+  const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.ok(!/location\.reload/.test(src), `${f} reloads the page`);
+}
+for (const f of ["app.js", "monitor.js", "topbar.js", "chat.js", "bench.js", "share.js", "lock.js", "shell.js"]) {
+  assert.ok(/BTI18N\.onChange\(/.test(fs.readFileSync(path.join(webDir, f), "utf8")), `${f} does not subscribe to the language signal`);
+}
+console.log("Web i18n in-place switch: passed");

@@ -523,14 +523,15 @@ const BTChat = typeof document === "undefined" ? null : (function () {
 
   function build() {
     root = document.createElement("aside");
-    root.id = "chat"; root.inert = true; root.setAttribute("aria-label", t("chat.title"));
+    root.id = "chat"; root.inert = true; root.setAttribute("data-i18n-aria-label", "chat.title");
     root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="cx" hidden></span></span><span class="grow"></span>`
-      + `<button type="button" class="x nw" data-new aria-label="${chatEsc(t("chat.newChat"))}" title="${chatEsc(t("chat.newChat"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
-      + `<button type="button" class="x" data-close aria-label="${chatEsc(t("chat.close"))}" title="${chatEsc(t("chat.close"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
+      + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
+      + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
       + `<div class="buddy gone"><div class="bub"></div><button type="button" class="nin" data-buddy aria-label="Salty"><img src="web/salty.png" alt="" width="72" height="72"></button></div>`
-      + `<div class="cin"><div class="cbox"><textarea rows="1" aria-label="${chatEsc(t("chat.message"))}" placeholder="${chatEsc(t("chat.placeholder"))}"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span>${chatEsc(t("chat.thinking"))}</span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.48 9.21L22.11 10.72L22.11 13.76L19.48 15.27L16.85 13.76L16.85 10.72Z M15.74 15.69L18.37 17.20L18.37 20.24L15.74 21.75L13.12 20.24L13.12 17.20Z M8.26 15.69L10.88 17.20L10.88 20.24L8.26 21.75L5.63 20.24L5.63 17.20Z M4.52 9.21L7.15 10.72L7.15 13.76L4.52 15.27L1.89 13.76L1.89 10.72Z M8.26 2.73L10.88 4.24L10.88 7.28L8.26 8.79L5.63 7.28L5.63 4.24Z M15.74 2.73L18.37 4.24L18.37 7.28L15.74 8.79L13.12 7.28L13.12 4.24Z" stroke-linejoin="round"/><path d="M12.00 9.21L14.62 10.72L14.62 13.76L12.00 15.27L9.38 13.76L9.38 10.72Z" fill="currentColor" stroke-linejoin="round"/></svg><span>Salty</span></button><span class="grow"></span><span class="cu" title="${chatEsc(t("chat.ctxUse"))}"></span></div>`;
+      + `<div class="cin"><div class="cbox"><textarea rows="1" data-i18n-aria-label="chat.message" data-i18n-placeholder="chat.placeholder"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span data-i18n="chat.thinking"></span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.48 9.21L22.11 10.72L22.11 13.76L19.48 15.27L16.85 13.76L16.85 10.72Z M15.74 15.69L18.37 17.20L18.37 20.24L15.74 21.75L13.12 20.24L13.12 17.20Z M8.26 15.69L10.88 17.20L10.88 20.24L8.26 21.75L5.63 20.24L5.63 17.20Z M4.52 9.21L7.15 10.72L7.15 13.76L4.52 15.27L1.89 13.76L1.89 10.72Z M8.26 2.73L10.88 4.24L10.88 7.28L8.26 8.79L5.63 7.28L5.63 4.24Z M15.74 2.73L18.37 4.24L18.37 7.28L15.74 8.79L13.12 7.28L13.12 4.24Z" stroke-linejoin="round"/><path d="M12.00 9.21L14.62 10.72L14.62 13.76L12.00 15.27L9.38 13.76L9.38 10.72Z" fill="currentColor" stroke-linejoin="round"/></svg><span>Salty</span></button><span class="grow"></span><span class="cu" data-i18n-title="chat.ctxUse"></span></div>`;
     document.body.append(root);
+    BTI18N.apply(root);
     log = root.querySelector(".clog"); ta = root.querySelector("textarea");
     ta.value = S.draft || "";
     ta.addEventListener("input", () => { S.draft = ta.value; save(); resize(); usage(); });
@@ -561,6 +562,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     resize();
     probeDocs();
   }
+  // a language switch: the drawer's words (data-i18n) were re-applied by BTI18N; the controls and the turns redraw from the state
+  // held here, so the draft, the messages, the scroll and a reply still streaming stay as they are
+  BTI18N.onChange(() => { if (!root) return; chrome(); draw(false); });
   // an interrupted stream in a stored copy is a stopped reply
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();

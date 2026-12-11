@@ -127,17 +127,20 @@ const BTShare = (function () {
   function setCopied(on) {
     const b = host && host.querySelector("#sh-copy");
     if (!b) return;
-    b.innerHTML = (on ? ICON.check : ICON.copy) + `<span>${esc(on ? t("topbar.copied") : t("topbar.copyImage"))}</span>`;
+    b.innerHTML = (on ? ICON.check : ICON.copy) + `<span data-i18n="${on ? "topbar.copied" : "topbar.copyImage"}"></span>`;
+    BTI18N.apply(b);
     clearTimeout(timer);
     if (on) timer = setTimeout(() => setCopied(false), 1500);
   }
-  function note(text) { const n = host && host.querySelector("#sh-note"); if (n) n.textContent = text; }
+  // the note under the card: a dictionary key, or none
+  let noted = "";
+  function note(key) { noted = key; const n = host && host.querySelector("#sh-note"); if (n) n.textContent = key ? t(key) : ""; }
   async function copyImage() {
     try {
       if (!(navigator.clipboard && window.ClipboardItem && blob)) throw new Error("no clipboard");
       await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
       note(""); setCopied(true);
-    } catch (e) { note(t("topbar.clipboardOff")); }
+    } catch (e) { note("topbar.clipboardOff"); }
   }
   function close() {
     if (!host) return;
@@ -153,10 +156,12 @@ const BTShare = (function () {
     returnTo = document.activeElement;
     host = document.createElement("div");
     host.className = "scrim";
-    host.innerHTML = `<div class="shr" role="dialog" aria-modal="true" aria-label="${esc(d.bench ? t("topbar.bench") : t("topbar.bestSession"))}"><div class="cv"><canvas id="sh-card" width="1200" height="630"></canvas><div class="sc1"></div><div class="sc2"></div>`
-      + `<button type="button" class="xb" id="sh-close" aria-label="${esc(t("topbar.close"))}">${ICON.close}</button>`
-      + `<div class="bs">${d.again?`<button type="button" class="btn q" id="sh-again">${esc(t("bench.again"))}</button>`:""}<button type="button" class="btn" id="sh-copy">${ICON.copy}<span>${esc(t("topbar.copyImage"))}</span></button>`
-      + `<a class="btn q" id="sh-dl" download="basalt-card.png" href="#">${ICON.down}<span>${esc(t("topbar.download"))}</span></a></div></div><p class="note" id="sh-note" role="status"></p></div>`;
+    noted = "";
+    host.innerHTML = `<div class="shr" role="dialog" aria-modal="true" data-i18n-aria-label="${d.bench ? "topbar.bench" : "topbar.bestSession"}"><div class="cv"><canvas id="sh-card" width="1200" height="630"></canvas><div class="sc1"></div><div class="sc2"></div>`
+      + `<button type="button" class="xb" id="sh-close" data-i18n-aria-label="topbar.close">${ICON.close}</button>`
+      + `<div class="bs">${d.again?`<button type="button" class="btn q" id="sh-again" data-i18n="bench.again"></button>`:""}<button type="button" class="btn" id="sh-copy">${ICON.copy}<span data-i18n="topbar.copyImage"></span></button>`
+      + `<a class="btn q" id="sh-dl" download="basalt-card.png" href="#">${ICON.down}<span data-i18n="topbar.download"></span></a></div></div><p class="note" id="sh-note" role="status"></p></div>`;
+    BTI18N.apply(host);
     document.body.append(host);
     host.addEventListener("mousedown", e => { if (e.target === host) close(); });
     host.querySelector("#sh-close").onclick = close;
@@ -179,5 +184,7 @@ const BTShare = (function () {
       a.download = "basalt-" + (d.model || "card").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") + ".png";
     }, "image/png");
   }
+  // a language switch: the dialog's words are data-i18n (re-applied by BTI18N); the note under the card is redrawn from its key
+  BTI18N.onChange(() => note(noted));
   return { open, close };
 })();

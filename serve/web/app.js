@@ -492,7 +492,6 @@ const slotWord = s => !s.is_processing ? BTI18N.t('slots.idle') : s.state === "p
 
 const accept = s => s.drafts_offered > 20 ? Math.round(s.drafts_accepted / s.drafts_offered * 100) : null;
 const prefixHit = s => num(s.reused) && s.prompt_tokens > 0 ? Math.round(s.reused / s.prompt_tokens * 100) : null;
-const ACC_NOTE = BTI18N.t('ui.draftAcceptanceNote');
 const drafts = s => num(s.drafts_offered) || num(s.draft_len);     // a model with no drafting has no figures to show
 // a slot's requests; a request the server did not place in a slot ran in the only one
 const mine = (reqs, s) => reqs.filter(r => r.slot === s.id || (r.slot == null && s.id === 0));
@@ -502,7 +501,7 @@ function slotRows(rows, series, all = rows) {
     return `<div class="sl2">${slotRows(rows.slice(0, h), series, all)}${slotRows(rows.slice(h), series, all)}</div>`;
   }
   const dense = all.length > 4, max = nice(Math.max(20, ...rows.flatMap(s => series[s.id].filter(num))));
-  let h = `<div class="sl${dense ? " dense" : ""}"><div class="rw h"><span style="grid-column:1" title="${esc(BTI18N.t('slots.idleFiguresTitle'))}">${esc(BTI18N.t('slots.slot'))}</span><span class="e" style="grid-column:2">${esc(BTI18N.t('slots.tokS'))}</span><span class="sk" style="grid-column:3">${esc(BTI18N.t('slots.last60s'))}</span><span class="e" style="grid-column:4">${esc(BTI18N.t('slots.outputTok'))}</span><span class="e cx" style="grid-column:5">${esc(BTI18N.t('slots.context'))}</span><span class="e" style="grid-column:6" title="${esc(ACC_NOTE)}">${esc(BTI18N.t('slots.accept'))}</span></div>`;
+  let h = `<div class="sl${dense ? " dense" : ""}"><div class="rw h"><span style="grid-column:1" title="${esc(BTI18N.t('slots.idleFiguresTitle'))}">${esc(BTI18N.t('slots.slot'))}</span><span class="e" style="grid-column:2">${esc(BTI18N.t('slots.tokS'))}</span><span class="sk" style="grid-column:3">${esc(BTI18N.t('slots.last60s'))}</span><span class="e" style="grid-column:4">${esc(BTI18N.t('slots.outputTok'))}</span><span class="e cx" style="grid-column:5">${esc(BTI18N.t('slots.context'))}</span><span class="e" style="grid-column:6" title="${esc(BTI18N.t('ui.draftAcceptanceNote'))}">${esc(BTI18N.t('slots.accept'))}</span></div>`;
   rows.forEach(s => {
     const a = series[s.id], st = busyStats(a), api = API[s.api] || s.api || "", acc = accept(s), hit = prefixHit(s);
     const pre = s.state === "prefill", run = s.is_processing;
@@ -779,11 +778,11 @@ function labelledBar(parts, T, px) {
     + `<div class="lb">${segs.filter(c => c.show || c.right).map(c => `<span style="${c.right ? "right:0;align-items:flex-end" : `left:${c.at.toFixed(2)}%`}"><em>${esc(c[0])}</em><b>${gib(c[2])}</b></span>`).join("")}</div></div>`;
 }
 // the expert slots, the KV cache (when the engine says) and the rest in use: weights, workspaces, other processes
-const VP = [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--glass)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];
+const VP = () => [["experts", BTI18N.t('ui.experts'), "var(--t-vram)"], ["kv", "KV", "var(--glass)"], ["other", BTI18N.t('ui.other'), "var(--fg-2)"]];
 function vramSplit(g, px) {
   const v = g.vram_parts, T = g.mem_total || 1;
   if (!v) return bar(g.mem_used / T);
-  const parts = VP.filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]]]).concat([[BTI18N.t('hardware.free'), "var(--basalt-800)", Math.max(0, T - g.mem_used)]]);
+  const parts = VP().filter(p => v[p[0]] > 0).map(p => [p[1], p[2], v[p[0]]]).concat([[BTI18N.t('hardware.free'), "var(--basalt-800)", Math.max(0, T - g.mem_used)]]);
   return labelledBar(parts, T, px);
 }
 const mb = v => num(v) ? v >= 1000 ? `${(v / 1000).toFixed(1)} GB/s` : `${Math.round(v)} MB/s` : "-";
@@ -931,6 +930,9 @@ function shortLog(msg) {
 }
 const logEl = $("#log"), MAXLOG = 400;
 let logCount = 0, warnCount = 0, follow = true;
+let logRaw = [];        // the entries on screen as the server sent them: a language switch redraws the lines from these
+let logNote = null;     // the note shown in place of lines: a dictionary key (see clearLog), or null
+let logConn = "connecting";   // the log stream's last status, for the status line
 const srcTag = s => s === "srv" ? BTI18N.t('ui.server') : s === "eng" ? BTI18N.t('ui.engine') : s;
 function lineEl(e) {
   const d = document.createElement("div");
@@ -945,10 +947,12 @@ function append(lines) {
   if (!lines || !lines.length) return;
   logEl.querySelector(".empty")?.remove();
   logEl.append(...lines.map(lineEl));
-  while (logEl.childElementCount > MAXLOG) logEl.firstChild.remove();
+  logRaw.push(...lines);
+  while (logEl.childElementCount > MAXLOG) { logEl.firstChild.remove(); logRaw.shift(); }
+  logNote = null;
   logCount += lines.length; warnCount += lines.filter(l => l.lvl === "warn" || l.lvl === "err").length;
   const z = lines[lines.length - 1];
-  text($("#ticker-t"), `${clock(z.t * 1000)}  ${srcTag(z.src)}  ${shortLog(z.msg)}`);
+  lastLogLine = z; drawTicker();
   $("#ticker").dataset.lvl = z.lvl;
   if (follow) logEl.scrollTop = logEl.scrollHeight;
   draw();
@@ -961,10 +965,15 @@ $("#lfilter").addEventListener("click", e => {
   logEl.classList.toggle("warnonly", b.dataset.f === "warn");
   if (follow) logEl.scrollTop = logEl.scrollHeight;
 });
-function clearLog(note) {
-  logCount = 0; warnCount = 0;
-  const d = document.createElement("div"); d.className = "empty"; d.textContent = note; logEl.replaceChildren(d);
-  text($("#ticker-t"), "");
+// the footer's newest line, and the log itself: the entries, or the note that stands in for them
+let lastLogLine = null;
+const drawTicker = () => text($("#ticker-t"), lastLogLine ? `${clock(lastLogLine.t * 1000)}  ${srcTag(lastLogLine.src)}  ${shortLog(lastLogLine.msg)}` : "");
+function drawLogNote() {
+  const d = document.createElement("div"); d.className = "empty"; d.textContent = BTI18N.t(logNote); logEl.replaceChildren(d);
+}
+function clearLog(noteKey) {
+  logCount = 0; warnCount = 0; logRaw = []; logNote = noteKey; lastLogLine = null;
+  drawLogNote(); drawTicker();
   $("#ticker").dataset.lvl = "";
 }
 
@@ -974,17 +983,18 @@ const connectLogs = stream(() => "api/logs/stream" + (lastLog === null ? "" :
   `?after=${lastLog}&instance=${encodeURIComponent(logInstance)}`), data => {
   const reset = data.reset || (logInstance !== null && logInstance !== data.instance_id);
   if (reset) {
-    clearLog(BTI18N.t('ui.serverRestarted')); lastLog = null;
+    clearLog('ui.serverRestarted'); lastLog = null;
   }
   logInstance = data.instance_id;
   if (data.dropped) append([{ t: Date.now() / 1000, src: "srv", lvl: "warn", msg: BTI18N.t('ui.logLinesDropped') }]);
   const fresh = (data.lines || []).filter(line => lastLog === null || line.id > lastLog);
   append(fresh);
   lastLog = data.next;
-  if (!logCount && !reset) clearLog(BTI18N.t('ui.noLogLinesYet'));
+  if (!logCount && !reset) clearLog('ui.noLogLinesYet');
   if (reset && !fresh.length && !data.dropped) draw();
-}, state => text($("#log-status"), { connecting: BTI18N.t('ui.connecting'), locked: BTI18N.t('ui.apiKeyRequired'),
-  live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[state]), apiKey);
+}, state => { logConn = state; drawLogStatus(); }, apiKey);
+const drawLogStatus = () => text($("#log-status"), { connecting: BTI18N.t('ui.connecting'), locked: BTI18N.t('ui.apiKeyRequired'),
+  live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[logConn]);
 
 /* ---- pricing dialog ---- */
 /* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
@@ -993,8 +1003,9 @@ function openSupport() {
   if (!d) {
     d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
     const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-    const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span>${note}</span>${out}</a>`;
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3>${esc(BTI18N.t('support.title'))}</h3><p>${esc(BTI18N.t('support.ledeFree'))} ${esc(BTI18N.t('support.ledeSponsorship'))}</p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", esc(BTI18N.t('support.monthlyOrOneTime')))}${link("https://ko-fi.com/jesdga", "Ko-fi", esc(BTI18N.t('support.oneTime')))}${link("https://paypal.me/jesdga", "PayPal", esc(BTI18N.t('support.oneTime')))}</div><p class="support-alt">${esc(BTI18N.t('support.altBefore'))} <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer">${esc(BTI18N.t('support.altLinkText'))}</a> ${esc(BTI18N.t('support.altAfter'))}</p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost">${esc(BTI18N.t('support.close'))}</button></div></form>`;
+    const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span data-i18n="${note}"></span>${out}</a>`;
+    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3><p><span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.oneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><p class="support-alt"><span data-i18n="support.altBefore"></span> <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer" data-i18n="support.altLinkText"></a> <span data-i18n="support.altAfter"></span></p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
+    BTI18N.apply(d);
     document.body.append(d);
     d.onclick = e => { if (e.target === d) d.close(); };
   }
@@ -1017,9 +1028,10 @@ function openPricing() {
   let d = $("#pricing-dlg");
   if (!d) {
     d = document.createElement("dialog"); d.id = "pricing-dlg"; d.className = "price";
-    const field = (id, label, ph = "") => `<label class="price-f"><span>${label}</span><span class="price-in"><i>$</i>`
+    const field = (id, label, ph = "") => `<label class="price-f"><span data-i18n="${label}"></span><span class="price-in"><i>$</i>`
       + `<input id="${id}" type="number" inputmode="decimal" step="any" min="0" placeholder="${ph}" autocomplete="off"></span></label>`;
-    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3>${esc(BTI18N.t('pricing.title'))}</h3><p>${esc(BTI18N.t('pricing.lede'))}</p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", esc(BTI18N.t('pricing.input')), "0")}${field("p-out", esc(BTI18N.t('pricing.output')), "0")}${field("p-cw", esc(BTI18N.t('pricing.cacheWrite')))}${field("p-ch", esc(BTI18N.t('pricing.cacheHit')))}<div class="price-note">${esc(BTI18N.t('pricing.note'))}</div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset">${esc(BTI18N.t('pricing.resetTotals'))}</button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close">${esc(BTI18N.t('pricing.cancel'))}</button><button type="button" class="price-save">${esc(BTI18N.t('pricing.save'))}</button></div></form>`;
+    d.innerHTML = `<form method="dialog" id="p-form"><div class="price-head"><h3 data-i18n="pricing.title"></h3><p data-i18n="pricing.lede"></p></div><div class="price-sum"><div class="cost" id="p-cost">$0</div><div class="meta" id="p-meta"></div></div><div class="price-since" id="p-since"></div><div class="price-grid">${field("p-in", "pricing.input", "0")}${field("p-out", "pricing.output", "0")}${field("p-cw", "pricing.cacheWrite")}${field("p-ch", "pricing.cacheHit")}<div class="price-note" data-i18n="pricing.note"></div></div><div class="price-foot"><button type="button" class="price-reset" id="p-reset" data-i18n="pricing.resetTotals"></button><span class="price-msg" id="p-msg"></span><span class="grow"></span><button type="button" class="price-ghost" id="p-close" data-i18n="pricing.cancel"></button><button type="button" class="price-save" data-i18n="pricing.save"></button></div></form>`;
+    BTI18N.apply(d);
     document.body.append(d);
     $("#p-form").onsubmit = e => { e.preventDefault(); savePricing(); };
     $("#p-close").onclick = () => d.close();
@@ -1032,10 +1044,10 @@ function openPricing() {
   $("#p-out").value = t.cost_output_per_million || "";
   $("#p-cw").value = t.cost_cache_write_per_million != null && t.cost_cache_write_per_million !== ci ? t.cost_cache_write_per_million : "";
   $("#p-ch").value = t.cost_cache_hit_per_million != null && t.cost_cache_hit_per_million !== ci ? t.cost_cache_hit_per_million : "";
-  html($("#p-meta"), priceMeta(t));
-  $("#p-since").textContent = t.since ? BTI18N.t('pricing.countingSinceLine', { date: new Date(t.since * 1000).toLocaleDateString(BTI18N.tag, { day: "numeric", month: "short", year: "numeric" }) }) : "";
-  const reset = $("#p-reset"); reset.textContent = BTI18N.t('pricing.resetTotals'); reset.classList.remove("armed");
+  sinceNow = false;
+  const reset = $("#p-reset"); resetLabel(reset, 'pricing.resetTotals'); reset.classList.remove("armed");
   priceMsg("");
+  drawPricing();
   pricePreview();
   d.showModal();
   $("#p-in").focus();
@@ -1043,7 +1055,22 @@ function openPricing() {
 // the summary card's right side, two lines: requests, then tokens in and out, short (2.4M, 1.28B)
 const short = v => v >= 1e9 ? `${(v / 1e9).toFixed(2)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(v);
 const priceMeta = t => `<b>${esc(BTI18N.t('pricing.metaRequests', { n: short(t.requests || 0) }))}</b><br><b>${esc(BTI18N.t('pricing.metaPromptOutput', { prompt: short(t.prompt || 0), output: short(t.written || 0) }))}</b>`;
-function priceMsg(text, kind = "") { const m = $("#p-msg"); m.textContent = text; m.className = "price-msg" + (kind ? " " + kind : ""); }
+// the dialog's message: { key, params } said in the language shown now, { text } a server's own words, "" nothing
+let priceSay = "", priceKind = "", sinceNow = false;
+function priceMsg(say, kind = "") {
+  priceSay = say; priceKind = kind;
+  const m = $("#p-msg");
+  m.textContent = !say ? "" : say.key ? BTI18N.t(say.key, say.params) : say.text;
+  m.className = "price-msg" + (kind ? " " + kind : "");
+}
+// what the open dialog shows of the totals and the date: redrawn on a language switch with the rest
+function drawPricing() {
+  const t = lastTotals || {};
+  html($("#p-meta"), priceMeta(t));
+  $("#p-since").textContent = sinceNow ? BTI18N.t('ui.countingSinceNow')
+    : t.since ? BTI18N.t('pricing.countingSinceLine', { date: new Date(t.since * 1000).toLocaleDateString(BTI18N.tag, { day: "numeric", month: "short", year: "numeric" }) }) : "";
+}
+const resetLabel = (b, key) => { b.setAttribute("data-i18n", key); BTI18N.apply(b); };
 const authHeaders = () => ({ "Content-Type": "application/json", ...(apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {}) });
 async function savePricing() {
   const body = { cost_input_per_million: priceVal("#p-in") ?? 0, cost_output_per_million: priceVal("#p-out") ?? 0,
@@ -1051,29 +1078,46 @@ async function savePricing() {
   try {
     const r = await fetch("api/pricing", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) return priceMsg(d.error?.message || BTI18N.t('ui.errorStatus', { status: r.status }), "err");
+    if (!r.ok) return priceMsg(d.error?.message ? { text: d.error.message } : { key: 'ui.errorStatus', params: { status: r.status } }, "err");
     $("#pricing-dlg").close();
-  } catch (e) { priceMsg(e.message, "err"); }
+  } catch (e) { priceMsg({ text: e.message }, "err"); }
 }
 // two clicks: the first arms it (and says what it does), the second resets
 async function resetTotals() {
   const b = $("#p-reset");
   if (!b.classList.contains("armed")) {
-    b.classList.add("armed"); b.textContent = BTI18N.t('ui.clickAgainToReset');
-    priceMsg(BTI18N.t('ui.currentTotalsKeptInPrevJson'));
-    clearTimeout(b._t); b._t = setTimeout(() => { b.classList.remove("armed"); b.textContent = BTI18N.t('ui.resetTotals'); priceMsg(""); }, 4000);
+    b.classList.add("armed"); resetLabel(b, 'ui.clickAgainToReset');
+    priceMsg({ key: 'ui.currentTotalsKeptInPrevJson' });
+    clearTimeout(b._t); b._t = setTimeout(() => { b.classList.remove("armed"); resetLabel(b, 'ui.resetTotals'); priceMsg(""); }, 4000);
     return;
   }
-  clearTimeout(b._t); b.classList.remove("armed"); b.textContent = BTI18N.t('ui.resetTotals');
+  clearTimeout(b._t); b.classList.remove("armed"); resetLabel(b, 'ui.resetTotals');
   try {
     const r = await fetch("api/totals-reset", { method: "POST", headers: authHeaders(), body: "{}" });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) return priceMsg(d.error?.message || BTI18N.t('ui.errorStatus', { status: r.status }), "err");
-    priceMsg(BTI18N.t('ui.totalsReset'), "ok");
+    if (!r.ok) return priceMsg(d.error?.message ? { text: d.error.message } : { key: 'ui.errorStatus', params: { status: r.status } }, "err");
+    priceMsg({ key: 'ui.totalsReset' }, "ok");
     lastTotals = { ...(lastTotals || {}), requests: 0, prompt: 0, reused: 0, written: 0, since: Date.now() / 1000 };
-    html($("#p-meta"), priceMeta(lastTotals)); $("#p-since").textContent = BTI18N.t('ui.countingSinceNow'); pricePreview();
-  } catch (e) { priceMsg(e.message, "err"); }
+    sinceNow = true; drawPricing(); pricePreview();
+  } catch (e) { priceMsg({ text: e.message }, "err"); }
 }
+
+/* ---- a language switch: every string on this view is read from state at draw time, so redraw from it. The static markup was
+   re-applied by BTI18N already; what is left is what this file builds: the page, the log, and the two dialogs when they exist ---- */
+BTI18N.onChange(() => {
+  drawLogStatus();
+  // the log lines are rebuilt from their entries (source tags and shortened cache lines are translated); the scroll position stays
+  const top = logEl.scrollTop;
+  if (logNote) drawLogNote(); else if (logRaw.length) logEl.replaceChildren(...logRaw.map(lineEl));
+  if (follow) logEl.scrollTop = logEl.scrollHeight; else logEl.scrollTop = top;
+  drawTicker();
+  if (active) { drawPanes(); draw(); }
+  if ($("#pricing-dlg")) {
+    const b = $("#p-reset");
+    if (b.classList.contains("armed")) resetLabel(b, 'ui.clickAgainToReset');
+    drawPricing(); pricePreview(); priceMsg(priceSay, priceKind);
+  }
+});
 
 /* ---- the shell's three calls ---- */
 // shown: draw what the bar already holds and open the log stream (it resumes after the last line it took)

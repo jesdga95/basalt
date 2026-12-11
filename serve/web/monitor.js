@@ -3,7 +3,7 @@
    shell.js, which calls start() when the view is shown and stop() when it is hidden; the poll and the key handler run only between. */
 (globalThis.BTViews ??= {}).requests = (() => {
 const $ = s => document.querySelector(s);
-const VIEWS = [["read", BTI18N.t('monitor.read')], ["tools", BTI18N.t('monitor.tools')], ["input", BTI18N.t('monitor.request')], ["response", BTI18N.t('monitor.response')]];
+const VIEWS = () => [["read", BTI18N.t('monitor.read')], ["tools", BTI18N.t('monitor.tools')], ["input", BTI18N.t('monitor.request')], ["response", BTI18N.t('monitor.response')]];
 const FOLD = 900;                      // turns longer than this many characters start folded
 const apiKey = () => BTLock.key();
 let active = false;                    // shown: the only time the poll runs
@@ -16,7 +16,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;",
 const int = n => typeof n === "number" ? BTI18N.num(Math.round(n)) : null;
 const sec = s => typeof s !== "number" ? null : s < 60 ? BTI18N.t('monitor.seconds', { n: s.toFixed(2) }) : BTI18N.t('monitor.minutesSeconds', { m: Math.floor(s / 60), s: String(Math.round(s % 60)).padStart(2, "0") });
 const ms = s => typeof s !== "number" ? null : s < 1 ? BTI18N.t('monitor.milliseconds', { n: Math.round(s * 1000) }) : BTI18N.t('monitor.seconds', { n: s.toFixed(2) });
-const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const clock = t => new Date(t * 1000).toLocaleTimeString(BTI18N.tag, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const wall = r => r.wallclock_s ?? Date.now() / 1000 - r.started_at;
 const set = (el, html) => { if (el._h !== html) { el.innerHTML = html; el._h = html; } };
 const headers = () => apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {};
@@ -206,13 +206,15 @@ function drawDetail() {
   if (!d) { set($("#empty"), records.length && !phone() ? esc(BTI18N.t('monitor.detail.pickARequest')) : ""); return; }
   set($("#d-kick"), [`<b>POST ${esc(d.path)}</b>`, esc(d.model), `${new Date(d.started_at * 1000).toLocaleDateString(BTI18N.tag, { day: "numeric", month: "short" })} ${clock(d.started_at)}`,
     `<span class="state" data-s="${esc(d.state)}">${esc(BTI18N.stateLabel(d.state))}</span>`].map(s => `<span>${s}</span>`).join(""));
-  set($("#mtabs"), VIEWS.map(([k, label]) => `<button type="button" role="tab" data-t="${k}" aria-selected="${k === view}">${esc(label)}${k === "tools" && d.tools?.length ? ` (${d.tools.length})` : ""}</button>`).join(""));
+  set($("#mtabs"), VIEWS().map(([k, label]) => `<button type="button" role="tab" data-t="${k}" aria-selected="${k === view}">${esc(label)}${k === "tools" && d.tools?.length ? ` (${d.tools.length})` : ""}</button>`).join(""));
   set($("#d-body"), view === "read" ? readView(d) : view === "tools" ? toolsView(d) : rawView(d));
   set($("#d-colo"), esc(colophon(d)));
   set($("#d-side"), side(d));
 }
 
+let footErr = null, footDrawn = false;   // footDrawn: until a poll has answered the footer says "Connecting", from the static markup
 function drawFoot(err) {
+  footErr = err || null; footDrawn = true;
   $("#foot").textContent = err ? err.message : BTI18N.t(inFlight ? 'monitor.footer.lineInFlight' : 'monitor.footer.line', { n: records.length, total: capacity, inFlight });
 }
 
@@ -293,11 +295,18 @@ const onKey = e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); move(1); }
   else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); move(-1); }
-  else if (/^[1-4]$/.test(e.key)) { view = VIEWS[+e.key - 1][0]; drawDetail(); }
+  else if (/^[1-4]$/.test(e.key)) { view = VIEWS()[+e.key - 1][0]; drawDetail(); }
   else if (e.key === "c" && detail) copy($("#copy"), copyable(detail) || "");
   else if (e.key === "/") { e.preventDefault(); $("#search").focus(); }
   else if (e.key === "Escape") $("#read").classList.remove("open");
 };
+
+/* ---- a language switch: the list, the open request and the footer redraw from the records held ---- */
+BTI18N.onChange(() => {
+  const read = $("#read"), top = read.scrollTop, list = $("#rows").scrollTop;
+  drawList(); drawDetail(); if (footDrawn) drawFoot(footErr);
+  read.scrollTop = top; $("#rows").scrollTop = list;
+});
 
 /* ---- the shell's calls ---- */
 function start() {
